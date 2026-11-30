@@ -313,7 +313,7 @@ const runIdSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
 const locatorSchema = z.object({ schemaVersion: z.literal(1), runId: runIdSchema, commonDir: z.string() }).strict();
 const bindingSchema = z.object({ processInstanceId: z.string().min(1), sessionId: z.string().min(1), contextEpoch: z.number().int().nonnegative() }).strict();
 const ownerSchema = bindingSchema.extend({ epoch: z.number().int().positive(), cleanRelease: z.boolean().optional() }).strict();
-const requestIdSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/);
+const requestIdSchema = z.string().regex(/^[^\x00-\x1f\x7f]{1,512}$/);
 const boundaryCategorySchema = z.enum(["goals", "non-goals", "business-boundary", "error-path", "acceptance"]);
 const grillingSchema = z.object({
 	decided: z.array(z.object({ category: boundaryCategorySchema, answer: z.string().min(1) }).strict()).max(8),

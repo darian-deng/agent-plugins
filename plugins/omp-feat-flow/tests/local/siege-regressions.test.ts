@@ -7,7 +7,7 @@ import { z } from "zod";
 import { readUserConfigSafe, saveProject } from "../../src/config";
 import { createFlow, type FlowController } from "../../src/flow";
 import { createFlowRuntime } from "../../src/flow-context";
-import { inspectRepository } from "../../src/git";
+import { inspectRepository, prepare as prepareWorktree } from "../../src/git";
 import { REQUEST_INTENT_KEYS } from "../../src/intents";
 import featFlow from "../../src/index";
 import { proposeKnowledge } from "../../src/knowledge";
@@ -702,4 +702,49 @@ test("P1 & P2 audit fixes: async bash ignored, monorepo verifiers/workSubdir, Ga
 	});
 	expect(mcpDelivered.outcome).toBe("delivered");
 	expect(mcpDelivered.detail).toContain("via Linear MCP");
+});
+
+test("OpenAI Codex pipe-delimited toolCallId and :b suffix pass requestIdSchema in request.submit", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	const wtRoot = join(fixture.root, "wt");
+	const repo = await prepareWorktree({
+		repo: fixture.source,
+		worktree: join(wtRoot, "codex-id-1"),
+		runId: "codex-id-1",
+		branch: "feat/codex-id-1",
+		startRef: "origin/main",
+		prBase: "main",
+		remote: "origin",
+	});
+	const binding = { processInstanceId: "p-codex", sessionId: "s-codex", contextEpoch: 0 };
+	const kernel = await openRun({
+		repo,
+		runId: "codex-id-1",
+		buildId: "fixture-build",
+		mode: "owner",
+		binding,
+	});
+	try {
+		const codexId = "call_a046e259a85d461ab6e5629862f2715e|fc_0376e91618aa9e78016b0d4b47b0fc87d0aa555048501cd8a8";
+		const out = await kernel.apply({
+			kind: "request.submit",
+			requestId: `${codexId}:b`,
+			expectedRevision: kernel.inspect().revision,
+			intent: {
+				kind: "boundaries",
+				decided: [{ category: "goals", answer: "Accept Codex toolCallId" }],
+				open: ["non-goals"],
+			},
+		}, binding);
+		expect(out.view.outbox?.requestId).toBe(`${codexId}:b`);
+		await expect(kernel.apply({
+			kind: "request.submit",
+			requestId: "bad\nid",
+			expectedRevision: out.view.revision,
+			intent: { kind: "task", task: "x" },
+		}, binding)).rejects.toThrow();
+	} finally {
+		await kernel.dispose({ clean: true });
+	}
 });

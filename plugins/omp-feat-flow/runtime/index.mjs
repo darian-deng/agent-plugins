@@ -5117,7 +5117,7 @@ var runIdSchema = external_exports.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
 var locatorSchema = external_exports.object({ schemaVersion: external_exports.literal(1), runId: runIdSchema, commonDir: external_exports.string() }).strict();
 var bindingSchema = external_exports.object({ processInstanceId: external_exports.string().min(1), sessionId: external_exports.string().min(1), contextEpoch: external_exports.number().int().nonnegative() }).strict();
 var ownerSchema = bindingSchema.extend({ epoch: external_exports.number().int().positive(), cleanRelease: external_exports.boolean().optional() }).strict();
-var requestIdSchema = external_exports.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/);
+var requestIdSchema = external_exports.string().regex(/^[^\x00-\x1f\x7f]{1,512}$/);
 var boundaryCategorySchema = external_exports.enum(["goals", "non-goals", "business-boundary", "error-path", "acceptance"]);
 var grillingSchema = external_exports.object({
   decided: external_exports.array(external_exports.object({ category: boundaryCategorySchema, answer: external_exports.string().min(1) }).strict()).max(8),
@@ -12025,7 +12025,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "a4ba8485f540e6de3344fed08c07f67d21c3abd45864812d097a3fb0337e55a4";
+var BUILD_ID = "07f92eb84cf65ae159a01183953d082fc3d2cc31526e4e0e51554cf0d42a9b67";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
