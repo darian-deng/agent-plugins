@@ -9976,8 +9976,20 @@ function escapeHtml3(raw) {
   return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function selectOptionsHtml(values, selectedValue) {
-  return values.map((val) => `<option value="${escapeHtml3(val)}"${val === selectedValue ? " selected" : ""}>${escapeHtml3(val)}</option>`).join("");
+  return values.map((entry) => {
+    const val = typeof entry === "string" ? entry : entry.value;
+    const label = typeof entry === "string" ? entry : entry.label;
+    return `<option value="${escapeHtml3(val)}"${val === selectedValue ? " selected" : ""}>${escapeHtml3(label)}</option>`;
+  }).join("");
 }
+var EFFORT_CHOICES = [
+  { value: "low", label: "low \u2014 \u5FEB\u901F\u54CD\u5E94" },
+  { value: "medium", label: "medium \u2014 \u5747\u8861\uFF08\u65E5\u5E38\u63A8\u8350\uFF09" },
+  { value: "high", label: "high \u2014 \u6DF1\u5EA6\u601D\u8003\uFF08\u8BBE\u8BA1/\u5BA1\u67E5\u63A8\u8350\uFF09" },
+  { value: "xhigh", label: "xhigh \u2014 \u6781\u6DF1\u63A8\u7406\uFF08\u8017\u65F6\u66F4\u957F\uFF09" },
+  { value: "minimal", label: "minimal \u2014 \u6781\u7B80" },
+  { value: "off", label: "off \u2014 \u5173\u95ED\u6DF1\u5EA6\u63A8\u7406" }
+];
 async function pickModelAndEffort(ui, roleTitle, models, defaultModel, defaultEffort) {
   const labels = models.map((m) => m.spec);
   const ordered = [defaultModel, ...labels.filter((l) => l !== defaultModel)];
@@ -10114,26 +10126,42 @@ async function ensureUserOnboarding(input) {
     const gh2 = await checkGhCli();
     const hasCmux = await cmuxAvailable();
     const currentCmuxPref = existing?.integrations.cmuxPreference ?? (hasCmux ? "auto" : "disabled");
-    const authorChoices = ["follow-session", ...modelSpecs];
+    const authorChoices = [
+      { value: "follow-session", label: "\u8DDF\u968F\u5F53\u524D\u5BF9\u8BDD\u6A21\u578B\uFF08\u63A8\u8350\uFF0C\u76F4\u63A5\u7528\u4E3B\u7A97\u53E3 /model\uFF09" },
+      ...modelSpecs
+    ];
     const defaultAuthor = existing?.roles.author?.model ?? "follow-session";
     const html = [
       "<form>",
-      "<p><strong>\u9996\u6B21\u672C\u673A\u914D\u7F6E omp-feat-flow</strong>\uFF08\u914D\u7F6E\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\uFF0C\u53EF\u968F\u65F6\u901A\u8FC7 <code>/feat-flow-start config</code> \u8C03\u6574\uFF09</p>",
+      "<p><strong>\u9996\u6B21\u672C\u673A\u914D\u7F6E omp-feat-flow</strong>\uFF08\u914D\u7F6E\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\uFF0C\u53EF\u968F\u65F6\u901A\u8FC7 <code>/feat-flow-start config</code> \u4FEE\u6539\uFF09</p>",
       `<p>\u73AF\u5883\u63A2\u6D4B\uFF1A<code>gh</code> ${gh2.ok ? `\u5DF2\u767B\u5F55 (${escapeHtml3(gh2.user ?? "ok")})` : "\u672A\u767B\u5F55"} \xB7 <code>cmux</code> ${hasCmux ? "\u53EF\u7528" : "\u672A\u68C0\u6D4B\u5230"} \xB7 Linear Key ${existingLinearKey ? "\u5DF2\u5C31\u7EEA" : "\u672A\u914D\u7F6E"}</p>`,
-      "<fieldset><legend>\u89D2\u8272\u6A21\u578B\u4E0E\u63A8\u7406\u6DF1\u5EA6 (Role Models &amp; Effort)</legend>",
-      `<label>Author \u4E3B\u5F00\u53D1\u6A21\u578B <select name="authorModel">${selectOptionsHtml(authorChoices, defaultAuthor)}</select></label>`,
-      `<label>Author Effort\uFF08\u4EC5\u56FA\u5B9A\u6A21\u578B\u65F6\u751F\u6548\uFF09<select name="authorEffort">${selectOptionsHtml(EFFORT_OPTIONS, existing?.roles.author?.effort ?? "high")}</select></label>`,
-      `<label>Scout \u53EA\u8BFB\u63A2\u7D22\u6A21\u578B <select name="scoutModel">${selectOptionsHtml(modelSpecs, existing?.roles.scout.model ?? fastGuess)}</select></label>`,
-      `<label>Scout Effort <select name="scoutEffort">${selectOptionsHtml(EFFORT_OPTIONS, existing?.roles.scout.effort ?? "medium")}</select></label>`,
-      `<label>ColdReader \u51B7\u8BFB\u68C0\u9A8C\u6A21\u578B <select name="coldReaderModel">${selectOptionsHtml(modelSpecs, existing?.roles.coldReader.model ?? fastGuess)}</select></label>`,
-      `<label>ColdReader Effort <select name="coldReaderEffort">${selectOptionsHtml(EFFORT_OPTIONS, existing?.roles.coldReader.effort ?? "medium")}</select></label>`,
-      `<label>Reviewer \u72EC\u7ACB\u5BA1\u67E5\u6A21\u578B <select name="reviewerModel">${selectOptionsHtml(modelSpecs, existing?.roles.reviewer.model ?? strongGuess)}</select></label>`,
-      `<label>Reviewer Effort <select name="reviewerEffort">${selectOptionsHtml(EFFORT_OPTIONS, existing?.roles.reviewer.effort ?? "high")}</select></label>`,
+      "<fieldset><legend>\u4E3B\u529B\u5F00\u53D1\u6A21\u578B</legend>",
+      "<p>\u8D1F\u8D23\u62C6\u89E3\u9700\u6C42\u3001\u5199\u4EE3\u7801\u548C\u8DD1\u6D4B\u8BD5\uFF1B\u9009\u300C\u8DDF\u968F\u5F53\u524D\u5BF9\u8BDD\u6A21\u578B\u300D\u5373\u53EF\u968F\u4E3B\u7A97\u53E3 <code>/model</code> \u81EA\u7531\u5207\u6362\u3002</p>",
+      `<label>\u4E3B\u529B\u5F00\u53D1\u6A21\u578B <select name="authorModel">${selectOptionsHtml(authorChoices, defaultAuthor)}</select></label>`,
+      `<label>\u4E3B\u529B\u6A21\u578B\u601D\u8003\u6DF1\u5EA6\uFF08\u4EC5\u6307\u5B9A\u56FA\u5B9A\u6A21\u578B\u65F6\u751F\u6548\uFF09 <select name="authorEffort">${selectOptionsHtml(EFFORT_CHOICES, existing?.roles.author?.effort ?? "high")}</select></label>`,
       "</fieldset>",
-      "<fieldset><legend>\u96C6\u6210\u4E0E\u7EC8\u7AEF\u504F\u597D</legend>",
-      `<label>Linear \u96C6\u6210 <select name="linearMode">${selectOptionsHtml(["enable", "skip"], existing?.integrations.linear.enabled === false && !existingLinearKey ? "skip" : "enable")}</select></label>`,
-      `<label>cmux \u5206\u5C4F\u504F\u597D <select name="cmuxPreference">${selectOptionsHtml(["auto", "enabled", "disabled"], currentCmuxPref)}</select></label>`,
-      `<label><input type="checkbox" name="allowUserOverrides" value="yes"${existing?.methods?.allowUserOverrides ? " checked" : ""}> \u5141\u8BB8\u672C\u673A\u5168\u5C40 skills (~/.omp/agent/skills, ~/.claude/skills) \u8986\u76D6\u5185\u7F6E\u79C1\u6709\u65B9\u6CD5\u5305</label>`,
+      "<fieldset><legend>\u540E\u53F0\u5206\u5DE5\u8F85\u52A9\u6A21\u578B\uFF08\u6309\u63A8\u8350\u9ED8\u8BA4\u503C\u5373\u53EF\uFF09</legend>",
+      "<p><strong>1. \u4EE3\u7801\u5E93\u6478\u5E95\u6A21\u578B</strong> \u2014 \u6539\u4EE3\u7801\u524D\u5FEB\u901F\u7FFB\u76EE\u5F55\u3001\u67E5\u8C03\u7528\u94FE\u548C\u4F9D\u8D56\u6587\u4EF6\uFF08\u53EA\u8BFB\u4E0D\u6539\uFF09\u3002\u5EFA\u8BAE\u9009<strong>\u901F\u5EA6\u5FEB\u3001\u6210\u672C\u4F4E</strong>\u7684\u6A21\u578B\uFF0C\u6DF1\u5EA6 <code>medium</code>\u3002</p>",
+      `<label>\u4EE3\u7801\u5E93\u6478\u5E95\u6A21\u578B <select name="scoutModel">${selectOptionsHtml(modelSpecs, existing?.roles.scout.model ?? fastGuess)}</select></label>`,
+      `<label>\u6478\u5E95\u601D\u8003\u6DF1\u5EA6 <select name="scoutEffort">${selectOptionsHtml(EFFORT_CHOICES, existing?.roles.scout.effort ?? "medium")}</select></label>`,
+      "<p><strong>2. \u65B9\u6848\u67E5\u6F0F\u6A21\u578B</strong> \u2014 \u4E2D\u5927\u578B\u9700\u6C42\u4EA4\u7ED9\u4F60\u5BA1\u6279\u524D\uFF0C\u6362\u4E00\u4E2A\u5E72\u51C0\u7A97\u53E3\u901A\u8BFB\u4E00\u904D\u6280\u672F\u65B9\u6848\uFF0C\u4E13\u95E8\u6293\u6F0F\u6389\u7684\u8FB9\u754C\u6761\u4EF6\u548C\u77DB\u76FE\u70B9\uFF08\u5C0F\u6539\u52A8\u4F1A\u81EA\u52A8\u8DF3\u8FC7\uFF09\u3002\u5EFA\u8BAE\u9009<strong>\u9AD8\u6027\u4EF7\u6BD4\u6A21\u578B</strong>\uFF0C\u6DF1\u5EA6 <code>medium</code>\u3002</p>",
+      `<label>\u65B9\u6848\u67E5\u6F0F\u6A21\u578B <select name="coldReaderModel">${selectOptionsHtml(modelSpecs, existing?.roles.coldReader.model ?? fastGuess)}</select></label>`,
+      `<label>\u67E5\u6F0F\u601D\u8003\u6DF1\u5EA6 <select name="coldReaderEffort">${selectOptionsHtml(EFFORT_CHOICES, existing?.roles.coldReader.effort ?? "medium")}</select></label>`,
+      "<p><strong>3. \u72EC\u7ACB\u4EE3\u7801\u5BA1\u67E5\uFF08CR\uFF09\u6A21\u578B</strong> \u2014 \u4EE3\u7801\u5199\u5B8C\u3001\u63D0\u4EA4 PR \u524D\u72EC\u7ACB\u505A\u4E00\u8F6E Code Review\uFF0C\u540C\u65F6\u517C\u4EFB\u5B89\u5168\u4E0E\u6027\u80FD\u98CE\u9669\u68C0\u67E5\u3002\u5EFA\u8BAE\u9009<strong>\u63A8\u7406\u80FD\u529B\u5F3A</strong>\u7684\u6A21\u578B\uFF0C\u6DF1\u5EA6 <code>high</code>\u3002</p>",
+      `<label>\u4EE3\u7801\u5BA1\u67E5\uFF08CR\uFF09\u6A21\u578B <select name="reviewerModel">${selectOptionsHtml(modelSpecs, existing?.roles.reviewer.model ?? strongGuess)}</select></label>`,
+      `<label>\u5BA1\u67E5\u601D\u8003\u6DF1\u5EA6 <select name="reviewerEffort">${selectOptionsHtml(EFFORT_CHOICES, existing?.roles.reviewer.effort ?? "high")}</select></label>`,
+      "</fieldset>",
+      "<fieldset><legend>\u534F\u4F5C\u5DE5\u5177\u4E0E\u7EC8\u7AEF\u504F\u597D</legend>",
+      `<label>Linear \u9700\u6C42\u5355\u5173\u8054 <select name="linearMode">${selectOptionsHtml([
+        { value: "enable", label: "\u5F00\u542F\uFF08\u81EA\u52A8\u5173\u8054/\u521B\u5EFA\u9700\u6C42\u5355\uFF0C\u63A8\u8350\uFF09" },
+        { value: "skip", label: "\u6682\u4E0D\u4F7F\u7528\uFF08\u4EC5\u63D0 GitHub PR\uFF09" }
+      ], existing?.integrations.linear.enabled === false && !existingLinearKey ? "skip" : "enable")}</select></label>`,
+      `<label>cmux \u5206\u5C4F\uFF08\u81EA\u52A8\u5728\u72EC\u7ACB\u7A97\u683C\u5F00\u5DE5\u4F5C\u533A\uFF09 <select name="cmuxPreference">${selectOptionsHtml([
+        { value: "auto", label: "\u81EA\u52A8\u68C0\u6D4B\uFF08\u68C0\u6D4B\u5230 cmux \u65F6\u4F7F\u7528\uFF09" },
+        { value: "enabled", label: "\u59CB\u7EC8\u5F00\u542F" },
+        { value: "disabled", label: "\u5173\u95ED\uFF08\u90FD\u5728\u5F53\u524D\u7EC8\u7AEF\u5185\u5B8C\u6210\uFF09" }
+      ], currentCmuxPref)}</select></label>`,
+      `<label><input type="checkbox" name="allowUserOverrides" value="yes"${existing?.methods?.allowUserOverrides ? " checked" : ""}> \u5141\u8BB8\u672C\u673A\u5168\u5C40 skills (~/.omp/agent/skills, ~/.claude/skills) \u8986\u76D6\u63D2\u4EF6\u5185\u7F6E\u5F00\u53D1\u89C4\u8303\uFF08\u4E00\u822C\u65E0\u9700\u52FE\u9009\uFF09</label>`,
       "</fieldset>",
       "</form>"
     ].join("");
@@ -10228,7 +10256,7 @@ async function ensureUserOnboarding(input) {
   if (pending.includes("welcome")) {
     const go = await ui.confirm(
       "\u6B22\u8FCE\u9996\u6B21\u4F7F\u7528 omp-feat-flow",
-      "\u8FD9\u662F\u9996\u6B21\u8FD0\u884C\u7684\u4E00\u6B21\u6027\u672C\u673A\u521D\u59CB\u5316\uFF0C\u5C06\u4F9D\u6B21\u5E2E\u4F60\u914D\u7F6E\uFF1A\n1. scout / coldReader / reviewer \u89D2\u8272\u4F7F\u7528\u7684\u6A21\u578B\u4E0E thinking effort\n2. Linear \u51ED\u636E\u4E0E\u5E38\u7528\u56E2\u961F\n3. GitHub CLI \u4E0E cmux \u7EC8\u7AEF\u68C0\u6D4B\n\n\u914D\u7F6E\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\uFF0C\u53EF\u968F\u65F6\u901A\u8FC7 /feat-flow-start config \u91CD\u8BBE\u3002"
+      "\u8FD9\u662F\u9996\u6B21\u8FD0\u884C\u7684\u4E00\u6B21\u6027\u672C\u673A\u914D\u7F6E\uFF0C\u5C06\u4F9D\u6B21\u8BBE\u7F6E\uFF1A\n1. \u4E3B\u529B\u5199\u4EE3\u7801\u3001\u7FFB\u4EE3\u7801\u6478\u5E95\u3001\u65B9\u6848\u67E5\u6F0F\u3001\u72EC\u7ACB CR \u5404\u7528\u54EA\u4E2A\u6A21\u578B\n2. Linear \u9700\u6C42\u5355\u8D26\u53F7\u4E0E\u9ED8\u8BA4\u56E2\u961F\n3. GitHub CLI \u4E0E cmux \u7EC8\u7AEF\u5206\u5C4F\u504F\u597D\n\n\u914D\u7F6E\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\uFF0C\u53EF\u968F\u65F6\u901A\u8FC7 /feat-flow-start config \u4FEE\u6539\u3002"
     );
     if (!go) throw new Error("Cancelled feat-flow onboarding.");
     draft = {
@@ -10244,9 +10272,9 @@ async function ensureUserOnboarding(input) {
     ]);
     if (!authorMode) throw new Error("Cancelled feat-flow onboarding.");
     const authorSpec = authorMode.startsWith("\u8DDF\u968F") ? null : await pickModelAndEffort(ui, "author", availableModels, modelSpecs[0], "high");
-    const scout = await pickModelAndEffort(ui, "scout (\u53EA\u8BFB\u4EE3\u7801\u5E93\u63A2\u7D22)", availableModels, fastGuess, "medium");
-    const coldReader = await pickModelAndEffort(ui, "coldReader (\u65B9\u6848/\u6587\u6863\u51B7\u8BFB\u68C0\u9A8C)", availableModels, fastGuess, "medium");
-    const reviewer = await pickModelAndEffort(ui, "reviewer (\u72EC\u7ACB\u5BA1\u67E5 & \u5B89\u5168/\u6027\u80FD\u5BA1\u8BA1)", availableModels, strongGuess, "high");
+    const scout = await pickModelAndEffort(ui, "\u4EE3\u7801\u5E93\u6478\u5E95\u52A9\u624B (\u6539\u524D\u7FFB\u6587\u4EF6\u5B9A\u4F4D\u76F8\u5173\u4EE3\u7801\uFF0C\u5EFA\u8BAE\u9009\u5FEB\u800C\u4FBF\u5B9C\u7684\u6A21\u578B)", availableModels, fastGuess, "medium");
+    const coldReader = await pickModelAndEffort(ui, "\u65B9\u6848\u67E5\u6F0F\u52A9\u624B (\u5BA1\u6279\u524D\u901A\u8BFB\u65B9\u6848\u6293\u6F0F\u6D1E\u548C\u9057\u6F0F\uFF0C\u5C0F\u6539\u52A8\u4F1A\u8DF3\u8FC7)", availableModels, fastGuess, "medium");
+    const reviewer = await pickModelAndEffort(ui, "\u72EC\u7ACB\u4EE3\u7801\u5BA1\u67E5 CR / reviewer (\u4EA4 PR \u524D\u6311 Bug\u3001\u5B89\u5168\u4E0E\u6027\u80FD\u98CE\u9669\uFF0C\u5EFA\u8BAE\u9009\u5F3A\u6A21\u578B)", availableModels, strongGuess, "high");
     draft = {
       ...draft,
       roles: { author: authorSpec, scout, coldReader, reviewer },
@@ -10425,7 +10453,11 @@ async function ensureProjectOnboarding(input) {
     const branchList = sortedBranches.length > 0 ? sortedBranches : [defaultPrBase];
     const stateNames = preferredTeam ? preferredTeam.states.map((s) => s.name) : [defaultReviewState];
     const orderedStates = [defaultReviewState, ...stateNames.filter((s) => s !== defaultReviewState)];
-    const modeOptions = teams.length > 0 ? ["required", "optional", "disabled"] : ["disabled"];
+    const modeOptions = teams.length > 0 ? [
+      { value: "required", label: "\u5F3A\u5236\u5173\u8054\uFF08\u63A8\u8350\uFF1A\u5148\u7ED1\u5B9A\u6216\u65B0\u5EFA Linear \u5355\u518D\u5199\u4EE3\u7801\uFF09" },
+      { value: "optional", label: "\u53EF\u9009\u5173\u8054\uFF08\u5141\u8BB8\u8DF3\u8FC7\u5EFA\u5355\u76F4\u63A5\u5F00\u53D1\uFF09" },
+      { value: "disabled", label: "\u4E0D\u5173\u8054\uFF08\u4EC5\u63D0\u4EA4 GitHub PR\uFF09" }
+    ] : [{ value: "disabled", label: "\u4E0D\u5173\u8054\uFF08\u4EC5\u63D0\u4EA4 GitHub PR\uFF09" }];
     const defaultMode = teams.length === 0 ? "disabled" : existing?.config.linear?.mode ?? "required";
     const teamLabels = teams.map((t) => `${t.key} \u2014 ${t.name}`);
     const defaultTeamLabel = preferredTeam ? `${preferredTeam.key} \u2014 ${preferredTeam.name}` : "";
@@ -10433,19 +10465,19 @@ async function ensureProjectOnboarding(input) {
       "<form>",
       `<p><strong>\u4ED3\u5E93\u63A5\u5165\u914D\u7F6E</strong>\uFF08\u4FDD\u5B58\u81F3 <code>${escapeHtml3(join9(commonDir, "omp-feat-flow", "project.json"))}</code>\uFF09</p>`,
       "<fieldset><legend>Git \u4E0E GitHub \u8BBE\u7F6E</legend>",
-      `<label>\u76EE\u6807 PR \u5206\u652F (prBase) <select name="prBase">${selectOptionsHtml(branchList, defaultPrBase)}</select></label>`,
-      `<label>Worktree \u76EE\u5F55 <input type="text" name="worktreeRoot" value="${escapeHtml3(defaultWorktreeRoot)}" required></label>`,
-      `<label>GitHub \u4ED3\u5E93 (owner/repo) <input type="text" name="repository" value="${escapeHtml3(repository)}" placeholder="owner/repo" required pattern="^[a-zA-Z0-9_.-]+\\/[a-zA-Z0-9_.-]+$"></label>`,
+      `<label>PR \u5408\u5165\u76EE\u6807\u5206\u652F <select name="prBase">${selectOptionsHtml(branchList, defaultPrBase)}</select></label>`,
+      `<label>\u9700\u6C42\u9694\u79BB\u5DE5\u4F5C\u533A\u5B58\u653E\u76EE\u5F55\uFF08\u6BCF\u4E2A\u9700\u6C42\u5728\u6B64\u65B0\u5EFA\u72EC\u7ACB\u76EE\u5F55\uFF0C\u4E0D\u6C61\u67D3\u5F53\u524D\u5206\u652F\uFF09 <input type="text" name="worktreeRoot" value="${escapeHtml3(defaultWorktreeRoot)}" required></label>`,
+      `<label>GitHub \u4ED3\u5E93\uFF08owner/repo\uFF09 <input type="text" name="repository" value="${escapeHtml3(repository)}" placeholder="owner/repo" required pattern="^[a-zA-Z0-9_.-]+\\/[a-zA-Z0-9_.-]+$"></label>`,
       "</fieldset>",
       "<fieldset><legend>Linear \u534F\u4F5C\u7B56\u7565</legend>",
-      `<label>Linear \u6A21\u5F0F <select name="linearMode">${selectOptionsHtml(modeOptions, defaultMode)}</select></label>`,
+      `<label>Linear \u5173\u8054\u65B9\u5F0F <select name="linearMode">${selectOptionsHtml(modeOptions, defaultMode)}</select></label>`,
       ...teams.length > 0 ? [
-        `<label>Linear \u56E2\u961F <select name="linearTeam">${selectOptionsHtml(teamLabels, defaultTeamLabel)}</select></label>`,
-        `<label>\u4EA4\u4ED8\u56DE\u5199\u72B6\u6001 <select name="reviewState">${selectOptionsHtml(orderedStates, defaultReviewState)}</select></label>`
-      ] : ["<p>\u5F53\u524D\u65E0\u53EF\u7528 Linear \u56E2\u961F\uFF0C\u5C06\u4F7F\u7528\u7EAF GitHub PR \u6A21\u5F0F\u3002</p>"],
+        `<label>\u6240\u5C5E Linear \u56E2\u961F <select name="linearTeam">${selectOptionsHtml(teamLabels, defaultTeamLabel)}</select></label>`,
+        `<label>PR \u521B\u5EFA\u540E\u81EA\u52A8\u5C06 Linear \u5355\u6539\u5230\u54EA\u4E2A\u72B6\u6001 <select name="reviewState">${selectOptionsHtml(orderedStates, defaultReviewState)}</select></label>`
+      ] : ["<p>\u5F53\u524D\u65E0\u53EF\u7528 Linear \u56E2\u961F\uFF0C\u5C06\u53EA\u8D70 GitHub PR \u6D41\u7A0B\u3002</p>"],
       "</fieldset>",
       ...teams.length > 0 ? [
-        "<fieldset><legend>\u65B0\u5EFA Linear \u5355\u65F6\u6536\u96C6\u7684\u5B57\u6BB5</legend>",
+        "<fieldset><legend>\u5728\u7EC8\u7AEF\u91CC\u65B0\u5EFA Linear \u5355\u65F6\u987A\u4FBF\u6536\u96C6\u54EA\u4E9B\u5B57\u6BB5</legend>",
         ...ALL_PROMPT_FIELDS.map((f) => `<label><input type="checkbox" name="promptFields" value="${f}"${defaultFields.has(f) ? " checked" : ""}> ${f}</label>`),
         "</fieldset>"
       ] : [],
@@ -11689,7 +11721,7 @@ function grillFromConversation(answers, facts) {
 }
 
 // src/index.ts
-var BUILD_ID = "bf0fdc4f39c27ba1ed8f03be4cda277e656a30c221429574e8d2bf6f8cd5921b";
+var BUILD_ID = "ce80cf06b89fea919410aa6ec4b82bd7655103749e85d900d97304ab4f8d36f0";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,

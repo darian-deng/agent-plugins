@@ -51,12 +51,26 @@ function escapeHtml(raw: string): string {
 		.replace(/'/g, "&#39;");
 }
 
-function selectOptionsHtml(values: readonly string[], selectedValue: string): string {
+type SelectChoice = string | { value: string; label: string };
+
+function selectOptionsHtml(values: readonly SelectChoice[], selectedValue: string): string {
 	return values
-		.map(val => `<option value="${escapeHtml(val)}"${val === selectedValue ? " selected" : ""}>${escapeHtml(val)}</option>`)
+		.map(entry => {
+			const val = typeof entry === "string" ? entry : entry.value;
+			const label = typeof entry === "string" ? entry : entry.label;
+			return `<option value="${escapeHtml(val)}"${val === selectedValue ? " selected" : ""}>${escapeHtml(label)}</option>`;
+		})
 		.join("");
 }
 
+const EFFORT_CHOICES: SelectChoice[] = [
+	{ value: "low", label: "low — 快速响应" },
+	{ value: "medium", label: "medium — 均衡（日常推荐）" },
+	{ value: "high", label: "high — 深度思考（设计/审查推荐）" },
+	{ value: "xhigh", label: "xhigh — 极深推理（耗时更长）" },
+	{ value: "minimal", label: "minimal — 极简" },
+	{ value: "off", label: "off — 关闭深度推理" },
+];
 async function pickModelAndEffort(
 	ui: OnboardingUI,
 	roleTitle: string,
@@ -222,27 +236,43 @@ export async function ensureUserOnboarding(input: {
 		const gh = await checkGhCli();
 		const hasCmux = await cmuxAvailable();
 		const currentCmuxPref = existing?.integrations.cmuxPreference ?? (hasCmux ? "auto" : "disabled");
-		const authorChoices = ["follow-session", ...modelSpecs];
+		const authorChoices: SelectChoice[] = [
+			{ value: "follow-session", label: "跟随当前对话模型（推荐，直接用主窗口 /model）" },
+			...modelSpecs,
+		];
 		const defaultAuthor = existing?.roles.author?.model ?? "follow-session";
 
 		const html = [
 			"<form>",
-			"<p><strong>首次本机配置 omp-feat-flow</strong>（配置仅保存在本机，可随时通过 <code>/feat-flow-start config</code> 调整）</p>",
+			"<p><strong>首次本机配置 omp-feat-flow</strong>（配置仅保存在本机，可随时通过 <code>/feat-flow-start config</code> 修改）</p>",
 			`<p>环境探测：<code>gh</code> ${gh.ok ? `已登录 (${escapeHtml(gh.user ?? "ok")})` : "未登录"} · <code>cmux</code> ${hasCmux ? "可用" : "未检测到"} · Linear Key ${existingLinearKey ? "已就绪" : "未配置"}</p>`,
-			"<fieldset><legend>角色模型与推理深度 (Role Models &amp; Effort)</legend>",
-			`<label>Author 主开发模型 <select name="authorModel">${selectOptionsHtml(authorChoices, defaultAuthor)}</select></label>`,
-			`<label>Author Effort（仅固定模型时生效）<select name="authorEffort">${selectOptionsHtml(EFFORT_OPTIONS, existing?.roles.author?.effort ?? "high")}</select></label>`,
-			`<label>Scout 只读探索模型 <select name="scoutModel">${selectOptionsHtml(modelSpecs, existing?.roles.scout.model ?? fastGuess)}</select></label>`,
-			`<label>Scout Effort <select name="scoutEffort">${selectOptionsHtml(EFFORT_OPTIONS, existing?.roles.scout.effort ?? "medium")}</select></label>`,
-			`<label>ColdReader 冷读检验模型 <select name="coldReaderModel">${selectOptionsHtml(modelSpecs, existing?.roles.coldReader.model ?? fastGuess)}</select></label>`,
-			`<label>ColdReader Effort <select name="coldReaderEffort">${selectOptionsHtml(EFFORT_OPTIONS, existing?.roles.coldReader.effort ?? "medium")}</select></label>`,
-			`<label>Reviewer 独立审查模型 <select name="reviewerModel">${selectOptionsHtml(modelSpecs, existing?.roles.reviewer.model ?? strongGuess)}</select></label>`,
-			`<label>Reviewer Effort <select name="reviewerEffort">${selectOptionsHtml(EFFORT_OPTIONS, existing?.roles.reviewer.effort ?? "high")}</select></label>`,
+			"<fieldset><legend>主力开发模型</legend>",
+			"<p>负责拆解需求、写代码和跑测试；选「跟随当前对话模型」即可随主窗口 <code>/model</code> 自由切换。</p>",
+			`<label>主力开发模型 <select name="authorModel">${selectOptionsHtml(authorChoices, defaultAuthor)}</select></label>`,
+			`<label>主力模型思考深度（仅指定固定模型时生效） <select name="authorEffort">${selectOptionsHtml(EFFORT_CHOICES, existing?.roles.author?.effort ?? "high")}</select></label>`,
 			"</fieldset>",
-			"<fieldset><legend>集成与终端偏好</legend>",
-			`<label>Linear 集成 <select name="linearMode">${selectOptionsHtml(["enable", "skip"], existing?.integrations.linear.enabled === false && !existingLinearKey ? "skip" : "enable")}</select></label>`,
-			`<label>cmux 分屏偏好 <select name="cmuxPreference">${selectOptionsHtml(["auto", "enabled", "disabled"], currentCmuxPref)}</select></label>`,
-			`<label><input type="checkbox" name="allowUserOverrides" value="yes"${existing?.methods?.allowUserOverrides ? " checked" : ""}> 允许本机全局 skills (~/.omp/agent/skills, ~/.claude/skills) 覆盖内置私有方法包</label>`,
+			"<fieldset><legend>后台分工辅助模型（按推荐默认值即可）</legend>",
+			"<p><strong>1. 代码库摸底模型</strong> — 改代码前快速翻目录、查调用链和依赖文件（只读不改）。建议选<strong>速度快、成本低</strong>的模型，深度 <code>medium</code>。</p>",
+			`<label>代码库摸底模型 <select name="scoutModel">${selectOptionsHtml(modelSpecs, existing?.roles.scout.model ?? fastGuess)}</select></label>`,
+			`<label>摸底思考深度 <select name="scoutEffort">${selectOptionsHtml(EFFORT_CHOICES, existing?.roles.scout.effort ?? "medium")}</select></label>`,
+			"<p><strong>2. 方案查漏模型</strong> — 中大型需求交给你审批前，换一个干净窗口通读一遍技术方案，专门抓漏掉的边界条件和矛盾点（小改动会自动跳过）。建议选<strong>高性价比模型</strong>，深度 <code>medium</code>。</p>",
+			`<label>方案查漏模型 <select name="coldReaderModel">${selectOptionsHtml(modelSpecs, existing?.roles.coldReader.model ?? fastGuess)}</select></label>`,
+			`<label>查漏思考深度 <select name="coldReaderEffort">${selectOptionsHtml(EFFORT_CHOICES, existing?.roles.coldReader.effort ?? "medium")}</select></label>`,
+			"<p><strong>3. 独立代码审查（CR）模型</strong> — 代码写完、提交 PR 前独立做一轮 Code Review，同时兼任安全与性能风险检查。建议选<strong>推理能力强</strong>的模型，深度 <code>high</code>。</p>",
+			`<label>代码审查（CR）模型 <select name="reviewerModel">${selectOptionsHtml(modelSpecs, existing?.roles.reviewer.model ?? strongGuess)}</select></label>`,
+			`<label>审查思考深度 <select name="reviewerEffort">${selectOptionsHtml(EFFORT_CHOICES, existing?.roles.reviewer.effort ?? "high")}</select></label>`,
+			"</fieldset>",
+			"<fieldset><legend>协作工具与终端偏好</legend>",
+			`<label>Linear 需求单关联 <select name="linearMode">${selectOptionsHtml([
+				{ value: "enable", label: "开启（自动关联/创建需求单，推荐）" },
+				{ value: "skip", label: "暂不使用（仅提 GitHub PR）" },
+			], existing?.integrations.linear.enabled === false && !existingLinearKey ? "skip" : "enable")}</select></label>`,
+			`<label>cmux 分屏（自动在独立窗格开工作区） <select name="cmuxPreference">${selectOptionsHtml([
+				{ value: "auto", label: "自动检测（检测到 cmux 时使用）" },
+				{ value: "enabled", label: "始终开启" },
+				{ value: "disabled", label: "关闭（都在当前终端内完成）" },
+			], currentCmuxPref)}</select></label>`,
+			`<label><input type="checkbox" name="allowUserOverrides" value="yes"${existing?.methods?.allowUserOverrides ? " checked" : ""}> 允许本机全局 skills (~/.omp/agent/skills, ~/.claude/skills) 覆盖插件内置开发规范（一般无需勾选）</label>`,
 			"</fieldset>",
 			"</form>",
 		].join("");
@@ -350,10 +380,10 @@ export async function ensureUserOnboarding(input: {
 	if (pending.includes("welcome")) {
 		const go = await ui.confirm(
 			"欢迎首次使用 omp-feat-flow",
-			"这是首次运行的一次性本机初始化，将依次帮你配置：\n"
-			+ "1. scout / coldReader / reviewer 角色使用的模型与 thinking effort\n"
-			+ "2. Linear 凭据与常用团队\n"
-			+ "3. GitHub CLI 与 cmux 终端检测\n\n配置仅保存在本机，可随时通过 /feat-flow-start config 重设。",
+			"这是首次运行的一次性本机配置，将依次设置：\n"
+			+ "1. 主力写代码、翻代码摸底、方案查漏、独立 CR 各用哪个模型\n"
+			+ "2. Linear 需求单账号与默认团队\n"
+			+ "3. GitHub CLI 与 cmux 终端分屏偏好\n\n配置仅保存在本机，可随时通过 /feat-flow-start config 修改。",
 		);
 		if (!go) throw new Error("Cancelled feat-flow onboarding.");
 		draft = {
@@ -372,9 +402,9 @@ export async function ensureUserOnboarding(input: {
 		const authorSpec = authorMode.startsWith("跟随")
 			? null
 			: await pickModelAndEffort(ui, "author", availableModels, modelSpecs[0]!, "high");
-		const scout = await pickModelAndEffort(ui, "scout (只读代码库探索)", availableModels, fastGuess, "medium");
-		const coldReader = await pickModelAndEffort(ui, "coldReader (方案/文档冷读检验)", availableModels, fastGuess, "medium");
-		const reviewer = await pickModelAndEffort(ui, "reviewer (独立审查 & 安全/性能审计)", availableModels, strongGuess, "high");
+		const scout = await pickModelAndEffort(ui, "代码库摸底助手 (改前翻文件定位相关代码，建议选快而便宜的模型)", availableModels, fastGuess, "medium");
+		const coldReader = await pickModelAndEffort(ui, "方案查漏助手 (审批前通读方案抓漏洞和遗漏，小改动会跳过)", availableModels, fastGuess, "medium");
+		const reviewer = await pickModelAndEffort(ui, "独立代码审查 CR / reviewer (交 PR 前挑 Bug、安全与性能风险，建议选强模型)", availableModels, strongGuess, "high");
 		draft = {
 			...draft,
 			roles: { author: authorSpec, scout, coldReader, reviewer },
@@ -581,7 +611,13 @@ export async function ensureProjectOnboarding(input: {
 		const branchList = sortedBranches.length > 0 ? sortedBranches : [defaultPrBase];
 		const stateNames = preferredTeam ? preferredTeam.states.map(s => s.name) : [defaultReviewState];
 		const orderedStates = [defaultReviewState, ...stateNames.filter(s => s !== defaultReviewState)];
-		const modeOptions = teams.length > 0 ? ["required", "optional", "disabled"] : ["disabled"];
+		const modeOptions: SelectChoice[] = teams.length > 0
+			? [
+				{ value: "required", label: "强制关联（推荐：先绑定或新建 Linear 单再写代码）" },
+				{ value: "optional", label: "可选关联（允许跳过建单直接开发）" },
+				{ value: "disabled", label: "不关联（仅提交 GitHub PR）" },
+			]
+			: [{ value: "disabled", label: "不关联（仅提交 GitHub PR）" }];
 		const defaultMode = teams.length === 0 ? "disabled" : (existing?.config.linear?.mode ?? "required");
 		const teamLabels = teams.map(t => `${t.key} — ${t.name}`);
 		const defaultTeamLabel = preferredTeam ? `${preferredTeam.key} — ${preferredTeam.name}` : "";
@@ -590,22 +626,22 @@ export async function ensureProjectOnboarding(input: {
 			"<form>",
 			`<p><strong>仓库接入配置</strong>（保存至 <code>${escapeHtml(join(commonDir, "omp-feat-flow", "project.json"))}</code>）</p>`,
 			"<fieldset><legend>Git 与 GitHub 设置</legend>",
-			`<label>目标 PR 分支 (prBase) <select name="prBase">${selectOptionsHtml(branchList, defaultPrBase)}</select></label>`,
-			`<label>Worktree 目录 <input type="text" name="worktreeRoot" value="${escapeHtml(defaultWorktreeRoot)}" required></label>`,
-			`<label>GitHub 仓库 (owner/repo) <input type="text" name="repository" value="${escapeHtml(repository)}" placeholder="owner/repo" required pattern="^[a-zA-Z0-9_.-]+\\/[a-zA-Z0-9_.-]+$"></label>`,
+			`<label>PR 合入目标分支 <select name="prBase">${selectOptionsHtml(branchList, defaultPrBase)}</select></label>`,
+			`<label>需求隔离工作区存放目录（每个需求在此新建独立目录，不污染当前分支） <input type="text" name="worktreeRoot" value="${escapeHtml(defaultWorktreeRoot)}" required></label>`,
+			`<label>GitHub 仓库（owner/repo） <input type="text" name="repository" value="${escapeHtml(repository)}" placeholder="owner/repo" required pattern="^[a-zA-Z0-9_.-]+\\/[a-zA-Z0-9_.-]+$"></label>`,
 			"</fieldset>",
 			"<fieldset><legend>Linear 协作策略</legend>",
-			`<label>Linear 模式 <select name="linearMode">${selectOptionsHtml(modeOptions, defaultMode)}</select></label>`,
+			`<label>Linear 关联方式 <select name="linearMode">${selectOptionsHtml(modeOptions, defaultMode)}</select></label>`,
 			...(teams.length > 0
 				? [
-					`<label>Linear 团队 <select name="linearTeam">${selectOptionsHtml(teamLabels, defaultTeamLabel)}</select></label>`,
-					`<label>交付回写状态 <select name="reviewState">${selectOptionsHtml(orderedStates, defaultReviewState)}</select></label>`,
+					`<label>所属 Linear 团队 <select name="linearTeam">${selectOptionsHtml(teamLabels, defaultTeamLabel)}</select></label>`,
+					`<label>PR 创建后自动将 Linear 单改到哪个状态 <select name="reviewState">${selectOptionsHtml(orderedStates, defaultReviewState)}</select></label>`,
 				]
-				: ["<p>当前无可用 Linear 团队，将使用纯 GitHub PR 模式。</p>"]),
+				: ["<p>当前无可用 Linear 团队，将只走 GitHub PR 流程。</p>"]),
 			"</fieldset>",
 			...(teams.length > 0
 				? [
-					"<fieldset><legend>新建 Linear 单时收集的字段</legend>",
+					"<fieldset><legend>在终端里新建 Linear 单时顺便收集哪些字段</legend>",
 					...ALL_PROMPT_FIELDS.map(f =>
 						`<label><input type="checkbox" name="promptFields" value="${f}"${defaultFields.has(f) ? " checked" : ""}> ${f}</label>`),
 					"</fieldset>",
