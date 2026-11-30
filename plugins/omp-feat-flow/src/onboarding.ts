@@ -110,7 +110,10 @@ async function checkGhCli(): Promise<{ ok: boolean; user?: string }> {
 
 async function persistLinearKey(ui: OnboardingUI, key: string): Promise<"keychain" | "env"> {
 	const stored = await storeLinearKeyInKeychain(key);
-	if (stored) return "keychain";
+	if (stored) {
+		if (process.env.LINEAR_API_KEY !== undefined) process.env.LINEAR_API_KEY = key;
+		return "keychain";
+	}
 	process.env.LINEAR_API_KEY = key;
 	ui.notify("当前系统不支持 Keychain — LINEAR_API_KEY 仅对当前会话有效；如需持久化请在 shell 配置中导出。", "warning");
 	return "env";
@@ -495,6 +498,14 @@ export async function ensureUserOnboarding(input: {
 	return draft;
 }
 
+function parseHostFromRemoteUrl(url: string): string | undefined {
+	const cleaned = url.trim();
+	const ssh = /^(?:[^@]+@)?([A-Za-z0-9_.-]+):[^/]/.exec(cleaned);
+	if (ssh?.[1]) return ssh[1];
+	const https = /^[a-z+]+:\/\/(?:[^@]+@)?([A-Za-z0-9_.-]+)(?::\d+)?\//.exec(cleaned);
+	return https?.[1];
+}
+
 function parseRepoFromRemoteUrl(url: string): string | null {
 	const cleaned = url.trim().replace(/\/+$/, "").replace(/\.git$/, "");
 	const ssh = /:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/.exec(cleaned);
@@ -527,6 +538,7 @@ export async function ensureProjectOnboarding(input: {
 				return Boolean(localRef.trim());
 			},
 			verifyLinear: async (teamId, reviewState) => {
+				if (process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1") return null;
 				const key = await resolveLinearKey();
 				if (!key) return null;
 				const info = await linearClient(key).fetchTeams?.().catch(() => null);
@@ -556,6 +568,7 @@ export async function ensureProjectOnboarding(input: {
 	const remotes = remotesRaw.split(/\r?\n/).filter(Boolean);
 	const remote = remotes.includes("origin") ? "origin" : (remotes[0] ?? "origin");
 	const remoteUrl = await gitOut(cwd, ["remote", "get-url", remote]).catch(() => "");
+	const inferredHost = existing?.config.github?.host ?? parseHostFromRemoteUrl(remoteUrl);
 	const inferredRepo = existing?.config.github?.repository ?? parseRepoFromRemoteUrl(remoteUrl);
 
 	const remoteBranchesRaw = await gitOut(cwd, ["for-each-ref", "--format=%(refname:short)", `refs/remotes/${remote}/`]).catch(() => "");
@@ -668,16 +681,27 @@ export async function ensureProjectOnboarding(input: {
 		if (chosenMode !== "disabled" && teams.length > 0) {
 			const teamLabel = String(submitted.linearTeam ?? defaultTeamLabel);
 			const chosenTeam = teams.find(t => teamLabel.startsWith(`${t.key} `)) ?? preferredTeam!;
-			const reviewState = String(submitted.reviewState ?? defaultReviewState).trim() || defaultReviewState;
+			let reviewState = String(submitted.reviewState ?? defaultReviewState).trim() || defaultReviewState;
+			if (chosenTeam.states.length > 0 && !chosenTeam.states.some(s => s.name === reviewState)) {
+				const fallbackState = chosenTeam.states.find(s => /in\s*qa|in\s*review|review/i.test(s.name))?.name ?? chosenTeam.states[0]!.name;
+				const stateChoice = await ui.select(
+					`选择团队 ${chosenTeam.key} 的交付回写状态`,
+					[fallbackState, ...chosenTeam.states.map(s => s.name).filter(s => s !== fallbackState)],
+				);
+				if (!stateChoice) throw new Error("Cancelled project onboarding.");
+				reviewState = stateChoice;
+			}
 			const rawFields = Array.isArray(submitted.promptFields)
 				? submitted.promptFields.map(String).filter((f): f is LinearPromptField => (ALL_PROMPT_FIELDS as string[]).includes(f))
-				: [];
+				: typeof submitted.promptFields === "string" && (ALL_PROMPT_FIELDS as string[]).includes(submitted.promptFields)
+					? [submitted.promptFields as LinearPromptField]
+					: [];
 			linearBlock = {
 				mode: chosenMode,
 				teamId: chosenTeam.id,
 				teamKey: chosenTeam.key,
 				reviewState,
-				promptFields: rawFields.length > 0 ? rawFields : ["project", "labels", "priority"],
+				promptFields: rawFields,
 			};
 		}
 	} else {
@@ -711,7 +735,10 @@ export async function ensureProjectOnboarding(input: {
 				const mode = modePick.startsWith("disabled") ? "disabled" : modePick.startsWith("optional") ? "optional" : "required";
 				if (mode !== "disabled") {
 					const stateNames = selectedTeam.states.map(s => s.name);
-					const orderedStates = [defaultReviewState, ...stateNames.filter(s => s !== defaultReviewState)];
+					const teamDefaultState = selectedTeam.states.find(s => /in\s*qa|in\s*review|review/i.test(s.name))?.name
+						?? selectedTeam.states[0]?.name
+						?? defaultReviewState;
+					const orderedStates = [teamDefaultState, ...stateNames.filter(s => s !== teamDefaultState)];
 					const reviewState = await ui.select(`选择交付后回写的 Linear 状态 (${selectedTeam.key})`, orderedStates);
 					if (!reviewState) throw new Error("Cancelled project onboarding.");
 					linearBlock = {
@@ -735,7 +762,7 @@ export async function ensureProjectOnboarding(input: {
 			startRef: `${remote}/${prBase}`,
 			worktreeRoot,
 		},
-		github: { repository },
+		github: { ...(inferredHost && inferredHost !== "github.com" ? { host: inferredHost } : {}), repository },
 		linear: linearBlock,
 		knowledge: detectedDocs.length > 0 ? { entryPaths: detectedDocs } : undefined,
 	};

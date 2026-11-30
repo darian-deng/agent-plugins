@@ -79,6 +79,7 @@ export async function prepare(input: PrepareInput): Promise<PreparedWorktree> {
     if (createdWorktree) {
       await git(repo, ["worktree", "remove", "--force", worktree]).catch(() => {});
       await rm(worktree, { recursive: true, force: true }).catch(() => {});
+      await git(repo, ["worktree", "prune"]).catch(() => {});
     }
     await git(repo, ["branch", "-D", input.branch]).catch(() => {});
     await git(repo, ["update-ref", "-d", privateStartRef]).catch(() => {});
@@ -175,6 +176,7 @@ export interface DiscoveredRunEntry {
   runId: string;
   branch: string;
   worktree: string;
+  workSubdir: string | null;
   phase: string;
   issue: string | null;
   settledIssue: string | null;
@@ -209,6 +211,7 @@ export async function discoverRuns(commonDir: string, cwd: string): Promise<Disc
           runId?: string;
           branch?: string;
           worktree?: string;
+          workSubdir?: string | null;
           phase?: string;
           issue?: string | null;
           initialTask?: string | null;
@@ -223,6 +226,7 @@ export async function discoverRuns(commonDir: string, cwd: string): Promise<Disc
           runId: parsed.runId,
           branch: parsed.branch,
           worktree: parsed.worktree,
+          workSubdir: typeof parsed.workSubdir === "string" && parsed.workSubdir ? parsed.workSubdir : null,
           phase: parsed.phase ?? "alignment",
           issue: parsed.issue ?? null,
           settledIssue,

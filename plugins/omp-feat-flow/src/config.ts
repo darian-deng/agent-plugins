@@ -70,6 +70,7 @@ export const projectConfigSchemaV2 = z.object({
 		worktreeRoot: z.string().min(1).optional(),
 	}).strict(),
 	github: z.object({
+		host: z.string().min(1).optional(),
 		repository: z.string().regex(/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/),
 	}).strict().optional(),
 	linear: z.object({
@@ -283,7 +284,10 @@ export function readProject(commonDir: string): ResolvedProject | null {
 				startRef: legacy.defaults.git.startRef,
 				worktreeRoot: legacy.defaults.git.worktreeRoot,
 			},
-			github: { repository: legacy.defaults.github.repository },
+			github: {
+				...(legacy.defaults.github.host ? { host: legacy.defaults.github.host } : {}),
+				repository: legacy.defaults.github.repository,
+			},
 			linear: legacy.defaults.linear
 				? {
 					mode: "required",

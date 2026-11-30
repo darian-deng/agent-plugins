@@ -634,9 +634,11 @@ test("post-sync rebase revokes autoDeliver and reviewer/sec-perf prompts receive
 
 	await expect(wtFlow.decideGate({ silentAuto: true })).rejects.toThrow(/Auto-deliver revoked after base sync/i);
 	expect(wtFlow.context().view?.autoDeliverGrant?.revoked).toBe(true);
-
-	// Manual /feat-flow-approve on pending delivery gate delivers cleanly without throwing!
-	await wtFlow.command("approve", "");
+	// Gate 2 unlocks implementation so the model can re-run tests on the rebased HEAD before finishing!
+	expect(wtFlow.context().gateToken).toBeNull();
+	expect(wtFlow.beforeTool({ toolCallId: "retest-1", toolName: "bash", input: { command: "bun test" } }).allow).toBe(true);
+	wtFlow.recordToolOutcome("retest-1", "bash", { command: "bun test" }, false);
+	await wtFlow.command("finish", "");
 	expect(wtFlow.context().phase).toBe("delivered");
 	expect(reviewPrompts.some(p => p.includes("coalesces concurrent callers") && p.includes("Do not rewrite session cookie storage"))).toBe(true);
 	expect(reviewPrompts.some(p => p.includes("Security") && p.includes("invalid_grant"))).toBe(true);
@@ -653,7 +655,6 @@ test("fake-green verification commands are rejected and amendment cancel restore
 	await launcher.command("start", "Fake-green & mid-checkpoint restore");
 	const catalog = await discoverRuns((await inspectRepository(fixture.source)).commonDir, fixture.source);
 	const wt = catalog.runs[0]!.worktree;
-
 	let dialogCount = 0;
 	const wtFlow = createFlow(makeHost(wt, {
 		ui: {

@@ -97,7 +97,7 @@ async function readInstalledReleaseForCwd(cwd: string): Promise<{ buildId: strin
 			const entries = direct ?? Object.entries(reg.plugins ?? {})
 				.filter(([id]) => id === "omp-feat-flow" || id.startsWith("omp-feat-flow@"))
 				.flatMap(([, list]) => list);
-			const active = entries?.find(e => e.enabled !== false) ?? entries?.[0];
+			const active = entries?.find(e => e.enabled !== false);
 			if (active?.installPath) {
 				const found = await readReleaseJsonFromDir(active.installPath);
 				if (found) return found;
@@ -296,7 +296,9 @@ export default function featFlow(pi: ExtensionAPI): void {
 		sessionId = ctx.sessionManager.getSessionId();
 		appliedAuthorForSession = false;
 		promptedGateId = null;
-		await flow?.lifecycle({ type: "session_switch", reason: event.reason }).catch(() => {});
+		await flow?.lifecycle({ type: "session_switch", reason: event.reason }).catch(err => {
+			pi.logger.info(`session_switch error: ${err instanceof Error ? err.message : String(err)}`);
+		});
 		refreshUI(ctx);
 	});
 
@@ -393,7 +395,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 		if (agentKindOf(ctx) !== "main") return;
 		const ctrl = controller();
 		const input = (event as { input?: Record<string, unknown> }).input;
-		ctrl.recordToolOutcome(event.toolCallId, event.toolName, input, event.isError);
+		const details = (event as { details?: unknown }).details;
+		ctrl.recordToolOutcome(event.toolCallId, event.toolName, input, event.isError, details);
 		const sampled = await ctrl.onContextSample();
 		refreshUI(ctx);
 		if (sampled.latched && sampled.advisory) {
@@ -422,11 +425,12 @@ export default function featFlow(pi: ExtensionAPI): void {
 		if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
 		if (event.willContinue || event.awaitingAsyncWork) return;
 		const token = controller().context().gateToken;
+		const scheduledSessionId = sessionId;
 		if (!token || promptedGateId === token.id) return;
 		setTimeout(() => {
-			if (!ctx.isIdle()) return;
+			if (!ctx.isIdle() || sessionId !== scheduledSessionId) return;
 			const liveToken = controller().context().gateToken;
-			if (!liveToken || liveToken.id !== token.id || promptedGateId === token.id) return;
+			if (!liveToken || liveToken.id !== token.id || liveToken.contextEpoch !== token.contextEpoch || promptedGateId === token.id) return;
 			promptedGateId = token.id;
 			void controller().decideGate({ tokenId: token.id, silentAuto: true })
 				.then(decided => {

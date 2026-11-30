@@ -414,3 +414,212 @@ test("Neon sign-off blockers: restart between plan & approve succeeds, MCP mutat
 	} as never);
 	await expect(registeredTool!.execute("rfd-false", { readyForDelivery: false })).rejects.toThrow(/readyForDelivery cannot be false/);
 });
+
+test("P1 & P2 audit fixes: async bash ignored, monorepo verifiers/workSubdir, Gate 2 reopen on review reject, amendment reject without cold-read, /new sessionId, SHA-256 & FF sync", async () => {
+	const { classifyVerificationCommand } = await import("../../src/admission");
+	const { reconcileInterruptedSync } = await import("../../src/reconcile");
+	const { readProject } = await import("../../src/config");
+	const { parseReviewVerdict } = await import("../../src/questions");
+
+	// 1) Monorepo verifiers & sec-perf fallback alignment
+	expect(classifyVerificationCommand("pnpm --filter desktop exec vitest run src/foo.test.ts")).toBe("verifier");
+	expect(classifyVerificationCommand("turbo run typecheck")).toBe("verifier");
+	expect(classifyVerificationCommand("bun x tsc --noEmit")).toBe("verifier");
+	expect(classifyVerificationCommand("nx run desktop:lint")).toBe("verifier");
+	expect(classifyVerificationCommand("pnpm exec cargo build")).toBe("other");
+	expect(classifyVerificationCommand("pnpm exec cargo test")).toBe("verifier");
+	expect(parseReviewVerdict("ACCEPT\n## Standards\nClean.\n## Spec\nMatches.").verdict).toBe("ACCEPT");
+
+	// 2) Interrupted fast-forward sync (head === baseSha) reconciles as applied
+	const sha = "a".repeat(64);
+	expect(reconcileInterruptedSync({
+		rebasing: false, porcelain: "", head: sha, integrationSha: "b".repeat(64),
+		baseSha: sha, headDescendsFromBase: true,
+	})).toEqual({ kind: "applied", head: sha });
+
+	// 3) v1 project.json migration preserves github.host
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	await git(fixture.seed, ["push", "origin", "main:staging"]);
+	await git(fixture.source, ["fetch", "origin"]);
+	const loc = await inspectRepository(fixture.source);
+	await mkdir(join(loc.commonDir, "omp-feat-flow"), { recursive: true });
+	await writeFile(join(loc.commonDir, "omp-feat-flow", "project.json"), JSON.stringify({
+		schemaVersion: 1,
+		revision: 1,
+		digest: "c".repeat(64),
+		defaults: {
+			git: { remote: "origin", startRef: "origin/staging", prBase: "staging", worktreeRoot: "../wts" },
+			github: { host: "ghe.internal.invalid", repository: "acme/app" },
+			linear: null,
+		},
+	}));
+	const v1Migrated = readProject(loc.commonDir);
+	expect(v1Migrated?.config.github?.host).toBe("ghe.internal.invalid");
+
+	// Replace with clean v2 project for runtime flow tests below
+	await saveProject(loc.commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "staging", remote: "origin", startRef: "origin/staging", worktreeRoot: "../wts" },
+		github: { repository: "acme/app" },
+		linear: { mode: "disabled" },
+	}, 1);
+
+	// 4) Subdirectory start preserves workSubdir & supports workSubdir-relative declaredFiles
+	await mkdir(join(fixture.source, "apps", "desktop", "src"), { recursive: true });
+	await writeFile(join(fixture.source, "apps", "desktop", "src", "index.ts"), "export const x = 0;\n");
+	await writeFile(join(fixture.source, "apps", "desktop", "package.json"), JSON.stringify({
+		name: "desktop",
+		scripts: { test: "vitest run" },
+	}));
+	await writeFile(join(fixture.source, "package.json"), JSON.stringify({
+		name: "root",
+		scripts: { test: "echo placeholder" },
+	}));
+	await git(fixture.source, ["add", "apps", "package.json"]);
+	await git(fixture.source, ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-m", "monorepo"]);
+	await git(fixture.source, ["push", "origin", "main:staging"]);
+	await git(fixture.source, ["fetch", "origin"]);
+
+	const desktopDir = join(fixture.source, "apps", "desktop");
+	const launcher = createFlow(makeHost(desktopDir));
+	flows.push(launcher);
+	await launcher.lifecycle({ type: "session_start" });
+	await launcher.command("start", "subdir-test");
+	const wt = join(fixture.source, "..", "wts", "subdir-test");
+
+	let reviewAction: "reject" | "accept" = "reject";
+	let coldReadFail = false;
+	let confirmGate1 = false;
+	const wtFlow = createFlow({
+		...makeHost(join(wt, "apps", "desktop"), { sessionId: () => sessId }),
+		ui: {
+			hasUI: true,
+			notify: () => {},
+			confirm: async () => confirmGate1,
+			select: async () => undefined,
+			input: async () => undefined,
+		},
+		confirm: async () => confirmGate1,
+		helperSdk: () => ({
+			SessionManager: { inMemory: (cwd: string) => ({ cwd }) as never },
+			createAgentSession: async (opts: { cwd: string }) => ({
+				session: {
+					model: { provider: "p", id: "m" },
+					prompt: async (promptText: string) => {
+						if (promptText.includes("cold reader") || promptText.includes("newly joined developer")) {
+							if (coldReadFail) throw new Error("cold-read transient outage");
+							lastPromptKind = "cold-read";
+						} else {
+							lastPromptKind = "review";
+						}
+						return Boolean(opts.cwd);
+					},
+					waitForIdle: async () => {},
+					getLastAssistantText: () => lastPromptKind === "cold-read"
+						? JSON.stringify({
+							verdict: "PASS",
+							questionResults: [
+								{ questionId: "route", status: "ANSWERED", sectionId: "route", quote: "Tier:" },
+							],
+							missing: [], contradictions: [], bloat: [], summary: "ok",
+						})
+						: JSON.stringify({
+							verdict: reviewAction === "reject" ? "REJECT" : "ACCEPT",
+							findings: reviewAction === "reject" ? ["missing edge check"] : [],
+							summary: reviewAction === "reject" ? "needs fix" : "clean",
+						}),
+					dispose: async () => {},
+				},
+			}) as never,
+		}),
+		deliveryPorts: ({ worktree }: { worktree: string }) => ({
+			git: async (command: string[], cwdArg?: string) => {
+				const child = Bun.spawn(["git", "-C", cwdArg || worktree, ...command], { stdout: "pipe", stderr: "pipe" });
+				const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+				return { code, stdout, stderr };
+			},
+			github: {
+				findPullRequests: async () => [],
+				createPullRequest: async (inp: { head: string; base: string; title: string; body: string }) => ({
+					number: 11, url: "https://example.invalid/pr/11", headRefOid: "", body: inp.body, base: inp.base, state: "OPEN",
+				}),
+			},
+			linear: { getIssue: async () => null, updateIssue: async () => {} },
+		}),
+	} as never);
+	let sessId = "sess-a";
+	let lastPromptKind = "review";
+	flows.push(wtFlow);
+	await wtFlow.lifecycle({ type: "session_start" });
+	expect(wtFlow.context().view?.workSubdir).toBe("apps/desktop");
+
+	await wtFlow.request({
+		kind: "plan",
+		scope: "src/index.ts",
+		summary: "Subdir fix",
+		profile: deriveRequirementProfile({
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["src/index.ts"],
+		}),
+		plan: { activities: [], slices: [{ id: "s1", behavior: "add index", test: "vitest run", dependsOn: [] }], invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers" },
+	}, "p-sub");
+	confirmGate1 = true;
+	await wtFlow.command("approve", "");
+
+	// 5) /new session_switch updates owner.sessionId cleanly in context.handoff
+	sessId = "sess-b";
+	await wtFlow.lifecycle({ type: "session_switch", reason: "new" });
+	expect(wtFlow.context().view?.owner?.sessionId).toBe("sess-b");
+
+	// 6) Async backgrounded bash MUST NOT count as passing verification; real check passes and subdir root trivial script does not veto!
+	await writeFile(join(wt, "apps", "desktop", "src", "index.ts"), "export const x = 1;\n");
+	await git(wt, ["add", "apps/desktop/src/index.ts"]);
+	await git(wt, ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-m", "feat: index"]);
+	wtFlow.recordToolOutcome("async-1", "bash", { command: "pnpm --filter desktop exec vitest run" }, false, { async: { state: "running" } });
+	await expect(wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-fail")).rejects.toThrow(/did not observe a passing verification/i);
+
+	wtFlow.recordToolOutcome("sync-1", "bash", { command: "pnpm --filter desktop exec vitest run" }, false, { exitCode: 0 });
+	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-ok");
+
+	// 7) Subdir-relative declaredFiles matches apps/desktop/src/index.ts!
+	const head = (await git(wt, ["rev-parse", "HEAD"])).trim();
+	const viewNow = wtFlow.context().view!;
+	// Also verify Gate 2 rejection unlocks implementation instead of deadlocking!
+	await wtFlow.request({ kind: "ready_for_delivery" }, "rfd-1");
+	await expect(wtFlow.command("finish", "")).rejects.toThrow(/independent review rejected/i);
+	expect(wtFlow.context().gateToken).toBeNull();
+	expect(wtFlow.beforeTool({ toolCallId: "fix-write", toolName: "write", input: { path: "apps/desktop/src/index.ts", content: "export const x = 2;\n" } }).allow).toBe(true);
+
+	// 8) Amendment rejection still clears pendingAmendment even if cold-read fails!
+	coldReadFail = true;
+	await wtFlow.request({
+		kind: "plan.amend",
+		scope: "src/index.ts",
+		summary: "Add s2",
+		profile: deriveRequirementProfile({
+			signals: { expectedFiles: 4, distinctModules: 2, riskFlags: [], externalEffects: false, estimatedSlices: 2 },
+			actualSlices: 2,
+			declaredFiles: ["src/index.ts"],
+		}),
+		plan: {
+			activities: [],
+			slices: [
+				{ id: "s1", behavior: "add index", test: "vitest run", dependsOn: [] },
+				{ id: "s2", behavior: "polish", test: "vitest run", dependsOn: ["s1"] },
+			],
+			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
+		},
+	}, "amend-1");
+	confirmGate1 = false;
+	await expect(wtFlow.command("approve", "")).rejects.toThrow(/cold-read transient outage/i);
+	expect(wtFlow.context().view?.pendingAmendment).toBeNull();
+	expect(wtFlow.context().gateToken).toBeNull();
+
+	// 9) Fix & finish cleanly
+	void head; void viewNow;
+	reviewAction = "accept";
+	confirmGate1 = true;
+	await wtFlow.command("finish", "");
+	expect(wtFlow.context().phase).toBe("delivered");
+});

@@ -107,7 +107,7 @@ export async function deliver(request: DeliveryRequest, ports: DeliveryPorts): P
 	if (remoteHead === null || remoteHead.code !== 0) {
 		return { outcome: "unknown", blockers: [], pr: null, linear: null, detail: "the remote head could not be read; nothing is assumed about the push" };
 	}
-	const remoteSha = /^([0-9a-f]{40})\s/m.exec(remoteHead.stdout)?.[1] ?? null;
+	const remoteSha = /^([0-9a-f]{40,64})\s/m.exec(remoteHead.stdout)?.[1] ?? null;
 	if (remoteSha !== request.head) {
 		if (request.expectedRemoteTip !== undefined && remoteSha !== request.expectedRemoteTip) {
 			return {
@@ -128,7 +128,7 @@ export async function deliver(request: DeliveryRequest, ports: DeliveryPorts): P
 		], request.worktree).catch((error: unknown) => ({ code: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) }));
 		if (pushed.code !== 0) {
 			const after = await ports.git(["ls-remote", "--heads", request.remote, request.branch], request.worktree).catch(() => null);
-			const now = after && after.code === 0 ? /^([0-9a-f]{40})\s/m.exec(after.stdout)?.[1] ?? null : null;
+			const now = after && after.code === 0 ? /^([0-9a-f]{40,64})\s/m.exec(after.stdout)?.[1] ?? null : null;
 			if (after === null || after.code !== 0 || now !== request.head) {
 				return {
 					outcome: "unknown",

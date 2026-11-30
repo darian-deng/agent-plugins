@@ -108,14 +108,20 @@ export function createFlow(host: NativeHost): FlowController {
 					const current = rt.live.kernel.inspect();
 					const hasUnsettled = current.operations.some(op => op.status === "dispatched" || op.status === "unknown");
 					if (current.readiness === "ready" && !hasUnsettled) {
-						if (rt.wrapUpPersist) {
-							try { await rt.wrapUpPersist; } finally { rt.wrapUpPersist = null; }
+						try {
+							if (rt.wrapUpPersist) {
+								try { await rt.wrapUpPersist; } finally { rt.wrapUpPersist = null; }
+							}
+							const nextSessionId = host.sessionId() || rt.live.binding.sessionId;
+							const nextEpoch = rt.live.binding.contextEpoch + 1;
+							await rt.live.kernel.apply({ kind: "context.handoff", contextEpoch: nextEpoch, sessionId: nextSessionId }, rt.live.binding);
+							rt.live.binding = { ...rt.live.binding, sessionId: nextSessionId, contextEpoch: nextEpoch };
+							rt.pendingWrapUpMode = null;
+							rt.needsRecoveryBrief = true;
+							return;
+						} catch {
+							// Fall through to clean dispose & reload if handoff fails.
 						}
-						await rt.live.kernel.apply({ kind: "context.handoff", contextEpoch: rt.live.binding.contextEpoch + 1 }, rt.live.binding);
-						rt.live.binding = { ...rt.live.binding, contextEpoch: rt.live.binding.contextEpoch + 1 };
-						rt.pendingWrapUpMode = null;
-						rt.needsRecoveryBrief = true;
-						return;
 					}
 				}
 				await rt.live?.kernel.dispose({ clean: true });
@@ -156,8 +162,8 @@ export function createFlow(host: NativeHost): FlowController {
 			return admitToolCall(rt, call);
 		},
 
-		recordToolOutcome(toolCallId, toolName, input, isError) {
-			recordOutcome(rt, toolCallId, toolName, input, isError);
+		recordToolOutcome(toolCallId, toolName, input, isError, details) {
+			recordOutcome(rt, toolCallId, toolName, input, isError, details);
 		},
 
 		async onContextSample() {
@@ -272,12 +278,22 @@ export function createFlow(host: NativeHost): FlowController {
 				}
 			}
 
-			const outcome = await rt.live.kernel.apply({
-				kind: "request.submit",
-				requestId,
-				expectedRevision: rt.live.kernel.inspect().revision,
-				intent: normalizedIntent,
-			}, rt.live.binding);
+			let outcome: RunOutcome;
+			try {
+				outcome = await rt.live.kernel.apply({
+					kind: "request.submit",
+					requestId,
+					expectedRevision: rt.live.kernel.inspect().revision,
+					intent: normalizedIntent,
+				}, rt.live.binding);
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				const existingView = rt.live.kernel.inspect();
+				const missingDesign = (intent.kind === "plan" && existingView.candidate && !existingView.techDesignHtmlPath)
+					|| (intent.kind === "plan.amend" && existingView.pendingAmendment && !existingView.pendingAmendment.techDesignHtmlPath);
+				if (!missingDesign || !/already consumed/i.test(msg)) throw err;
+				outcome = { view: existingView };
+			}
 
 			if ((intent.kind === "plan" || intent.kind === "plan.amend") && outcome.view.candidate) {
 				const v = outcome.view;

@@ -4120,6 +4120,7 @@ var projectConfigSchemaV2 = external_exports.object({
     worktreeRoot: external_exports.string().min(1).optional()
   }).strict(),
   github: external_exports.object({
+    host: external_exports.string().min(1).optional(),
     repository: external_exports.string().regex(/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/)
   }).strict().optional(),
   linear: external_exports.object({
@@ -4285,7 +4286,10 @@ function readProject(commonDir) {
         startRef: legacy.defaults.git.startRef,
         worktreeRoot: legacy.defaults.git.worktreeRoot
       },
-      github: { repository: legacy.defaults.github.repository },
+      github: {
+        ...legacy.defaults.github.host ? { host: legacy.defaults.github.host } : {},
+        repository: legacy.defaults.github.repository
+      },
       linear: legacy.defaults.linear ? {
         mode: "required",
         teamId: legacy.defaults.linear.teamId,
@@ -4429,6 +4433,8 @@ async function prepare(input) {
       });
       await rm2(worktree, { recursive: true, force: true }).catch(() => {
       });
+      await git(repo, ["worktree", "prune"]).catch(() => {
+      });
     }
     await git(repo, ["branch", "-D", input.branch]).catch(() => {
     });
@@ -4516,6 +4522,7 @@ async function discoverRuns(commonDir, cwd) {
           runId: parsed.runId,
           branch: parsed.branch,
           worktree: parsed.worktree,
+          workSubdir: typeof parsed.workSubdir === "string" && parsed.workSubdir ? parsed.workSubdir : null,
           phase: parsed.phase ?? "alignment",
           issue: parsed.issue ?? null,
           settledIssue,
@@ -5120,8 +5127,8 @@ var proofSchema = external_exports.object({
   kind: external_exports.enum(["check", "review"]),
   name: external_exports.string().min(1).max(200),
   worktree: external_exports.string().min(1),
-  base: external_exports.string().regex(/^[a-f0-9]{40}$/),
-  head: external_exports.string().regex(/^[a-f0-9]{40}$/),
+  base: external_exports.string().regex(/^[a-f0-9]{40,64}$/),
+  head: external_exports.string().regex(/^[a-f0-9]{40,64}$/),
   candidateDigest: external_exports.string().regex(/^[a-f0-9]{64}$/),
   configDigest: external_exports.string(),
   inputRevision: external_exports.number().int().positive(),
@@ -5279,8 +5286,8 @@ var autoDeliverGrantSchema = external_exports.object({
 }).strict();
 var deliveryStepStatusSchema = external_exports.enum(["not-started", "in-flight", "settled"]);
 var deliveryReceiptStateSchema = external_exports.object({
-  expectedRemoteTip: external_exports.string().regex(/^[a-f0-9]{40}$/).nullable(),
-  targetHead: external_exports.string().regex(/^[a-f0-9]{40}$/),
+  expectedRemoteTip: external_exports.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
+  targetHead: external_exports.string().regex(/^[a-f0-9]{40,64}$/),
   repository: external_exports.string().min(1),
   branch: external_exports.string().min(1),
   prBase: external_exports.string().min(1),
@@ -5295,8 +5302,8 @@ var deliveryReceiptStateSchema = external_exports.object({
   pr: external_exports.object({ number: external_exports.number().int().positive(), url: external_exports.string().min(1) }).strict().optional()
 }).strict();
 var syncContextSchema = external_exports.object({
-  preSyncHead: external_exports.string().regex(/^[a-f0-9]{40}$/),
-  targetBase: external_exports.string().regex(/^[a-f0-9]{40}$/)
+  preSyncHead: external_exports.string().regex(/^[a-f0-9]{40,64}$/),
+  targetBase: external_exports.string().regex(/^[a-f0-9]{40,64}$/)
 }).strict();
 var resolvedProjectSchema = external_exports.object({
   config: projectConfigSchemaV2,
@@ -5310,6 +5317,7 @@ var stateSchemaV2 = external_exports.object({
   repoIdentity: external_exports.string(),
   commonDir: external_exports.string(),
   worktree: external_exports.string(),
+  workSubdir: external_exports.string().nullable().optional().default(null),
   branch: external_exports.string(),
   git: external_exports.object({ remote: external_exports.string(), prBase: external_exports.string(), privateStartRef: external_exports.string(), worktreeGitDir: external_exports.string() }).strict(),
   startSha: external_exports.string(),
@@ -5355,7 +5363,7 @@ var stateSchemaV2 = external_exports.object({
   coldReadProof: coldReadProofSchema.nullable(),
   autoDeliverGrant: autoDeliverGrantSchema.nullable().default(null),
   deliveryReceipt: deliveryReceiptStateSchema.nullable().default(null),
-  lastVerifiedCheckHead: external_exports.string().regex(/^[a-f0-9]{40}$/).nullable().default(null),
+  lastVerifiedCheckHead: external_exports.string().regex(/^[a-f0-9]{40,64}$/).nullable().default(null),
   syncContext: syncContextSchema.nullable().default(null),
   contextWrapUp: contextWrapUpSchema.nullable(),
   handoff: handoffSchema.nullable(),
@@ -5371,10 +5379,10 @@ var inputSchema = external_exports.discriminatedUnion("kind", [
   external_exports.object({ kind: external_exports.literal("task"), task: external_exports.string().min(1) }).strict(),
   external_exports.object({ kind: external_exports.literal("propose"), content: external_exports.string().min(1), scope: external_exports.string().min(1) }).strict(),
   external_exports.object({ kind: external_exports.literal("request.submit"), requestId: requestIdSchema, expectedRevision: external_exports.number().int().nonnegative(), intent: requestIntentSchema }).strict(),
-  external_exports.object({ kind: external_exports.literal("approve"), source: external_exports.literal("native-ui"), approved: external_exports.literal(true), runId: external_exports.string().min(1), digest: external_exports.string(), candidateRevision: external_exports.number().int(), ownerEpoch: external_exports.number().int(), gateTokenId: external_exports.string().optional() }).strict(),
+  external_exports.object({ kind: external_exports.literal("approve"), source: external_exports.literal("native-ui"), approved: external_exports.literal(true), runId: external_exports.string().min(1), digest: external_exports.string(), candidateRevision: external_exports.number().int(), ownerEpoch: external_exports.number().int(), gateTokenId: external_exports.string().optional(), expectedKnowledgeHash: external_exports.string().nullable().optional(), clearAutoDeliverGrant: external_exports.boolean().optional() }).strict(),
   external_exports.object({ kind: external_exports.literal("owner.authorize"), source: external_exports.literal("native-ui"), approved: external_exports.literal(true), runId: external_exports.string().min(1), digest: external_exports.string(), candidateRevision: external_exports.number().int(), ownerEpoch: external_exports.number().int() }).strict(),
   external_exports.object({ kind: external_exports.literal("rebind"), contextEpoch: external_exports.number().int().nonnegative() }).strict(),
-  external_exports.object({ kind: external_exports.literal("context.handoff"), contextEpoch: external_exports.number().int().nonnegative() }).strict(),
+  external_exports.object({ kind: external_exports.literal("context.handoff"), contextEpoch: external_exports.number().int().nonnegative(), sessionId: external_exports.string().min(1).optional() }).strict(),
   external_exports.object({ kind: external_exports.literal("context.wrapUp"), mode: external_exports.enum(["finalizing_slice", "wrap_up"]), atPct: external_exports.number().min(0).max(100), thresholdPct: external_exports.number().min(0).max(100) }).strict(),
   external_exports.object({ kind: external_exports.literal("operation.prepare"), operation: operationDefinitionSchema }).strict(),
   external_exports.object({ kind: external_exports.literal("operation.resume"), operationId: external_exports.string(), intentDigest: external_exports.string() }).strict(),
@@ -5396,15 +5404,17 @@ var inputSchema = external_exports.discriminatedUnion("kind", [
   external_exports.object({ kind: external_exports.literal("checkpoint.continue") }).strict(),
   external_exports.object({ kind: external_exports.literal("profile.override"), profile: requirementProfileSchema, autoDeliverGrant: autoDeliverGrantSchema.nullable() }).strict(),
   external_exports.object({ kind: external_exports.literal("autoDeliver.revoke") }).strict(),
-  external_exports.object({ kind: external_exports.literal("check.record"), head: external_exports.string().regex(/^[a-f0-9]{40}$/) }).strict(),
+  external_exports.object({ kind: external_exports.literal("check.record"), head: external_exports.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
   external_exports.object({ kind: external_exports.literal("delivery.checkpoint"), receipt: deliveryReceiptStateSchema }).strict(),
   external_exports.object({ kind: external_exports.literal("sync.context"), syncContext: syncContextSchema.nullable() }).strict(),
   external_exports.object({ kind: external_exports.literal("beginDelivery") }).strict(),
+  external_exports.object({ kind: external_exports.literal("delivery.reopen"), reason: external_exports.string().optional() }).strict(),
+  external_exports.object({ kind: external_exports.literal("knowledge.cancel") }).strict(),
   external_exports.object({ kind: external_exports.literal("returnToImplementation"), reason: external_exports.string().optional() }).strict(),
   external_exports.object({ kind: external_exports.literal("completeDelivery"), deliveredAt: external_exports.string().optional() }).strict(),
   external_exports.object({ kind: external_exports.literal("bindIssue"), issue: external_exports.string().regex(/^[A-Z][A-Z0-9]+-\d+$/), issueId: external_exports.string().nullable().optional() }).strict(),
   external_exports.object({ kind: external_exports.literal("workspace.record"), workspace: workspaceSchema.nullable() }).strict(),
-  external_exports.object({ kind: external_exports.literal("sync"), previousIntegrationSha: external_exports.string().regex(/^[a-f0-9]{40}$/), newIntegrationSha: external_exports.string().regex(/^[a-f0-9]{40}$/) }).strict(),
+  external_exports.object({ kind: external_exports.literal("sync"), previousIntegrationSha: external_exports.string().regex(/^[a-f0-9]{40,64}$/), newIntegrationSha: external_exports.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
   external_exports.object({ kind: external_exports.literal("restore") }).strict()
 ]);
 var RunBusyError = class extends Error {
@@ -5610,6 +5620,7 @@ async function provisionRun(input) {
       repoIdentity: input.repo.repoIdentity,
       commonDir: input.repo.commonDir,
       worktree: input.repo.worktree,
+      workSubdir: input.workSubdir ?? null,
       branch: input.repo.branch,
       git: { remote: input.repo.remote, prBase: input.repo.prBase, privateStartRef: input.repo.privateStartRef, worktreeGitDir: input.repo.worktreeGitDir },
       startSha: input.repo.startSha,
@@ -5834,6 +5845,7 @@ var RunKernel = class _RunKernel {
       repoIdentity: repo.repoIdentity,
       commonDir: repo.commonDir,
       worktree: repo.worktree,
+      workSubdir: null,
       branch: repo.branch,
       startSha: repo.startSha,
       workspace: null,
@@ -6290,6 +6302,12 @@ var RunKernel = class _RunKernel {
               }
               probe = dirname3(probe);
             }
+            if (request.expectedKnowledgeHash !== void 0) {
+              const currentHash = existsSync3(target) ? sha256Hex(readFileSync3(target, "utf8")) : null;
+              if (currentHash !== request.expectedKnowledgeHash) {
+                throw new Error("Knowledge file changed on disk while approval was pending; inspect and re-propose.");
+              }
+            }
             await mkdir3(dirname3(target), { recursive: true, mode: 448 });
             await writeAtomic(target, knowledge.proposed);
             state.knowledgeCandidate = null;
@@ -6337,6 +6355,7 @@ var RunKernel = class _RunKernel {
           this.#verifyMaterial(state.candidate);
           state.approvedScope = state.candidate;
           state.phase = "implementation";
+          if (request.clearAutoDeliverGrant) state.autoDeliverGrant = null;
           state.pendingGate = null;
           state.gateToken = null;
           break;
@@ -6380,6 +6399,21 @@ var RunKernel = class _RunKernel {
           state.phase = "implementation";
           break;
         }
+        case "delivery.reopen": {
+          if (!state.approvedScope || state.phase !== "implementation" && state.phase !== "delivery") {
+            throw new Error("Can only reopen delivery during approved implementation or delivery.");
+          }
+          state.phase = "implementation";
+          if (state.pendingGate?.kind === "delivery") state.pendingGate = null;
+          if (state.gateToken?.kind === "delivery") state.gateToken = null;
+          break;
+        }
+        case "knowledge.cancel": {
+          state.knowledgeCandidate = null;
+          if (state.pendingGate?.kind === "knowledge-approval") state.pendingGate = null;
+          if (state.gateToken?.kind === "knowledge-approval") state.gateToken = null;
+          break;
+        }
         case "completeDelivery": {
           if (state.phase !== "delivery") throw new Error("Can only complete delivery from delivery phase.");
           state.phase = "delivered";
@@ -6410,7 +6444,7 @@ var RunKernel = class _RunKernel {
           }
           if (state.candidate) this.#verifyMaterial(state.candidate);
           if (state.approvedScope && state.approvedScope.digest !== state.candidate?.digest) this.#verifyMaterial(state.approvedScope);
-          rebound = { ...binding, contextEpoch: request.contextEpoch };
+          rebound = { ...binding, ...request.sessionId ? { sessionId: request.sessionId } : {}, contextEpoch: request.contextEpoch };
           state.ownerEpoch += 1;
           state.owner = { ...rebound, epoch: state.ownerEpoch, cleanRelease: false };
           if (state.gateToken) {
@@ -6495,8 +6529,13 @@ var RunKernel = class _RunKernel {
             state.issueId = request.boundIssue.id;
           }
           if (!state.operations.some((item) => item.status === "dispatched" || item.status === "unknown")) {
-            state.readiness = "ready";
-            state.waitingReason = null;
+            if (state.approvedScope && this.#authorizedScopeDigest !== state.approvedScope.digest) {
+              state.readiness = "blocked";
+              state.waitingReason = "owner-recovery";
+            } else {
+              state.readiness = "ready";
+              state.waitingReason = null;
+            }
           }
           break;
         }
@@ -7130,6 +7169,7 @@ function createFlowRuntime(host) {
     pendingWrapUpMode: null,
     wrapUpPersist: null,
     backgroundColdRead: null,
+    gateInFlight: null,
     isMainAgent: () => host.agentKind ? host.agentKind() === "main" : true,
     deny: (reason) => ({
       allow: false,
@@ -7139,8 +7179,11 @@ function createFlowRuntime(host) {
       ownerEpoch: null
     }),
     roleModelAndEffort: (role) => {
-      const resolved = host.resolveRoleModel?.(role, rt.cachedUserConfig);
       const spec = rt.cachedUserConfig?.roles[role];
+      const resolved = host.resolveRoleModel?.(role, rt.cachedUserConfig);
+      if (spec && host.resolveRoleModel && !resolved?.model) {
+        throw new Error(`\u914D\u7F6E\u7684 ${role} \u6A21\u578B (${spec.model}) \u5F53\u524D\u4E0D\u53EF\u7528\u6216\u672A\u8BA4\u8BC1\uFF1B\u8BF7\u8FD0\u884C /feat-flow-start config user \u4FEE\u590D\u3002`);
+      }
       const model = resolved?.model ?? host.model();
       const effort = resolved?.effort ?? spec?.effort;
       const registry = host.modelRegistry();
@@ -7326,8 +7369,17 @@ ${standardsText}
     },
     checkChangedFilesWithinDeclared: async (view, head, declaredFiles) => {
       if (declaredFiles.length === 0) return { ok: false, extra: ["(no declaredFiles specified)"] };
-      const changed = (await rt.gitText(view.worktree, ["diff", "--name-only", `${view.currentIntegrationSha}..${head}`])).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-      const declared = new Set(declaredFiles.map((f) => f.replace(/^\.\//, "")));
+      const rawChanged = await rt.gitText(view.worktree, ["-c", "core.quotePath=false", "diff", "-z", "--name-only", `${view.currentIntegrationSha}..${head}`]);
+      const changed = rawChanged.split("\0").map((s) => s.trim()).filter(Boolean);
+      const sub = view.workSubdir?.replace(/^\/+|\/+$/g, "") ?? "";
+      const declared = /* @__PURE__ */ new Set();
+      for (const f of declaredFiles) {
+        const norm = f.replace(/^\.\//, "");
+        declared.add(norm);
+        if (sub && !norm.startsWith(`${sub}/`) && !existsSync4(join5(view.worktree, norm)) && existsSync4(join5(view.worktree, sub, norm))) {
+          declared.add(`${sub}/${norm}`);
+        }
+      }
       const extra = changed.filter((f) => !declared.has(f));
       return { ok: extra.length === 0, extra };
     }
@@ -7597,7 +7649,24 @@ function classifySegment(tokens) {
       return VERIFIER_SCRIPT_RE.test(script) ? "verifier" : "other";
     }
     if (base === "bun" && first === "test") return "verifier";
+    if (first === "exec" || first === "x") {
+      const execBin = (args[j + 1] ?? "").toLowerCase();
+      const execBase = execBin.includes("/") ? execBin.slice(execBin.lastIndexOf("/") + 1) : execBin;
+      const execSub = (args[j + 2] ?? "").toLowerCase();
+      if (DIRECT_VERIFIERS.has(execBase)) return "verifier";
+      if (execBase === "cargo") return execSub === "test" || execSub === "check" || execSub === "clippy" ? "verifier" : "other";
+      if (execBase === "go") return execSub === "test" ? "verifier" : "other";
+      return "other";
+    }
     return VERIFIER_SCRIPT_RE.test(first) ? "verifier" : "other";
+  }
+  if (base === "turbo" || base === "nx") {
+    const sub = (args[0] ?? "").toLowerCase();
+    if (sub === "run" && args[1]) {
+      const target = args[1].includes(":") ? args[1].split(":").pop() : args[1];
+      return VERIFIER_SCRIPT_RE.test(target) ? "verifier" : "other";
+    }
+    return VERIFIER_SCRIPT_RE.test(sub) ? "verifier" : "other";
   }
   return "other";
 }
@@ -7633,22 +7702,25 @@ function repoHasTests(worktree) {
   }
   return false;
 }
-function trivialVerificationScripts(worktree) {
-  try {
-    const pkgPath = join6(worktree, "package.json");
-    if (!existsSync5(pkgPath)) return [];
-    const parsed = JSON.parse(readFileSync5(pkgPath, "utf8"));
-    const trivialRe = /^\s*(?:(?:true|:|exit\s+0)(?:\s+#.*)?|(?:echo|printf)\b[^;\n|&]*)\s*$/i;
-    const bad = [];
-    for (const [name, body] of Object.entries(parsed.scripts ?? {})) {
-      if (VERIFIER_SCRIPT_RE.test(name) && typeof body === "string" && trivialRe.test(body)) {
-        bad.push(name);
+function trivialVerificationScripts(worktree, workSubdir) {
+  const candidates = workSubdir ? [join6(worktree, workSubdir, "package.json"), ...existsSync5(join6(worktree, workSubdir, "package.json")) ? [] : [join6(worktree, "package.json")]] : [join6(worktree, "package.json")];
+  for (const pkgPath of candidates) {
+    try {
+      if (!existsSync5(pkgPath)) continue;
+      const parsed = JSON.parse(readFileSync5(pkgPath, "utf8"));
+      const trivialRe = /^\s*(?:(?:true|:|exit\s+0)(?:\s+#.*)?|(?:echo|printf)\b[^;\n|&]*)\s*$/i;
+      const bad = [];
+      for (const [name, body] of Object.entries(parsed.scripts ?? {})) {
+        if (VERIFIER_SCRIPT_RE.test(name) && typeof body === "string" && trivialRe.test(body)) {
+          bad.push(name);
+        }
       }
+      return bad;
+    } catch {
+      return [];
     }
-    return bad;
-  } catch {
-    return [];
   }
+  return [];
 }
 function admitToolCall(rt, call) {
   if (process.env.OMP_FEAT_FLOW_OFF === "1") {
@@ -7713,10 +7785,18 @@ function admitToolCall(rt, call) {
   }
   return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
 }
-function recordToolOutcome(rt, _toolCallId, toolName, input, isError) {
+function isNonTerminalAsyncResult(details) {
+  if (!details || typeof details !== "object") return false;
+  const d = details;
+  if (d.async && typeof d.async === "object" && d.async.state === "running") return true;
+  if (typeof d.exitCode === "number" && d.exitCode !== 0) return true;
+  return false;
+}
+function recordToolOutcome(rt, _toolCallId, toolName, input, isError, details) {
   if (!rt.isMainAgent() || !rt.live) return;
   const effect = effectOf(toolName, input);
   if (toolName === "bash") {
+    if (isNonTerminalAsyncResult(details)) return;
     if (isError) {
       rt.sawPassingCheck = false;
       return;
@@ -7757,7 +7837,7 @@ async function verifySliceDone(rt, intent) {
   const head = rt.gitHead(currentView.worktree);
   if (intent.commitSha !== void 0 && intent.commitSha !== null) {
     const trimmed = intent.commitSha.trim();
-    if (!/^[a-f0-9]{7,40}$/i.test(trimmed) || !head.startsWith(trimmed)) {
+    if (!/^[a-f0-9]{7,64}$/i.test(trimmed) || !head.startsWith(trimmed)) {
       throw new Error(`Slice commitSha ${intent.commitSha || "(empty)"} does not match worktree HEAD ${head.slice(0, 12)}.`);
     }
   }
@@ -7775,7 +7855,7 @@ async function verifySliceDone(rt, intent) {
   if (explicitNoTests && repoHasTests(currentView.worktree)) {
     throw new Error("Repository has tests; cannot bypass verification with no-tests:.");
   }
-  const trivialScripts = trivialVerificationScripts(currentView.worktree);
+  const trivialScripts = trivialVerificationScripts(currentView.worktree, currentView.workSubdir);
   if (trivialScripts.length > 0 && !explicitNoTests) {
     throw new Error(`Repository package.json has trivial verification script(s) (${trivialScripts.join(", ")}); run real tests instead.`);
   }
@@ -7866,7 +7946,7 @@ async function deliver(request, ports) {
   if (remoteHead === null || remoteHead.code !== 0) {
     return { outcome: "unknown", blockers: [], pr: null, linear: null, detail: "the remote head could not be read; nothing is assumed about the push" };
   }
-  const remoteSha = /^([0-9a-f]{40})\s/m.exec(remoteHead.stdout)?.[1] ?? null;
+  const remoteSha = /^([0-9a-f]{40,64})\s/m.exec(remoteHead.stdout)?.[1] ?? null;
   if (remoteSha !== request.head) {
     if (request.expectedRemoteTip !== void 0 && remoteSha !== request.expectedRemoteTip) {
       return {
@@ -7887,7 +7967,7 @@ async function deliver(request, ports) {
     ], request.worktree).catch((error) => ({ code: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) }));
     if (pushed.code !== 0) {
       const after = await ports.git(["ls-remote", "--heads", request.remote, request.branch], request.worktree).catch(() => null);
-      const now = after && after.code === 0 ? /^([0-9a-f]{40})\s/m.exec(after.stdout)?.[1] ?? null : null;
+      const now = after && after.code === 0 ? /^([0-9a-f]{40,64})\s/m.exec(after.stdout)?.[1] ?? null : null;
       if (after === null || after.code !== 0 || now !== request.head) {
         return {
           outcome: "unknown",
@@ -8169,11 +8249,23 @@ function linearClient(key) {
   };
   const read = async (identifier) => {
     const data = await call(
-      `query($id: String!) { issue(id: $id) { id identifier state { name } description team { states(first: 100) { nodes { id name } } } comments(last: 50) { nodes { body } } } }`,
+      `query($id: String!) { issue(id: $id) { id identifier state { name } description team { states(first: 100) { nodes { id name } } } comments(last: 100) { nodes { body } pageInfo { hasPreviousPage startCursor } } } }`,
       { id: identifier }
     );
     if (!data.issue) return null;
     const comments = (data.issue.comments?.nodes ?? []).map((c) => String(c.body ?? ""));
+    let hasPrev = Boolean(data.issue.comments?.pageInfo?.hasPreviousPage);
+    let beforeCursor = data.issue.comments?.pageInfo?.startCursor ?? null;
+    for (let page = 0; page < 4 && hasPrev && beforeCursor; page += 1) {
+      const older = await call(
+        `query($id: String!, $before: String!) { issue(id: $id) { comments(last: 100, before: $before) { nodes { body } pageInfo { hasPreviousPage startCursor } } } }`,
+        { id: identifier, before: beforeCursor }
+      );
+      const olderNodes = (older.issue?.comments?.nodes ?? []).map((c) => String(c.body ?? ""));
+      comments.unshift(...olderNodes);
+      hasPrev = Boolean(older.issue?.comments?.pageInfo?.hasPreviousPage);
+      beforeCursor = older.issue?.comments?.pageInfo?.startCursor ?? null;
+    }
     return {
       id: data.issue.id,
       identifier: data.issue.identifier,
@@ -8224,14 +8316,27 @@ function linearClient(key) {
       }
     },
     async fetchTeams() {
-      const [teamsData, statesData] = await Promise.all([
-        call(`query { viewer { id } teams(first: 100) { nodes { id key name } } }`),
+      const [firstTeams, firstStates] = await Promise.all([
+        call(`query { viewer { id } teams(first: 100) { nodes { id key name } pageInfo { hasNextPage endCursor } } }`),
         call(`query { workflowStates(first: 250) { nodes { id name type team { id } } pageInfo { hasNextPage endCursor } } }`)
       ]);
-      const allStates = [...statesData.workflowStates?.nodes ?? []];
-      let hasNext = Boolean(statesData.workflowStates?.pageInfo?.hasNextPage);
-      let cursor = statesData.workflowStates?.pageInfo?.endCursor ?? null;
-      for (let page = 0; page < 4 && hasNext && cursor; page += 1) {
+      const allTeams = [...firstTeams.teams?.nodes ?? []];
+      let teamsHasNext = Boolean(firstTeams.teams?.pageInfo?.hasNextPage);
+      let teamsCursor = firstTeams.teams?.pageInfo?.endCursor ?? null;
+      for (let page = 0; page < 15 && teamsHasNext && teamsCursor; page += 1) {
+        const nextTeams = await call(
+          `query($after: String!) { teams(first: 100, after: $after) { nodes { id key name } pageInfo { hasNextPage endCursor } } }`,
+          { after: teamsCursor }
+        );
+        allTeams.push(...nextTeams.teams?.nodes ?? []);
+        teamsHasNext = Boolean(nextTeams.teams?.pageInfo?.hasNextPage);
+        teamsCursor = nextTeams.teams?.pageInfo?.endCursor ?? null;
+      }
+      if (teamsHasNext) throw new Error("Linear workspace exceeded 1600 teams pagination cap.");
+      const allStates = [...firstStates.workflowStates?.nodes ?? []];
+      let hasNext = Boolean(firstStates.workflowStates?.pageInfo?.hasNextPage);
+      let cursor = firstStates.workflowStates?.pageInfo?.endCursor ?? null;
+      for (let page = 0; page < 20 && hasNext && cursor; page += 1) {
         const nextPage = await call(
           `query($after: String!) { workflowStates(first: 250, after: $after) { nodes { id name type team { id } } pageInfo { hasNextPage endCursor } } }`,
           { after: cursor }
@@ -8240,6 +8345,7 @@ function linearClient(key) {
         hasNext = Boolean(nextPage.workflowStates?.pageInfo?.hasNextPage);
         cursor = nextPage.workflowStates?.pageInfo?.endCursor ?? null;
       }
+      if (hasNext) throw new Error("Linear workspace exceeded 5250 workflowStates pagination cap.");
       const statesByTeam = /* @__PURE__ */ new Map();
       for (const s of allStates) {
         const teamId = s.team?.id;
@@ -8249,8 +8355,8 @@ function linearClient(key) {
         statesByTeam.set(teamId, list);
       }
       return {
-        viewerId: String(teamsData.viewer?.id ?? ""),
-        teams: (teamsData.teams?.nodes ?? []).map((t) => ({
+        viewerId: String(firstTeams.viewer?.id ?? ""),
+        teams: allTeams.map((t) => ({
           id: String(t.id),
           key: String(t.key),
           name: String(t.name),
@@ -8264,10 +8370,11 @@ function linearClient(key) {
 					viewer { id name }
 					team(id: $id) {
 						id key name
-						states(first: 50) { nodes { id name type } }
-						labels(first: 100) { nodes { id name } }
+						states(first: 50) { nodes { id name type } pageInfo { hasNextPage endCursor } }
+						labels(first: 100) { nodes { id name } pageInfo { hasNextPage endCursor } }
 						projects(first: 50, filter: { state: { nin: ["completed", "canceled"] } }) {
 							nodes { id name projectMilestones(first: 20) { nodes { id name } } }
+							pageInfo { hasNextPage endCursor }
 						}
 						activeCycle { id number name }
 					}
@@ -8277,6 +8384,30 @@ function linearClient(key) {
       const typed = data;
       const t = typed.team;
       if (!t) throw new Error(`Linear team ${teamId} not found.`);
+      const labels = [...t.labels?.nodes ?? []];
+      let labelsNext = Boolean(t.labels?.pageInfo?.hasNextPage);
+      let labelsCursor = t.labels?.pageInfo?.endCursor ?? null;
+      for (let p = 0; p < 5 && labelsNext && labelsCursor; p += 1) {
+        const res = await call(
+          `query($id: String!, $after: String!) { team(id: $id) { labels(first: 100, after: $after) { nodes { id name } pageInfo { hasNextPage endCursor } } } }`,
+          { id: teamId, after: labelsCursor }
+        );
+        labels.push(...res.team?.labels?.nodes ?? []);
+        labelsNext = Boolean(res.team?.labels?.pageInfo?.hasNextPage);
+        labelsCursor = res.team?.labels?.pageInfo?.endCursor ?? null;
+      }
+      const projects = [...t.projects?.nodes ?? []];
+      let projNext = Boolean(t.projects?.pageInfo?.hasNextPage);
+      let projCursor = t.projects?.pageInfo?.endCursor ?? null;
+      for (let p = 0; p < 5 && projNext && projCursor; p += 1) {
+        const res = await call(
+          `query($id: String!, $after: String!) { team(id: $id) { projects(first: 50, after: $after, filter: { state: { nin: ["completed", "canceled"] } }) { nodes { id name projectMilestones(first: 20) { nodes { id name } } } pageInfo { hasNextPage endCursor } } } }`,
+          { id: teamId, after: projCursor }
+        );
+        projects.push(...res.team?.projects?.nodes ?? []);
+        projNext = Boolean(res.team?.projects?.pageInfo?.hasNextPage);
+        projCursor = res.team?.projects?.pageInfo?.endCursor ?? null;
+      }
       return {
         viewerId: String(typed.viewer?.id ?? ""),
         viewerName: String(typed.viewer?.name ?? ""),
@@ -8286,8 +8417,8 @@ function linearClient(key) {
           name: String(t.name),
           states: (t.states?.nodes ?? []).map((s) => ({ id: String(s.id), name: String(s.name), type: String(s.type) }))
         },
-        labels: (t.labels?.nodes ?? []).map((l) => ({ id: String(l.id), name: String(l.name) })),
-        projects: (t.projects?.nodes ?? []).map((p) => ({
+        labels: labels.map((l) => ({ id: String(l.id), name: String(l.name) })),
+        projects: projects.map((p) => ({
           id: String(p.id),
           name: String(p.name),
           milestones: (p.projectMilestones?.nodes ?? []).map((m) => ({ id: String(m.id), name: String(m.name) }))
@@ -8618,28 +8749,34 @@ async function runColdReadForCandidate(rt, view, readModel) {
 }
 async function ensureLinearIssueForApproval(rt, view, proj) {
   const linearMode = effectiveLinearMode(proj);
-  if (linearMode === "disabled" || view.issue) return;
+  const unsettledIssueOp = view.operations.find((op) => op.type === "linear-issue" && (op.status === "dispatched" || op.status === "unknown"));
+  if (linearMode === "disabled" && !unsettledIssueOp) return;
   const teamId = proj?.linear?.teamId;
-  if (!teamId && linearMode === "required") {
+  if (!teamId && linearMode === "required" && !view.issue) {
     throw new Error("Linear issue required before implementation, but project.linear.teamId is not configured.");
   }
   const ui = defaultUiFromHost(rt.host);
   const key = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1" ? null : await resolveLinearKey();
   if (!key || !teamId) {
-    if (linearMode === "required") {
+    if (unsettledIssueOp) {
+      throw new Error("A previous Linear issue creation is unsettled; supply Linear credentials to reconcile before continuing.");
+    }
+    if (linearMode === "required" && !view.issue) {
       throw new Error("Linear issue required before implementation; set LINEAR_API_KEY / keychain omp-linear-api-key or bind an existing ID via /feat-flow-start <ID>.");
     }
     return;
   }
   const client = linearClient(key);
   const originMarker = `feat-flow-origin:${view.runId}:${sha256Hex(view.repoIdentity).slice(0, 12)}`;
-  const unsettledIssueOp = view.operations.find((op) => op.type === "linear-issue" && (op.status === "dispatched" || op.status === "unknown"));
   if (unsettledIssueOp && client.findByOriginMarker) {
     const found = await client.findByOriginMarker(teamId, originMarker);
     if (found.length > 1) {
       throw new Error(`Multiple Linear issues match ${originMarker}; resolve manually.`);
     }
     if (found.length === 1) {
+      if (view.issue && view.issue !== found[0].identifier) {
+        throw new Error(`Reconciliation found ${found[0].identifier}, conflicting with bound issue ${view.issue}.`);
+      }
       await rt.live.kernel.apply({
         kind: "operation.settle",
         operationId: unsettledIssueOp.id,
@@ -8657,6 +8794,7 @@ async function ensureLinearIssueForApproval(rt, view, proj) {
       receipt: { target: unsettledIssueOp.target, intentDigest: unsettledIssueOp.intentDigest, reference: "reconciled-absent" }
     }, rt.live.binding);
   }
+  if (linearMode === "disabled" || view.issue) return;
   if (!ui.hasUI) {
     if (linearMode === "required") {
       throw new Error("Linear issue required before implementation; bind one with /feat-flow-start <LINEAR-ID> before approving.");
@@ -8838,8 +8976,14 @@ async function executeKnowledgeApprove(rt, before) {
   const knowledge = before.knowledgeCandidate;
   if (!knowledge) throw new Error("No knowledge candidate is pending approval.");
   const root = resolve6(before.worktree);
+  const targetAbs = resolve6(root, knowledge.path);
+  const expectedKnowledgeHash = existsSync6(targetAbs) ? sha256Hex(readFileSync6(targetAbs, "utf8")) : null;
   const proposal = await proposeKnowledge({ root, candidates: [knowledge] });
-  if (!proposal.change) throw new Error(`No knowledge change to approve: ${proposal.reason}`);
+  if (!proposal.change) {
+    await rt.live.kernel.apply({ kind: "knowledge.cancel" }, rt.live.binding);
+    rt.host.notify(`${knowledge.path} \u5DF2\u65E0\u9700\u8981\u5408\u5165\u7684\u53D8\u66F4\uFF08${proposal.reason}\uFF09\uFF0C\u5DF2\u5173\u95ED\u5BA1\u6279\u3002`);
+    return;
+  }
   const diffText = proposal.changes.map((change) => `## ${change.path} (${change.status})
 ${change.diff.join("\n")}`).join("\n\n");
   const cold = await runHelper(rt.host.helperSdk(), {
@@ -8872,6 +9016,7 @@ Approving writes exactly ${knowledge.path} and nothing else.`
     digest: sha256Hex(JSON.stringify(knowledge)),
     candidateRevision: 0,
     ownerEpoch: after.ownerEpoch,
+    expectedKnowledgeHash,
     ...after.gateToken ? { gateTokenId: after.gateToken.id } : {}
   }, rt.live.binding);
   rt.host.notify(`applied the knowledge correction to ${knowledge.path}; nothing else was granted.`);
@@ -8925,13 +9070,18 @@ async function executeAmendmentApprove(rt, before) {
   if (!amend) throw new Error("No pending plan amendment to approve.");
   const cand = amend.candidate;
   let coldProof = before.coldReadProof?.candidateDigest === cand.digest ? before.coldReadProof : null;
+  let coldError = null;
   if (!coldProof) {
-    if (rt.backgroundColdRead?.digest === cand.digest) {
-      coldProof = await rt.backgroundColdRead.promise;
-    } else {
-      coldProof = await runColdReadForCandidate(rt, before, rt.loadAlignmentReadModel(before));
+    try {
+      if (rt.backgroundColdRead?.digest === cand.digest) {
+        coldProof = await rt.backgroundColdRead.promise;
+      } else {
+        coldProof = await runColdReadForCandidate(rt, before, rt.loadAlignmentReadModel(before));
+      }
+      await rt.live.kernel.apply({ kind: "coldRead.record", proof: coldProof }, rt.live.binding);
+    } catch (err) {
+      coldError = err instanceof Error ? err.message : String(err);
     }
-    await rt.live.kernel.apply({ kind: "coldRead.record", proof: coldProof }, rt.live.binding);
   }
   const ui = defaultUiFromHost(rt.host);
   const prevProfile = before.profile;
@@ -8951,10 +9101,11 @@ async function executeAmendmentApprove(rt, before) {
         `<p><strong>\u5BA1\u6279\u4E2D\u671F\u65B9\u6848\u8C03\u6574 (${escapeHtml2(rt.live.runId)} r${cand.revision})</strong></p>`,
         `<p><strong>\u6458\u8981\uFF1A</strong>${escapeHtml2(amend.summary ?? cand.scope)}</p>`,
         `<p>${escapeHtml2(tierDelta)} \xB7 ${escapeHtml2(secDelta)} \xB7 ${escapeHtml2(perfDelta)}</p>`,
+        ...coldError ? [`<p><strong>\u26A0\uFE0F \u51B7\u8BFB\u6821\u9A8C\u672A\u901A\u8FC7\uFF1A</strong>${escapeHtml2(coldError)}\uFF08\u4ECD\u53EF\u9009\u62E9\u9000\u56DE\u672C\u6B21\u8C03\u6574\uFF09</p>`] : [],
         ...amend.techDesignHtmlPath ? [`<p><strong>\u8BBE\u8BA1\u89C6\u56FE\uFF1A</strong><code>${escapeHtml2(amend.techDesignHtmlPath)}</code></p>`] : [],
         `<ul>${sliceList}</ul>`,
         "<fieldset><legend>\u8C03\u6574\u5BA1\u6279</legend>",
-        `<label>\u64CD\u4F5C <select name="decision"><option value="approve" selected>\u6279\u51C6\u65B9\u6848\u8C03\u6574\u5E76\u7EE7\u7EED\u5269\u4F59\u5B9E\u73B0</option>` + (amend.techDesignHtmlPath ? `<option value="open_design">\u91CD\u65B0\u6253\u5F00 tech-design.html \u67E5\u770B\u8C03\u6574\u56FE</option>` : "") + `<option value="reject">\u9000\u56DE\u672C\u6B21\u8C03\u6574\uFF08\u4FDD\u7559\u539F\u5DF2\u6279\u51C6\u65B9\u6848\uFF09</option></select></label>`,
+        `<label>\u64CD\u4F5C <select name="decision"><option value="approve"${coldError ? "" : " selected"}>\u6279\u51C6\u65B9\u6848\u8C03\u6574\u5E76\u7EE7\u7EED\u5269\u4F59\u5B9E\u73B0</option>` + (amend.techDesignHtmlPath ? `<option value="open_design">\u91CD\u65B0\u6253\u5F00 tech-design.html \u67E5\u770B\u8C03\u6574\u56FE</option>` : "") + `<option value="reject"${coldError ? " selected" : ""}>\u9000\u56DE\u672C\u6B21\u8C03\u6574\uFF08\u4FDD\u7559\u539F\u5DF2\u6279\u51C6\u65B9\u6848\uFF09</option></select></label>`,
         `<label>Security \u5BA1\u8BA1 <select name="securityReview"><option value="keep" selected>\u4FDD\u6301</option><option value="force_on">\u5F3A\u5236\u5F00\u542F</option><option value="waive_off">\u8C41\u514D\u5173\u95ED</option></select></label>`,
         `<label>Performance \u5BA1\u8BA1 <select name="performanceReview"><option value="keep" selected>\u4FDD\u6301</option><option value="force_on">\u5F3A\u5236\u5F00\u542F</option><option value="waive_off">\u8C41\u514D\u5173\u95ED</option></select></label>`,
         "</fieldset>",
@@ -8971,6 +9122,7 @@ async function executeAmendmentApprove(rt, before) {
         rt.host.notify("\u5DF2\u9000\u56DE\u65B9\u6848\u8C03\u6574\uFF0C\u539F\u6279\u51C6\u65B9\u6848\u4E0E\u5DF2\u5B8C\u6210\u5207\u7247\u4FDD\u6301\u4E0D\u53D8\u3002");
         return;
       }
+      if (coldError) throw new Error(coldError);
       if (res.securityReview === "force_on") secOverride = true;
       else if (res.securityReview === "waive_off") secOverride = false;
       if (res.performanceReview === "force_on") perfOverride = true;
@@ -8978,13 +9130,14 @@ async function executeAmendmentApprove(rt, before) {
       break;
     }
   } else {
-    const ok = await rt.host.confirm(
+    const ok = !coldError && await rt.host.confirm(
       `Approve plan amendment for ${rt.live.runId} (r${cand.revision})?`,
       `${amend.summary ?? cand.scope}
 ${tierDelta} | ${secDelta} | ${perfDelta}`
     );
     if (!ok) {
       await rt.live.kernel.apply({ kind: "amendment.cancel" }, rt.live.binding);
+      if (coldError) throw new Error(coldError);
       return;
     }
   }
@@ -9126,14 +9279,15 @@ async function executeApprove(rt) {
   if (chosenMidSliceId !== null || readyBefore.midCheckpointAfterSliceId !== null) {
     await rt.live.kernel.apply({ kind: "cadence.set", midCheckpointAfterSliceId: chosenMidSliceId }, rt.live.binding);
   }
-  if (profile && (secOverride !== void 0 || perfOverride !== void 0 || humanAutoDeliver || chosenMidSliceId)) {
+  const hadStaleGrant = Boolean(readyBefore.autoDeliverGrant) || Boolean(profile?.autoDeliver);
+  if (profile && (secOverride !== void 0 || perfOverride !== void 0 || humanAutoDeliver || hadStaleGrant || chosenMidSliceId)) {
     const nextProfile = applyGate1Overrides(profile, {
       ...secOverride !== void 0 ? { securityEnabled: secOverride } : {},
       ...perfOverride !== void 0 ? { performanceEnabled: perfOverride } : {},
       autoDeliver: humanAutoDeliver
     });
     const grant = humanAutoDeliver && nextProfile.autoDeliver ? { candidateDigest: candidate.digest, declaredFiles: [...nextProfile.declaredFiles], grantedByHuman: true, revoked: false } : null;
-    if (secOverride !== void 0 || perfOverride !== void 0 || humanAutoDeliver) {
+    if (secOverride !== void 0 || perfOverride !== void 0 || humanAutoDeliver || hadStaleGrant) {
       await rt.live.kernel.apply({ kind: "profile.override", profile: nextProfile, autoDeliverGrant: grant }, rt.live.binding);
     }
     if (readyBefore.alignmentDocPath && readyBefore.techDesignHtmlPath && existsSync6(readyBefore.alignmentDocPath)) {
@@ -9162,6 +9316,7 @@ async function executeApprove(rt) {
     digest: candidate.digest,
     candidateRevision: candidate.revision,
     ownerEpoch: after.ownerEpoch,
+    ...!humanAutoDeliver ? { clearAutoDeliverGrant: true } : {},
     ...after.gateToken ? { gateTokenId: after.gateToken.id } : {}
   }, rt.live.binding);
   const approvedView = rt.live.kernel.inspect();
@@ -9175,60 +9330,101 @@ async function executeApprove(rt) {
 }
 async function decideGate(rt, options) {
   if (!rt.isMainAgent() || !rt.live) return false;
-  if (rt.pendingCheckPersist) await rt.pendingCheckPersist;
-  const view = rt.live.kernel.inspect();
-  const token = view.gateToken;
-  if (!token) return false;
-  if (options?.tokenId && token.id !== options.tokenId) return false;
-  if (token.kind === "plan-approval" || token.kind === "knowledge-approval" || token.kind === "checkpoint-review" || token.kind === "amendment-approval") {
-    await executeApprove(rt);
-    return true;
+  if (rt.gateInFlight) {
+    if (options?.silentAuto) return false;
+    await rt.gateInFlight.catch(() => {
+    });
   }
-  if (token.kind === "delivery") {
-    const grant = view.autoDeliverGrant;
-    if (options?.silentAuto && grant?.grantedByHuman === true && !grant.revoked && grant.candidateDigest === view.approvedScope?.digest) {
-      const head = rt.gitHead(view.worktree);
-      const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
-      const slicesDone = !view.plan || view.plan.slices.every((s) => s.status === "done");
-      const checkOk = view.lastVerifiedCheckHead === head || Boolean(view.plan?.slices.some((s) => s.status === "done" && s.commitSha === head));
-      const scopeCheck = await rt.checkChangedFilesWithinDeclared(view, head, grant.declaredFiles);
-      if (!dirty && slicesDone && checkOk && scopeCheck.ok) {
-        await executeFinish(rt, { skipAutoDeliverConfirm: true });
-        return true;
-      }
-      await rt.live.kernel.apply({ kind: "autoDeliver.revoke" }, rt.live.binding);
-      rt.host.notify(
-        `Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "unverified HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); human confirmation required.`,
-        "warning"
-      );
+  const runGate = async () => {
+    if (!rt.isMainAgent() || !rt.live) return false;
+    if (rt.pendingCheckPersist) await rt.pendingCheckPersist;
+    const view = rt.live.kernel.inspect();
+    const token = view.gateToken;
+    if (!token) return false;
+    if (options?.tokenId && token.id !== options.tokenId) return false;
+    if (token.kind === "plan-approval" || token.kind === "knowledge-approval" || token.kind === "checkpoint-review" || token.kind === "amendment-approval") {
+      await executeApprove(rt);
+      return true;
     }
-    const confirmed = await rt.host.confirm(
-      `Deliver ${view.runId}?`,
-      "Run base sync, independent review (+ sec/perf if enabled), git push, single PR, and Linear backwrite?"
-    );
-    if (!confirmed) return false;
-    await executeFinish(rt);
-    return true;
+    if (token.kind === "delivery") {
+      const grant = view.autoDeliverGrant;
+      if (options?.silentAuto && grant?.grantedByHuman === true && !grant.revoked && grant.candidateDigest === view.approvedScope?.digest) {
+        const head = rt.gitHead(view.worktree);
+        const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
+        const slicesDone = !view.plan || view.plan.slices.every((s) => s.status === "done");
+        const checkOk = view.lastVerifiedCheckHead === head || Boolean(view.plan?.slices.some((s) => s.status === "done" && s.commitSha === head));
+        const scopeCheck = await rt.checkChangedFilesWithinDeclared(view, head, grant.declaredFiles);
+        if (!dirty && slicesDone && checkOk && scopeCheck.ok) {
+          await executeFinish(rt, { skipAutoDeliverConfirm: true });
+          return true;
+        }
+        await rt.live.kernel.apply({ kind: "autoDeliver.revoke" }, rt.live.binding);
+        rt.host.notify(
+          `Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "unverified HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); human confirmation required.`,
+          "warning"
+        );
+      }
+      const confirmed = await rt.host.confirm(
+        `Deliver ${view.runId}?`,
+        "Run base sync, independent review (+ sec/perf if enabled), git push, single PR, and Linear backwrite?"
+      );
+      if (!confirmed) return false;
+      await executeFinish(rt);
+      return true;
+    }
+    return false;
+  };
+  const gatePromise = runGate();
+  rt.gateInFlight = gatePromise;
+  try {
+    return await gatePromise;
+  } finally {
+    if (rt.gateInFlight === gatePromise) rt.gateInFlight = null;
   }
-  return false;
 }
 
 // src/github.ts
-async function gh(args) {
+async function resolveGhHost(host) {
+  if (!host || host === "github.com") return void 0;
+  try {
+    const child = Bun.spawn(["ssh", "-G", host], { stdout: "pipe", stderr: "ignore" });
+    const timer = setTimeout(() => child.kill(), 2e3);
+    const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]).finally(() => clearTimeout(timer));
+    if (code === 0) {
+      const m = /^hostname\s+(\S+)/im.exec(stdout);
+      if (m?.[1]?.toLowerCase() === "github.com") return void 0;
+    }
+  } catch {
+  }
+  return host;
+}
+async function gh(args, host) {
+  const ghHost = await resolveGhHost(host);
   const child = Bun.spawn(["gh", ...args], {
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" }
+    env: {
+      ...process.env,
+      GH_PROMPT_DISABLED: "1",
+      GIT_TERMINAL_PROMPT: "0",
+      ...ghHost ? { GH_HOST: ghHost } : {}
+    }
   });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    child.kill();
+  }, 6e4);
   const [stdout, stderr, code] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
     child.exited
-  ]);
+  ]).finally(() => clearTimeout(timer));
+  if (timedOut) throw new Error(`gh ${args[0]} timed out after 60s.`);
   if (code !== 0) throw new Error(`gh ${args[0]} failed: ${stderr.slice(-400)}`);
   return stdout;
 }
-function githubClient(repository) {
+function githubClient(repository, host) {
   return {
     async findPullRequests(headBranch) {
       const out = await gh([
@@ -9242,7 +9438,7 @@ function githubClient(repository) {
         "all",
         "--json",
         "number,url,headRefOid,body,baseRefName,state,isCrossRepository"
-      ]);
+      ], host);
       return JSON.parse(out).map((pr) => ({
         number: pr.number,
         url: pr.url,
@@ -9267,7 +9463,7 @@ function githubClient(repository) {
         input.title,
         "--body",
         input.body
-      ])).trim();
+      ], host)).trim();
       const number = Number(/(\d+)\s*$/.exec(url)?.[1] ?? 0);
       if (!number) throw new Error(`gh pr create returned no pull request number: ${url.slice(0, 200)}`);
       return { number, url, headRefOid: "", body: input.body, base: input.base, state: "OPEN", isCrossRepository: false };
@@ -9306,11 +9502,18 @@ function continuationCommand(worktree, _runId) {
 }
 var defaultRun = async (command, args) => {
   const child = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe" });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    child.kill();
+  }, 15e3);
   const [stdout, stderr, code] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
     child.exited
-  ]);
+  ]).finally(() => clearTimeout(timer));
+  if (timedOut) return { code: 124, stdout, stderr: `${stderr}
+${command} timed out after 15s`.trim() };
   return { code, stdout, stderr };
 };
 async function cmuxAvailable(run = defaultRun) {
@@ -9548,11 +9751,11 @@ async function syncRun(rt) {
     }
     const gitDir = view.git.worktreeGitDir;
     const baseRef = await rt.gitText(view.worktree, ["ls-remote", "--heads", view.git.remote, view.git.prBase]).catch(() => "");
-    const baseSha = view.syncContext?.targetBase ?? (/^([0-9a-f]{40})\s/m.exec(baseRef)?.[1] ?? null);
+    const baseSha = view.syncContext?.targetBase ?? (/^([0-9a-f]{40,64})\s/m.exec(baseRef)?.[1] ?? null);
     const head = rt.gitHead(view.worktree);
     let descends = false;
-    if (baseSha && head !== baseSha) {
-      descends = await Bun.spawn(
+    if (baseSha) {
+      descends = head === baseSha || await Bun.spawn(
         ["git", "-C", view.worktree, "merge-base", "--is-ancestor", baseSha, head],
         { stdout: "ignore", stderr: "ignore" }
       ).exited === 0;
@@ -9591,7 +9794,7 @@ async function syncRun(rt) {
   }
   let currentView = rt.live.kernel.inspect();
   const intentDigest = createHash5("sha256").update(`${currentView.runId}:${currentView.currentIntegrationSha}`).digest("hex");
-  const unsettledApplied = currentView.operations.find((operation2) => operation2.type === "git-sync" && operation2.status === "settled" && operation2.outcome === "applied" && operation2.intentDigest === intentDigest && /^[a-f0-9]{40}$/.test(operation2.receipt?.reference ?? "") && operation2.receipt.reference !== currentView.currentIntegrationSha);
+  const unsettledApplied = currentView.operations.find((operation2) => operation2.type === "git-sync" && operation2.status === "settled" && operation2.outcome === "applied" && operation2.intentDigest === intentDigest && /^[a-f0-9]{40,64}$/.test(operation2.receipt?.reference ?? "") && operation2.receipt.reference !== currentView.currentIntegrationSha);
   if (unsettledApplied) {
     await rt.live.kernel.apply({
       kind: "sync",
@@ -9611,7 +9814,7 @@ async function syncRun(rt) {
   else await rt.live.kernel.apply({ kind: "operation.prepare", operation }, rt.live.binding);
   const preSyncHead = rt.gitHead(currentView.worktree);
   const targetLs = await rt.gitText(currentView.worktree, ["ls-remote", "--heads", currentView.git.remote, currentView.git.prBase]).catch(() => "");
-  const targetBase = /^([0-9a-f]{40})\s/m.exec(targetLs)?.[1];
+  const targetBase = /^([0-9a-f]{40,64})\s/m.exec(targetLs)?.[1];
   if (targetBase) {
     await rt.live.kernel.apply({ kind: "sync.context", syncContext: { preSyncHead, targetBase } }, rt.live.binding);
   }
@@ -9675,6 +9878,10 @@ async function executeFinish(rt, options) {
   }
   const proj = view.project?.config ?? readProject(view.commonDir)?.config;
   const linearMode = effectiveLinearMode(proj);
+  const linearOfflineEarly = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1";
+  if (linearMode !== "disabled" && view.issue && linearOfflineEarly && !rt.host.deliveryPorts) {
+    throw new Error("Cannot deliver a Linear-bound run while OMP_FEAT_FLOW_LINEAR_OFFLINE=1; unset it or run with Linear credentials.");
+  }
   if (linearMode === "required" && !view.issue) {
     await ensureLinearIssueForApproval(rt, view, proj);
   }
@@ -9685,7 +9892,7 @@ async function executeFinish(rt, options) {
     expectedRemoteTip = view.deliveryReceipt.expectedRemoteTip;
   } else {
     const remoteLs = await rt.gitText(view.worktree, ["ls-remote", "--heads", view.git.remote, view.branch]).catch(() => "");
-    expectedRemoteTip = /^([0-9a-f]{40})\s/m.exec(remoteLs)?.[1] ?? null;
+    expectedRemoteTip = /^([0-9a-f]{40,64})\s/m.exec(remoteLs)?.[1] ?? null;
   }
   if (!pendingDeliveryOp) await syncRun(rt);
   const synced = rt.live.kernel.inspect();
@@ -9698,8 +9905,9 @@ async function executeFinish(rt, options) {
     const postCheckOk = head === initialHead || synced.lastVerifiedCheckHead === head;
     if (postDirty || !postScope.ok || !postCheckOk) {
       await rt.live.kernel.apply({ kind: "autoDeliver.revoke" }, rt.live.binding);
+      await rt.live.kernel.apply({ kind: "delivery.reopen", reason: "auto-deliver-post-sync-check" }, rt.live.binding);
       throw new Error(
-        `Auto-deliver revoked after base sync (${postDirty ? "dirty tree" : !postScope.ok ? `extra files: ${postScope.extra.join(", ")}` : "HEAD changed after rebase \u2014 re-run tests"}); confirm delivery manually with /feat-flow-finish.`
+        `Auto-deliver revoked after base sync (${postDirty ? "dirty tree" : !postScope.ok ? `extra files: ${postScope.extra.join(", ")}` : "HEAD changed after rebase \u2014 re-run tests"}); implementation unlocked so you can verify/fix and run /feat-flow-finish.`
       );
     }
   }
@@ -9762,6 +9970,7 @@ Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":[],"summary":"..."} (o
     });
     const verdict = parseReviewVerdict(review.text);
     if (verdict.verdict !== "ACCEPT") {
+      await rt.live.kernel.apply({ kind: "delivery.reopen", reason: "independent-review-rejected" }, rt.live.binding);
       throw new Error(`independent review rejected: ${verdict.summary} (${verdict.findings.join("; ")})`);
     }
     await rt.live.kernel.apply({
@@ -9785,12 +9994,13 @@ ${specContext}
 
 ` : ""}Changed files:
 ${safeChangedFiles}
-Use your read/grep tools. Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":[],"summary":"..."} (or start with ACCEPT if safe).`,
+Use your read/grep tools. Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":[],"summary":"..."} (or start with ACCEPT\\n## Standards\\n...\\n## Spec\\n...).`,
       ...rt.roleModelAndEffort("reviewer"),
       binding: { taskId: synced.runId, epoch: synced.ownerEpoch, snapshotDigest: synced.scopePolicyDigest }
     });
     const verdict = parseReviewVerdict(secPerf.text);
     if (verdict.verdict !== "ACCEPT") {
+      await rt.live.kernel.apply({ kind: "delivery.reopen", reason: "sec-perf-rejected" }, rt.live.binding);
       throw new Error(`Security/Performance audit rejected: ${verdict.summary} (${verdict.findings.join("; ")})`);
     }
     await rt.live.kernel.apply({
@@ -9825,7 +10035,7 @@ Use your read/grep tools. Return strict JSON: {"verdict":"ACCEPT|REJECT","findin
       ]);
       return { code, stdout, stderr };
     },
-    github: githubClient(repository),
+    github: githubClient(repository, proj?.github?.host),
     linear: linearKey ? linearClient(linearKey) : { getIssue: async () => null, updateIssue: async () => {
     } }
   };
@@ -9977,8 +10187,9 @@ Use your read/grep tools. Return strict JSON: {"verdict":"ACCEPT|REJECT","findin
 
 // src/start.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
+import { existsSync as existsSync9, realpathSync as realpathSync5 } from "node:fs";
 import { mkdir as mkdir5, rm as rm4 } from "node:fs/promises";
-import { dirname as dirname6, join as join10 } from "node:path";
+import { dirname as dirname6, join as join10, relative as relative3 } from "node:path";
 import { withFileLock as withFileLock4 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/onboarding.ts
@@ -10039,7 +10250,10 @@ async function checkGhCli() {
 }
 async function persistLinearKey(ui, key) {
   const stored = await storeLinearKeyInKeychain(key);
-  if (stored) return "keychain";
+  if (stored) {
+    if (process.env.LINEAR_API_KEY !== void 0) process.env.LINEAR_API_KEY = key;
+    return "keychain";
+  }
   process.env.LINEAR_API_KEY = key;
   ui.notify("\u5F53\u524D\u7CFB\u7EDF\u4E0D\u652F\u6301 Keychain \u2014 LINEAR_API_KEY \u4EC5\u5BF9\u5F53\u524D\u4F1A\u8BDD\u6709\u6548\uFF1B\u5982\u9700\u6301\u4E45\u5316\u8BF7\u5728 shell \u914D\u7F6E\u4E2D\u5BFC\u51FA\u3002", "warning");
   return "env";
@@ -10362,6 +10576,13 @@ async function ensureUserOnboarding(input) {
   }
   return draft;
 }
+function parseHostFromRemoteUrl(url) {
+  const cleaned = url.trim();
+  const ssh = /^(?:[^@]+@)?([A-Za-z0-9_.-]+):[^/]/.exec(cleaned);
+  if (ssh?.[1]) return ssh[1];
+  const https = /^[a-z+]+:\/\/(?:[^@]+@)?([A-Za-z0-9_.-]+)(?::\d+)?\//.exec(cleaned);
+  return https?.[1];
+}
 function parseRepoFromRemoteUrl(url) {
   const cleaned = url.trim().replace(/\/+$/, "").replace(/\.git$/, "");
   const ssh = /:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/.exec(cleaned);
@@ -10385,6 +10606,7 @@ async function ensureProjectOnboarding(input) {
         return Boolean(localRef.trim());
       },
       verifyLinear: async (teamId, reviewState) => {
+        if (process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1") return null;
         const key = await resolveLinearKey();
         if (!key) return null;
         const info = await linearClient(key).fetchTeams?.().catch(() => null);
@@ -10412,6 +10634,7 @@ async function ensureProjectOnboarding(input) {
   const remotes = remotesRaw.split(/\r?\n/).filter(Boolean);
   const remote = remotes.includes("origin") ? "origin" : remotes[0] ?? "origin";
   const remoteUrl = await gitOut(cwd, ["remote", "get-url", remote]).catch(() => "");
+  const inferredHost = existing?.config.github?.host ?? parseHostFromRemoteUrl(remoteUrl);
   const inferredRepo = existing?.config.github?.repository ?? parseRepoFromRemoteUrl(remoteUrl);
   const remoteBranchesRaw = await gitOut(cwd, ["for-each-ref", "--format=%(refname:short)", `refs/remotes/${remote}/`]).catch(() => "");
   const localBranchesRaw = await gitOut(cwd, ["for-each-ref", "--format=%(refname:short)", "refs/heads/"]).catch(() => "");
@@ -10502,14 +10725,23 @@ async function ensureProjectOnboarding(input) {
     if (chosenMode !== "disabled" && teams.length > 0) {
       const teamLabel = String(submitted.linearTeam ?? defaultTeamLabel);
       const chosenTeam = teams.find((t) => teamLabel.startsWith(`${t.key} `)) ?? preferredTeam;
-      const reviewState = String(submitted.reviewState ?? defaultReviewState).trim() || defaultReviewState;
-      const rawFields = Array.isArray(submitted.promptFields) ? submitted.promptFields.map(String).filter((f) => ALL_PROMPT_FIELDS.includes(f)) : [];
+      let reviewState = String(submitted.reviewState ?? defaultReviewState).trim() || defaultReviewState;
+      if (chosenTeam.states.length > 0 && !chosenTeam.states.some((s) => s.name === reviewState)) {
+        const fallbackState = chosenTeam.states.find((s) => /in\s*qa|in\s*review|review/i.test(s.name))?.name ?? chosenTeam.states[0].name;
+        const stateChoice = await ui.select(
+          `\u9009\u62E9\u56E2\u961F ${chosenTeam.key} \u7684\u4EA4\u4ED8\u56DE\u5199\u72B6\u6001`,
+          [fallbackState, ...chosenTeam.states.map((s) => s.name).filter((s) => s !== fallbackState)]
+        );
+        if (!stateChoice) throw new Error("Cancelled project onboarding.");
+        reviewState = stateChoice;
+      }
+      const rawFields = Array.isArray(submitted.promptFields) ? submitted.promptFields.map(String).filter((f) => ALL_PROMPT_FIELDS.includes(f)) : typeof submitted.promptFields === "string" && ALL_PROMPT_FIELDS.includes(submitted.promptFields) ? [submitted.promptFields] : [];
       linearBlock = {
         mode: chosenMode,
         teamId: chosenTeam.id,
         teamKey: chosenTeam.key,
         reviewState,
-        promptFields: rawFields.length > 0 ? rawFields : ["project", "labels", "priority"]
+        promptFields: rawFields
       };
     }
   } else {
@@ -10543,7 +10775,8 @@ async function ensureProjectOnboarding(input) {
         const mode = modePick.startsWith("disabled") ? "disabled" : modePick.startsWith("optional") ? "optional" : "required";
         if (mode !== "disabled") {
           const stateNames = selectedTeam.states.map((s) => s.name);
-          const orderedStates = [defaultReviewState, ...stateNames.filter((s) => s !== defaultReviewState)];
+          const teamDefaultState = selectedTeam.states.find((s) => /in\s*qa|in\s*review|review/i.test(s.name))?.name ?? selectedTeam.states[0]?.name ?? defaultReviewState;
+          const orderedStates = [teamDefaultState, ...stateNames.filter((s) => s !== teamDefaultState)];
           const reviewState = await ui.select(`\u9009\u62E9\u4EA4\u4ED8\u540E\u56DE\u5199\u7684 Linear \u72B6\u6001 (${selectedTeam.key})`, orderedStates);
           if (!reviewState) throw new Error("Cancelled project onboarding.");
           linearBlock = {
@@ -10566,7 +10799,7 @@ async function ensureProjectOnboarding(input) {
       startRef: `${remote}/${prBase}`,
       worktreeRoot
     },
-    github: { repository },
+    github: { ...inferredHost && inferredHost !== "github.com" ? { host: inferredHost } : {}, repository },
     linear: linearBlock,
     knowledge: detectedDocs.length > 0 ? { entryPaths: detectedDocs } : void 0
   };
@@ -10716,6 +10949,9 @@ async function executeStart(rt, arguments_) {
     if (trimmedArg) {
       const { boundIssue: boundIssue2 } = parseStartTarget(trimmedArg, view.project?.config.linear?.teamKey);
       if (boundIssue2) {
+        if (view.operations.some((op) => op.type === "linear-issue" && (op.status === "dispatched" || op.status === "unknown"))) {
+          throw new Error("A previous Linear issue creation is unsettled; run /feat-flow-approve to reconcile before binding another issue.");
+        }
         if (view.issue && view.issue !== boundIssue2) throw new Error(`This run already delivers ${view.issue}.`);
         if (!view.issue) {
           await verifyLinearIssue(rt, boundIssue2, view.commonDir);
@@ -10761,7 +10997,7 @@ async function executeStart(rt, arguments_) {
   const model = await rt.host.modelStatus();
   if (!model.ready) throw new Error(model.guidance ?? `No usable model: ${model.reason}.`);
   const location = await inspectRepository(rt.host.cwd());
-  const projResolved = readProject(location.commonDir) ?? await ensureProjectOnboarding({
+  const projResolved = await ensureProjectOnboarding({
     cwd: rt.host.cwd(),
     commonDir: location.commonDir,
     ui,
@@ -10810,9 +11046,18 @@ async function executeStart(rt, arguments_) {
   if (existingHere) {
     const binding = { processInstanceId: rt.host.processInstanceId, sessionId: rt.host.sessionId(), contextEpoch: 0 };
     const kernel = await openRun({ repo: existingHere.repo, runId: existingHere.runId, buildId: rt.host.buildId, mode: "owner", binding });
+    const view0 = kernel.inspect();
+    if (boundIssue && view0.issue && view0.issue !== boundIssue) {
+      await kernel.dispose();
+      throw new Error(`This worktree already delivers ${view0.issue}, not ${boundIssue}.`);
+    }
+    if (boundIssue && !view0.issue && view0.operations.some((op) => op.type === "linear-issue" && (op.status === "dispatched" || op.status === "unknown"))) {
+      await kernel.dispose();
+      throw new Error("A previous Linear issue creation is unsettled; run /feat-flow-approve to reconcile before binding another issue.");
+    }
     rt.live = { kernel, binding, runId: existingHere.runId };
     rt.known = { repo: existingHere.repo, runId: existingHere.runId };
-    const view = kernel.inspect();
+    const view = view0;
     await rt.ensurePack(location.commonDir, view.methodDigest).catch(() => {
       rt.cachedPack = null;
     });
@@ -10883,6 +11128,18 @@ async function executeStart(rt, arguments_) {
     const remote = effectiveRemote(proj);
     const startRef = effectiveStartRef(proj);
     const pack = await rt.ensurePack(location.commonDir);
+    if (!pack) {
+      throw new Error("Failed to materialize private MethodPack into commonDir; check disk permissions and retry.");
+    }
+    const cwdReal = (() => {
+      try {
+        return realpathSync5(rt.host.cwd());
+      } catch {
+        return rt.host.cwd();
+      }
+    })();
+    const rawRel = relative3(location.repo, cwdReal).replace(/\\/g, "/");
+    const workSubdir = rawRel && !rawRel.startsWith("..") && rawRel !== "." ? rawRel : null;
     let repo2;
     try {
       repo2 = await prepare({
@@ -10898,9 +11155,10 @@ async function executeStart(rt, arguments_) {
         repo: repo2,
         runId: slug,
         buildId: rt.host.buildId,
-        methodDigest: pack?.methodDigest ?? null,
+        methodDigest: pack.methodDigest,
         project: projResolved,
         workspace: null,
+        workSubdir,
         issue: boundIssue,
         initialTask,
         skipLock: true
@@ -10919,6 +11177,7 @@ async function executeStart(rt, arguments_) {
   const launchLockPath = join10(location.commonDir, "omp-feat-flow", `launch-${activeSlug}.lock`);
   if (launchResult.kind === "existing") {
     const foundRun = launchResult.run;
+    const launchCwd = foundRun.workSubdir && existsSync9(join10(foundRun.worktree, foundRun.workSubdir)) ? join10(foundRun.worktree, foundRun.workSubdir) : foundRun.worktree;
     const resumed = await withFileLock4(launchLockPath, async () => {
       if (!cmuxOn) return false;
       const ws = await findWorkspace({
@@ -10935,7 +11194,7 @@ async function executeStart(rt, arguments_) {
       const recreated = await ensureWorkspace({
         runId: foundRun.runId,
         repoIdentity: location.repoIdentity,
-        worktree: foundRun.worktree,
+        worktree: launchCwd,
         startCommand: "omp",
         ...foundRun.initialTask ? { displayTitle: foundRun.initialTask } : {},
         launchNonce
@@ -10949,23 +11208,32 @@ async function executeStart(rt, arguments_) {
           continuation: recreated.continuation,
           handoff: recreated.handoff
         });
-        rt.host.notify(`\u9700\u6C42 ${foundRun.runId} \u5DF2\u5B58\u5728\u4E8E ${foundRun.worktree}\uFF08\u539F\u5DE5\u4F5C\u533A\u5DF2\u5173\u95ED\uFF09\uFF0C\u5DF2\u65B0\u5EFA cmux \u5DE5\u4F5C\u533A\u5E76\u5207\u6362\u8FC7\u53BB\u3002`);
+        rt.host.notify(`\u9700\u6C42 ${foundRun.runId} \u5DF2\u5B58\u5728\u4E8E ${launchCwd}\uFF08\u539F\u5DE5\u4F5C\u533A\u5DF2\u5173\u95ED\uFF09\uFF0C\u5DF2\u65B0\u5EFA cmux \u5DE5\u4F5C\u533A\u5E76\u5207\u6362\u8FC7\u53BB\u3002`);
         return true;
       }
       return false;
     }, { retries: 30, retryDelayMs: 10 });
     if (resumed) return;
-    rt.host.notify(`\u9700\u6C42 ${foundRun.runId} \u5DF2\u5B58\u5728\u4E8E ${foundRun.worktree}\u3002
-\u7EE7\u7EED\u6267\u884C\u8BF7\u8FD0\u884C: ${continuationCommand(foundRun.worktree, foundRun.runId)}`);
+    rt.host.notify(`\u9700\u6C42 ${foundRun.runId} \u5DF2\u5B58\u5728\u4E8E ${launchCwd}\u3002
+\u7EE7\u7EED\u6267\u884C\u8BF7\u8FD0\u884C: ${continuationCommand(launchCwd, foundRun.runId)}`);
     return;
   }
   const { repo } = launchResult;
+  const launchCwdReal = (() => {
+    try {
+      return realpathSync5(rt.host.cwd());
+    } catch {
+      return rt.host.cwd();
+    }
+  })();
+  const rawSub = relative3(location.repo, launchCwdReal).replace(/\\/g, "/");
+  const launchDir = rawSub && !rawSub.startsWith("..") && rawSub !== "." && existsSync9(join10(repo.worktree, rawSub)) ? join10(repo.worktree, rawSub) : repo.worktree;
   const wsReceipt = await withFileLock4(launchLockPath, async () => {
     const launchNonce = randomUUID2().slice(0, 8);
     const receipt = await ensureWorkspace({
       runId: activeSlug,
       repoIdentity: repo.repoIdentity,
-      worktree: repo.worktree,
+      worktree: launchDir,
       startCommand: initialTask ? `omp ${shellQuote("\u8BF7\u67E5\u770B feat-flow \u6062\u590D\u6458\u8981\u5E76\u5F00\u59CB\u5BF9\u9F50\u5F53\u524D\u9700\u6C42\u3002")}` : "omp",
       ...initialTask ? { displayTitle: initialTask } : {},
       launchNonce
@@ -10993,7 +11261,7 @@ async function executeStart(rt, arguments_) {
 }
 
 // src/steering.ts
-import { existsSync as existsSync9, readFileSync as readFileSync8 } from "node:fs";
+import { existsSync as existsSync10, readFileSync as readFileSync8 } from "node:fs";
 import { join as join11 } from "node:path";
 
 // src/intents.ts
@@ -11094,7 +11362,7 @@ function buildStageWidget(view, usage) {
 }
 function readAlignmentSummaryForBrief(view) {
   const docPath = view.alignmentDocPath;
-  if (!docPath || !existsSync9(docPath)) return [];
+  if (!docPath || !existsSync10(docPath)) return [];
   try {
     const parsed = JSON.parse(readFileSync8(docPath, "utf8"));
     const doc = parsed.doc;
@@ -11347,18 +11615,23 @@ function createFlow(host) {
           const current = rt.live.kernel.inspect();
           const hasUnsettled = current.operations.some((op) => op.status === "dispatched" || op.status === "unknown");
           if (current.readiness === "ready" && !hasUnsettled) {
-            if (rt.wrapUpPersist) {
-              try {
-                await rt.wrapUpPersist;
-              } finally {
-                rt.wrapUpPersist = null;
+            try {
+              if (rt.wrapUpPersist) {
+                try {
+                  await rt.wrapUpPersist;
+                } finally {
+                  rt.wrapUpPersist = null;
+                }
               }
+              const nextSessionId = host.sessionId() || rt.live.binding.sessionId;
+              const nextEpoch = rt.live.binding.contextEpoch + 1;
+              await rt.live.kernel.apply({ kind: "context.handoff", contextEpoch: nextEpoch, sessionId: nextSessionId }, rt.live.binding);
+              rt.live.binding = { ...rt.live.binding, sessionId: nextSessionId, contextEpoch: nextEpoch };
+              rt.pendingWrapUpMode = null;
+              rt.needsRecoveryBrief = true;
+              return;
+            } catch {
             }
-            await rt.live.kernel.apply({ kind: "context.handoff", contextEpoch: rt.live.binding.contextEpoch + 1 }, rt.live.binding);
-            rt.live.binding = { ...rt.live.binding, contextEpoch: rt.live.binding.contextEpoch + 1 };
-            rt.pendingWrapUpMode = null;
-            rt.needsRecoveryBrief = true;
-            return;
           }
         }
         await rt.live?.kernel.dispose({ clean: true });
@@ -11424,8 +11697,8 @@ function createFlow(host) {
     beforeTool(call) {
       return admitToolCall(rt, call);
     },
-    recordToolOutcome(toolCallId, toolName, input, isError) {
-      recordToolOutcome(rt, toolCallId, toolName, input, isError);
+    recordToolOutcome(toolCallId, toolName, input, isError, details) {
+      recordToolOutcome(rt, toolCallId, toolName, input, isError, details);
     },
     async onContextSample() {
       if (!rt.isMainAgent() || !rt.live) return { latched: false };
@@ -11544,12 +11817,21 @@ function createFlow(host) {
           normalizedIntent = { ...intent, profile: adjusted };
         }
       }
-      const outcome = await rt.live.kernel.apply({
-        kind: "request.submit",
-        requestId,
-        expectedRevision: rt.live.kernel.inspect().revision,
-        intent: normalizedIntent
-      }, rt.live.binding);
+      let outcome;
+      try {
+        outcome = await rt.live.kernel.apply({
+          kind: "request.submit",
+          requestId,
+          expectedRevision: rt.live.kernel.inspect().revision,
+          intent: normalizedIntent
+        }, rt.live.binding);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const existingView = rt.live.kernel.inspect();
+        const missingDesign = intent.kind === "plan" && existingView.candidate && !existingView.techDesignHtmlPath || intent.kind === "plan.amend" && existingView.pendingAmendment && !existingView.pendingAmendment.techDesignHtmlPath;
+        if (!missingDesign || !/already consumed/i.test(msg)) throw err;
+        outcome = { view: existingView };
+      }
       if ((intent.kind === "plan" || intent.kind === "plan.amend") && outcome.view.candidate) {
         const v = outcome.view;
         const isAmend = intent.kind === "plan.amend";
@@ -11728,7 +12010,7 @@ function grillFromConversation(answers, facts) {
 }
 
 // src/index.ts
-var BUILD_ID = "c76c8e2f7a0f455540b8003c2f0e0c4caed479d8c9a585ca029e7e2b379b9a13";
+var BUILD_ID = "ede54ed55275e9a1285ded72eb2e090c38b813b7ae00359fd86d499d5b906137";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -11795,7 +12077,7 @@ async function readInstalledReleaseForCwd(cwd) {
       const reg = await readInstalledPluginsRegistry(regPath);
       const direct = getInstalledPlugin(reg, "omp-feat-flow@darian-omp-plugins");
       const entries = direct ?? Object.entries(reg.plugins ?? {}).filter(([id]) => id === "omp-feat-flow" || id.startsWith("omp-feat-flow@")).flatMap(([, list]) => list);
-      const active = entries?.find((e) => e.enabled !== false) ?? entries?.[0];
+      const active = entries?.find((e) => e.enabled !== false);
       if (active?.installPath) {
         const found = await readReleaseJsonFromDir(active.installPath);
         if (found) return found;
@@ -11988,7 +12270,8 @@ function featFlow(pi) {
     sessionId = ctx.sessionManager.getSessionId();
     appliedAuthorForSession = false;
     promptedGateId = null;
-    await flow?.lifecycle({ type: "session_switch", reason: event.reason }).catch(() => {
+    await flow?.lifecycle({ type: "session_switch", reason: event.reason }).catch((err) => {
+      pi.logger.info(`session_switch error: ${err instanceof Error ? err.message : String(err)}`);
     });
     refreshUI(ctx);
   });
@@ -12079,7 +12362,8 @@ function featFlow(pi) {
     if (agentKindOf(ctx) !== "main") return;
     const ctrl = controller();
     const input = event.input;
-    ctrl.recordToolOutcome(event.toolCallId, event.toolName, input, event.isError);
+    const details = event.details;
+    ctrl.recordToolOutcome(event.toolCallId, event.toolName, input, event.isError, details);
     const sampled = await ctrl.onContextSample();
     refreshUI(ctx);
     if (sampled.latched && sampled.advisory) {
@@ -12105,11 +12389,12 @@ function featFlow(pi) {
     if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
     if (event.willContinue || event.awaitingAsyncWork) return;
     const token = controller().context().gateToken;
+    const scheduledSessionId = sessionId;
     if (!token || promptedGateId === token.id) return;
     setTimeout(() => {
-      if (!ctx.isIdle()) return;
+      if (!ctx.isIdle() || sessionId !== scheduledSessionId) return;
       const liveToken = controller().context().gateToken;
-      if (!liveToken || liveToken.id !== token.id || promptedGateId === token.id) return;
+      if (!liveToken || liveToken.id !== token.id || liveToken.contextEpoch !== token.contextEpoch || promptedGateId === token.id) return;
       promptedGateId = token.id;
       void controller().decideGate({ tokenId: token.id, silentAuto: true }).then((decided) => {
         if (!decided) promptedGateId = null;

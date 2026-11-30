@@ -77,7 +77,7 @@ export function linearClient(key: string): LinearClient {
 		id: string; identifier: string; state: string; description: string; comments: string[]; teamStates: Array<{ id: string; name: string }>;
 	} | null> => {
 		const data = await call(
-			`query($id: String!) { issue(id: $id) { id identifier state { name } description team { states(first: 100) { nodes { id name } } } comments(last: 50) { nodes { body } } } }`,
+			`query($id: String!) { issue(id: $id) { id identifier state { name } description team { states(first: 100) { nodes { id name } } } comments(last: 100) { nodes { body } pageInfo { hasPreviousPage startCursor } } } }`,
 			{ id: identifier },
 		) as {
 			issue?: {
@@ -86,11 +86,25 @@ export function linearClient(key: string): LinearClient {
 				state: { name: string };
 				description?: string;
 				team?: { states?: { nodes?: Array<{ id: string; name: string }> } };
-				comments?: { nodes?: Array<{ body?: string }> };
+				comments?: { nodes?: Array<{ body?: string }>; pageInfo?: { hasPreviousPage?: boolean; startCursor?: string | null } };
 			} | null;
 		};
 		if (!data.issue) return null;
 		const comments = (data.issue.comments?.nodes ?? []).map(c => String(c.body ?? ""));
+		let hasPrev = Boolean(data.issue.comments?.pageInfo?.hasPreviousPage);
+		let beforeCursor = data.issue.comments?.pageInfo?.startCursor ?? null;
+		for (let page = 0; page < 4 && hasPrev && beforeCursor; page += 1) {
+			const older = await call(
+				`query($id: String!, $before: String!) { issue(id: $id) { comments(last: 100, before: $before) { nodes { body } pageInfo { hasPreviousPage startCursor } } } }`,
+				{ id: identifier, before: beforeCursor },
+			) as {
+				issue?: { comments?: { nodes?: Array<{ body?: string }>; pageInfo?: { hasPreviousPage?: boolean; startCursor?: string | null } } } | null;
+			};
+			const olderNodes = (older.issue?.comments?.nodes ?? []).map(c => String(c.body ?? ""));
+			comments.unshift(...olderNodes);
+			hasPrev = Boolean(older.issue?.comments?.pageInfo?.hasPreviousPage);
+			beforeCursor = older.issue?.comments?.pageInfo?.startCursor ?? null;
+		}
 		return {
 			id: data.issue.id,
 			identifier: data.issue.identifier,
@@ -145,10 +159,10 @@ export function linearClient(key: string): LinearClient {
 			}
 		},
 		async fetchTeams() {
-			const [teamsData, statesData] = await Promise.all([
-				call(`query { viewer { id } teams(first: 100) { nodes { id key name } } }`) as Promise<{
+			const [firstTeams, firstStates] = await Promise.all([
+				call(`query { viewer { id } teams(first: 100) { nodes { id key name } pageInfo { hasNextPage endCursor } } }`) as Promise<{
 					viewer?: { id?: string };
-					teams?: { nodes?: Array<{ id: string; key: string; name: string }> };
+					teams?: { nodes?: Array<{ id: string; key: string; name: string }>; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } };
 				}>,
 				call(`query { workflowStates(first: 250) { nodes { id name type team { id } } pageInfo { hasNextPage endCursor } } }`) as Promise<{
 					workflowStates?: {
@@ -157,10 +171,26 @@ export function linearClient(key: string): LinearClient {
 					};
 				}>,
 			]);
-			const allStates = [...(statesData.workflowStates?.nodes ?? [])];
-			let hasNext = Boolean(statesData.workflowStates?.pageInfo?.hasNextPage);
-			let cursor = statesData.workflowStates?.pageInfo?.endCursor ?? null;
-			for (let page = 0; page < 4 && hasNext && cursor; page += 1) {
+			const allTeams = [...(firstTeams.teams?.nodes ?? [])];
+			let teamsHasNext = Boolean(firstTeams.teams?.pageInfo?.hasNextPage);
+			let teamsCursor = firstTeams.teams?.pageInfo?.endCursor ?? null;
+			for (let page = 0; page < 15 && teamsHasNext && teamsCursor; page += 1) {
+				const nextTeams = await call(
+					`query($after: String!) { teams(first: 100, after: $after) { nodes { id key name } pageInfo { hasNextPage endCursor } } }`,
+					{ after: teamsCursor },
+				) as {
+					teams?: { nodes?: Array<{ id: string; key: string; name: string }>; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } };
+				};
+				allTeams.push(...(nextTeams.teams?.nodes ?? []));
+				teamsHasNext = Boolean(nextTeams.teams?.pageInfo?.hasNextPage);
+				teamsCursor = nextTeams.teams?.pageInfo?.endCursor ?? null;
+			}
+			if (teamsHasNext) throw new Error("Linear workspace exceeded 1600 teams pagination cap.");
+
+			const allStates = [...(firstStates.workflowStates?.nodes ?? [])];
+			let hasNext = Boolean(firstStates.workflowStates?.pageInfo?.hasNextPage);
+			let cursor = firstStates.workflowStates?.pageInfo?.endCursor ?? null;
+			for (let page = 0; page < 20 && hasNext && cursor; page += 1) {
 				const nextPage = await call(
 					`query($after: String!) { workflowStates(first: 250, after: $after) { nodes { id name type team { id } } pageInfo { hasNextPage endCursor } } }`,
 					{ after: cursor },
@@ -174,6 +204,7 @@ export function linearClient(key: string): LinearClient {
 				hasNext = Boolean(nextPage.workflowStates?.pageInfo?.hasNextPage);
 				cursor = nextPage.workflowStates?.pageInfo?.endCursor ?? null;
 			}
+			if (hasNext) throw new Error("Linear workspace exceeded 5250 workflowStates pagination cap.");
 			const statesByTeam = new Map<string, Array<{ id: string; name: string; type: string }>>();
 			for (const s of allStates) {
 				const teamId = s.team?.id;
@@ -183,8 +214,8 @@ export function linearClient(key: string): LinearClient {
 				statesByTeam.set(teamId, list);
 			}
 			return {
-				viewerId: String(teamsData.viewer?.id ?? ""),
-				teams: (teamsData.teams?.nodes ?? []).map(t => ({
+				viewerId: String(firstTeams.viewer?.id ?? ""),
+				teams: allTeams.map(t => ({
 					id: String(t.id),
 					key: String(t.key),
 					name: String(t.name),
@@ -198,10 +229,11 @@ export function linearClient(key: string): LinearClient {
 					viewer { id name }
 					team(id: $id) {
 						id key name
-						states(first: 50) { nodes { id name type } }
-						labels(first: 100) { nodes { id name } }
+						states(first: 50) { nodes { id name type } pageInfo { hasNextPage endCursor } }
+						labels(first: 100) { nodes { id name } pageInfo { hasNextPage endCursor } }
 						projects(first: 50, filter: { state: { nin: ["completed", "canceled"] } }) {
 							nodes { id name projectMilestones(first: 20) { nodes { id name } } }
+							pageInfo { hasNextPage endCursor }
 						}
 						activeCycle { id number name }
 					}
@@ -212,14 +244,51 @@ export function linearClient(key: string): LinearClient {
 				viewer?: { id?: string; name?: string };
 				team?: {
 					id: string; key: string; name: string;
-					states?: { nodes?: Array<{ id: string; name: string; type: string }> };
-					labels?: { nodes?: Array<{ id: string; name: string }> };
-					projects?: { nodes?: Array<{ id: string; name: string; projectMilestones?: { nodes?: Array<{ id: string; name: string }> } }> };
+					states?: { nodes?: Array<{ id: string; name: string; type: string }>; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } };
+					labels?: { nodes?: Array<{ id: string; name: string }>; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } };
+					projects?: {
+						nodes?: Array<{ id: string; name: string; projectMilestones?: { nodes?: Array<{ id: string; name: string }> } }>;
+						pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+					};
 					activeCycle?: { id: string; number: number; name?: string | null } | null;
 				} | null;
 			};
 			const t = typed.team;
 			if (!t) throw new Error(`Linear team ${teamId} not found.`);
+
+			const labels = [...(t.labels?.nodes ?? [])];
+			let labelsNext = Boolean(t.labels?.pageInfo?.hasNextPage);
+			let labelsCursor = t.labels?.pageInfo?.endCursor ?? null;
+			for (let p = 0; p < 5 && labelsNext && labelsCursor; p += 1) {
+				const res = await call(
+					`query($id: String!, $after: String!) { team(id: $id) { labels(first: 100, after: $after) { nodes { id name } pageInfo { hasNextPage endCursor } } } }`,
+					{ id: teamId, after: labelsCursor },
+				) as { team?: { labels?: { nodes?: Array<{ id: string; name: string }>; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } } } | null };
+				labels.push(...(res.team?.labels?.nodes ?? []));
+				labelsNext = Boolean(res.team?.labels?.pageInfo?.hasNextPage);
+				labelsCursor = res.team?.labels?.pageInfo?.endCursor ?? null;
+			}
+
+			const projects = [...(t.projects?.nodes ?? [])];
+			let projNext = Boolean(t.projects?.pageInfo?.hasNextPage);
+			let projCursor = t.projects?.pageInfo?.endCursor ?? null;
+			for (let p = 0; p < 5 && projNext && projCursor; p += 1) {
+				const res = await call(
+					`query($id: String!, $after: String!) { team(id: $id) { projects(first: 50, after: $after, filter: { state: { nin: ["completed", "canceled"] } }) { nodes { id name projectMilestones(first: 20) { nodes { id name } } } pageInfo { hasNextPage endCursor } } } }`,
+					{ id: teamId, after: projCursor },
+				) as {
+					team?: {
+						projects?: {
+							nodes?: Array<{ id: string; name: string; projectMilestones?: { nodes?: Array<{ id: string; name: string }> } }>;
+							pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+						};
+					} | null;
+				};
+				projects.push(...(res.team?.projects?.nodes ?? []));
+				projNext = Boolean(res.team?.projects?.pageInfo?.hasNextPage);
+				projCursor = res.team?.projects?.pageInfo?.endCursor ?? null;
+			}
+
 			return {
 				viewerId: String(typed.viewer?.id ?? ""),
 				viewerName: String(typed.viewer?.name ?? ""),
@@ -229,8 +298,8 @@ export function linearClient(key: string): LinearClient {
 					name: String(t.name),
 					states: (t.states?.nodes ?? []).map(s => ({ id: String(s.id), name: String(s.name), type: String(s.type) })),
 				},
-				labels: (t.labels?.nodes ?? []).map(l => ({ id: String(l.id), name: String(l.name) })),
-				projects: (t.projects?.nodes ?? []).map(p => ({
+				labels: labels.map(l => ({ id: String(l.id), name: String(l.name) })),
+				projects: projects.map(p => ({
 					id: String(p.id),
 					name: String(p.name),
 					milestones: (p.projectMilestones?.nodes ?? []).map(m => ({ id: String(m.id), name: String(m.name) })),

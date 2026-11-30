@@ -97,30 +97,36 @@ export async function ensureLinearIssueForApproval(
 	proj: ProjectConfigV2 | undefined,
 ): Promise<void> {
 	const linearMode = effectiveLinearMode(proj);
-	if (linearMode === "disabled" || view.issue) return;
+	const unsettledIssueOp = view.operations.find(op => op.type === "linear-issue" && (op.status === "dispatched" || op.status === "unknown"));
+	if (linearMode === "disabled" && !unsettledIssueOp) return;
 	const teamId = proj?.linear?.teamId;
-	if (!teamId && linearMode === "required") {
+	if (!teamId && linearMode === "required" && !view.issue) {
 		throw new Error("Linear issue required before implementation, but project.linear.teamId is not configured.");
 	}
 	const ui = defaultUiFromHost(rt.host);
 	const key = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1" ? null : await resolveLinearKey();
 	if (!key || !teamId) {
-		if (linearMode === "required") {
+		if (unsettledIssueOp) {
+			throw new Error("A previous Linear issue creation is unsettled; supply Linear credentials to reconcile before continuing.");
+		}
+		if (linearMode === "required" && !view.issue) {
 			throw new Error("Linear issue required before implementation; set LINEAR_API_KEY / keychain omp-linear-api-key or bind an existing ID via /feat-flow-start <ID>.");
 		}
 		return;
 	}
 	const client = linearClient(key);
 	const originMarker = `feat-flow-origin:${view.runId}:${sha256Hex(view.repoIdentity).slice(0, 12)}`;
-	const unsettledIssueOp = view.operations.find(op => op.type === "linear-issue" && (op.status === "dispatched" || op.status === "unknown"));
 
-	// P0-9: reconcile any ambiguous linear-issue creation BEFORE interactive prompts or readiness refusal.
+	// P0-9: reconcile any ambiguous linear-issue creation BEFORE interactive prompts or view.issue early return!
 	if (unsettledIssueOp && client.findByOriginMarker) {
 		const found = await client.findByOriginMarker(teamId, originMarker);
 		if (found.length > 1) {
 			throw new Error(`Multiple Linear issues match ${originMarker}; resolve manually.`);
 		}
 		if (found.length === 1) {
+			if (view.issue && view.issue !== found[0]!.identifier) {
+				throw new Error(`Reconciliation found ${found[0]!.identifier}, conflicting with bound issue ${view.issue}.`);
+			}
 			await rt.live!.kernel.apply({
 				kind: "operation.settle",
 				operationId: unsettledIssueOp.id,
@@ -138,7 +144,7 @@ export async function ensureLinearIssueForApproval(
 			receipt: { target: unsettledIssueOp.target, intentDigest: unsettledIssueOp.intentDigest, reference: "reconciled-absent" },
 		}, rt.live!.binding);
 	}
-
+	if (linearMode === "disabled" || view.issue) return;
 	if (!ui.hasUI) {
 		if (linearMode === "required") {
 			throw new Error("Linear issue required before implementation; bind one with /feat-flow-start <LINEAR-ID> before approving.");
@@ -341,8 +347,14 @@ async function executeKnowledgeApprove(rt: FlowRuntime, before: RunView): Promis
 	const knowledge = before.knowledgeCandidate;
 	if (!knowledge) throw new Error("No knowledge candidate is pending approval.");
 	const root = resolve(before.worktree);
+	const targetAbs = resolve(root, knowledge.path);
+	const expectedKnowledgeHash = existsSync(targetAbs) ? sha256Hex(readFileSync(targetAbs, "utf8")) : null;
 	const proposal = await proposeKnowledge({ root, candidates: [knowledge] });
-	if (!proposal.change) throw new Error(`No knowledge change to approve: ${proposal.reason}`);
+	if (!proposal.change) {
+		await rt.live!.kernel.apply({ kind: "knowledge.cancel" }, rt.live!.binding);
+		rt.host.notify(`${knowledge.path} 已无需要合入的变更（${proposal.reason}），已关闭审批。`);
+		return;
+	}
 	const diffText = proposal.changes.map(change => `## ${change.path} (${change.status})\n${change.diff.join("\n")}`).join("\n\n");
 	const cold = await runHelper(rt.host.helperSdk(), {
 		kind: "cold-read",
@@ -368,6 +380,7 @@ async function executeKnowledgeApprove(rt: FlowRuntime, before: RunView): Promis
 		kind: "approve", source: "native-ui", approved: true, runId: rt.live!.runId,
 		digest: sha256Hex(JSON.stringify(knowledge)),
 		candidateRevision: 0, ownerEpoch: after.ownerEpoch,
+		expectedKnowledgeHash,
 		...(after.gateToken ? { gateTokenId: after.gateToken.id } : {}),
 	}, rt.live!.binding);
 	rt.host.notify(`applied the knowledge correction to ${knowledge.path}; nothing else was granted.`);
@@ -426,13 +439,18 @@ async function executeAmendmentApprove(rt: FlowRuntime, before: RunView): Promis
 	if (!amend) throw new Error("No pending plan amendment to approve.");
 	const cand = amend.candidate;
 	let coldProof = before.coldReadProof?.candidateDigest === cand.digest ? before.coldReadProof : null;
+	let coldError: string | null = null;
 	if (!coldProof) {
-		if (rt.backgroundColdRead?.digest === cand.digest) {
-			coldProof = await rt.backgroundColdRead.promise;
-		} else {
-			coldProof = await runColdReadForCandidate(rt, before, rt.loadAlignmentReadModel(before));
+		try {
+			if (rt.backgroundColdRead?.digest === cand.digest) {
+				coldProof = await rt.backgroundColdRead.promise;
+			} else {
+				coldProof = await runColdReadForCandidate(rt, before, rt.loadAlignmentReadModel(before));
+			}
+			await rt.live!.kernel.apply({ kind: "coldRead.record", proof: coldProof }, rt.live!.binding);
+		} catch (err) {
+			coldError = err instanceof Error ? err.message : String(err);
 		}
-		await rt.live!.kernel.apply({ kind: "coldRead.record", proof: coldProof }, rt.live!.binding);
 	}
 
 	const ui = defaultUiFromHost(rt.host);
@@ -460,13 +478,14 @@ async function executeAmendmentApprove(rt: FlowRuntime, before: RunView): Promis
 				`<p><strong>审批中期方案调整 (${escapeHtml(rt.live!.runId)} r${cand.revision})</strong></p>`,
 				`<p><strong>摘要：</strong>${escapeHtml(amend.summary ?? cand.scope)}</p>`,
 				`<p>${escapeHtml(tierDelta)} · ${escapeHtml(secDelta)} · ${escapeHtml(perfDelta)}</p>`,
+				...(coldError ? [`<p><strong>⚠️ 冷读校验未通过：</strong>${escapeHtml(coldError)}（仍可选择退回本次调整）</p>`] : []),
 				...(amend.techDesignHtmlPath ? [`<p><strong>设计视图：</strong><code>${escapeHtml(amend.techDesignHtmlPath)}</code></p>`] : []),
 				`<ul>${sliceList}</ul>`,
 				"<fieldset><legend>调整审批</legend>",
 				`<label>操作 <select name="decision">`
-				+ `<option value="approve" selected>批准方案调整并继续剩余实现</option>`
+				+ `<option value="approve"${coldError ? "" : " selected"}>批准方案调整并继续剩余实现</option>`
 				+ (amend.techDesignHtmlPath ? `<option value="open_design">重新打开 tech-design.html 查看调整图</option>` : "")
-				+ `<option value="reject">退回本次调整（保留原已批准方案）</option>`
+				+ `<option value="reject"${coldError ? " selected" : ""}>退回本次调整（保留原已批准方案）</option>`
 				+ `</select></label>`,
 				`<label>Security 审计 <select name="securityReview"><option value="keep" selected>保持</option><option value="force_on">强制开启</option><option value="waive_off">豁免关闭</option></select></label>`,
 				`<label>Performance 审计 <select name="performanceReview"><option value="keep" selected>保持</option><option value="force_on">强制开启</option><option value="waive_off">豁免关闭</option></select></label>`,
@@ -484,6 +503,7 @@ async function executeAmendmentApprove(rt: FlowRuntime, before: RunView): Promis
 				rt.host.notify("已退回方案调整，原批准方案与已完成切片保持不变。");
 				return;
 			}
+			if (coldError) throw new Error(coldError);
 			if (res.securityReview === "force_on") secOverride = true;
 			else if (res.securityReview === "waive_off") secOverride = false;
 			if (res.performanceReview === "force_on") perfOverride = true;
@@ -491,16 +511,16 @@ async function executeAmendmentApprove(rt: FlowRuntime, before: RunView): Promis
 			break;
 		}
 	} else {
-		const ok = await rt.host.confirm(
+		const ok = !coldError && await rt.host.confirm(
 			`Approve plan amendment for ${rt.live!.runId} (r${cand.revision})?`,
 			`${amend.summary ?? cand.scope}\n${tierDelta} | ${secDelta} | ${perfDelta}`,
 		);
 		if (!ok) {
 			await rt.live!.kernel.apply({ kind: "amendment.cancel" }, rt.live!.binding);
+			if (coldError) throw new Error(coldError);
 			return;
 		}
 	}
-
 	if (nextProfileBase && (secOverride !== undefined || perfOverride !== undefined)) {
 		const updatedProfile = applyGate1Overrides(nextProfileBase, {
 			...(secOverride !== undefined ? { securityEnabled: secOverride } : {}),
@@ -666,7 +686,8 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 		await rt.live.kernel.apply({ kind: "cadence.set", midCheckpointAfterSliceId: chosenMidSliceId }, rt.live.binding);
 	}
 
-	if (profile && (secOverride !== undefined || perfOverride !== undefined || humanAutoDeliver || chosenMidSliceId)) {
+	const hadStaleGrant = Boolean(readyBefore.autoDeliverGrant) || Boolean(profile?.autoDeliver);
+	if (profile && (secOverride !== undefined || perfOverride !== undefined || humanAutoDeliver || hadStaleGrant || chosenMidSliceId)) {
 		const nextProfile = applyGate1Overrides(profile, {
 			...(secOverride !== undefined ? { securityEnabled: secOverride } : {}),
 			...(perfOverride !== undefined ? { performanceEnabled: perfOverride } : {}),
@@ -675,10 +696,9 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 		const grant: AutoDeliverGrant | null = humanAutoDeliver && nextProfile.autoDeliver
 			? { candidateDigest: candidate.digest, declaredFiles: [...nextProfile.declaredFiles], grantedByHuman: true, revoked: false }
 			: null;
-		if (secOverride !== undefined || perfOverride !== undefined || humanAutoDeliver) {
+		if (secOverride !== undefined || perfOverride !== undefined || humanAutoDeliver || hadStaleGrant) {
 			await rt.live.kernel.apply({ kind: "profile.override", profile: nextProfile, autoDeliverGrant: grant }, rt.live.binding);
 		}
-		// Re-render tech-design.html if human toggled Security/Perf, Auto-Deliver, or Mid-Checkpoint so HTML stays accurate.
 		if (readyBefore.alignmentDocPath && readyBefore.techDesignHtmlPath && existsSync(readyBefore.alignmentDocPath)) {
 			try {
 				const rawDoc = JSON.parse(readFileSync(readyBefore.alignmentDocPath, "utf8")) as {
@@ -704,9 +724,9 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 	await rt.live.kernel.apply({
 		kind: "approve", source: "native-ui", approved: true, runId: rt.live.runId,
 		digest: candidate.digest, candidateRevision: candidate.revision, ownerEpoch: after.ownerEpoch,
+		...(!humanAutoDeliver ? { clearAutoDeliverGrant: true } : {}),
 		...(after.gateToken ? { gateTokenId: after.gateToken.id } : {}),
 	}, rt.live.binding);
-
 	const approvedView = rt.live.kernel.inspect();
 	const usage = rt.host.contextUsage?.();
 	const stageClearPct = proj?.context?.stageClearPct ?? 25;
@@ -719,46 +739,60 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 
 export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; silentAuto?: boolean }): Promise<boolean> {
 	if (!rt.isMainAgent() || !rt.live) return false;
-	if (rt.pendingCheckPersist) await rt.pendingCheckPersist;
-	const view = rt.live.kernel.inspect();
-	const token = view.gateToken;
-	if (!token) return false;
-	if (options?.tokenId && token.id !== options.tokenId) return false;
+	if (rt.gateInFlight) {
+		if (options?.silentAuto) return false;
+		await rt.gateInFlight.catch(() => {});
+	}
+	const runGate = async (): Promise<boolean> => {
+		if (!rt.isMainAgent() || !rt.live) return false;
+		if (rt.pendingCheckPersist) await rt.pendingCheckPersist;
+		const view = rt.live.kernel.inspect();
+		const token = view.gateToken;
+		if (!token) return false;
+		if (options?.tokenId && token.id !== options.tokenId) return false;
 
-	if (
-		token.kind === "plan-approval"
-		|| token.kind === "knowledge-approval"
-		|| token.kind === "checkpoint-review"
-		|| token.kind === "amendment-approval"
-	) {
-		await executeApprove(rt);
-		return true;
-	}
-	if (token.kind === "delivery") {
-		const grant = view.autoDeliverGrant;
-		if (options?.silentAuto && grant?.grantedByHuman === true && !grant.revoked && grant.candidateDigest === view.approvedScope?.digest) {
-			const head = rt.gitHead(view.worktree);
-			const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
-			const slicesDone = !view.plan || view.plan.slices.every(s => s.status === "done");
-			const checkOk = view.lastVerifiedCheckHead === head || Boolean(view.plan?.slices.some(s => s.status === "done" && s.commitSha === head));
-			const scopeCheck = await rt.checkChangedFilesWithinDeclared(view, head, grant.declaredFiles);
-			if (!dirty && slicesDone && checkOk && scopeCheck.ok) {
-				await executeFinish(rt, { skipAutoDeliverConfirm: true });
-				return true;
-			}
-			await rt.live.kernel.apply({ kind: "autoDeliver.revoke" }, rt.live.binding);
-			rt.host.notify(
-				`Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "unverified HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); human confirmation required.`,
-				"warning",
-			);
+		if (
+			token.kind === "plan-approval"
+			|| token.kind === "knowledge-approval"
+			|| token.kind === "checkpoint-review"
+			|| token.kind === "amendment-approval"
+		) {
+			await executeApprove(rt);
+			return true;
 		}
-		const confirmed = await rt.host.confirm(
-			`Deliver ${view.runId}?`,
-			"Run base sync, independent review (+ sec/perf if enabled), git push, single PR, and Linear backwrite?",
-		);
-		if (!confirmed) return false;
-		await executeFinish(rt);
-		return true;
+		if (token.kind === "delivery") {
+			const grant = view.autoDeliverGrant;
+			if (options?.silentAuto && grant?.grantedByHuman === true && !grant.revoked && grant.candidateDigest === view.approvedScope?.digest) {
+				const head = rt.gitHead(view.worktree);
+				const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
+				const slicesDone = !view.plan || view.plan.slices.every(s => s.status === "done");
+				const checkOk = view.lastVerifiedCheckHead === head || Boolean(view.plan?.slices.some(s => s.status === "done" && s.commitSha === head));
+				const scopeCheck = await rt.checkChangedFilesWithinDeclared(view, head, grant.declaredFiles);
+				if (!dirty && slicesDone && checkOk && scopeCheck.ok) {
+					await executeFinish(rt, { skipAutoDeliverConfirm: true });
+					return true;
+				}
+				await rt.live.kernel.apply({ kind: "autoDeliver.revoke" }, rt.live.binding);
+				rt.host.notify(
+					`Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "unverified HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); human confirmation required.`,
+					"warning",
+				);
+			}
+			const confirmed = await rt.host.confirm(
+				`Deliver ${view.runId}?`,
+				"Run base sync, independent review (+ sec/perf if enabled), git push, single PR, and Linear backwrite?",
+			);
+			if (!confirmed) return false;
+			await executeFinish(rt);
+			return true;
+		}
+		return false;
+	};
+	const gatePromise = runGate();
+	rt.gateInFlight = gatePromise;
+	try {
+		return await gatePromise;
+	} finally {
+		if (rt.gateInFlight === gatePromise) rt.gateInFlight = null;
 	}
-	return false;
 }

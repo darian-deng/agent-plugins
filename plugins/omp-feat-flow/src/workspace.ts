@@ -57,9 +57,12 @@ export function continuationCommand(worktree: string, _runId: string): string {
 
 export const defaultRun: Run = async (command, args) => {
 	const child = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe" });
+	let timedOut = false;
+	const timer = setTimeout(() => { timedOut = true; child.kill(); }, 15_000);
 	const [stdout, stderr, code] = await Promise.all([
 		new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
-	]);
+	]).finally(() => clearTimeout(timer));
+	if (timedOut) return { code: 124, stdout, stderr: `${stderr}\n${command} timed out after 15s`.trim() };
 	return { code, stdout, stderr };
 };
 

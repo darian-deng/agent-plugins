@@ -217,6 +217,7 @@ export interface RunView {
 	repoIdentity: string;
 	commonDir: string;
 	worktree: string;
+	workSubdir?: string | null;
 	branch: string;
 	git: Pick<PreparedWorktree, "remote" | "prBase" | "privateStartRef" | "worktreeGitDir">;
 	startSha: string;
@@ -275,10 +276,10 @@ export type RunInput =
 	| { kind: "task"; task: string }
 	| { kind: "propose"; content: string; scope: string }
 	| { kind: "request.submit"; requestId: string; expectedRevision: number; intent: RequestIntent }
-	| { kind: "approve"; source: "native-ui"; approved: true; runId: string; digest: string; candidateRevision: number; ownerEpoch: number; gateTokenId?: string }
+	| { kind: "approve"; source: "native-ui"; approved: true; runId: string; digest: string; candidateRevision: number; ownerEpoch: number; gateTokenId?: string; expectedKnowledgeHash?: string | null; clearAutoDeliverGrant?: boolean }
 	| { kind: "owner.authorize"; source: "native-ui"; approved: true; runId: string; digest: string; candidateRevision: number; ownerEpoch: number }
 	| { kind: "rebind"; contextEpoch: number }
-	| { kind: "context.handoff"; contextEpoch: number }
+	| { kind: "context.handoff"; contextEpoch: number; sessionId?: string }
 	| { kind: "context.wrapUp"; mode: "finalizing_slice" | "wrap_up"; atPct: number; thresholdPct: number }
 	| { kind: "operation.prepare"; operation: OperationDefinition }
 	| { kind: "operation.resume"; operationId: string; intentDigest: string }
@@ -300,6 +301,8 @@ export type RunInput =
 	| { kind: "delivery.checkpoint"; receipt: DeliveryReceiptState }
 	| { kind: "sync.context"; syncContext: SyncContextState | null }
 	| { kind: "beginDelivery" }
+	| { kind: "delivery.reopen"; reason?: string }
+	| { kind: "knowledge.cancel" }
 	| { kind: "returnToImplementation"; reason?: string }
 	| { kind: "completeDelivery"; deliveredAt?: string }
 	| { kind: "sync"; previousIntegrationSha: string; newIntegrationSha: string }
@@ -320,8 +323,8 @@ const proofSchema = z.object({
 	kind: z.enum(["check", "review"]),
 	name: z.string().min(1).max(200),
 	worktree: z.string().min(1),
-	base: z.string().regex(/^[a-f0-9]{40}$/),
-	head: z.string().regex(/^[a-f0-9]{40}$/),
+	base: z.string().regex(/^[a-f0-9]{40,64}$/),
+	head: z.string().regex(/^[a-f0-9]{40,64}$/),
 	candidateDigest: z.string().regex(/^[a-f0-9]{64}$/),
 	configDigest: z.string(),
 	inputRevision: z.number().int().positive(),
@@ -479,8 +482,8 @@ const autoDeliverGrantSchema: z.ZodType<AutoDeliverGrant> = z.object({
 
 const deliveryStepStatusSchema = z.enum(["not-started", "in-flight", "settled"]);
 const deliveryReceiptStateSchema: z.ZodType<DeliveryReceiptState> = z.object({
-	expectedRemoteTip: z.string().regex(/^[a-f0-9]{40}$/).nullable(),
-	targetHead: z.string().regex(/^[a-f0-9]{40}$/),
+	expectedRemoteTip: z.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
+	targetHead: z.string().regex(/^[a-f0-9]{40,64}$/),
 	repository: z.string().min(1),
 	branch: z.string().min(1),
 	prBase: z.string().min(1),
@@ -496,8 +499,8 @@ const deliveryReceiptStateSchema: z.ZodType<DeliveryReceiptState> = z.object({
 }).strict();
 
 const syncContextSchema: z.ZodType<SyncContextState> = z.object({
-	preSyncHead: z.string().regex(/^[a-f0-9]{40}$/),
-	targetBase: z.string().regex(/^[a-f0-9]{40}$/),
+	preSyncHead: z.string().regex(/^[a-f0-9]{40,64}$/),
+	targetBase: z.string().regex(/^[a-f0-9]{40,64}$/),
 }).strict();
 
 const resolvedProjectSchema: z.ZodType<ResolvedProject, z.ZodTypeDef, unknown> = z.object({
@@ -512,6 +515,7 @@ const stateSchemaV2: z.ZodType<RunState, z.ZodTypeDef, unknown> = z.object({
 	repoIdentity: z.string(),
 	commonDir: z.string(),
 	worktree: z.string(),
+	workSubdir: z.string().nullable().optional().default(null),
 	branch: z.string(),
 	git: z.object({ remote: z.string(), prBase: z.string(), privateStartRef: z.string(), worktreeGitDir: z.string() }).strict(),
 	startSha: z.string(),
@@ -557,7 +561,7 @@ const stateSchemaV2: z.ZodType<RunState, z.ZodTypeDef, unknown> = z.object({
 	coldReadProof: coldReadProofSchema.nullable(),
 	autoDeliverGrant: autoDeliverGrantSchema.nullable().default(null),
 	deliveryReceipt: deliveryReceiptStateSchema.nullable().default(null),
-	lastVerifiedCheckHead: z.string().regex(/^[a-f0-9]{40}$/).nullable().default(null),
+	lastVerifiedCheckHead: z.string().regex(/^[a-f0-9]{40,64}$/).nullable().default(null),
 	syncContext: syncContextSchema.nullable().default(null),
 	contextWrapUp: contextWrapUpSchema.nullable(),
 	handoff: handoffSchema.nullable(),
@@ -574,10 +578,10 @@ const inputSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("task"), task: z.string().min(1) }).strict(),
 	z.object({ kind: z.literal("propose"), content: z.string().min(1), scope: z.string().min(1) }).strict(),
 	z.object({ kind: z.literal("request.submit"), requestId: requestIdSchema, expectedRevision: z.number().int().nonnegative(), intent: requestIntentSchema }).strict(),
-	z.object({ kind: z.literal("approve"), source: z.literal("native-ui"), approved: z.literal(true), runId: z.string().min(1), digest: z.string(), candidateRevision: z.number().int(), ownerEpoch: z.number().int(), gateTokenId: z.string().optional() }).strict(),
+	z.object({ kind: z.literal("approve"), source: z.literal("native-ui"), approved: z.literal(true), runId: z.string().min(1), digest: z.string(), candidateRevision: z.number().int(), ownerEpoch: z.number().int(), gateTokenId: z.string().optional(), expectedKnowledgeHash: z.string().nullable().optional(), clearAutoDeliverGrant: z.boolean().optional() }).strict(),
 	z.object({ kind: z.literal("owner.authorize"), source: z.literal("native-ui"), approved: z.literal(true), runId: z.string().min(1), digest: z.string(), candidateRevision: z.number().int(), ownerEpoch: z.number().int() }).strict(),
 	z.object({ kind: z.literal("rebind"), contextEpoch: z.number().int().nonnegative() }).strict(),
-	z.object({ kind: z.literal("context.handoff"), contextEpoch: z.number().int().nonnegative() }).strict(),
+	z.object({ kind: z.literal("context.handoff"), contextEpoch: z.number().int().nonnegative(), sessionId: z.string().min(1).optional() }).strict(),
 	z.object({ kind: z.literal("context.wrapUp"), mode: z.enum(["finalizing_slice", "wrap_up"]), atPct: z.number().min(0).max(100), thresholdPct: z.number().min(0).max(100) }).strict(),
 	z.object({ kind: z.literal("operation.prepare"), operation: operationDefinitionSchema }).strict(),
 	z.object({ kind: z.literal("operation.resume"), operationId: z.string(), intentDigest: z.string() }).strict(),
@@ -596,15 +600,17 @@ const inputSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("checkpoint.continue") }).strict(),
 	z.object({ kind: z.literal("profile.override"), profile: requirementProfileSchema, autoDeliverGrant: autoDeliverGrantSchema.nullable() }).strict(),
 	z.object({ kind: z.literal("autoDeliver.revoke") }).strict(),
-	z.object({ kind: z.literal("check.record"), head: z.string().regex(/^[a-f0-9]{40}$/) }).strict(),
+	z.object({ kind: z.literal("check.record"), head: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
 	z.object({ kind: z.literal("delivery.checkpoint"), receipt: deliveryReceiptStateSchema }).strict(),
 	z.object({ kind: z.literal("sync.context"), syncContext: syncContextSchema.nullable() }).strict(),
 	z.object({ kind: z.literal("beginDelivery") }).strict(),
+	z.object({ kind: z.literal("delivery.reopen"), reason: z.string().optional() }).strict(),
+	z.object({ kind: z.literal("knowledge.cancel") }).strict(),
 	z.object({ kind: z.literal("returnToImplementation"), reason: z.string().optional() }).strict(),
 	z.object({ kind: z.literal("completeDelivery"), deliveredAt: z.string().optional() }).strict(),
 	z.object({ kind: z.literal("bindIssue"), issue: z.string().regex(/^[A-Z][A-Z0-9]+-\d+$/), issueId: z.string().nullable().optional() }).strict(),
 	z.object({ kind: z.literal("workspace.record"), workspace: workspaceSchema.nullable() }).strict(),
-	z.object({ kind: z.literal("sync"), previousIntegrationSha: z.string().regex(/^[a-f0-9]{40}$/), newIntegrationSha: z.string().regex(/^[a-f0-9]{40}$/) }).strict(),
+	z.object({ kind: z.literal("sync"), previousIntegrationSha: z.string().regex(/^[a-f0-9]{40,64}$/), newIntegrationSha: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
 	z.object({ kind: z.literal("restore") }).strict(),
 ]);
 
@@ -793,6 +799,7 @@ export interface ProvisionInput {
 	methodDigest?: string | null;
 	project?: ResolvedProject | null;
 	workspace?: WorkspaceState | null;
+	workSubdir?: string | null;
 	issue?: string | null;
 	issueId?: string | null;
 	initialTask?: string | null;
@@ -829,6 +836,7 @@ export async function provisionRun(input: ProvisionInput): Promise<RunState> {
 			repoIdentity: input.repo.repoIdentity,
 			commonDir: input.repo.commonDir,
 			worktree: input.repo.worktree,
+			workSubdir: input.workSubdir ?? null,
 			branch: input.repo.branch,
 			git: { remote: input.repo.remote, prBase: input.repo.prBase, privateStartRef: input.repo.privateStartRef, worktreeGitDir: input.repo.worktreeGitDir },
 			startSha: input.repo.startSha,
@@ -1062,6 +1070,7 @@ export class RunKernel {
 			repoIdentity: repo.repoIdentity,
 			commonDir: repo.commonDir,
 			worktree: repo.worktree,
+			workSubdir: null,
 			branch: repo.branch,
 			startSha: repo.startSha,
 			workspace: null,
@@ -1525,6 +1534,12 @@ export class RunKernel {
 							}
 							probe = dirname(probe);
 						}
+						if (request.expectedKnowledgeHash !== undefined) {
+							const currentHash = existsSync(target) ? sha256Hex(readFileSync(target, "utf8")) : null;
+							if (currentHash !== request.expectedKnowledgeHash) {
+								throw new Error("Knowledge file changed on disk while approval was pending; inspect and re-propose.");
+							}
+						}
 						await mkdir(dirname(target), { recursive: true, mode: 0o700 });
 						await writeAtomic(target, knowledge.proposed);
 						state.knowledgeCandidate = null;
@@ -1573,6 +1588,7 @@ export class RunKernel {
 					this.#verifyMaterial(state.candidate);
 					state.approvedScope = state.candidate;
 					state.phase = "implementation";
+					if (request.clearAutoDeliverGrant) state.autoDeliverGrant = null;
 					state.pendingGate = null;
 					state.gateToken = null;
 					break;
@@ -1620,6 +1636,21 @@ export class RunKernel {
 					state.phase = "implementation";
 					break;
 				}
+				case "delivery.reopen": {
+					if (!state.approvedScope || (state.phase !== "implementation" && state.phase !== "delivery")) {
+						throw new Error("Can only reopen delivery during approved implementation or delivery.");
+					}
+					state.phase = "implementation";
+					if (state.pendingGate?.kind === "delivery") state.pendingGate = null;
+					if (state.gateToken?.kind === "delivery") state.gateToken = null;
+					break;
+				}
+				case "knowledge.cancel": {
+					state.knowledgeCandidate = null;
+					if (state.pendingGate?.kind === "knowledge-approval") state.pendingGate = null;
+					if (state.gateToken?.kind === "knowledge-approval") state.gateToken = null;
+					break;
+				}
 				case "completeDelivery": {
 					if (state.phase !== "delivery") throw new Error("Can only complete delivery from delivery phase.");
 					state.phase = "delivered";
@@ -1650,7 +1681,7 @@ export class RunKernel {
 					}
 					if (state.candidate) this.#verifyMaterial(state.candidate);
 					if (state.approvedScope && state.approvedScope.digest !== state.candidate?.digest) this.#verifyMaterial(state.approvedScope);
-					rebound = { ...binding, contextEpoch: request.contextEpoch };
+					rebound = { ...binding, ...(request.sessionId ? { sessionId: request.sessionId } : {}), contextEpoch: request.contextEpoch };
 					state.ownerEpoch += 1;
 					state.owner = { ...rebound, epoch: state.ownerEpoch, cleanRelease: false };
 					if (state.gateToken) {
@@ -1731,7 +1762,13 @@ export class RunKernel {
 						state.issueId = request.boundIssue.id;
 					}
 					if (!state.operations.some(item => item.status === "dispatched" || item.status === "unknown")) {
-						state.readiness = "ready"; state.waitingReason = null;
+						if (state.approvedScope && this.#authorizedScopeDigest !== state.approvedScope.digest) {
+							state.readiness = "blocked";
+							state.waitingReason = "owner-recovery";
+						} else {
+							state.readiness = "ready";
+							state.waitingReason = null;
+						}
 					}
 					break;
 				}

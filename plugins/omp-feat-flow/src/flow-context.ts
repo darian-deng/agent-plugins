@@ -117,7 +117,7 @@ export interface FlowController {
 	lifecycle(event: NativeLifecycleEvent): Promise<void>;
 	context(): RecoveryProjection;
 	beforeTool(call: NativeToolAttempt): Admission;
-	recordToolOutcome(toolCallId: string, toolName: string, input: Record<string, unknown> | undefined, isError: boolean): void;
+	recordToolOutcome(toolCallId: string, toolName: string, input: Record<string, unknown> | undefined, isError: boolean, details?: unknown): void;
 	onContextSample(): Promise<{ latched: boolean; mode?: "finalizing_slice" | "wrap_up"; advisory?: string }>;
 	request(intent: RequestIntent, requestId: string): Promise<RunOutcome & { advisory?: string | null }>;
 	decideGate(options?: { tokenId?: string; silentAuto?: boolean }): Promise<boolean>;
@@ -239,6 +239,7 @@ export interface FlowRuntime {
 	pendingWrapUpMode: "finalizing_slice" | "wrap_up" | null;
 	wrapUpPersist: Promise<void> | null;
 	backgroundColdRead: { digest: string; promise: Promise<ColdReadProof> } | null;
+	gateInFlight: Promise<boolean> | null;
 	isMainAgent(): boolean;
 	deny(reason: string): Admission;
 	roleModelAndEffort(role: "scout" | "coldReader" | "reviewer"): { model?: Model; thinkingLevel?: RoleEffort; modelRegistry?: ModelRegistry };
@@ -273,6 +274,7 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 		pendingWrapUpMode: null,
 		wrapUpPersist: null,
 		backgroundColdRead: null,
+		gateInFlight: null,
 		isMainAgent: () => (host.agentKind ? host.agentKind() === "main" : true),
 
 		deny: (reason: string): Admission => ({
@@ -284,8 +286,11 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 		}),
 
 		roleModelAndEffort: (role: "scout" | "coldReader" | "reviewer") => {
-			const resolved = host.resolveRoleModel?.(role, rt.cachedUserConfig);
 			const spec = rt.cachedUserConfig?.roles[role];
+			const resolved = host.resolveRoleModel?.(role, rt.cachedUserConfig);
+			if (spec && host.resolveRoleModel && !resolved?.model) {
+				throw new Error(`配置的 ${role} 模型 (${spec.model}) 当前不可用或未认证；请运行 /feat-flow-start config user 修复。`);
+			}
 			const model = resolved?.model ?? host.model();
 			const effort = resolved?.effort ?? spec?.effort;
 			const registry = host.modelRegistry();
@@ -470,9 +475,17 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 
 		checkChangedFilesWithinDeclared: async (view: RunView, head: string, declaredFiles: readonly string[]) => {
 			if (declaredFiles.length === 0) return { ok: false, extra: ["(no declaredFiles specified)"] };
-			const changed = (await rt.gitText(view.worktree, ["diff", "--name-only", `${view.currentIntegrationSha}..${head}`]))
-				.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-			const declared = new Set(declaredFiles.map(f => f.replace(/^\.\//, "")));
+			const rawChanged = await rt.gitText(view.worktree, ["-c", "core.quotePath=false", "diff", "-z", "--name-only", `${view.currentIntegrationSha}..${head}`]);
+			const changed = rawChanged.split("\0").map(s => s.trim()).filter(Boolean);
+			const sub = view.workSubdir?.replace(/^\/+|\/+$/g, "") ?? "";
+			const declared = new Set<string>();
+			for (const f of declaredFiles) {
+				const norm = f.replace(/^\.\//, "");
+				declared.add(norm);
+				if (sub && !norm.startsWith(`${sub}/`) && !existsSync(join(view.worktree, norm)) && existsSync(join(view.worktree, sub, norm))) {
+					declared.add(`${sub}/${norm}`);
+				}
+			}
 			const extra = changed.filter(f => !declared.has(f));
 			return { ok: extra.length === 0, extra };
 		},

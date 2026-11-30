@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import {
 	effectiveRemote,
@@ -177,6 +178,9 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		if (trimmedArg) {
 			const { boundIssue } = parseStartTarget(trimmedArg, view.project?.config.linear?.teamKey);
 			if (boundIssue) {
+				if (view.operations.some(op => op.type === "linear-issue" && (op.status === "dispatched" || op.status === "unknown"))) {
+					throw new Error("A previous Linear issue creation is unsettled; run /feat-flow-approve to reconcile before binding another issue.");
+				}
 				if (view.issue && view.issue !== boundIssue) throw new Error(`This run already delivers ${view.issue}.`);
 				if (!view.issue) {
 					await verifyLinearIssue(rt, boundIssue, view.commonDir);
@@ -220,12 +224,12 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 	if (!model.ready) throw new Error(model.guidance ?? `No usable model: ${model.reason}.`);
 
 	const location = await inspectRepository(rt.host.cwd());
-	const projResolved = readProject(location.commonDir) ?? (await ensureProjectOnboarding({
+	const projResolved = await ensureProjectOnboarding({
 		cwd: rt.host.cwd(),
 		commonDir: location.commonDir,
 		ui,
 		userConfig: rt.cachedUserConfig ?? fallbackUserConfig(),
-	}));
+	});
 	const proj = projResolved.config;
 
 	let rawArg = trimmedArg;
@@ -272,9 +276,18 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 	if (existingHere) {
 		const binding: HostBinding = { processInstanceId: rt.host.processInstanceId, sessionId: rt.host.sessionId(), contextEpoch: 0 };
 		const kernel = await openRun({ repo: existingHere.repo, runId: existingHere.runId, buildId: rt.host.buildId, mode: "owner", binding });
+		const view0 = kernel.inspect();
+		if (boundIssue && view0.issue && view0.issue !== boundIssue) {
+			await kernel.dispose();
+			throw new Error(`This worktree already delivers ${view0.issue}, not ${boundIssue}.`);
+		}
+		if (boundIssue && !view0.issue && view0.operations.some(op => op.type === "linear-issue" && (op.status === "dispatched" || op.status === "unknown"))) {
+			await kernel.dispose();
+			throw new Error("A previous Linear issue creation is unsettled; run /feat-flow-approve to reconcile before binding another issue.");
+		}
 		rt.live = { kernel, binding, runId: existingHere.runId };
 		rt.known = { repo: existingHere.repo, runId: existingHere.runId };
-		const view = kernel.inspect();
+		const view = view0;
 		await rt.ensurePack(location.commonDir, view.methodDigest).catch(() => { rt.cachedPack = null; });
 		const scope = view.approvedScope;
 		if (boundIssue && !view.issue) await kernel.apply({ kind: "bindIssue", issue: boundIssue }, binding);
@@ -345,6 +358,12 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		const remote = effectiveRemote(proj);
 		const startRef = effectiveStartRef(proj);
 		const pack = await rt.ensurePack(location.commonDir);
+		if (!pack) {
+			throw new Error("Failed to materialize private MethodPack into commonDir; check disk permissions and retry.");
+		}
+		const cwdReal = (() => { try { return realpathSync(rt.host.cwd()); } catch { return rt.host.cwd(); } })();
+		const rawRel = relative(location.repo, cwdReal).replace(/\\/g, "/");
+		const workSubdir = rawRel && !rawRel.startsWith("..") && rawRel !== "." ? rawRel : null;
 		let repo: PreparedWorktree | undefined;
 		try {
 			repo = await prepare({
@@ -356,9 +375,10 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 				repo,
 				runId: slug,
 				buildId: rt.host.buildId,
-				methodDigest: pack?.methodDigest ?? null,
+				methodDigest: pack.methodDigest,
 				project: projResolved,
 				workspace: null,
+				workSubdir,
 				issue: boundIssue,
 				initialTask,
 				skipLock: true,
@@ -379,6 +399,9 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 
 	if (launchResult.kind === "existing") {
 		const foundRun = launchResult.run;
+		const launchCwd = foundRun.workSubdir && existsSync(join(foundRun.worktree, foundRun.workSubdir))
+			? join(foundRun.worktree, foundRun.workSubdir)
+			: foundRun.worktree;
 		const resumed = await withFileLock(launchLockPath, async () => {
 			if (!cmuxOn) return false;
 			const ws = await findWorkspace({
@@ -395,7 +418,7 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 			const recreated = await ensureWorkspace({
 				runId: foundRun.runId,
 				repoIdentity: location.repoIdentity,
-				worktree: foundRun.worktree,
+				worktree: launchCwd,
 				startCommand: "omp",
 				...(foundRun.initialTask ? { displayTitle: foundRun.initialTask } : {}),
 				launchNonce,
@@ -409,28 +432,33 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 					continuation: recreated.continuation,
 					handoff: recreated.handoff,
 				});
-				rt.host.notify(`需求 ${foundRun.runId} 已存在于 ${foundRun.worktree}（原工作区已关闭），已新建 cmux 工作区并切换过去。`);
+				rt.host.notify(`需求 ${foundRun.runId} 已存在于 ${launchCwd}（原工作区已关闭），已新建 cmux 工作区并切换过去。`);
 				return true;
 			}
 			return false;
 		}, { retries: 30, retryDelayMs: 10 });
 		if (resumed) return;
-		rt.host.notify(`需求 ${foundRun.runId} 已存在于 ${foundRun.worktree}。\n继续执行请运行: ${continuationCommand(foundRun.worktree, foundRun.runId)}`);
+
+		rt.host.notify(`需求 ${foundRun.runId} 已存在于 ${launchCwd}。\n继续执行请运行: ${continuationCommand(launchCwd, foundRun.runId)}`);
 		return;
 	}
 
 	const { repo } = launchResult;
+	const launchCwdReal = (() => { try { return realpathSync(rt.host.cwd()); } catch { return rt.host.cwd(); } })();
+	const rawSub = relative(location.repo, launchCwdReal).replace(/\\/g, "/");
+	const launchDir = rawSub && !rawSub.startsWith("..") && rawSub !== "." && existsSync(join(repo.worktree, rawSub))
+		? join(repo.worktree, rawSub)
+		: repo.worktree;
 	const wsReceipt = await withFileLock(launchLockPath, async () => {
 		const launchNonce = randomUUID().slice(0, 8);
 		const receipt = await ensureWorkspace({
 			runId: activeSlug,
 			repoIdentity: repo.repoIdentity,
-			worktree: repo.worktree,
+			worktree: launchDir,
 			startCommand: initialTask ? `omp ${shellQuote("请查看 feat-flow 恢复摘要并开始对齐当前需求。")}` : "omp",
 			...(initialTask ? { displayTitle: initialTask } : {}),
 			launchNonce,
 		}, runCmd);
-
 		const wsState = {
 			workspaceId: receipt.workspaceId,
 			ownedByRun: receipt.ownedByRun,

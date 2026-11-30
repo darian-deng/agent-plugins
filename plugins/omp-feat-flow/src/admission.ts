@@ -247,7 +247,24 @@ function classifySegment(tokens: string[]): "verifier" | "prep" | "other" {
 			return VERIFIER_SCRIPT_RE.test(script) ? "verifier" : "other";
 		}
 		if (base === "bun" && first === "test") return "verifier";
+		if (first === "exec" || first === "x") {
+			const execBin = (args[j + 1] ?? "").toLowerCase();
+			const execBase = execBin.includes("/") ? execBin.slice(execBin.lastIndexOf("/") + 1) : execBin;
+			const execSub = (args[j + 2] ?? "").toLowerCase();
+			if (DIRECT_VERIFIERS.has(execBase)) return "verifier";
+			if (execBase === "cargo") return execSub === "test" || execSub === "check" || execSub === "clippy" ? "verifier" : "other";
+			if (execBase === "go") return execSub === "test" ? "verifier" : "other";
+			return "other";
+		}
 		return VERIFIER_SCRIPT_RE.test(first) ? "verifier" : "other";
+	}
+	if (base === "turbo" || base === "nx") {
+		const sub = (args[0] ?? "").toLowerCase();
+		if (sub === "run" && args[1]) {
+			const target = args[1]!.includes(":") ? args[1]!.split(":").pop()! : args[1]!;
+			return VERIFIER_SCRIPT_RE.test(target) ? "verifier" : "other";
+		}
+		return VERIFIER_SCRIPT_RE.test(sub) ? "verifier" : "other";
 	}
 	return "other";
 }
@@ -285,22 +302,27 @@ function repoHasTests(worktree: string): boolean {
 	return false;
 }
 
-function trivialVerificationScripts(worktree: string): string[] {
-	try {
-		const pkgPath = join(worktree, "package.json");
-		if (!existsSync(pkgPath)) return [];
-		const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, string> };
-		const trivialRe = /^\s*(?:(?:true|:|exit\s+0)(?:\s+#.*)?|(?:echo|printf)\b[^;\n|&]*)\s*$/i;
-		const bad: string[] = [];
-		for (const [name, body] of Object.entries(parsed.scripts ?? {})) {
-			if (VERIFIER_SCRIPT_RE.test(name) && typeof body === "string" && trivialRe.test(body)) {
-				bad.push(name);
+function trivialVerificationScripts(worktree: string, workSubdir?: string | null): string[] {
+	const candidates = workSubdir
+		? [join(worktree, workSubdir, "package.json"), ...(existsSync(join(worktree, workSubdir, "package.json")) ? [] : [join(worktree, "package.json")])]
+		: [join(worktree, "package.json")];
+	for (const pkgPath of candidates) {
+		try {
+			if (!existsSync(pkgPath)) continue;
+			const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, string> };
+			const trivialRe = /^\s*(?:(?:true|:|exit\s+0)(?:\s+#.*)?|(?:echo|printf)\b[^;\n|&]*)\s*$/i;
+			const bad: string[] = [];
+			for (const [name, body] of Object.entries(parsed.scripts ?? {})) {
+				if (VERIFIER_SCRIPT_RE.test(name) && typeof body === "string" && trivialRe.test(body)) {
+					bad.push(name);
+				}
 			}
+			return bad;
+		} catch {
+			return [];
 		}
-		return bad;
-	} catch {
-		return [];
 	}
+	return [];
 }
 
 export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admission {
@@ -381,16 +403,26 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
 }
 
+function isNonTerminalAsyncResult(details: unknown): boolean {
+	if (!details || typeof details !== "object") return false;
+	const d = details as { async?: { state?: unknown }; exitCode?: unknown };
+	if (d.async && typeof d.async === "object" && d.async.state === "running") return true;
+	if (typeof d.exitCode === "number" && d.exitCode !== 0) return true;
+	return false;
+}
+
 export function recordToolOutcome(
 	rt: FlowRuntime,
 	_toolCallId: string,
 	toolName: string,
 	input: Record<string, unknown> | undefined,
 	isError: boolean,
+	details?: unknown,
 ): void {
 	if (!rt.isMainAgent() || !rt.live) return;
 	const effect = effectOf(toolName, input);
 	if (toolName === "bash") {
+		if (isNonTerminalAsyncResult(details)) return;
 		if (isError) {
 			rt.sawPassingCheck = false;
 			return;
@@ -432,7 +464,7 @@ export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIn
 	const head = rt.gitHead(currentView.worktree);
 	if (intent.commitSha !== undefined && intent.commitSha !== null) {
 		const trimmed = intent.commitSha.trim();
-		if (!/^[a-f0-9]{7,40}$/i.test(trimmed) || !head.startsWith(trimmed)) {
+		if (!/^[a-f0-9]{7,64}$/i.test(trimmed) || !head.startsWith(trimmed)) {
 			throw new Error(`Slice commitSha ${intent.commitSha || "(empty)"} does not match worktree HEAD ${head.slice(0, 12)}.`);
 		}
 	}
@@ -448,7 +480,7 @@ export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIn
 	if (explicitNoTests && repoHasTests(currentView.worktree)) {
 		throw new Error("Repository has tests; cannot bypass verification with no-tests:.");
 	}
-	const trivialScripts = trivialVerificationScripts(currentView.worktree);
+	const trivialScripts = trivialVerificationScripts(currentView.worktree, currentView.workSubdir);
 	if (trivialScripts.length > 0 && !explicitNoTests) {
 		throw new Error(`Repository package.json has trivial verification script(s) (${trivialScripts.join(", ")}); run real tests instead.`);
 	}
