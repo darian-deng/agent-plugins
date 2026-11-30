@@ -222,6 +222,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 				return found?.mcpReadOnlyHint === true;
 			},
 			helperSdk: () => pi.pi as never,
+			hasLinearMcp: () => (pi.getAllTools?.() ?? []).some(t => t.mcpServerName === "linear" || t.name.startsWith("mcp__linear_")),
 			modelRegistry: () => context?.modelRegistry,
 			model: () => context?.models.current(),
 			contextUsage: () => context?.getContextUsage(),

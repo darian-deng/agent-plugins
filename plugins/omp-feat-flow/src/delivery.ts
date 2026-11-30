@@ -46,6 +46,7 @@ export interface DeliveryRequest {
 	head: string;
 	integrationBase: string;
 	/** Optional: null in GitHub-only / optional Linear mode when no issue is bound. */
+	skipLinearBackwrite?: boolean | undefined;
 	issue: string | null;
 	/** Optional pinned remote tip before sync/push; prevents blindly overwriting concurrent remote commits. */
 	expectedRemoteTip?: string | null;
@@ -183,13 +184,20 @@ export async function deliver(request: DeliveryRequest, ports: DeliveryPorts): P
 	steps.prNumber = pr.number;
 	steps.prUrl = pr.url;
 	await reportSteps();
-	if (!request.issue) {
+	if (!request.issue || request.skipLinearBackwrite) {
+		if (request.skipLinearBackwrite) {
+			steps.linearState = "settled";
+			steps.linearComment = "settled";
+			await reportSteps();
+		}
 		return {
 			outcome: "delivered",
 			blockers: [],
 			pr,
 			linear: null,
-			detail: `PR #${pr.number} opened against ${request.prBase} (GitHub-only mode)`,
+			detail: request.skipLinearBackwrite
+				? `PR #${pr.number} opened against ${request.prBase} (update ${request.issue} -> ${request.reviewState} via Linear MCP)`
+				: `PR #${pr.number} opened against ${request.prBase} (GitHub-only mode)`,
 		};
 	}
 

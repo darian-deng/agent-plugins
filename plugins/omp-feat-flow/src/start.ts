@@ -137,6 +137,7 @@ async function runReconfigureMenu(rt: FlowRuntime, modeArg: string): Promise<voi
 			availableModels: rt.host.onboarding.availableModels(),
 			resolveModel: rt.host.onboarding.resolveModel,
 			hasProviderKey: rt.host.onboarding.hasProviderKey,
+			hasLinearMcp: rt.host.hasLinearMcp?.(),
 			forceReconfigure: true,
 			...(rt.host.onboarding.userConfigPath ? { configPath: rt.host.onboarding.userConfigPath } : {}),
 		});
@@ -148,6 +149,7 @@ async function runReconfigureMenu(rt: FlowRuntime, modeArg: string): Promise<voi
 			commonDir: loc.commonDir,
 			ui,
 			userConfig: rt.cachedUserConfig ?? fallbackUserConfig(),
+			hasLinearMcp: rt.host.hasLinearMcp?.(),
 			forceReconfigure: true,
 		});
 	}
@@ -168,6 +170,7 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 			availableModels: rt.host.onboarding.availableModels(),
 			resolveModel: rt.host.onboarding.resolveModel,
 			hasProviderKey: rt.host.onboarding.hasProviderKey,
+			hasLinearMcp: rt.host.hasLinearMcp?.(),
 			...(rt.host.onboarding.userConfigPath ? { configPath: rt.host.onboarding.userConfigPath } : {}),
 		});
 	}
@@ -229,6 +232,7 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		commonDir: location.commonDir,
 		ui,
 		userConfig: rt.cachedUserConfig ?? fallbackUserConfig(),
+		hasLinearMcp: rt.host.hasLinearMcp?.(),
 	});
 	const proj = projResolved.config;
 

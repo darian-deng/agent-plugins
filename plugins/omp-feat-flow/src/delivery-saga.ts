@@ -348,7 +348,8 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 	const linearOffline = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1";
 	const linearKey = deliveryIssue && !linearOffline ? await resolveLinearKey() : null;
 	const injected = rt.host.deliveryPorts?.({ worktree: postReview.worktree, repository, linearKey });
-	if (deliveryIssue && !injected && !linearKey && !linearOffline) {
+	const skipLinearBackwrite = Boolean(deliveryIssue && !injected && !linearKey && !linearOffline && rt.host.hasLinearMcp?.());
+	if (deliveryIssue && !injected && !linearKey && !linearOffline && !skipLinearBackwrite) {
 		throw new Error("no Linear credential is available; delivery is blocked instead of being faked.");
 	}
 	const ports: DeliveryPorts = injected ?? {
@@ -443,6 +444,7 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 			head,
 			integrationBase: delivering.currentIntegrationSha,
 			issue: deliveryIssue,
+			skipLinearBackwrite,
 			expectedRemoteTip: initialReceipt.expectedRemoteTip,
 			reviewState: proj?.linear?.reviewState ?? "In Review",
 			title: delivering.initialTask?.replace(/\s+/g, " ").slice(0, 90) || `${delivering.branch} (${delivering.runId})`,

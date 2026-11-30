@@ -42,24 +42,35 @@ test("ensureUserOnboarding guides first-time setup, persists partial progress on
 	process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN = "1";
 	process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = "1";
 	try {
-		// Without a Linear key, onboarding must fail BEFORE ever prompting for models
-		let modelPrompted = false;
-		await expect(ensureUserOnboarding({
+		// Without LINEAR_API_KEY and with Linear MCP connected, formDialog completes with ZERO Linear key prompts!
+		let keyPrompted = false;
+		const mcpCfg = await ensureUserOnboarding({
 			ui: {
 				hasUI: true,
 				notify: () => {},
 				confirm: async () => true,
-				select: async () => { modelPrompted = true; return undefined; },
-				input: async () => undefined,
+				select: async () => undefined,
+				input: async () => { keyPrompted = true; return undefined; },
+				formDialog: async html => {
+					expect(html).toContain("Linear MCP 已连接");
+					return {
+						authorModel: "follow-session", authorEffort: "high",
+						scoutModel: "proxy/fast-model", scoutEffort: "medium",
+						coldReaderModel: "proxy/fast-model", coldReaderEffort: "medium",
+						reviewerModel: "proxy/review-model", reviewerEffort: "high",
+					};
+				},
 			},
 			availableModels: models,
 			resolveModel: spec => models.some(m => m.spec === spec),
 			hasProviderKey: async () => true,
-			configPath: join(dir, "no-linear.json"),
-		})).rejects.toThrow(/Linear API Key/);
-		expect(modelPrompted).toBe(false);
+			hasLinearMcp: true,
+			configPath: join(dir, "mcp-no-key.json"),
+		});
+		expect(keyPrompted).toBe(false);
+		expect(mcpCfg.integrations.linear.enabled).toBe(false);
 
-		// Partial interruption during models keeps welcome + linear completed
+		// Partial interruption during sequential fallback keeps welcome completed and resumes at models
 		await expect(ensureUserOnboarding({
 			ui: interruptedUi,
 			availableModels: models,
@@ -71,7 +82,6 @@ test("ensureUserOnboarding guides first-time setup, persists partial progress on
 		const partial = readUserConfig(cfgPath);
 		expect(partial?.onboarding.status).toBe("in_progress");
 		expect(partial?.onboarding.completedSteps).toEqual(["welcome", "linear"]);
-		expect(partial?.integrations.linear.enabled).toBe(true);
 
 		const askedTitles: string[] = [];
 		const resumeUi: OnboardingUI = {
@@ -98,9 +108,7 @@ test("ensureUserOnboarding guides first-time setup, persists partial progress on
 		expect(completed.onboarding.status).toBe("completed");
 		expect(completed.roles.reviewer).toEqual({ model: "proxy/review-model", effort: "high" });
 		expect(askedTitles.some(t => t.includes("欢迎首次使用"))).toBe(false);
-		expect(askedTitles.some(t => t.includes("Linear API Key"))).toBe(false);
 		expect(askedTitles.some(t => t.includes("Select model"))).toBe(true);
-
 		process.env.LINEAR_API_KEY = "lin_api_test_key";
 		const repaired = await ensureUserOnboarding({
 			ui: {
@@ -126,7 +134,7 @@ test("ensureUserOnboarding guides first-time setup, persists partial progress on
 	}
 });
 
-test("ensureUserOnboarding and ensureProjectOnboarding support single-shot ui.formDialog and reject silent Linear downgrade", async () => {
+test("ensureUserOnboarding and ensureProjectOnboarding support single-shot ui.formDialog without blocking on Linear key", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "omp-ff-form-"));
 	tempDirs.push(dir);
 	const cfgPath = join(dir, "user.json");
@@ -181,21 +189,6 @@ test("ensureUserOnboarding and ensureProjectOnboarding support single-shot ui.fo
 			const loc = await inspectRepository(fixture.source);
 
 			delete process.env.LINEAR_API_KEY;
-			// If user enabled Linear but key is missing/offline, cancelling confirmation aborts instead of silent downgrade!
-			const enabledLinearUser = { ...userCfg, integrations: { ...userCfg.integrations, linear: { enabled: true, credentialSource: "env" as const } } };
-			await expect(ensureProjectOnboarding({
-				cwd: fixture.source,
-				commonDir: loc.commonDir,
-				userConfig: enabledLinearUser,
-				ui: {
-					hasUI: true,
-					notify: () => {},
-					confirm: async () => false,
-					select: async () => undefined,
-					input: async () => undefined,
-				},
-			})).rejects.toThrow(/aborted/i);
-
 			let projectFormCalls = 0;
 			const proj = await ensureProjectOnboarding({
 				cwd: fixture.source,

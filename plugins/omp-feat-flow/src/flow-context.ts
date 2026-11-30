@@ -103,6 +103,7 @@ export interface NativeHost {
 	helperSdk(): HelperSdk;
 	deliveryPorts?(input: { worktree: string; repository: string; linearKey: string | null }): DeliveryPorts | null;
 	activeTools(): string[];
+	hasLinearMcp?: () => boolean;
 	isReadOnlyMcpTool?(toolName: string): boolean;
 	modelRegistry(): ModelRegistry | undefined;
 	model(): Model | undefined;

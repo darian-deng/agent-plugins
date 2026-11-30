@@ -8017,13 +8017,18 @@ async function deliver(request, ports) {
   steps.prNumber = pr.number;
   steps.prUrl = pr.url;
   await reportSteps();
-  if (!request.issue) {
+  if (!request.issue || request.skipLinearBackwrite) {
+    if (request.skipLinearBackwrite) {
+      steps.linearState = "settled";
+      steps.linearComment = "settled";
+      await reportSteps();
+    }
     return {
       outcome: "delivered",
       blockers: [],
       pr,
       linear: null,
-      detail: `PR #${pr.number} opened against ${request.prBase} (GitHub-only mode)`
+      detail: request.skipLinearBackwrite ? `PR #${pr.number} opened against ${request.prBase} (update ${request.issue} -> ${request.reviewState} via Linear MCP)` : `PR #${pr.number} opened against ${request.prBase} (GitHub-only mode)`
     };
   }
   const issue = await ports.linear.getIssue(request.issue, marker);
@@ -8762,7 +8767,20 @@ async function ensureLinearIssueForApproval(rt, view, proj) {
       throw new Error("A previous Linear issue creation is unsettled; supply Linear credentials to reconcile before continuing.");
     }
     if (linearMode === "required" && !view.issue) {
-      throw new Error("Linear issue required before implementation; set LINEAR_API_KEY / keychain omp-linear-api-key or bind an existing ID via /feat-flow-start <ID>.");
+      if (ui.hasUI) {
+        const rawId = await ui.input(
+          "\u5F53\u524D\u4ED3\u5E93\u8981\u6C42\u5173\u8054 Linear \u5355\uFF08\u82E5\u5DF2\u5728\u5BF9\u8BDD\u91CC\u901A\u8FC7 Linear MCP \u5EFA\u5355\uFF0C\u8BF7\u7C98\u8D34\u5355\u53F7\u5982 DESK-1234\uFF09\uFF1A",
+          "DESK-1234"
+        );
+        const id = rawId?.trim().toUpperCase();
+        if (id && /^[A-Z][A-Z0-9]+-\d+$/.test(id)) {
+          await rt.live.kernel.apply({ kind: "bindIssue", issue: id, issueId: null }, rt.live.binding);
+          rt.host.notify(`\u5DF2\u7ED1\u5B9A Linear \u5355 ${id}\u3002`);
+          return;
+        }
+        throw new Error("Linear issue required: \u672A\u8F93\u5165\u6709\u6548\u5355\u53F7\uFF0C\u5DF2\u53D6\u6D88\u89E3\u9501\u3002");
+      }
+      throw new Error("Linear issue required before implementation; bind an existing ID via /feat-flow-start <ID>.");
     }
     return;
   }
@@ -10018,7 +10036,8 @@ Use your read/grep tools. Return strict JSON: {"verdict":"ACCEPT|REJECT","findin
   const linearOffline = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1";
   const linearKey = deliveryIssue && !linearOffline ? await resolveLinearKey() : null;
   const injected = rt.host.deliveryPorts?.({ worktree: postReview.worktree, repository, linearKey });
-  if (deliveryIssue && !injected && !linearKey && !linearOffline) {
+  const skipLinearBackwrite = Boolean(deliveryIssue && !injected && !linearKey && !linearOffline && rt.host.hasLinearMcp?.());
+  if (deliveryIssue && !injected && !linearKey && !linearOffline && !skipLinearBackwrite) {
     throw new Error("no Linear credential is available; delivery is blocked instead of being faked.");
   }
   const ports = injected ?? {
@@ -10100,6 +10119,7 @@ Use your read/grep tools. Return strict JSON: {"verdict":"ACCEPT|REJECT","findin
       head,
       integrationBase: delivering.currentIntegrationSha,
       issue: deliveryIssue,
+      skipLinearBackwrite,
       expectedRemoteTip: initialReceipt.expectedRemoteTip,
       reviewState: proj?.linear?.reviewState ?? "In Review",
       title: delivering.initialTask?.replace(/\s+/g, " ").slice(0, 90) || `${delivering.branch} (${delivering.runId})`,
@@ -10228,17 +10248,6 @@ async function pickModelAndEffort(ui, roleTitle, models, defaultModel, defaultEf
   if (!pickedEffort) throw new Error(`Cancelled onboarding while configuring ${roleTitle} effort.`);
   return { model: pickedModel, effort: pickedEffort };
 }
-async function storeLinearKeyInKeychain(key) {
-  if (process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN === "1") return false;
-  if (process.platform !== "darwin") return false;
-  const user = process.env.USER || "omp";
-  try {
-    await execute3("security", ["add-generic-password", "-U", "-a", user, "-s", "omp-linear-api-key", "-w", key]);
-    return true;
-  } catch {
-    return false;
-  }
-}
 async function checkGhCli() {
   try {
     const { stdout } = await execute3("gh", ["auth", "status"]);
@@ -10248,66 +10257,23 @@ async function checkGhCli() {
     return { ok: false };
   }
 }
-async function persistLinearKey(ui, key) {
-  const stored = await storeLinearKeyInKeychain(key);
-  if (stored) {
-    if (process.env.LINEAR_API_KEY !== void 0) process.env.LINEAR_API_KEY = key;
-    return "keychain";
-  }
-  process.env.LINEAR_API_KEY = key;
-  ui.notify("\u5F53\u524D\u7CFB\u7EDF\u4E0D\u652F\u6301 Keychain \u2014 LINEAR_API_KEY \u4EC5\u5BF9\u5F53\u524D\u4F1A\u8BDD\u6709\u6548\uFF1B\u5982\u9700\u6301\u4E45\u5316\u8BF7\u5728 shell \u914D\u7F6E\u4E2D\u5BFC\u51FA\u3002", "warning");
-  return "env";
-}
-async function ensureLinearConnectedFirst(ui) {
-  let key = await resolveLinearKey();
-  let credSource = process.env.LINEAR_API_KEY?.trim() ? "env" : "keychain";
-  if (!key) {
-    const pasted = await ui.input(
-      "\u4F7F\u7528 omp-feat-flow \u524D\u5FC5\u987B\u5148\u8FDE\u63A5 Linear \u2014 \u8BF7\u7C98\u8D34 Linear API Key (lin_api_...):",
-      "lin_api_...",
-      { secret: true }
-    );
-    if (!pasted?.trim()) {
-      throw new Error("\u672A\u914D\u7F6E Linear API Key\uFF0C\u5DF2\u53D6\u6D88\u521D\u59CB\u5316\uFF1B\u8BF7\u5148\u5728 Linear \u521B\u5EFA Personal API Key \u540E\u91CD\u8BD5\u3002");
-    }
-    key = pasted.trim();
-    credSource = await persistLinearKey(ui, key);
-  }
+async function detectOptionalLinear() {
+  const key = await resolveLinearKey();
+  if (!key) return { key: null, credSource: "none", teams: [] };
+  const credSource = process.env.LINEAR_API_KEY?.trim() ? "env" : "keychain";
   if (process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1") {
     return { key, credSource, teams: [] };
   }
-  const verify = async (candidateKey) => {
-    const info = await linearClient(candidateKey).fetchTeams?.();
-    if (!info) throw new Error("Linear client does not support team verification.");
-    return info;
-  };
   try {
-    const info = await verify(key);
-    if (info.teams.length === 0) {
-      throw new Error("\u5F53\u524D Linear \u8D26\u53F7\u4E0B\u672A\u8FD4\u56DE\u4EFB\u4F55\u53EF\u7528\u56E2\u961F\uFF0C\u8BF7\u786E\u8BA4\u8D26\u53F7\u6743\u9650\u540E\u91CD\u8BD5\u3002");
-    }
-    return { key, credSource, ...info.viewerId ? { viewerId: info.viewerId } : {}, teams: info.teams };
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    ui.notify(`Linear \u8FDE\u63A5\u6821\u9A8C\u5931\u8D25\uFF1A${reason}`, "warning");
-    const retryKey = await ui.input(
-      "Linear \u8FDE\u63A5\u6821\u9A8C\u5931\u8D25\uFF0C\u8BF7\u91CD\u65B0\u7C98\u8D34\u6709\u6548\u7684 Linear API Key (lin_api_...)\uFF0C\u6216\u6309 Esc \u53D6\u6D88\uFF1A",
-      "lin_api_...",
-      { secret: true }
-    );
-    if (!retryKey?.trim()) {
-      throw new Error(`Linear \u8FDE\u63A5\u6821\u9A8C\u5931\u8D25\uFF08${reason}\uFF09\uFF0C\u5DF2\u53D6\u6D88\u521D\u59CB\u5316\u3002`);
-    }
-    key = retryKey.trim();
-    credSource = await persistLinearKey(ui, key);
-    const retried = await verify(key).catch((retryErr) => {
-      const msg = retryErr instanceof Error ? retryErr.message : String(retryErr);
-      throw new Error(`Linear \u8FDE\u63A5\u6821\u9A8C\u5931\u8D25\uFF08${msg}\uFF09\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u6216 API Key \u540E\u91CD\u8BD5\u3002`);
-    });
-    if (retried.teams.length === 0) {
-      throw new Error("\u5F53\u524D Linear \u8D26\u53F7\u4E0B\u672A\u8FD4\u56DE\u4EFB\u4F55\u53EF\u7528\u56E2\u961F\uFF0C\u8BF7\u786E\u8BA4\u8D26\u53F7\u6743\u9650\u540E\u91CD\u8BD5\u3002");
-    }
-    return { key, credSource, ...retried.viewerId ? { viewerId: retried.viewerId } : {}, teams: retried.teams };
+    const info = await linearClient(key).fetchTeams?.();
+    return {
+      key,
+      credSource,
+      ...info?.viewerId ? { viewerId: info.viewerId } : {},
+      teams: info?.teams ?? []
+    };
+  } catch {
+    return { key, credSource, teams: [] };
   }
 }
 function pickTeamMeta(teams, preferredId, selectedLabel) {
@@ -10355,17 +10321,12 @@ async function ensureUserOnboarding(input) {
       }
     }
     if (drift.linearMissing) {
-      const key = await ui.input(
-        "Linear API Key \u7F3A\u5931 \u2014 \u8BF7\u7C98\u8D34 Linear API Key (lin_api_...)\uFF1A",
-        "lin_api_...",
-        { secret: true }
+      repaired.integrations.linear.enabled = false;
+      repaired.integrations.linear.credentialSource = "none";
+      ui.notify(
+        input.hasLinearMcp ? "\u5DF2\u68C0\u6D4B\u5230\u5BF9\u8BDD\u4E2D\u7684 Linear MCP\uFF0C\u79FB\u9664\u7F3A\u5931\u7684\u72EC\u7ACB Linear API Key \u4F9D\u8D56\u3002" : "\u672A\u68C0\u6D4B\u5230 Linear API Key\uFF0C\u5DF2\u5207\u4E3A\u4EC5 GitHub PR \u6A21\u5F0F\u3002",
+        "info"
       );
-      if (!key?.trim()) {
-        throw new Error("\u672A\u63D0\u4F9B Linear API Key\uFF0C\u65E0\u6CD5\u7EE7\u7EED\u4FEE\u590D\u914D\u7F6E\u3002");
-      }
-      const trimmed = key.trim();
-      repaired.integrations.linear.enabled = true;
-      repaired.integrations.linear.credentialSource = await persistLinearKey(ui, trimmed);
     }
     return saveUserConfig(repaired, input.configPath);
   }
@@ -10381,21 +10342,22 @@ async function ensureUserOnboarding(input) {
   const fastGuess = availableModels.find((m) => /flash|mini|haiku|smol|deepseek/i.test(m.spec))?.spec ?? modelSpecs[0];
   const strongGuess = availableModels.find((m) => /glm|kimi|sonnet|opus|sol|pro/i.test(m.spec))?.spec ?? modelSpecs[0];
   if (ui.formDialog && (input.forceReconfigure || !existing || existing.onboarding.completedSteps.length === 0)) {
-    const verifiedLinear = await ensureLinearConnectedFirst(ui);
+    const optLinear = await detectOptionalLinear();
     const gh2 = await checkGhCli();
     const authorChoices = [
       { value: "follow-session", label: "\u8DDF\u968F\u5F53\u524D\u5BF9\u8BDD\u6A21\u578B\uFF08\u63A8\u8350\uFF0C\u76F4\u63A5\u7528\u4E3B\u7A97\u53E3 /model\uFF09" },
       ...modelSpecs
     ];
     const defaultAuthor = existing?.roles.author?.model ?? "follow-session";
-    const preferredTeam = verifiedLinear.teams.find((t) => t.id === existing?.integrations.linear.defaultTeamId) ?? verifiedLinear.teams[0];
-    const teamLabels = verifiedLinear.teams.map((t) => `${t.key} \u2014 ${t.name}`);
+    const preferredTeam = optLinear.teams.find((t) => t.id === existing?.integrations.linear.defaultTeamId) ?? optLinear.teams[0];
+    const teamLabels = optLinear.teams.map((t) => `${t.key} \u2014 ${t.name}`);
     const defaultTeamLabel = preferredTeam ? `${preferredTeam.key} \u2014 ${preferredTeam.name}` : "";
+    const linearStatusText = optLinear.key ? `Linear API \u5DF2\u5C31\u7EEA${optLinear.teams.length > 0 ? ` (${optLinear.teams.length} \u4E2A\u56E2\u961F)` : ""}` : input.hasLinearMcp ? "Linear MCP \u5DF2\u8FDE\u63A5" : "\u672A\u8FDE\u63A5 Linear API\uFF08\u4EC5\u4F7F\u7528 GitHub PR\uFF09";
     const html = [
       "<form>",
       "<p><strong>\u9996\u6B21\u672C\u673A\u914D\u7F6E omp-feat-flow</strong>\uFF08\u914D\u7F6E\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\uFF0C\u53EF\u968F\u65F6\u901A\u8FC7 <code>/feat-flow-start config</code> \u4FEE\u6539\uFF09</p>",
-      `<p>\u73AF\u5883\u5C31\u7EEA\uFF1ALinear \u5DF2\u8FDE\u63A5${verifiedLinear.teams.length > 0 ? ` (${verifiedLinear.teams.length} \u4E2A\u56E2\u961F)` : ""} \xB7 <code>gh</code> ${gh2.ok ? `\u5DF2\u767B\u5F55 (${escapeHtml3(gh2.user ?? "ok")})` : "\u672A\u767B\u5F55"}</p>`,
-      ...verifiedLinear.teams.length > 1 ? [
+      `<p>\u73AF\u5883\u5C31\u7EEA\uFF1A${linearStatusText} \xB7 <code>gh</code> ${gh2.ok ? `\u5DF2\u767B\u5F55 (${escapeHtml3(gh2.user ?? "ok")})` : "\u672A\u767B\u5F55"}</p>`,
+      ...optLinear.teams.length > 1 ? [
         "<fieldset><legend>Linear \u9ED8\u8BA4\u56E2\u961F</legend>",
         `<label>\u5E38\u7528\u56E2\u961F\uFF08\u65B0\u4ED3\u5E93\u63A5\u5165\u65F6\u9ED8\u8BA4\u9884\u9009\uFF09 <select name="linearTeam">${selectOptionsHtml(teamLabels, defaultTeamLabel)}</select></label>`,
         "</fieldset>"
@@ -10435,7 +10397,7 @@ async function ensureUserOnboarding(input) {
       effort: String(submitted.reviewerEffort ?? "high")
     };
     const teamInfo = pickTeamMeta(
-      verifiedLinear.teams,
+      optLinear.teams,
       existing?.integrations.linear.defaultTeamId,
       typeof submitted.linearTeam === "string" ? submitted.linearTeam : void 0
     );
@@ -10450,8 +10412,8 @@ async function ensureUserOnboarding(input) {
       roles: { author: authorSpec, scout, coldReader, reviewer },
       integrations: {
         linear: {
-          enabled: true,
-          credentialSource: verifiedLinear.credSource,
+          enabled: Boolean(optLinear.key),
+          credentialSource: optLinear.credSource,
           ...teamInfo.defaultTeamId ? { defaultTeamId: teamInfo.defaultTeamId } : {},
           ...teamInfo.defaultTeamKey ? { defaultTeamKey: teamInfo.defaultTeamKey } : {}
         },
@@ -10462,7 +10424,7 @@ async function ensureUserOnboarding(input) {
       observedEnv: {
         configuredProviders: [...new Set(availableModels.map((m) => m.spec.split("/")[0] ?? ""))],
         ...gh2.user ? { ghUser: gh2.user } : {},
-        ...verifiedLinear.viewerId ? { linearViewerId: verifiedLinear.viewerId } : {},
+        ...optLinear.viewerId ? { linearViewerId: optLinear.viewerId } : {},
         checkedAt: (/* @__PURE__ */ new Date()).toISOString()
       }
     };
@@ -10485,7 +10447,7 @@ async function ensureUserOnboarding(input) {
       cmuxPreference: "auto"
     }
   };
-  const orderedFallbackSteps = ["welcome", "linear", "models", "github", "cmux"];
+  const orderedFallbackSteps = ["welcome", "models", "linear", "github", "cmux"];
   const pending = input.forceReconfigure ? orderedFallbackSteps : orderedFallbackSteps.filter((step) => !draft.onboarding.completedSteps.includes(step));
   if (existing?.onboarding.status === "in_progress" && !input.forceReconfigure) {
     ui.notify(`\u68C0\u6D4B\u5230\u4E0A\u6B21 feat-flow \u521D\u59CB\u5316\u672A\u5B8C\u6210\uFF0C\u5C06\u4ECE\u6B65\u9AA4 [${pending[0]}] \u7EE7\u7EED\u3002`);
@@ -10493,7 +10455,7 @@ async function ensureUserOnboarding(input) {
   if (pending.includes("welcome")) {
     const go = await ui.confirm(
       "\u6B22\u8FCE\u9996\u6B21\u4F7F\u7528 omp-feat-flow",
-      "\u8FD9\u662F\u9996\u6B21\u8FD0\u884C\u7684\u4E00\u6B21\u6027\u672C\u673A\u914D\u7F6E\uFF0C\u5C06\u4F9D\u6B21\u5B8C\u6210\uFF1A\n1. \u6821\u9A8C Linear \u8D26\u53F7\u4E0E\u8FDE\u63A5\uFF08\u524D\u7F6E\u5FC5\u9009\uFF09\n2. \u9009\u62E9\u4E3B\u529B\u5199\u4EE3\u7801\u3001\u7FFB\u4EE3\u7801\u6478\u5E95\u3001\u65B9\u6848\u67E5\u6F0F\u3001\u72EC\u7ACB CR \u6A21\u578B\n3. \u68C0\u67E5 GitHub CLI \u767B\u5F55\u72B6\u6001\n\n\u914D\u7F6E\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\uFF0C\u53EF\u968F\u65F6\u901A\u8FC7 /feat-flow-start config \u4FEE\u6539\u3002"
+      "\u8FD9\u662F\u9996\u6B21\u8FD0\u884C\u7684\u4E00\u6B21\u6027\u672C\u673A\u914D\u7F6E\uFF0C\u5C06\u4F9D\u6B21\u5B8C\u6210\uFF1A\n1. \u9009\u62E9\u4E3B\u529B\u5199\u4EE3\u7801\u3001\u7FFB\u4EE3\u7801\u6478\u5E95\u3001\u65B9\u6848\u67E5\u6F0F\u3001\u72EC\u7ACB CR \u6A21\u578B\n2. \u68C0\u67E5 GitHub CLI \u767B\u5F55\u72B6\u6001\n\n\u914D\u7F6E\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\uFF0C\u53EF\u968F\u65F6\u901A\u8FC7 /feat-flow-start config \u4FEE\u6539\u3002"
     );
     if (!go) throw new Error("Cancelled feat-flow onboarding.");
     draft = {
@@ -10503,29 +10465,29 @@ async function ensureUserOnboarding(input) {
     await saveUserConfig(draft, input.configPath);
   }
   if (pending.includes("linear")) {
-    const verifiedLinear = await ensureLinearConnectedFirst(ui);
+    const optLinear = await detectOptionalLinear();
     let selectedTeamLabel;
-    if (verifiedLinear.teams.length > 1) {
-      const preferred = verifiedLinear.teams.find((t) => t.id === draft.integrations.linear.defaultTeamId);
-      const ordered = preferred ? [preferred, ...verifiedLinear.teams.filter((t) => t.id !== preferred.id)] : verifiedLinear.teams;
+    if (optLinear.teams.length > 1) {
+      const preferred = optLinear.teams.find((t) => t.id === draft.integrations.linear.defaultTeamId);
+      const ordered = preferred ? [preferred, ...optLinear.teams.filter((t) => t.id !== preferred.id)] : optLinear.teams;
       selectedTeamLabel = await ui.select("\u9009\u62E9\u5E38\u7528\u9ED8\u8BA4 Linear \u56E2\u961F\uFF08\u65B0\u4ED3\u5E93\u63A5\u5165\u65F6\u5C06\u9ED8\u8BA4\u9884\u9009\uFF09", ordered.map((t) => `${t.key} \u2014 ${t.name}`));
       if (!selectedTeamLabel) throw new Error("Cancelled feat-flow onboarding.");
     }
-    const teamInfo = pickTeamMeta(verifiedLinear.teams, draft.integrations.linear.defaultTeamId, selectedTeamLabel);
+    const teamInfo = pickTeamMeta(optLinear.teams, draft.integrations.linear.defaultTeamId, selectedTeamLabel);
     draft = {
       ...draft,
       integrations: {
         ...draft.integrations,
         linear: {
-          enabled: true,
-          credentialSource: verifiedLinear.credSource,
+          enabled: Boolean(optLinear.key),
+          credentialSource: optLinear.credSource,
           ...teamInfo.defaultTeamId ? { defaultTeamId: teamInfo.defaultTeamId } : {},
           ...teamInfo.defaultTeamKey ? { defaultTeamKey: teamInfo.defaultTeamKey } : {}
         }
       },
       observedEnv: {
         configuredProviders: [...new Set(availableModels.map((m) => m.spec.split("/")[0] ?? ""))],
-        ...verifiedLinear.viewerId ? { linearViewerId: verifiedLinear.viewerId } : {},
+        ...optLinear.viewerId ? { linearViewerId: optLinear.viewerId } : {},
         checkedAt: (/* @__PURE__ */ new Date()).toISOString()
       },
       onboarding: { status: "in_progress", completedSteps: [.../* @__PURE__ */ new Set([...draft.onboarding.completedSteps, "linear"])] }
@@ -10653,24 +10615,16 @@ async function ensureProjectOnboarding(input) {
   const defaultWorktreeRoot = existing?.config.git.worktreeRoot ?? `../${basename3(mainRoot)}-worktrees`;
   const detectedDocs = ["apps/desktop/GLOSSARY.md", "GLOSSARY.md", "GLOSSARY-MAP.md", "CODING_STANDARDS.md", "docs/adr", "docs/agents", ".claude/rules"].filter((rel) => existsSync8(join9(mainRoot, rel)));
   let teams = [];
-  let linearQueryFailed = false;
   const linearKey = userConfig.integrations.linear.enabled ? await resolveLinearKey() : null;
   if (linearKey) {
     try {
       teams = (await linearClient(linearKey).fetchTeams?.())?.teams ?? [];
     } catch {
-      linearQueryFailed = true;
+      teams = [];
     }
   }
-  if (userConfig.integrations.linear.enabled && teams.length === 0) {
-    const msg = !linearKey ? "\u7528\u6237\u914D\u7F6E\u5DF2\u542F\u7528 Linear\uFF0C\u4F46\u5F53\u524D\u672A\u627E\u5230 Linear API Key\u3002" : linearQueryFailed ? "\u65E0\u6CD5\u8FDE\u63A5 Linear \u83B7\u53D6\u56E2\u961F\u5217\u8868\uFF08\u7F51\u7EDC\u79BB\u7EBF\u6216 API Key \u5931\u6548\uFF09\u3002" : "\u5F53\u524D Linear \u8D26\u53F7\u672A\u8FD4\u56DE\u4EFB\u4F55\u53EF\u7528\u56E2\u961F\u3002";
-    const proceedGitHubOnly = await ui.confirm(
-      "Linear \u56E2\u961F\u4E0D\u53EF\u7528",
-      `${msg}
-
-\u662F\u5426\u6682\u4EE5\u300C\u4EC5 GitHub PR (disabled)\u300D\u6A21\u5F0F\u4FDD\u5B58\u672C\u4ED3\u5E93\uFF1F\u9009 No \u5C06\u53D6\u6D88\u4EE5\u4FBF\u5148\u8054\u7F51\u6216\u8FD0\u884C /feat-flow-start config user \u4FEE\u590D\u3002`
-    );
-    if (!proceedGitHubOnly) throw new Error(`Project onboarding aborted: ${msg}`);
+  if (userConfig.integrations.linear.enabled && teams.length === 0 && !input.hasLinearMcp) {
+    ui.notify("\u672A\u83B7\u53D6\u5230 Linear \u56E2\u961F\u5217\u8868\uFF0C\u672C\u4ED3\u5E93\u5C06\u9ED8\u8BA4\u4EE5 GitHub PR \u6A21\u5F0F\u4FDD\u5B58\u3002", "info");
   }
   const preferredTeam = teams.find((t) => t.id === (existing?.config.linear?.teamId ?? userConfig.integrations.linear.defaultTeamId)) ?? teams[0];
   const defaultReviewState = existing?.config.linear?.reviewState ?? preferredTeam?.states.find((s) => /in\s*qa|in\s*review|review/i.test(s.name))?.name ?? preferredTeam?.states[0]?.name ?? "In Review";
@@ -10911,6 +10865,7 @@ async function runReconfigureMenu(rt, modeArg) {
       availableModels: rt.host.onboarding.availableModels(),
       resolveModel: rt.host.onboarding.resolveModel,
       hasProviderKey: rt.host.onboarding.hasProviderKey,
+      hasLinearMcp: rt.host.hasLinearMcp?.(),
       forceReconfigure: true,
       ...rt.host.onboarding.userConfigPath ? { configPath: rt.host.onboarding.userConfigPath } : {}
     });
@@ -10922,6 +10877,7 @@ async function runReconfigureMenu(rt, modeArg) {
       commonDir: loc.commonDir,
       ui,
       userConfig: rt.cachedUserConfig ?? fallbackUserConfig(),
+      hasLinearMcp: rt.host.hasLinearMcp?.(),
       forceReconfigure: true
     });
   }
@@ -10940,6 +10896,7 @@ async function executeStart(rt, arguments_) {
       availableModels: rt.host.onboarding.availableModels(),
       resolveModel: rt.host.onboarding.resolveModel,
       hasProviderKey: rt.host.onboarding.hasProviderKey,
+      hasLinearMcp: rt.host.hasLinearMcp?.(),
       ...rt.host.onboarding.userConfigPath ? { configPath: rt.host.onboarding.userConfigPath } : {}
     });
   }
@@ -11001,7 +10958,8 @@ async function executeStart(rt, arguments_) {
     cwd: rt.host.cwd(),
     commonDir: location.commonDir,
     ui,
-    userConfig: rt.cachedUserConfig ?? fallbackUserConfig()
+    userConfig: rt.cachedUserConfig ?? fallbackUserConfig(),
+    hasLinearMcp: rt.host.hasLinearMcp?.()
   });
   const proj = projResolved.config;
   let rawArg = trimmedArg;
@@ -12010,7 +11968,7 @@ function grillFromConversation(answers, facts) {
 }
 
 // src/index.ts
-var BUILD_ID = "ede54ed55275e9a1285ded72eb2e090c38b813b7ae00359fd86d499d5b906137";
+var BUILD_ID = "616fe13cb90ec1dfa128b5ef40bb906d2c46d989ee117a84bf45f09129e26650";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -12200,6 +12158,7 @@ function featFlow(pi) {
         return found?.mcpReadOnlyHint === true;
       },
       helperSdk: () => pi.pi,
+      hasLinearMcp: () => (pi.getAllTools?.() ?? []).some((t) => t.mcpServerName === "linear" || t.name.startsWith("mcp__linear_")),
       modelRegistry: () => context?.modelRegistry,
       model: () => context?.models.current(),
       contextUsage: () => context?.getContextUsage(),

@@ -110,7 +110,20 @@ export async function ensureLinearIssueForApproval(
 			throw new Error("A previous Linear issue creation is unsettled; supply Linear credentials to reconcile before continuing.");
 		}
 		if (linearMode === "required" && !view.issue) {
-			throw new Error("Linear issue required before implementation; set LINEAR_API_KEY / keychain omp-linear-api-key or bind an existing ID via /feat-flow-start <ID>.");
+			if (ui.hasUI) {
+				const rawId = await ui.input(
+					"当前仓库要求关联 Linear 单（若已在对话里通过 Linear MCP 建单，请粘贴单号如 DESK-1234）：",
+					"DESK-1234",
+				);
+				const id = rawId?.trim().toUpperCase();
+				if (id && /^[A-Z][A-Z0-9]+-\d+$/.test(id)) {
+					await rt.live!.kernel.apply({ kind: "bindIssue", issue: id, issueId: null }, rt.live!.binding);
+					rt.host.notify(`已绑定 Linear 单 ${id}。`);
+					return;
+				}
+				throw new Error("Linear issue required: 未输入有效单号，已取消解锁。");
+			}
+			throw new Error("Linear issue required before implementation; bind an existing ID via /feat-flow-start <ID>.");
 		}
 		return;
 	}

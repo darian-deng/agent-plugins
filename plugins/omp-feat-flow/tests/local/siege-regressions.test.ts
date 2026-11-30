@@ -622,4 +622,45 @@ test("P1 & P2 audit fixes: async bash ignored, monorepo verifiers/workSubdir, Ga
 	confirmGate1 = true;
 	await wtFlow.command("finish", "");
 	expect(wtFlow.context().phase).toBe("delivered");
+	const { deliver } = await import("../../src/delivery");
+	const deliveredView = wtFlow.context().view!;
+	const finalHead = (await git(deliveredView.worktree, ["rev-parse", "HEAD"])).trim();
+	const mcpDelivered = await deliver({
+		runId: "mcp-run",
+		worktree: deliveredView.worktree,
+		remote: "origin",
+		prBase: "staging",
+		branch: "feat/subdir-test",
+		head: finalHead,
+		integrationBase: deliveredView.currentIntegrationSha,
+		issue: "DESK-999",
+		skipLinearBackwrite: true,
+		reviewState: "In QA",
+		title: "MCP PR test",
+		proofs: deliveredView.proofs,
+		current: {
+			worktree: deliveredView.worktree,
+			base: deliveredView.currentIntegrationSha,
+			head: finalHead,
+			candidateDigest: deliveredView.approvedScope!.digest,
+			configDigest: deliveredView.scopePolicyDigest,
+			inputRevision: deliveredView.inputRevision,
+		},
+	}, {
+		git: async (command: string[], cwdArg: string) => {
+			const child = Bun.spawn(["git", "-C", cwdArg || wt, ...command], { stdout: "pipe", stderr: "pipe" });
+			const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+			return { code, stdout, stderr };
+		},
+		github: {
+			findPullRequests: async () => [{ number: 11, url: "https://example.invalid/pr/11", headRefOid: (await git(wt, ["rev-parse", "HEAD"])).trim(), body: "x", base: "staging", state: "OPEN" }],
+			createPullRequest: async () => { throw new Error("should reuse"); },
+		},
+		linear: {
+			getIssue: async () => { throw new Error("should not call linear API when skipLinearBackwrite=true"); },
+			updateIssue: async () => { throw new Error("should not call linear API when skipLinearBackwrite=true"); },
+		},
+	});
+	expect(mcpDelivered.outcome).toBe("delivered");
+	expect(mcpDelivered.detail).toContain("via Linear MCP");
 });
