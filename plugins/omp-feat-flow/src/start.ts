@@ -123,7 +123,7 @@ async function runReconfigureMenu(rt: FlowRuntime, modeArg: string): Promise<voi
 	if (!mode && ui.hasUI) {
 		const picked = await ui.select("选择要修改的配置层", [
 			"修改全部配置（个人本机 + 当前仓库）",
-			"仅修改个人本机配置（模型 / Linear Key / cmux）",
+			"仅修改个人本机配置（模型 / Linear 连接）",
 			"仅修改当前仓库配置（prBase / remote / Linear 团队）",
 		]);
 		if (!picked) return;

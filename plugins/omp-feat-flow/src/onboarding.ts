@@ -6,7 +6,6 @@ import {
 	detectProjectDrift,
 	detectUserDrift,
 	mainCheckoutRoot,
-	pendingOnboardingSteps,
 	readProject,
 	readUserConfig,
 	saveProject,
@@ -21,7 +20,6 @@ import {
 	type UserConfigV1,
 } from "./config";
 import { linearClient, resolveLinearKey, type LinearTeamSummary } from "./linear";
-import { cmuxAvailable } from "./workspace";
 
 const execute = promisify(execFile);
 
@@ -89,6 +87,7 @@ async function pickModelAndEffort(
 }
 
 async function storeLinearKeyInKeychain(key: string): Promise<boolean> {
+	if (process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN === "1") return false;
 	if (process.platform !== "darwin") return false;
 	const user = process.env.USER || "omp";
 	try {
@@ -109,40 +108,95 @@ async function checkGhCli(): Promise<{ ok: boolean; user?: string }> {
 	}
 }
 
-async function resolveAndPickLinearTeam(
-	ui: OnboardingUI,
-	key: string,
-	existingDefaultId?: string,
-): Promise<{ defaultTeamId?: string; defaultTeamKey?: string; viewerId?: string }> {
-	try {
-		const info = await linearClient(key).fetchTeams?.();
-		const viewerId = info?.viewerId;
-		const teams = info?.teams ?? [];
-		if (teams.length === 1) {
-			return {
-				...(viewerId ? { viewerId } : {}),
-				defaultTeamId: teams[0]!.id,
-				defaultTeamKey: teams[0]!.key,
-			};
+async function persistLinearKey(ui: OnboardingUI, key: string): Promise<"keychain" | "env"> {
+	const stored = await storeLinearKeyInKeychain(key);
+	if (stored) return "keychain";
+	process.env.LINEAR_API_KEY = key;
+	ui.notify("当前系统不支持 Keychain — LINEAR_API_KEY 仅对当前会话有效；如需持久化请在 shell 配置中导出。", "warning");
+	return "env";
+}
+
+interface VerifiedLinearContext {
+	key: string;
+	credSource: "env" | "keychain";
+	viewerId?: string;
+	teams: LinearTeamSummary[];
+}
+
+/**
+ * Mandatory pre-check BEFORE model configuration: ensures a Linear API key is present
+ * and passes a live API team-list query (unless OMP_FEAT_FLOW_LINEAR_OFFLINE=1 in tests).
+ */
+async function ensureLinearConnectedFirst(ui: OnboardingUI): Promise<VerifiedLinearContext> {
+	let key = await resolveLinearKey();
+	let credSource: "env" | "keychain" = process.env.LINEAR_API_KEY?.trim() ? "env" : "keychain";
+	if (!key) {
+		const pasted = await ui.input(
+			"使用 omp-feat-flow 前必须先连接 Linear — 请粘贴 Linear API Key (lin_api_...):",
+			"lin_api_...",
+			{ secret: true },
+		);
+		if (!pasted?.trim()) {
+			throw new Error("未配置 Linear API Key，已取消初始化；请先在 Linear 创建 Personal API Key 后重试。");
 		}
-		if (teams.length > 1) {
-			const preferred = teams.find(t => t.id === existingDefaultId);
-			const ordered = preferred ? [preferred, ...teams.filter(t => t.id !== preferred.id)] : teams;
-			const picked = await ui.select("选择常用默认 Linear 团队（新仓库接入时将默认预选）", ordered.map(t => `${t.key} — ${t.name}`));
-			const matched = picked ? teams.find(t => picked.startsWith(`${t.key} `)) : undefined;
-			if (matched) {
-				return {
-					...(viewerId ? { viewerId } : {}),
-					defaultTeamId: matched.id,
-					defaultTeamKey: matched.key,
-				};
-			}
-		}
-		return viewerId ? { viewerId } : {};
-	} catch {
-		ui.notify("Linear key read succeeded but team list query failed (offline?); saved credential state.", "warning");
-		return {};
+		key = pasted.trim();
+		credSource = await persistLinearKey(ui, key);
 	}
+
+	if (process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1") {
+		return { key, credSource, teams: [] };
+	}
+
+	const verify = async (candidateKey: string): Promise<{ viewerId: string; teams: LinearTeamSummary[] }> => {
+		const info = await linearClient(candidateKey).fetchTeams?.();
+		if (!info) throw new Error("Linear client does not support team verification.");
+		return info;
+	};
+
+	try {
+		const info = await verify(key);
+		if (info.teams.length === 0) {
+			throw new Error("当前 Linear 账号下未返回任何可用团队，请确认账号权限后重试。");
+		}
+		return { key, credSource, ...(info.viewerId ? { viewerId: info.viewerId } : {}), teams: info.teams };
+	} catch (err) {
+		const reason = err instanceof Error ? err.message : String(err);
+		ui.notify(`Linear 连接校验失败：${reason}`, "warning");
+		const retryKey = await ui.input(
+			"Linear 连接校验失败，请重新粘贴有效的 Linear API Key (lin_api_...)，或按 Esc 取消：",
+			"lin_api_...",
+			{ secret: true },
+		);
+		if (!retryKey?.trim()) {
+			throw new Error(`Linear 连接校验失败（${reason}），已取消初始化。`);
+		}
+		key = retryKey.trim();
+		credSource = await persistLinearKey(ui, key);
+		const retried = await verify(key).catch(retryErr => {
+			const msg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+			throw new Error(`Linear 连接校验失败（${msg}），请检查网络或 API Key 后重试。`);
+		});
+		if (retried.teams.length === 0) {
+			throw new Error("当前 Linear 账号下未返回任何可用团队，请确认账号权限后重试。");
+		}
+		return { key, credSource, ...(retried.viewerId ? { viewerId: retried.viewerId } : {}), teams: retried.teams };
+	}
+}
+
+function pickTeamMeta(
+	teams: LinearTeamSummary[],
+	preferredId?: string,
+	selectedLabel?: string,
+): { defaultTeamId?: string; defaultTeamKey?: string } {
+	if (teams.length === 0) return {};
+	if (teams.length === 1) {
+		return { defaultTeamId: teams[0]!.id, defaultTeamKey: teams[0]!.key };
+	}
+	const matched = selectedLabel
+		? teams.find(t => selectedLabel.startsWith(`${t.key} `))
+		: teams.find(t => t.id === preferredId);
+	const chosen = matched ?? teams[0]!;
+	return { defaultTeamId: chosen.id, defaultTeamKey: chosen.key };
 }
 
 export async function ensureUserOnboarding(input: {
@@ -193,26 +247,16 @@ export async function ensureUserOnboarding(input: {
 		}
 		if (drift.linearMissing) {
 			const key = await ui.input(
-				"Linear API key missing — paste key to save (or leave empty to switch Linear off):",
+				"Linear API Key 缺失 — 请粘贴 Linear API Key (lin_api_...)：",
 				"lin_api_...",
 				{ secret: true },
 			);
-			if (key?.trim()) {
-				const trimmed = key.trim();
-				const stored = await storeLinearKeyInKeychain(trimmed);
-				if (stored) {
-					repaired.integrations.linear.enabled = true;
-					repaired.integrations.linear.credentialSource = "keychain";
-				} else {
-					process.env.LINEAR_API_KEY = trimmed;
-					repaired.integrations.linear.enabled = true;
-					repaired.integrations.linear.credentialSource = "env";
-					ui.notify("Keychain unavailable on this OS — LINEAR_API_KEY set for current session only; export LINEAR_API_KEY in your shell to persist.", "warning");
-				}
-			} else {
-				repaired.integrations.linear.enabled = false;
-				repaired.integrations.linear.credentialSource = "none";
+			if (!key?.trim()) {
+				throw new Error("未提供 Linear API Key，无法继续修复配置。");
 			}
+			const trimmed = key.trim();
+			repaired.integrations.linear.enabled = true;
+			repaired.integrations.linear.credentialSource = await persistLinearKey(ui, trimmed);
 		}
 		return saveUserConfig(repaired, input.configPath);
 	}
@@ -232,20 +276,28 @@ export async function ensureUserOnboarding(input: {
 
 	// Native one-shot formDialog path when supported by the host TUI.
 	if (ui.formDialog && (input.forceReconfigure || !existing || existing.onboarding.completedSteps.length === 0)) {
-		const existingLinearKey = await resolveLinearKey();
+		const verifiedLinear = await ensureLinearConnectedFirst(ui);
 		const gh = await checkGhCli();
-		const hasCmux = await cmuxAvailable();
-		const currentCmuxPref = existing?.integrations.cmuxPreference ?? (hasCmux ? "auto" : "disabled");
 		const authorChoices: SelectChoice[] = [
 			{ value: "follow-session", label: "跟随当前对话模型（推荐，直接用主窗口 /model）" },
 			...modelSpecs,
 		];
 		const defaultAuthor = existing?.roles.author?.model ?? "follow-session";
+		const preferredTeam = verifiedLinear.teams.find(t => t.id === existing?.integrations.linear.defaultTeamId) ?? verifiedLinear.teams[0];
+		const teamLabels = verifiedLinear.teams.map(t => `${t.key} — ${t.name}`);
+		const defaultTeamLabel = preferredTeam ? `${preferredTeam.key} — ${preferredTeam.name}` : "";
 
 		const html = [
 			"<form>",
 			"<p><strong>首次本机配置 omp-feat-flow</strong>（配置仅保存在本机，可随时通过 <code>/feat-flow-start config</code> 修改）</p>",
-			`<p>环境探测：<code>gh</code> ${gh.ok ? `已登录 (${escapeHtml(gh.user ?? "ok")})` : "未登录"} · <code>cmux</code> ${hasCmux ? "可用" : "未检测到"} · Linear Key ${existingLinearKey ? "已就绪" : "未配置"}</p>`,
+			`<p>环境就绪：Linear 已连接${verifiedLinear.teams.length > 0 ? ` (${verifiedLinear.teams.length} 个团队)` : ""} · <code>gh</code> ${gh.ok ? `已登录 (${escapeHtml(gh.user ?? "ok")})` : "未登录"}</p>`,
+			...(verifiedLinear.teams.length > 1
+				? [
+					"<fieldset><legend>Linear 默认团队</legend>",
+					`<label>常用团队（新仓库接入时默认预选） <select name="linearTeam">${selectOptionsHtml(teamLabels, defaultTeamLabel)}</select></label>`,
+					"</fieldset>",
+				]
+				: []),
 			"<fieldset><legend>主力开发模型</legend>",
 			"<p>负责拆解需求、写代码和跑测试；选「跟随当前对话模型」即可随主窗口 <code>/model</code> 自由切换。</p>",
 			`<label>主力开发模型 <select name="authorModel">${selectOptionsHtml(authorChoices, defaultAuthor)}</select></label>`,
@@ -261,18 +313,6 @@ export async function ensureUserOnboarding(input: {
 			"<p><strong>3. 独立代码审查（CR）模型</strong> — 代码写完、提交 PR 前独立做一轮 Code Review，同时兼任安全与性能风险检查。建议选<strong>推理能力强</strong>的模型，深度 <code>high</code>。</p>",
 			`<label>代码审查（CR）模型 <select name="reviewerModel">${selectOptionsHtml(modelSpecs, existing?.roles.reviewer.model ?? strongGuess)}</select></label>`,
 			`<label>审查思考深度 <select name="reviewerEffort">${selectOptionsHtml(EFFORT_CHOICES, existing?.roles.reviewer.effort ?? "high")}</select></label>`,
-			"</fieldset>",
-			"<fieldset><legend>协作工具与终端偏好</legend>",
-			`<label>Linear 需求单关联 <select name="linearMode">${selectOptionsHtml([
-				{ value: "enable", label: "开启（自动关联/创建需求单，推荐）" },
-				{ value: "skip", label: "暂不使用（仅提 GitHub PR）" },
-			], existing?.integrations.linear.enabled === false && !existingLinearKey ? "skip" : "enable")}</select></label>`,
-			`<label>cmux 分屏（自动在独立窗格开工作区） <select name="cmuxPreference">${selectOptionsHtml([
-				{ value: "auto", label: "自动检测（检测到 cmux 时使用）" },
-				{ value: "enabled", label: "始终开启" },
-				{ value: "disabled", label: "关闭（都在当前终端内完成）" },
-			], currentCmuxPref)}</select></label>`,
-			`<label><input type="checkbox" name="allowUserOverrides" value="yes"${existing?.methods?.allowUserOverrides ? " checked" : ""}> 允许本机全局 skills (~/.omp/agent/skills, ~/.claude/skills) 覆盖插件内置开发规范（一般无需勾选）</label>`,
 			"</fieldset>",
 			"</form>",
 		].join("");
@@ -296,57 +336,36 @@ export async function ensureUserOnboarding(input: {
 			model: String(submitted.reviewerModel ?? strongGuess),
 			effort: String(submitted.reviewerEffort ?? "high") as RoleEffort,
 		};
-		const cmuxPref = String(submitted.cmuxPreference ?? currentCmuxPref) as "auto" | "enabled" | "disabled";
-		const allowOverrides = Array.isArray(submitted.allowUserOverrides)
-			? submitted.allowUserOverrides.includes("yes")
-			: submitted.allowUserOverrides === "yes";
-
-		let linearKey = existingLinearKey;
-		let credSource: "env" | "keychain" | "none" = process.env.LINEAR_API_KEY?.trim() ? "env" : linearKey ? "keychain" : "none";
-		if (String(submitted.linearMode ?? "enable") === "enable" && !linearKey) {
-			const pasted = await ui.input("Paste Linear API Key (lin_api_...; leave blank to skip Linear):", "lin_api_...", { secret: true });
-			if (pasted?.trim()) {
-				linearKey = pasted.trim();
-				const stored = await storeLinearKeyInKeychain(linearKey);
-				if (stored) {
-					credSource = "keychain";
-				} else {
-					process.env.LINEAR_API_KEY = linearKey;
-					credSource = "env";
-					ui.notify("Keychain unavailable — LINEAR_API_KEY set for current session only; export LINEAR_API_KEY in shell profile to persist.", "warning");
-				}
-			}
-		} else if (String(submitted.linearMode) === "skip") {
-			linearKey = null;
-			credSource = "none";
-		}
-
-		const teamInfo = linearKey ? await resolveAndPickLinearTeam(ui, linearKey, existing?.integrations.linear.defaultTeamId) : {};
+		const teamInfo = pickTeamMeta(
+			verifiedLinear.teams,
+			existing?.integrations.linear.defaultTeamId,
+			typeof submitted.linearTeam === "string" ? submitted.linearTeam : undefined,
+		);
 		if (!gh.ok) ui.notify("未检测到已登录的 gh CLI（后续开 PR 前请运行 gh auth login）。", "warning");
 
 		const completed: UserConfigV1 = {
 			schemaVersion: 1,
 			onboarding: {
 				status: "completed",
-				completedSteps: ["welcome", "models", "linear", "github", "cmux"],
+				completedSteps: ["welcome", "linear", "models", "github", "cmux"],
 				completedAt: new Date().toISOString(),
 			},
 			roles: { author: authorSpec, scout, coldReader, reviewer },
 			integrations: {
 				linear: {
-					enabled: Boolean(linearKey),
-					credentialSource: credSource,
+					enabled: true,
+					credentialSource: verifiedLinear.credSource,
 					...(teamInfo.defaultTeamId ? { defaultTeamId: teamInfo.defaultTeamId } : {}),
 					...(teamInfo.defaultTeamKey ? { defaultTeamKey: teamInfo.defaultTeamKey } : {}),
 				},
 				githubCliChecked: gh.ok,
-				cmuxPreference: cmuxPref,
+				cmuxPreference: "auto",
 			},
-			...(allowOverrides ? { methods: { allowUserOverrides: true } } : {}),
+			...(existing?.methods ? { methods: existing.methods } : {}),
 			observedEnv: {
 				configuredProviders: [...new Set(availableModels.map(m => m.spec.split("/")[0] ?? ""))],
 				...(gh.user ? { ghUser: gh.user } : {}),
-				...(teamInfo.viewerId ? { linearViewerId: teamInfo.viewerId } : {}),
+				...(verifiedLinear.viewerId ? { linearViewerId: verifiedLinear.viewerId } : {}),
 				checkedAt: new Date().toISOString(),
 			},
 		};
@@ -372,7 +391,10 @@ export async function ensureUserOnboarding(input: {
 		},
 	};
 
-	const pending = input.forceReconfigure ? ["welcome", "models", "linear", "github", "cmux"] as const : pendingOnboardingSteps(draft);
+	const orderedFallbackSteps = ["welcome", "linear", "models", "github", "cmux"] as const;
+	const pending = input.forceReconfigure
+		? orderedFallbackSteps
+		: orderedFallbackSteps.filter(step => !draft.onboarding.completedSteps.includes(step));
 	if (existing?.onboarding.status === "in_progress" && !input.forceReconfigure) {
 		ui.notify(`检测到上次 feat-flow 初始化未完成，将从步骤 [${pending[0]}] 继续。`);
 	}
@@ -380,15 +402,46 @@ export async function ensureUserOnboarding(input: {
 	if (pending.includes("welcome")) {
 		const go = await ui.confirm(
 			"欢迎首次使用 omp-feat-flow",
-			"这是首次运行的一次性本机配置，将依次设置：\n"
-			+ "1. 主力写代码、翻代码摸底、方案查漏、独立 CR 各用哪个模型\n"
-			+ "2. Linear 需求单账号与默认团队\n"
-			+ "3. GitHub CLI 与 cmux 终端分屏偏好\n\n配置仅保存在本机，可随时通过 /feat-flow-start config 修改。",
+			"这是首次运行的一次性本机配置，将依次完成：\n"
+			+ "1. 校验 Linear 账号与连接（前置必选）\n"
+			+ "2. 选择主力写代码、翻代码摸底、方案查漏、独立 CR 模型\n"
+			+ "3. 检查 GitHub CLI 登录状态\n\n配置仅保存在本机，可随时通过 /feat-flow-start config 修改。",
 		);
 		if (!go) throw new Error("Cancelled feat-flow onboarding.");
 		draft = {
 			...draft,
 			onboarding: { status: "in_progress", completedSteps: [...new Set([...draft.onboarding.completedSteps, "welcome"])] as OnboardingStep[] },
+		};
+		await saveUserConfig(draft, input.configPath);
+	}
+
+	if (pending.includes("linear")) {
+		const verifiedLinear = await ensureLinearConnectedFirst(ui);
+		let selectedTeamLabel: string | undefined;
+		if (verifiedLinear.teams.length > 1) {
+			const preferred = verifiedLinear.teams.find(t => t.id === draft.integrations.linear.defaultTeamId);
+			const ordered = preferred ? [preferred, ...verifiedLinear.teams.filter(t => t.id !== preferred.id)] : verifiedLinear.teams;
+			selectedTeamLabel = await ui.select("选择常用默认 Linear 团队（新仓库接入时将默认预选）", ordered.map(t => `${t.key} — ${t.name}`));
+			if (!selectedTeamLabel) throw new Error("Cancelled feat-flow onboarding.");
+		}
+		const teamInfo = pickTeamMeta(verifiedLinear.teams, draft.integrations.linear.defaultTeamId, selectedTeamLabel);
+		draft = {
+			...draft,
+			integrations: {
+				...draft.integrations,
+				linear: {
+					enabled: true,
+					credentialSource: verifiedLinear.credSource,
+					...(teamInfo.defaultTeamId ? { defaultTeamId: teamInfo.defaultTeamId } : {}),
+					...(teamInfo.defaultTeamKey ? { defaultTeamKey: teamInfo.defaultTeamKey } : {}),
+				},
+			},
+			observedEnv: {
+				configuredProviders: [...new Set(availableModels.map(m => m.spec.split("/")[0] ?? ""))],
+				...(verifiedLinear.viewerId ? { linearViewerId: verifiedLinear.viewerId } : {}),
+				checkedAt: new Date().toISOString(),
+			},
+			onboarding: { status: "in_progress", completedSteps: [...new Set([...draft.onboarding.completedSteps, "linear"])] as OnboardingStep[] },
 		};
 		await saveUserConfig(draft, input.configPath);
 	}
@@ -413,62 +466,15 @@ export async function ensureUserOnboarding(input: {
 		await saveUserConfig(draft, input.configPath);
 	}
 
-	if (pending.includes("linear")) {
-		let key = await resolveLinearKey();
-		let credSource: "env" | "keychain" | "none" = process.env.LINEAR_API_KEY?.trim() ? "env" : key ? "keychain" : "none";
-		if (!key) {
-			const choice = await ui.select("Linear 集成配置", [
-				"输入 Linear API Key（存入本机 Keychain）",
-				"暂时跳过 Linear（仅用 GitHub PR）",
-			]);
-			if (!choice) throw new Error("Cancelled feat-flow onboarding.");
-			if (!choice.startsWith("暂时跳过")) {
-				const pasted = await ui.input("Paste Linear API Key (lin_api_...):", "lin_api_...", { secret: true });
-				if (pasted?.trim()) {
-					key = pasted.trim();
-					const stored = await storeLinearKeyInKeychain(key);
-					if (stored) {
-						credSource = "keychain";
-					} else {
-						process.env.LINEAR_API_KEY = key;
-						credSource = "env";
-						ui.notify("Keychain unavailable — LINEAR_API_KEY set for current session only.", "warning");
-					}
-				}
-			}
-		}
-		const teamInfo = key ? await resolveAndPickLinearTeam(ui, key, draft.integrations.linear.defaultTeamId) : {};
-		draft = {
-			...draft,
-			integrations: {
-				...draft.integrations,
-				linear: {
-					enabled: Boolean(key),
-					credentialSource: credSource,
-					...(teamInfo.defaultTeamId ? { defaultTeamId: teamInfo.defaultTeamId } : {}),
-					...(teamInfo.defaultTeamKey ? { defaultTeamKey: teamInfo.defaultTeamKey } : {}),
-				},
-			},
-			observedEnv: {
-				configuredProviders: [...new Set(availableModels.map(m => m.spec.split("/")[0] ?? ""))],
-				...(teamInfo.viewerId ? { linearViewerId: teamInfo.viewerId } : {}),
-				checkedAt: new Date().toISOString(),
-			},
-			onboarding: { status: "in_progress", completedSteps: [...new Set([...draft.onboarding.completedSteps, "linear"])] as OnboardingStep[] },
-		};
-		await saveUserConfig(draft, input.configPath);
-	}
-
 	if (pending.includes("github") || pending.includes("cmux")) {
 		const gh = await checkGhCli();
 		if (!gh.ok) ui.notify("未检测到已登录的 gh CLI（后续开 PR 前请运行 gh auth login）。", "warning");
-		const hasCmux = await cmuxAvailable();
 		draft = {
 			...draft,
 			integrations: {
 				...draft.integrations,
 				githubCliChecked: gh.ok,
-				cmuxPreference: hasCmux ? "auto" : "disabled",
+				cmuxPreference: "auto",
 			},
 			observedEnv: {
 				configuredProviders: draft.observedEnv?.configuredProviders ?? [],
@@ -478,7 +484,7 @@ export async function ensureUserOnboarding(input: {
 			},
 			onboarding: {
 				status: "completed",
-				completedSteps: ["welcome", "models", "linear", "github", "cmux"],
+				completedSteps: ["welcome", "linear", "models", "github", "cmux"],
 				completedAt: new Date().toISOString(),
 			},
 		};

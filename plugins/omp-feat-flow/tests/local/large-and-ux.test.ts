@@ -121,6 +121,11 @@ async function setupProject(fixture: GitFixture, linear: { mode: "disabled" | "r
 }
 
 test("natural-language /feat-flow-start derives slug, resolves collisions, preserves initialTask across slices, and supports /feat-flow-start config", async () => {
+	const prevOffline = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
+	const prevSkipKc = process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN;
+	process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = "1";
+	process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN = "1";
+	try {
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
 	const loc = await setupProject(fixture);
@@ -203,6 +208,12 @@ test("natural-language /feat-flow-start derives slug, resolves collisions, prese
 	// 5) /feat-flow-start config works even inside an active ready run (since /feat-flow-config was removed)
 	await expect(wtFlow.command("start", "config")).resolves.toBeUndefined();
 	expect(reconfigured).toBe(1);
+	} finally {
+		if (prevOffline === undefined) delete process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
+		else process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = prevOffline;
+		if (prevSkipKc === undefined) delete process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN;
+		else process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN = prevSkipKc;
+	}
 });
 
 test("commands prune feat-flow-design and feat-flow-config, and plan auto-opens tech-design.html once in interactive UI", async () => {
@@ -818,31 +829,45 @@ test("large diffs (>60KB) emit truncated/omitted file pointers to reviewer & sec
 	fixtures.push(fixture);
 	const loc = await setupProject(fixture);
 
-	// Capture user + project onboarding forms
-	await ensureUserOnboarding({
-		configPath: tmpUserCfg,
-		forceReconfigure: true,
-		availableModels: [{ spec: "p/m1", label: "p/m1" }, { spec: "p/m2", label: "p/m2" }],
-		resolveModel: () => true,
-		hasProviderKey: async () => true,
-		ui: {
-			hasUI: true,
-			notify: () => {},
-			confirm: async () => true,
-			select: async () => undefined,
-			input: async () => undefined,
-			formDialog: async (html: string) => {
-				capturedForms.push({ name: "user-onboarding", html });
-				return {
-					authorModel: "follow-session", authorEffort: "high",
-					scoutModel: "p/m1", scoutEffort: "medium",
-					coldReaderModel: "p/m1", coldReaderEffort: "medium",
-					reviewerModel: "p/m2", reviewerEffort: "high",
-					linearMode: "skip", cmuxPreference: "auto",
-				};
+	const prevLin = process.env.LINEAR_API_KEY;
+	const prevOffline = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
+	const prevSkipKc = process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN;
+	process.env.LINEAR_API_KEY = "lin_api_test_ux";
+	process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = "1";
+	process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN = "1";
+	try {
+		// Capture user + project onboarding forms
+		await ensureUserOnboarding({
+			configPath: tmpUserCfg,
+			forceReconfigure: true,
+			availableModels: [{ spec: "p/m1", label: "p/m1" }, { spec: "p/m2", label: "p/m2" }],
+			resolveModel: () => true,
+			hasProviderKey: async () => true,
+			ui: {
+				hasUI: true,
+				notify: () => {},
+				confirm: async () => true,
+				select: async () => undefined,
+				input: async () => undefined,
+				formDialog: async (html: string) => {
+					capturedForms.push({ name: "user-onboarding", html });
+					return {
+						authorModel: "follow-session", authorEffort: "high",
+						scoutModel: "p/m1", scoutEffort: "medium",
+						coldReaderModel: "p/m1", coldReaderEffort: "medium",
+						reviewerModel: "p/m2", reviewerEffort: "high",
+					};
+				},
 			},
-		},
-	});
+		});
+	} finally {
+		if (prevLin === undefined) delete process.env.LINEAR_API_KEY;
+		else process.env.LINEAR_API_KEY = prevLin;
+		if (prevOffline === undefined) delete process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
+		else process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = prevOffline;
+		if (prevSkipKc === undefined) delete process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN;
+		else process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN = prevSkipKc;
+	}
 	await ensureProjectOnboarding({
 		cwd: fixture.source,
 		commonDir: loc.commonDir,

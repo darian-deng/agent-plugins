@@ -29,19 +29,37 @@ test("ensureUserOnboarding guides first-time setup, persists partial progress on
 		select: async title => {
 			step += 1;
 			if (title.includes("author")) return "跟随当前 omp 会话 /model（推荐，不强抢临时切换）";
-			if (title.includes("Select model")) return step <= 4 ? "proxy/fast-model" : "proxy/review-model";
-			if (title.includes("thinking effort")) return title.includes("reviewer") ? "high" : "medium";
-			if (title.includes("Linear")) return undefined;
+			if (title.includes("Select model")) return step <= 2 ? "proxy/fast-model" : undefined;
 			return undefined;
 		},
-		input: async () => undefined,
+		input: async () => "lin_api_test_key",
 	};
 
 	const prevLin = process.env.LINEAR_API_KEY;
 	const prevSkipKc = process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN;
+	const prevOffline = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
 	delete process.env.LINEAR_API_KEY;
 	process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN = "1";
+	process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = "1";
 	try {
+		// Without a Linear key, onboarding must fail BEFORE ever prompting for models
+		let modelPrompted = false;
+		await expect(ensureUserOnboarding({
+			ui: {
+				hasUI: true,
+				notify: () => {},
+				confirm: async () => true,
+				select: async () => { modelPrompted = true; return undefined; },
+				input: async () => undefined,
+			},
+			availableModels: models,
+			resolveModel: spec => models.some(m => m.spec === spec),
+			hasProviderKey: async () => true,
+			configPath: join(dir, "no-linear.json"),
+		})).rejects.toThrow(/Linear API Key/);
+		expect(modelPrompted).toBe(false);
+
+		// Partial interruption during models keeps welcome + linear completed
 		await expect(ensureUserOnboarding({
 			ui: interruptedUi,
 			availableModels: models,
@@ -52,8 +70,8 @@ test("ensureUserOnboarding guides first-time setup, persists partial progress on
 
 		const partial = readUserConfig(cfgPath);
 		expect(partial?.onboarding.status).toBe("in_progress");
-		expect(partial?.onboarding.completedSteps).toEqual(["welcome", "models"]);
-		expect(partial?.roles.reviewer).toEqual({ model: "proxy/review-model", effort: "high" });
+		expect(partial?.onboarding.completedSteps).toEqual(["welcome", "linear"]);
+		expect(partial?.integrations.linear.enabled).toBe(true);
 
 		const askedTitles: string[] = [];
 		const resumeUi: OnboardingUI = {
@@ -62,10 +80,12 @@ test("ensureUserOnboarding guides first-time setup, persists partial progress on
 			confirm: async title => { askedTitles.push(title); return true; },
 			select: async title => {
 				askedTitles.push(title);
-				if (title.includes("Linear")) return "暂时跳过 Linear（仅用 GitHub PR）";
+				if (title.includes("author")) return "跟随当前 omp 会话 /model（推荐，不强抢临时切换）";
+				if (title.includes("Select model")) return title.includes("reviewer") ? "proxy/review-model" : "proxy/fast-model";
+				if (title.includes("thinking effort")) return title.includes("reviewer") ? "high" : "medium";
 				return undefined;
 			},
-			input: async () => undefined,
+			input: async title => { askedTitles.push(title); return undefined; },
 		};
 
 		const completed = await ensureUserOnboarding({
@@ -76,10 +96,12 @@ test("ensureUserOnboarding guides first-time setup, persists partial progress on
 			configPath: cfgPath,
 		});
 		expect(completed.onboarding.status).toBe("completed");
+		expect(completed.roles.reviewer).toEqual({ model: "proxy/review-model", effort: "high" });
 		expect(askedTitles.some(t => t.includes("欢迎首次使用"))).toBe(false);
-		expect(askedTitles.some(t => t.includes("Select model"))).toBe(false);
-		expect(askedTitles.some(t => t.includes("Linear"))).toBe(true);
+		expect(askedTitles.some(t => t.includes("Linear API Key"))).toBe(false);
+		expect(askedTitles.some(t => t.includes("Select model"))).toBe(true);
 
+		process.env.LINEAR_API_KEY = "lin_api_test_key";
 		const repaired = await ensureUserOnboarding({
 			ui: {
 				hasUI: true,
@@ -96,8 +118,11 @@ test("ensureUserOnboarding guides first-time setup, persists partial progress on
 		expect(repaired.roles.reviewer).toEqual({ model: "proxy/fast-model", effort: "high" });
 	} finally {
 		if (prevLin !== undefined) process.env.LINEAR_API_KEY = prevLin;
+		else delete process.env.LINEAR_API_KEY;
 		if (prevSkipKc === undefined) delete process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN;
 		else process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN = prevSkipKc;
+		if (prevOffline === undefined) delete process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
+		else process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = prevOffline;
 	}
 });
 
@@ -108,7 +133,9 @@ test("ensureUserOnboarding and ensureProjectOnboarding support single-shot ui.fo
 	const models = [{ spec: "proxy/fast", label: "proxy/fast" }, { spec: "proxy/strong", label: "proxy/strong" }];
 
 	const prevLin = process.env.LINEAR_API_KEY;
-	delete process.env.LINEAR_API_KEY;
+	const prevOffline = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
+	process.env.LINEAR_API_KEY = "lin_api_test_form";
+	process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = "1";
 	process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN = "1";
 	try {
 		let userFormCalls = 0;
@@ -122,6 +149,9 @@ test("ensureUserOnboarding and ensureProjectOnboarding support single-shot ui.fo
 				formDialog: async html => {
 					userFormCalls += 1;
 					expect(html).toContain("<form>");
+					expect(html).not.toContain("cmuxPreference");
+					expect(html).not.toContain("allowUserOverrides");
+					expect(html).not.toContain("linearMode");
 					return {
 						authorModel: "follow-session",
 						authorEffort: "high",
@@ -131,8 +161,6 @@ test("ensureUserOnboarding and ensureProjectOnboarding support single-shot ui.fo
 						coldReaderEffort: "medium",
 						reviewerModel: "proxy/strong",
 						reviewerEffort: "high",
-						linearMode: "skip",
-						cmuxPreference: "disabled",
 					};
 				},
 			},
@@ -143,8 +171,8 @@ test("ensureUserOnboarding and ensureProjectOnboarding support single-shot ui.fo
 		});
 		expect(userFormCalls).toBe(1);
 		expect(userCfg.roles.author).toBeNull();
-		expect(userCfg.integrations.cmuxPreference).toBe("disabled");
-
+		expect(userCfg.integrations.cmuxPreference).toBe("auto");
+		expect(userCfg.integrations.linear.enabled).toBe(true);
 		const fixture = await gitFixture();
 		try {
 			await git(fixture.seed, ["push", "origin", "main:staging"]);
@@ -152,6 +180,7 @@ test("ensureUserOnboarding and ensureProjectOnboarding support single-shot ui.fo
 			await git(fixture.source, ["remote", "set-url", "origin", "https://github.com/acme/demo-repo.git"]);
 			const loc = await inspectRepository(fixture.source);
 
+			delete process.env.LINEAR_API_KEY;
 			// If user enabled Linear but key is missing/offline, cancelling confirmation aborts instead of silent downgrade!
 			const enabledLinearUser = { ...userCfg, integrations: { ...userCfg.integrations, linear: { enabled: true, credentialSource: "env" as const } } };
 			await expect(ensureProjectOnboarding({
@@ -193,6 +222,9 @@ test("ensureUserOnboarding and ensureProjectOnboarding support single-shot ui.fo
 		}
 	} finally {
 		if (prevLin !== undefined) process.env.LINEAR_API_KEY = prevLin;
+		else delete process.env.LINEAR_API_KEY;
+		if (prevOffline === undefined) delete process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
+		else process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = prevOffline;
 		delete process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN;
 	}
 });

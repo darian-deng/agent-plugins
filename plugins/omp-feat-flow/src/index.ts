@@ -450,7 +450,9 @@ export default function featFlow(pi: ExtensionAPI): void {
 					await controller().command(name, args);
 					refreshUI(ctx);
 				} catch (error) {
-					ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+					const msg = error instanceof Error ? error.message : String(error);
+					pi.logger.info(`feat-flow-${name} error: ${msg}`);
+					ctx.ui.notify(msg, "error");
 					refreshUI(ctx);
 					throw error;
 				}

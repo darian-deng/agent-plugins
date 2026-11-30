@@ -145,17 +145,50 @@ export function linearClient(key: string): LinearClient {
 			}
 		},
 		async fetchTeams() {
-			const data = await call(`query { viewer { id } teams(first: 100) { nodes { id key name states(first: 100) { nodes { id name type } } } } }`) as {
-				viewer?: { id?: string };
-				teams?: { nodes?: Array<{ id: string; key: string; name: string; states?: { nodes?: Array<{ id: string; name: string; type: string }> } }> };
-			};
+			const [teamsData, statesData] = await Promise.all([
+				call(`query { viewer { id } teams(first: 100) { nodes { id key name } } }`) as Promise<{
+					viewer?: { id?: string };
+					teams?: { nodes?: Array<{ id: string; key: string; name: string }> };
+				}>,
+				call(`query { workflowStates(first: 250) { nodes { id name type team { id } } pageInfo { hasNextPage endCursor } } }`) as Promise<{
+					workflowStates?: {
+						nodes?: Array<{ id: string; name: string; type: string; team?: { id?: string } | null }>;
+						pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+					};
+				}>,
+			]);
+			const allStates = [...(statesData.workflowStates?.nodes ?? [])];
+			let hasNext = Boolean(statesData.workflowStates?.pageInfo?.hasNextPage);
+			let cursor = statesData.workflowStates?.pageInfo?.endCursor ?? null;
+			for (let page = 0; page < 4 && hasNext && cursor; page += 1) {
+				const nextPage = await call(
+					`query($after: String!) { workflowStates(first: 250, after: $after) { nodes { id name type team { id } } pageInfo { hasNextPage endCursor } } }`,
+					{ after: cursor },
+				) as {
+					workflowStates?: {
+						nodes?: Array<{ id: string; name: string; type: string; team?: { id?: string } | null }>;
+						pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+					};
+				};
+				allStates.push(...(nextPage.workflowStates?.nodes ?? []));
+				hasNext = Boolean(nextPage.workflowStates?.pageInfo?.hasNextPage);
+				cursor = nextPage.workflowStates?.pageInfo?.endCursor ?? null;
+			}
+			const statesByTeam = new Map<string, Array<{ id: string; name: string; type: string }>>();
+			for (const s of allStates) {
+				const teamId = s.team?.id;
+				if (!teamId) continue;
+				const list = statesByTeam.get(teamId) ?? [];
+				list.push({ id: String(s.id), name: String(s.name), type: String(s.type) });
+				statesByTeam.set(teamId, list);
+			}
 			return {
-				viewerId: String(data.viewer?.id ?? ""),
-				teams: (data.teams?.nodes ?? []).map(t => ({
+				viewerId: String(teamsData.viewer?.id ?? ""),
+				teams: (teamsData.teams?.nodes ?? []).map(t => ({
 					id: String(t.id),
 					key: String(t.key),
 					name: String(t.name),
-					states: (t.states?.nodes ?? []).map(s => ({ id: String(s.id), name: String(s.name), type: String(s.type) })),
+					states: statesByTeam.get(String(t.id)) ?? [],
 				})),
 			};
 		},
@@ -165,10 +198,10 @@ export function linearClient(key: string): LinearClient {
 					viewer { id name }
 					team(id: $id) {
 						id key name
-						states(first: 100) { nodes { id name type } }
+						states(first: 50) { nodes { id name type } }
 						labels(first: 100) { nodes { id name } }
-						projects(first: 100, filter: { state: { nin: ["completed", "canceled"] } }) {
-							nodes { id name projectMilestones(first: 100) { nodes { id name } } }
+						projects(first: 50, filter: { state: { nin: ["completed", "canceled"] } }) {
+							nodes { id name projectMilestones(first: 20) { nodes { id name } } }
 						}
 						activeCycle { id number name }
 					}
