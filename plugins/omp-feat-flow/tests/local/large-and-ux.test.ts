@@ -162,10 +162,13 @@ test("natural-language /feat-flow-start derives slug, resolves collisions, prese
 
 	// 3) Differing NL sharing ASCII prefix gets -2 collision suffix rather than adopting unrelated run
 	await launcher.command("start", "Fix login");
-	// Also test lowercase Linear URL normalization
+	// Also test lowercase Linear URL normalization and URL + trailing natural-language notes
 	await launcher.command("start", "https://linear.app/acme/issue/desk-42/fix-bug");
+	await launcher.command("start", "https://linear.app/acme/issue/desk-99/upgrade 补充说明：注意时区兼容");
 	const catalog3 = await discoverRuns(loc.commonDir, fixture.source);
 	expect(catalog3.runs.some(r => r.issue === "DESK-42" && r.runId === "desk-42")).toBe(true);
+	const desk99 = catalog3.runs.find(r => r.issue === "DESK-99" && r.runId === "desk-99");
+	expect(desk99?.initialTask).toContain("注意时区兼容");
 
 	// 4) Inside worktree: initialTask survives slice.update (which mutates currentTask) & appears in Recovery Brief
 	const wtFlow = createFlow(makeHost(r1.worktree, {

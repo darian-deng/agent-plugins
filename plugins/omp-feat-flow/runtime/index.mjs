@@ -10790,15 +10790,24 @@ function parseStartTarget(raw, teamKey) {
   if (!input) {
     throw new Error("\u8BF7\u63D0\u4F9B\u9700\u6C42\u63CF\u8FF0\u6216 Linear \u5355\u53F7/\u94FE\u63A5\uFF0C\u4F8B\u5982 /feat-flow-start \u767B\u5F55\u8D85\u65F6\u81EA\u52A8\u91CD\u8BD5 \u6216 /feat-flow-start DESK-1234\u3002");
   }
-  const bare = /^([A-Z][A-Z0-9]+)-(\d+)$/.exec(input);
-  const lowerIssue = teamKey ? new RegExp(`^(${escapeRegExp(teamKey)})-(\\d+)$`, "i").exec(input) : null;
-  const url = /^https?:\/\/linear\.app\/[^/]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:[/?#].*)?$/i.exec(input);
-  const issueMatch = bare ?? url ?? (lowerIssue ? [input, teamKey, lowerIssue[2]] : null);
-  if (issueMatch) {
+  const urlMatch = /https?:\/\/linear\.app\/[^/\s]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:\/[^\s?#]*)?(?:[?#][^\s]*)?/i.exec(input);
+  const bare = /^([A-Z][A-Z0-9]+)-(\d+)(?:\s+([\s\S]+))?$/.exec(input);
+  const lowerIssue = teamKey ? new RegExp(`^(${escapeRegExp(teamKey)})-(\\d+)(?:\\s+([\\s\\S]+))?$`, "i").exec(input) : null;
+  if (urlMatch) {
+    const extraNotes = input.replace(urlMatch[0], "").trim();
     return {
-      slug: `${issueMatch[1].toLowerCase()}-${issueMatch[2]}`,
-      boundIssue: `${issueMatch[1].toUpperCase()}-${issueMatch[2]}`,
-      initialTask: null
+      slug: `${urlMatch[1].toLowerCase()}-${urlMatch[2]}`,
+      boundIssue: `${urlMatch[1].toUpperCase()}-${urlMatch[2]}`,
+      initialTask: extraNotes ? extraNotes.slice(0, 800) : null
+    };
+  }
+  const idMatch = bare ?? (lowerIssue ? [input, teamKey, lowerIssue[2], lowerIssue[3]] : null);
+  if (idMatch) {
+    const extraNotes = typeof idMatch[3] === "string" ? idMatch[3].trim() : "";
+    return {
+      slug: `${idMatch[1].toLowerCase()}-${idMatch[2]}`,
+      boundIssue: `${idMatch[1].toUpperCase()}-${idMatch[2]}`,
+      initialTask: extraNotes ? extraNotes.slice(0, 800) : null
     };
   }
   return {
@@ -10999,7 +11008,11 @@ async function executeStart(rt, arguments_) {
   let initialTask = selectedExistingRunId ? null : parsed?.initialTask ?? null;
   if (boundIssue) {
     const issueSummary = await verifyLinearIssue(rt, boundIssue, location.commonDir);
-    if (issueSummary) initialTask = issueSummary;
+    if (issueSummary) {
+      initialTask = initialTask ? `${issueSummary}
+
+\u8865\u5145\u8BF4\u660E\uFF1A${initialTask}`.slice(0, 1200) : issueSummary;
+    }
   }
   if (existingHere) {
     const binding = { processInstanceId: rt.host.processInstanceId, sessionId: rt.host.sessionId(), contextEpoch: 0 };
@@ -11260,63 +11273,92 @@ function activeSlice(view) {
   if (!view.plan) return null;
   return view.plan.slices.find((s) => s.status !== "done") ?? null;
 }
-function buildStageWidget(view, usage) {
-  const pct = usage ? `${Math.round(usage.percent)}%` : "--";
-  const issueLabel = view.issue ?? (view.project?.config.linear?.mode === "disabled" ? "GH-only" : "\u672A\u7ED1\u5355");
-  const tierLabel = view.profile ? `${view.profile.tier}` : "align";
+function waitingReasonLabel(reason) {
+  switch (reason) {
+    case "owner-recovery":
+      return "\u9700\u91CD\u65B0\u63A5\u7BA1\u6743\u9650";
+    case "context-rebind":
+      return "\u4F1A\u8BDD\u5DF2\u5207\u6362\uFF0C\u9700\u786E\u8BA4\u63A5\u7BA1";
+    case "operation-result-unknown":
+      return "\u4E0A\u6B21\u5916\u90E8\u64CD\u4F5C\u7ED3\u679C\u672A\u786E\u8BA4";
+    case "operation-in-flight":
+      return "\u4E0A\u6B21\u5916\u90E8\u64CD\u4F5C\u5C1A\u672A\u7ED3\u675F";
+    case "bound-material-unavailable":
+      return "\u65B9\u6848\u6587\u4EF6\u6821\u9A8C\u5F02\u5E38";
+    default:
+      return reason || "\u7B49\u5F85\u6062\u590D";
+  }
+}
+function buildStageWidget(view, _usage) {
   const totalSlices = view.plan?.slices.length ?? 0;
   const doneSlices = view.plan?.slices.filter((s) => s.status === "done").length ?? 0;
   const nextSlice = activeSlice(view);
-  const sliceTag = totalSlices > 0 ? `[${Math.min(doneSlices + (nextSlice ? 1 : 0), totalSlices)}/${totalSlices}]` : "";
+  const curStep = totalSlices > 0 ? Math.min(doneSlices + (nextSlice ? 1 : 0), totalSlices) : 0;
+  const sliceTag = totalSlices > 0 ? ` [${curStep}/${totalSlices}]` : "";
+  const gateKind = view.pendingGate?.kind ?? view.gateToken?.kind;
   let chain = "";
   if (view.phase === "alignment") {
-    chain = view.gateToken?.kind === "plan-approval" ? "\u2713 \u5BF9\u9F50 \u2500\u2500 \u25C9 \u65B9\u6848\u5F85\u6279 \u2500\u2500 \u25CB \u5B9E\u73B0 \u2500\u2500 \u25CB \u4EA4\u4ED8" : "\u25C9 \u5BF9\u9F50 \u2500\u2500 \u25CB \u65B9\u6848 \u2500\u2500 \u25CB \u5B9E\u73B0 \u2500\u2500 \u25CB \u4EA4\u4ED8";
+    chain = gateKind === "plan-approval" ? "\u2713 \u9700\u6C42\u786E\u8BA4 \u2500\u2500 \u25C9 \u5F85\u5BA1\u65B9\u6848 \u2500\u2500 \u25CB \u5F00\u53D1 \u2500\u2500 \u25CB \u63D0PR" : "\u25C9 \u9700\u6C42\u786E\u8BA4 \u2500\u2500 \u25CB \u65B9\u6848 \u2500\u2500 \u25CB \u5F00\u53D1 \u2500\u2500 \u25CB \u63D0PR";
   } else if (view.phase === "implementation") {
-    const gKind = view.pendingGate?.kind ?? view.gateToken?.kind;
-    chain = gKind === "delivery" ? `\u2713 \u5BF9\u9F50 \u2500\u2500 \u2713 \u65B9\u6848 \u2500\u2500 \u2713 \u5B9E\u73B0 ${sliceTag} \u2500\u2500 \u25C9 \u4EA4\u4ED8\u5F85\u6279` : gKind === "checkpoint-review" ? `\u2713 \u5BF9\u9F50 \u2500\u2500 \u2713 \u65B9\u6848 \u2500\u2500 \u23F8 \u4E2D\u6BB5\u590D\u6838 ${sliceTag} \u2500\u2500 \u25CB \u4EA4\u4ED8` : gKind === "amendment-approval" ? `\u2713 \u5BF9\u9F50 \u2500\u2500 \u25C9 \u65B9\u6848\u8C03\u6574\u5F85\u6279 \u2500\u2500 \u25CB \u5B9E\u73B0 ${sliceTag} \u2500\u2500 \u25CB \u4EA4\u4ED8` : `\u2713 \u5BF9\u9F50 \u2500\u2500 \u2713 \u65B9\u6848 \u2500\u2500 \u25C9 \u5B9E\u73B0 ${sliceTag} \u2500\u2500 \u25CB \u4EA4\u4ED8`;
+    chain = gateKind === "delivery" ? `\u2713 \u9700\u6C42\u786E\u8BA4 \u2500\u2500 \u2713 \u65B9\u6848 \u2500\u2500 \u2713 \u5F00\u53D1${sliceTag} \u2500\u2500 \u25C9 \u5F85\u63D0PR` : gateKind === "checkpoint-review" ? `\u2713 \u9700\u6C42\u786E\u8BA4 \u2500\u2500 \u2713 \u65B9\u6848 \u2500\u2500 \u23F8 \u4E2D\u6BB5\u68C0\u67E5${sliceTag} \u2500\u2500 \u25CB \u63D0PR` : gateKind === "amendment-approval" ? `\u2713 \u9700\u6C42\u786E\u8BA4 \u2500\u2500 \u25C9 \u8C03\u6574\u5F85\u6279 \u2500\u2500 \u25CB \u5F00\u53D1${sliceTag} \u2500\u2500 \u25CB \u63D0PR` : `\u2713 \u9700\u6C42\u786E\u8BA4 \u2500\u2500 \u2713 \u65B9\u6848 \u2500\u2500 \u25C9 \u5F00\u53D1${sliceTag} \u2500\u2500 \u25CB \u63D0PR`;
   } else if (view.phase === "delivery") {
-    chain = "\u2713 \u5BF9\u9F50 \u2500\u2500 \u2713 \u65B9\u6848 \u2500\u2500 \u2713 \u5B9E\u73B0 \u2500\u2500 \u25C9 \u4EA4\u4ED8\u4E2D";
+    chain = "\u2713 \u9700\u6C42\u786E\u8BA4 \u2500\u2500 \u2713 \u65B9\u6848 \u2500\u2500 \u2713 \u5F00\u53D1 \u2500\u2500 \u25C9 \u4EA4\u4ED8\u4E2D";
   } else {
-    chain = "\u2713 \u5BF9\u9F50 \u2500\u2500 \u2713 \u65B9\u6848 \u2500\u2500 \u2713 \u5B9E\u73B0 \u2500\u2500 \u2713 \u5DF2\u4EA4\u4ED8";
+    chain = "\u2713 \u9700\u6C42\u786E\u8BA4 \u2500\u2500 \u2713 \u65B9\u6848 \u2500\u2500 \u2713 \u5F00\u53D1 \u2500\u2500 \u2713 \u5DF2\u63D0PR";
   }
-  const line1 = `${chain} \u2502 ${issueLabel} \u2502 ${tierLabel} \u2502 ctx ${pct}`;
+  const issueSuffix = view.issue ? ` \u2502 ${view.issue}` : "";
+  const tierText = view.profile ? view.profile.tier === "small" ? "\u5C0F\u578B" : view.profile.tier === "medium" ? "\u4E2D\u578B" : "\u5927\u578B" : "";
+  const tierSuffix = tierText ? ` \xB7 ${tierText}` : "";
+  const line1 = `${chain}${issueSuffix}${tierSuffix}`;
   let line2 = "";
-  const gateKind = view.pendingGate?.kind ?? view.gateToken?.kind;
-  if (view.knowledgeCandidate) {
-    line2 = `\u5F85\u6279\u77E5\u8BC6\u66F4\u65B0\uFF1A${view.knowledgeCandidate.path}`;
-  } else if (gateKind === "checkpoint-review") {
-    line2 = `\u4E2D\u6BB5\u590D\u6838\u70B9 (${view.pendingGate?.afterSliceId ?? ""}) \u2014 \u67E5\u770B\u8FDB\u5EA6\u6216\u8C03\u6574\u5269\u4F59\u5207\u7247`;
-  } else if (gateKind === "amendment-approval") {
-    line2 = `\u65B9\u6848\u8C03\u6574\u5F85\u6279 (${view.pendingAmendment?.plan.slices.length ?? totalSlices} \u4E2A\u5207\u7247)`;
-  } else if (view.phase === "alignment") {
-    const open2 = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
-    line2 = gateKind === "plan-approval" ? `\u5DF2\u751F\u6210\u65B9\u6848 (${totalSlices} \u4E2A\u4E32\u884C\u5207\u7247) \xB7 \u5DF2\u81EA\u52A8\u8F93\u51FA\u8BBE\u8BA1\u89C6\u56FE` : view.initialTask ? `\u9700\u6C42\uFF1A${view.initialTask.replace(/\s+/g, " ").slice(0, 48)}` : `\u672A\u51B3\u8FB9\u754C (${open2.length}/5): ${open2.join(", ") || "\u65E0"}`;
-  } else if (view.phase === "implementation") {
-    line2 = nextSlice ? `\u5F53\u524D\u5207\u7247 ${nextSlice.id}: ${nextSlice.behavior}` : `\u5168\u90E8 ${totalSlices} \u4E2A\u5207\u7247\u5DF2\u5B8C\u6210`;
-  } else if (view.phase === "delivery") {
-    line2 = "\u6B63\u5728\u6267\u884C\u540C\u6B65\u3001\u72EC\u7ACB\u5BA1\u67E5\u3001PR \u521B\u5EFA\u4E0E Linear \u56DE\u5199";
-  } else {
-    line2 = "\u4EA4\u4ED8\u5DF2\u5B8C\u6210\uFF0C\u53EF\u5728\u4E0B\u65B9\u9009\u62E9 Retro \u6216\u5DE5\u4F5C\u533A\u6536\u5C3E";
-  }
-  let line3 = "";
+  let shortStage = "";
   if (view.readiness === "blocked") {
-    line3 = `\u26D4 \u963B\u585E\u4E2D (${view.waitingReason ?? "blocked"}) \u2014 \u8FD0\u884C /feat-flow-start \u6216 /feat-flow-status \u6062\u590D`;
+    line2 = `\u26D4 \u5DF2\u6682\u505C\uFF08${waitingReasonLabel(view.waitingReason)}\uFF09\uFF0C\u8FD0\u884C /feat-flow-start \u6062\u590D`;
+    shortStage = "\u5DF2\u6682\u505C";
   } else if (view.contextWrapUp) {
-    line3 = view.contextWrapUp.checkpointed ? "\u2713 \u65AD\u70B9\u5DF2\u4FDD\u5B58 \xB7 \u968F\u65F6\u6572 /clear \u540E\u76F4\u63A5\u8BF4\u300C\u7EE7\u7EED\u300D\u63A5\u7EED\u4E0B\u4E00\u5207\u7247" : `\u26A0\uFE0F \u4E0A\u4E0B\u6587 ${Math.round(view.contextWrapUp.atPct)}% \u2014 AI \u6B63\u5728\u6536\u5C3E\u5F53\u524D\u5207\u7247\u5E76\u4FDD\u5B58\u65AD\u70B9`;
-  } else if (view.gateToken || view.pendingGate) {
-    const cmdHint = gateKind === "delivery" ? "/feat-flow-finish" : "/feat-flow-approve";
-    line3 = `\u23F8 \u7B49\u4F60 Gate \u62CD\u677F\uFF1A\u6309\u5F39\u51FA\u6846\u786E\u8BA4\uFF08\u6216\u804A\u5B8C\u540E\u6572 ${cmdHint}\uFF09`;
+    if (view.contextWrapUp.checkpointed) {
+      line2 = "\u2713 \u8FDB\u5EA6\u5DF2\u4FDD\u5B58\uFF1A\u76F4\u63A5\u8F93\u5165 /clear \u6E05\u7A7A\u540E\u56DE\u590D\u300C\u7EE7\u7EED\u300D\u5373\u53EF\u65E0\u7F1D\u8854\u63A5";
+      shortStage = "\u8BF7 /clear";
+    } else {
+      line2 = `\u26A0\uFE0F \u672C\u7A97\u53E3\u5BF9\u8BDD\u8F83\u957F\uFF08${Math.round(view.contextWrapUp.atPct)}%\uFF09\uFF0CAI \u6B63\u5728\u6536\u5C3E\u5F53\u524D\u6B65\u5E76\u4FDD\u5B58\u65AD\u70B9\uFF0C\u7A0D\u540E\u53EF /clear`;
+      shortStage = "\u5373\u5C06\u5B58\u65AD\u70B9";
+    }
+  } else if (view.knowledgeCandidate) {
+    line2 = `\u23F8 \u63D0\u8BAE\u66F4\u65B0\u9879\u76EE\u6587\u6863 ${view.knowledgeCandidate.path}\uFF1A\u8BF7\u786E\u8BA4\u662F\u5426\u5199\u5165\uFF08/feat-flow-approve\uFF09`;
+    shortStage = "\u5F85\u6279\u6587\u6863";
+  } else if (gateKind === "plan-approval") {
+    line2 = "\u23F8 \u65B9\u6848\u5DF2\u751F\u6210\uFF1A\u8BF7\u5728\u5F39\u51FA\u6846\u786E\u8BA4\uFF0C\u6216\u804A\u5B8C\u540E\u8F93\u5165 /feat-flow-approve";
+    shortStage = "\u5F85\u5BA1\u65B9\u6848";
+  } else if (gateKind === "checkpoint-review") {
+    line2 = `\u23F8 \u5DF2\u5B8C\u6210\u524D ${doneSlices} \u6B65\uFF1A\u8BF7\u786E\u8BA4\u662F\u5426\u6309\u539F\u8BA1\u5212\u7EE7\u7EED\uFF08/feat-flow-approve\uFF09`;
+    shortStage = "\u5F85\u4E2D\u6BB5\u68C0\u67E5";
+  } else if (gateKind === "amendment-approval") {
+    line2 = "\u23F8 \u53D1\u73B0\u65B0\u60C5\u51B5\u5E76\u8C03\u6574\u4E86\u540E\u7EED\u8BA1\u5212\uFF1A\u8BF7\u786E\u8BA4\u65B0\u65B9\u6848\uFF08/feat-flow-approve\uFF09";
+    shortStage = "\u5F85\u6279\u8C03\u6574";
+  } else if (gateKind === "delivery") {
+    line2 = "\u23F8 \u4EE3\u7801\u4E0E\u6D4B\u8BD5\u5DF2\u5C31\u7EEA\uFF1A\u8BF7\u786E\u8BA4\u63D0\u4EA4 PR\uFF08\u6216\u8F93\u5165 /feat-flow-finish\uFF09";
+    shortStage = "\u5F85\u786E\u8BA4\u63D0PR";
   } else if (view.phase === "alignment") {
-    line3 = "\u{1F4AC} \u81EA\u7531\u5BF9\u8BDD\u6536\u655B\u8FB9\u754C\uFF08AI \u6536\u9F50\u540E\u5C06\u81EA\u52A8\u751F\u6210\u5E76\u6253\u5F00 HTML \u65B9\u6848\u89C6\u56FE\uFF09";
+    line2 = "\u6B63\u5728\u4E0E\u4F60\u6838\u5BF9\u9700\u6C42\u76EE\u6807\u4E0E\u8FB9\u754C\uFF08\u786E\u8BA4\u6E05\u540E\u4F1A\u5148\u51FA\u65B9\u6848\u7ED9\u4F60\u62CD\u677F\uFF09";
+    shortStage = "\u9700\u6C42\u786E\u8BA4";
   } else if (view.phase === "implementation") {
-    line3 = `\u{1F916} AI \u6B63\u5728\u81EA\u52A8\u4E32\u884C\u63A8\u8FDB\u5207\u7247${sliceTag}\uFF08\u65E0\u9700\u64CD\u4F5C\uFF1B\u968F\u65F6\u53EF\u53D1\u6D88\u606F\u7EA0\u504F\uFF09`;
+    if (nextSlice) {
+      const behavior = nextSlice.behavior.replace(/\s+/g, " ").slice(0, 60);
+      line2 = `\u6B63\u5728\u63A8\u8FDB\u7B2C ${curStep}/${totalSlices} \u6B65\uFF1A${behavior}\uFF08\u65E0\u9700\u64CD\u4F5C\uFF0C\u968F\u65F6\u53EF\u53D1\u6D88\u606F\u7EA0\u504F\uFF09`;
+      shortStage = `\u5F00\u53D1 ${curStep}/${totalSlices}`;
+    } else {
+      line2 = `\u5168\u90E8 ${totalSlices} \u6B65\u5DF2\u5B8C\u6210\uFF0C\u51C6\u5907\u63D0\u4EA4 PR`;
+      shortStage = "\u5F00\u53D1\u5B8C\u6210";
+    }
   } else if (view.phase === "delivery") {
-    line3 = "\u23F3 \u4EA4\u4ED8\u4E8B\u52A1\u6267\u884C\u4E2D\u2026";
+    line2 = "\u23F3 \u6B63\u5728\u540C\u6B65\u4E3B\u5206\u652F\u3001\u72EC\u7ACB\u4EE3\u7801\u5BA1\u67E5\uFF08CR\uFF09\u5E76\u521B\u5EFA GitHub PR\u2026";
+    shortStage = "\u6B63\u5728\u63D0PR";
   } else {
-    line3 = "\u2705 \u5DF2\u4EA4\u4ED8\uFF08\u53EF\u8FD0\u884C Retro \u6C89\u6DC0\u89C4\u5219\u6216\u5173\u95ED\u5DE5\u4F5C\u533A\uFF09";
+    line2 = "\u2705 PR \u5DF2\u521B\u5EFA\uFF0C\u672C\u9700\u6C42\u4EA4\u4ED8\u5B8C\u6210";
+    shortStage = "\u5DF2\u5B8C\u6210";
   }
-  const statusText = `feat-flow: ${issueLabel} \u2502 ${view.phase}${sliceTag} \u2502 ctx ${pct}`;
-  return { statusText, lines: [line1, line2, line3] };
+  const statusText = `feat-flow \xB7 ${view.issue ? `${view.issue} \xB7 ` : ""}${shortStage}`;
+  return { statusText, lines: [line1, line2] };
 }
 function readAlignmentSummaryForBrief(view) {
   const docPath = view.alignmentDocPath;
@@ -11968,7 +12010,7 @@ function grillFromConversation(answers, facts) {
 }
 
 // src/index.ts
-var BUILD_ID = "616fe13cb90ec1dfa128b5ef40bb906d2c46d989ee117a84bf45f09129e26650";
+var BUILD_ID = "922f9e0c91c22fb9e58ad9007a90fabd6d7d7e1db50092fba571370e502fd816";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,

@@ -104,13 +104,20 @@ function baseView(overrides: Partial<RunView> = {}): RunView {
 	};
 }
 
-test("buildStageWidget renders 3 clear lines showing stage, slice, issue, ctx pct, and who acts next", () => {
+test("buildStageWidget renders minimal 2-line widget and concise status without duplicate or internal jargon", () => {
 	const implWidget = buildStageWidget(baseView(), { tokens: 34000, contextWindow: 100000, percent: 34 });
-	expect(implWidget.lines).toHaveLength(3);
+	expect(implWidget.lines).toHaveLength(2);
 	expect(implWidget.lines[0]).toContain("DESK-805");
-	expect(implWidget.lines[0]).toContain("34%");
-	expect(implWidget.lines[1]).toContain("s2");
-	expect(implWidget.lines[2]).toContain("AI");
+	expect(implWidget.lines[0]).toContain("中型");
+	expect(implWidget.lines[1]).toContain("第 2/2 步");
+	expect(implWidget.statusText).toBe("feat-flow · DESK-805 · 开发 2/2");
+
+	const alignUnbound = buildStageWidget(baseView({
+		phase: "alignment", issue: null, profile: null, plan: null, approvedScope: null,
+	}), { tokens: 10000, contextWindow: 100000, percent: 10 });
+	expect(alignUnbound.lines[0]).not.toContain("未绑单");
+	expect(alignUnbound.lines[0]).not.toContain("align");
+	expect(alignUnbound.statusText).toBe("feat-flow · 需求确认");
 
 	const gateView = baseView({
 		phase: "alignment",
@@ -118,7 +125,12 @@ test("buildStageWidget renders 3 clear lines showing stage, slice, issue, ctx pc
 		gateToken: { id: "g1", kind: "plan-approval", ownerEpoch: 1, contextEpoch: 0, gateRevision: 2, candidateDigest: "c".repeat(64) },
 	});
 	const gateWidget = buildStageWidget(gateView, undefined);
-	expect(gateWidget.lines[2]).toContain("Gate");
+	expect(gateWidget.lines[1]).toContain("/feat-flow-approve");
+	expect(gateWidget.statusText).toContain("待审方案");
+
+	const blockedWidget = buildStageWidget(baseView({ readiness: "blocked", waitingReason: "owner-recovery" }), undefined);
+	expect(blockedWidget.lines[1]).toContain("需重新接管权限");
+	expect(blockedWidget.statusText).toContain("已暂停");
 });
 
 test("buildRecoveryBrief includes decided boundaries, approved scope, slice progress, git state, and discoveries", () => {

@@ -62,15 +62,24 @@ function parseStartTarget(raw: string, teamKey?: string): { slug: string; boundI
 	if (!input) {
 		throw new Error("请提供需求描述或 Linear 单号/链接，例如 /feat-flow-start 登录超时自动重试 或 /feat-flow-start DESK-1234。");
 	}
-	const bare = /^([A-Z][A-Z0-9]+)-(\d+)$/.exec(input);
-	const lowerIssue = teamKey ? new RegExp(`^(${escapeRegExp(teamKey)})-(\\d+)$`, "i").exec(input) : null;
-	const url = /^https?:\/\/linear\.app\/[^/]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:[/?#].*)?$/i.exec(input);
-	const issueMatch = bare ?? url ?? (lowerIssue ? [input, teamKey!, lowerIssue[2]!] : null);
-	if (issueMatch) {
+	const urlMatch = /https?:\/\/linear\.app\/[^/\s]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:\/[^\s?#]*)?(?:[?#][^\s]*)?/i.exec(input);
+	const bare = /^([A-Z][A-Z0-9]+)-(\d+)(?:\s+([\s\S]+))?$/.exec(input);
+	const lowerIssue = teamKey ? new RegExp(`^(${escapeRegExp(teamKey)})-(\\d+)(?:\\s+([\\s\\S]+))?$`, "i").exec(input) : null;
+	if (urlMatch) {
+		const extraNotes = input.replace(urlMatch[0], "").trim();
 		return {
-			slug: `${issueMatch[1]!.toLowerCase()}-${issueMatch[2]}`,
-			boundIssue: `${issueMatch[1]!.toUpperCase()}-${issueMatch[2]}`,
-			initialTask: null,
+			slug: `${urlMatch[1]!.toLowerCase()}-${urlMatch[2]}`,
+			boundIssue: `${urlMatch[1]!.toUpperCase()}-${urlMatch[2]}`,
+			initialTask: extraNotes ? extraNotes.slice(0, 800) : null,
+		};
+	}
+	const idMatch = bare ?? (lowerIssue ? [input, teamKey!, lowerIssue[2]!, lowerIssue[3]] : null);
+	if (idMatch) {
+		const extraNotes = typeof idMatch[3] === "string" ? idMatch[3].trim() : "";
+		return {
+			slug: `${idMatch[1]!.toLowerCase()}-${idMatch[2]}`,
+			boundIssue: `${idMatch[1]!.toUpperCase()}-${idMatch[2]}`,
+			initialTask: extraNotes ? extraNotes.slice(0, 800) : null,
 		};
 	}
 	return {
@@ -274,7 +283,9 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 	let initialTask = selectedExistingRunId ? null : (parsed?.initialTask ?? null);
 	if (boundIssue) {
 		const issueSummary = await verifyLinearIssue(rt, boundIssue, location.commonDir);
-		if (issueSummary) initialTask = issueSummary;
+		if (issueSummary) {
+			initialTask = initialTask ? `${issueSummary}\n\n补充说明：${initialTask}`.slice(0, 1200) : issueSummary;
+		}
 	}
 
 	if (existingHere) {

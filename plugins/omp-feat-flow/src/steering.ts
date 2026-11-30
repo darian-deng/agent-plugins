@@ -12,7 +12,7 @@ export interface GitRecoverySnapshot {
 
 export interface StageWidgetView {
 	statusText: string;
-	lines: [string, string, string];
+	lines: [string, string];
 }
 
 function activeSlice(view: RunView) {
@@ -20,84 +20,107 @@ function activeSlice(view: RunView) {
 	return view.plan.slices.find(s => s.status !== "done") ?? null;
 }
 
-export function buildStageWidget(view: RunView, usage: ContextUsage | undefined): StageWidgetView {
-	const pct = usage ? `${Math.round(usage.percent)}%` : "--";
-	const issueLabel = view.issue ?? (view.project?.config.linear?.mode === "disabled" ? "GH-only" : "未绑单");
-	const tierLabel = view.profile ? `${view.profile.tier}` : "align";
+function waitingReasonLabel(reason: string | null): string {
+	switch (reason) {
+		case "owner-recovery":
+			return "需重新接管权限";
+		case "context-rebind":
+			return "会话已切换，需确认接管";
+		case "operation-result-unknown":
+			return "上次外部操作结果未确认";
+		case "operation-in-flight":
+			return "上次外部操作尚未结束";
+		case "bound-material-unavailable":
+			return "方案文件校验异常";
+		default:
+			return reason || "等待恢复";
+	}
+}
+
+export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined): StageWidgetView {
 	const totalSlices = view.plan?.slices.length ?? 0;
 	const doneSlices = view.plan?.slices.filter(s => s.status === "done").length ?? 0;
 	const nextSlice = activeSlice(view);
-	const sliceTag = totalSlices > 0 ? `[${Math.min(doneSlices + (nextSlice ? 1 : 0), totalSlices)}/${totalSlices}]` : "";
+	const curStep = totalSlices > 0 ? Math.min(doneSlices + (nextSlice ? 1 : 0), totalSlices) : 0;
+	const sliceTag = totalSlices > 0 ? ` [${curStep}/${totalSlices}]` : "";
+	const gateKind = view.pendingGate?.kind ?? view.gateToken?.kind;
 
 	let chain = "";
 	if (view.phase === "alignment") {
-		chain = view.gateToken?.kind === "plan-approval"
-			? "✓ 对齐 ── ◉ 方案待批 ── ○ 实现 ── ○ 交付"
-			: "◉ 对齐 ── ○ 方案 ── ○ 实现 ── ○ 交付";
+		chain = gateKind === "plan-approval"
+			? "✓ 需求确认 ── ◉ 待审方案 ── ○ 开发 ── ○ 提PR"
+			: "◉ 需求确认 ── ○ 方案 ── ○ 开发 ── ○ 提PR";
 	} else if (view.phase === "implementation") {
-		const gKind = view.pendingGate?.kind ?? view.gateToken?.kind;
-		chain = gKind === "delivery"
-			? `✓ 对齐 ── ✓ 方案 ── ✓ 实现 ${sliceTag} ── ◉ 交付待批`
-			: gKind === "checkpoint-review"
-				? `✓ 对齐 ── ✓ 方案 ── ⏸ 中段复核 ${sliceTag} ── ○ 交付`
-				: gKind === "amendment-approval"
-					? `✓ 对齐 ── ◉ 方案调整待批 ── ○ 实现 ${sliceTag} ── ○ 交付`
-					: `✓ 对齐 ── ✓ 方案 ── ◉ 实现 ${sliceTag} ── ○ 交付`;
+		chain = gateKind === "delivery"
+			? `✓ 需求确认 ── ✓ 方案 ── ✓ 开发${sliceTag} ── ◉ 待提PR`
+			: gateKind === "checkpoint-review"
+				? `✓ 需求确认 ── ✓ 方案 ── ⏸ 中段检查${sliceTag} ── ○ 提PR`
+				: gateKind === "amendment-approval"
+					? `✓ 需求确认 ── ◉ 调整待批 ── ○ 开发${sliceTag} ── ○ 提PR`
+					: `✓ 需求确认 ── ✓ 方案 ── ◉ 开发${sliceTag} ── ○ 提PR`;
 	} else if (view.phase === "delivery") {
-		chain = "✓ 对齐 ── ✓ 方案 ── ✓ 实现 ── ◉ 交付中";
+		chain = "✓ 需求确认 ── ✓ 方案 ── ✓ 开发 ── ◉ 交付中";
 	} else {
-		chain = "✓ 对齐 ── ✓ 方案 ── ✓ 实现 ── ✓ 已交付";
+		chain = "✓ 需求确认 ── ✓ 方案 ── ✓ 开发 ── ✓ 已提PR";
 	}
 
-	const line1 = `${chain} │ ${issueLabel} │ ${tierLabel} │ ctx ${pct}`;
+	const issueSuffix = view.issue ? ` │ ${view.issue}` : "";
+	const tierText = view.profile
+		? view.profile.tier === "small" ? "小型" : view.profile.tier === "medium" ? "中型" : "大型"
+		: "";
+	const tierSuffix = tierText ? ` · ${tierText}` : "";
+	const line1 = `${chain}${issueSuffix}${tierSuffix}`;
 
 	let line2 = "";
-	const gateKind = view.pendingGate?.kind ?? view.gateToken?.kind;
-	if (view.knowledgeCandidate) {
-		line2 = `待批知识更新：${view.knowledgeCandidate.path}`;
-	} else if (gateKind === "checkpoint-review") {
-		line2 = `中段复核点 (${view.pendingGate?.afterSliceId ?? ""}) — 查看进度或调整剩余切片`;
-	} else if (gateKind === "amendment-approval") {
-		line2 = `方案调整待批 (${view.pendingAmendment?.plan.slices.length ?? totalSlices} 个切片)`;
-	} else if (view.phase === "alignment") {
-		const open = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
-		line2 = gateKind === "plan-approval"
-			? `已生成方案 (${totalSlices} 个串行切片) · 已自动输出设计视图`
-			: view.initialTask
-				? `需求：${view.initialTask.replace(/\s+/g, " ").slice(0, 48)}`
-				: `未决边界 (${open.length}/5): ${open.join(", ") || "无"}`;
-	} else if (view.phase === "implementation") {
-		line2 = nextSlice
-			? `当前切片 ${nextSlice.id}: ${nextSlice.behavior}`
-			: `全部 ${totalSlices} 个切片已完成`;
-	} else if (view.phase === "delivery") {
-		line2 = "正在执行同步、独立审查、PR 创建与 Linear 回写";
-	} else {
-		line2 = "交付已完成，可在下方选择 Retro 或工作区收尾";
-	}
-
-	let line3 = "";
+	let shortStage = "";
 	if (view.readiness === "blocked") {
-		line3 = `⛔ 阻塞中 (${view.waitingReason ?? "blocked"}) — 运行 /feat-flow-start 或 /feat-flow-status 恢复`;
+		line2 = `⛔ 已暂停（${waitingReasonLabel(view.waitingReason)}），运行 /feat-flow-start 恢复`;
+		shortStage = "已暂停";
 	} else if (view.contextWrapUp) {
-		line3 = view.contextWrapUp.checkpointed
-			? "✓ 断点已保存 · 随时敲 /clear 后直接说「继续」接续下一切片"
-			: `⚠️ 上下文 ${Math.round(view.contextWrapUp.atPct)}% — AI 正在收尾当前切片并保存断点`;
-	} else if (view.gateToken || view.pendingGate) {
-		const cmdHint = gateKind === "delivery" ? "/feat-flow-finish" : "/feat-flow-approve";
-		line3 = `⏸ 等你 Gate 拍板：按弹出框确认（或聊完后敲 ${cmdHint}）`;
+		if (view.contextWrapUp.checkpointed) {
+			line2 = "✓ 进度已保存：直接输入 /clear 清空后回复「继续」即可无缝衔接";
+			shortStage = "请 /clear";
+		} else {
+			line2 = `⚠️ 本窗口对话较长（${Math.round(view.contextWrapUp.atPct)}%），AI 正在收尾当前步并保存断点，稍后可 /clear`;
+			shortStage = "即将存断点";
+		}
+	} else if (view.knowledgeCandidate) {
+		line2 = `⏸ 提议更新项目文档 ${view.knowledgeCandidate.path}：请确认是否写入（/feat-flow-approve）`;
+		shortStage = "待批文档";
+	} else if (gateKind === "plan-approval") {
+		line2 = "⏸ 方案已生成：请在弹出框确认，或聊完后输入 /feat-flow-approve";
+		shortStage = "待审方案";
+	} else if (gateKind === "checkpoint-review") {
+		line2 = `⏸ 已完成前 ${doneSlices} 步：请确认是否按原计划继续（/feat-flow-approve）`;
+		shortStage = "待中段检查";
+	} else if (gateKind === "amendment-approval") {
+		line2 = "⏸ 发现新情况并调整了后续计划：请确认新方案（/feat-flow-approve）";
+		shortStage = "待批调整";
+	} else if (gateKind === "delivery") {
+		line2 = "⏸ 代码与测试已就绪：请确认提交 PR（或输入 /feat-flow-finish）";
+		shortStage = "待确认提PR";
 	} else if (view.phase === "alignment") {
-		line3 = "💬 自由对话收敛边界（AI 收齐后将自动生成并打开 HTML 方案视图）";
+		line2 = "正在与你核对需求目标与边界（确认清后会先出方案给你拍板）";
+		shortStage = "需求确认";
 	} else if (view.phase === "implementation") {
-		line3 = `🤖 AI 正在自动串行推进切片${sliceTag}（无需操作；随时可发消息纠偏）`;
+		if (nextSlice) {
+			const behavior = nextSlice.behavior.replace(/\s+/g, " ").slice(0, 60);
+			line2 = `正在推进第 ${curStep}/${totalSlices} 步：${behavior}（无需操作，随时可发消息纠偏）`;
+			shortStage = `开发 ${curStep}/${totalSlices}`;
+		} else {
+			line2 = `全部 ${totalSlices} 步已完成，准备提交 PR`;
+			shortStage = "开发完成";
+		}
 	} else if (view.phase === "delivery") {
-		line3 = "⏳ 交付事务执行中…";
+		line2 = "⏳ 正在同步主分支、独立代码审查（CR）并创建 GitHub PR…";
+		shortStage = "正在提PR";
 	} else {
-		line3 = "✅ 已交付（可运行 Retro 沉淀规则或关闭工作区）";
+		line2 = "✅ PR 已创建，本需求交付完成";
+		shortStage = "已完成";
 	}
 
-	const statusText = `feat-flow: ${issueLabel} │ ${view.phase}${sliceTag} │ ctx ${pct}`;
-	return { statusText, lines: [line1, line2, line3] };
+	const statusText = `feat-flow · ${view.issue ? `${view.issue} · ` : ""}${shortStage}`;
+	return { statusText, lines: [line1, line2] };
 }
 
 function readAlignmentSummaryForBrief(view: RunView): string[] {
