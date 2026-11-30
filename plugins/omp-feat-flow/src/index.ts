@@ -143,13 +143,12 @@ export default function featFlow(pi: ExtensionAPI): void {
 
 	const refreshUI = (ctx: ExtensionContext | null): void => {
 		if (!ctx || agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
+		ctx.ui.setStatus("feat-flow", undefined);
 		const widget = controller().stageWidget();
 		if (!widget) {
-			ctx.ui.setStatus("feat-flow", undefined);
 			ctx.ui.setWidget("feat-flow-stage", undefined);
 			return;
 		}
-		ctx.ui.setStatus("feat-flow", widget.statusText);
 		ctx.ui.setWidget("feat-flow-stage", widget.lines, { placement: "aboveEditor" });
 	};
 
@@ -429,12 +428,36 @@ export default function featFlow(pi: ExtensionAPI): void {
 		return;
 	});
 
+	const deferHint = (kind: string | undefined): string => {
+		switch (kind) {
+			case "knowledge-approval":
+				return "已留在文档审批阶段：可在对话里继续讨论；确认 OK 后输入 /feat-flow-approve 写入并继续。";
+			case "checkpoint-review":
+				return "已留在中段检查：可在对话里继续讨论或让 AI 调整后续切片；确认 OK 后输入 /feat-flow-approve 继续开发。";
+			case "amendment-approval":
+				return "已留在方案调整阶段：可在对话里继续讨论；确认 OK 后输入 /feat-flow-approve 按新方案继续。";
+			case "delivery":
+				return "已留在交付前确认：可先在对话里检查或微调；确认 OK 后输入 /feat-flow-approve 完成交付。";
+			default:
+				return "已留在方案讨论阶段：可直接聊修改意见；若沿用原方案，聊完输入 /feat-flow-approve 即可进入开发。";
+		}
+	};
+
 	pi.on("agent_end", (event, ctx) => {
 		if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
 		if (event.willContinue || event.awaitingAsyncWork) return;
+		const view = controller().context().view;
 		const token = controller().context().gateToken;
 		const scheduledSessionId = sessionId;
-		if (!token || promptedGateId === token.id) return;
+		// Never hijack the terminal with unsolicited modals; only silent small-tier auto-deliver runs automatically.
+		const eligibleAutoDeliver = token?.kind === "delivery"
+			&& view?.autoDeliverGrant?.grantedByHuman === true
+			&& !view.autoDeliverGrant.revoked
+			&& view.autoDeliverGrant.candidateDigest === view.approvedScope?.digest;
+		if (!token || !eligibleAutoDeliver || promptedGateId === token.id) {
+			refreshUI(ctx);
+			return;
+		}
 		setTimeout(() => {
 			if (!ctx.isIdle() || sessionId !== scheduledSessionId) return;
 			const liveToken = controller().context().gateToken;
@@ -442,12 +465,23 @@ export default function featFlow(pi: ExtensionAPI): void {
 			promptedGateId = token.id;
 			void controller().decideGate({ tokenId: token.id, silentAuto: true })
 				.then(decided => {
-					if (!decided) promptedGateId = null;
+					if (!decided) {
+						promptedGateId = null;
+						const afterToken = controller().context().gateToken;
+						if (afterToken && afterToken.id === token.id) {
+							ctx.ui.notify(deferHint(token.kind), "info");
+						}
+					}
 					refreshUI(ctx);
 				})
 				.catch(err => {
 					promptedGateId = null;
-					ctx.ui.notify(err instanceof Error ? err.message : String(err), "warning");
+					const msg = err instanceof Error ? err.message : String(err);
+					if (/(?:Cancelled|was cancelled)/i.test(msg)) {
+						ctx.ui.notify(deferHint(token.kind), "info");
+					} else {
+						ctx.ui.notify(msg, "warning");
+					}
 					refreshUI(ctx);
 				});
 		}, 0);
@@ -458,13 +492,18 @@ export default function featFlow(pi: ExtensionAPI): void {
 			description: flowCommandDescription(name),
 			handler: async (args, ctx) => {
 				await start(ctx);
+				const activeGateKind = controller().context().gateToken?.kind;
 				try {
 					await controller().command(name, args);
 					refreshUI(ctx);
 				} catch (error) {
 					const msg = error instanceof Error ? error.message : String(error);
 					pi.logger.info(`feat-flow-${name} error: ${msg}`);
-					ctx.ui.notify(msg, "error");
+					if ((name === "approve" || name === "finish") && /(?:Cancelled|was cancelled)/i.test(msg)) {
+						ctx.ui.notify(deferHint(activeGateKind), "info");
+					} else {
+						ctx.ui.notify(msg, "error");
+					}
 					refreshUI(ctx);
 					throw error;
 				}
@@ -540,13 +579,13 @@ export default function featFlow(pi: ExtensionAPI): void {
 					constraints: pi.zod.array(pi.zod.string().min(1)).optional(),
 					nodes: pi.zod.array(pi.zod.object({
 						id: pi.zod.string().min(1),
-						label: pi.zod.string().min(1),
+						label: pi.zod.string().min(1).describe("Concise node label in the user's conversation language."),
 						kind: pi.zod.enum(["module", "external", "store", "boundary", "focal"]).optional(),
 					}).strict()).optional(),
 					edges: pi.zod.array(pi.zod.object({
 						from: pi.zod.string().min(1),
 						to: pi.zod.string().min(1),
-						label: pi.zod.string().optional(),
+						label: pi.zod.string().optional().describe("Concise relation label in the user's conversation language."),
 					}).strict()).optional(),
 				}).strict(),
 				mechanism: pi.zod.object({
@@ -569,7 +608,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 				}).strict()).optional(),
 				risksAndAssumptions: pi.zod.array(pi.zod.string().min(1)).optional(),
 				verification: pi.zod.string().min(1),
-			}).strict().optional(),
+			}).strict().optional().describe("Technical alignment content; write prose and diagram node/edge labels in the user's conversation language."),
 			sliceUpdate: pi.zod.object({
 				sliceId: pi.zod.string().min(1),
 				status: pi.zod.enum(["pending", "in_progress", "partial", "done"]),

@@ -6835,14 +6835,56 @@ ${s.text}`).join("\n\n");
     workflowSteps
   };
 }
-function wrapSvgLabel(text, maxChars) {
-  if (text.length <= maxChars) return [text, null];
-  const splitAt = text.lastIndexOf(" ", maxChars);
-  const idx = splitAt >= Math.floor(maxChars * 0.45) ? splitAt : maxChars;
-  const line1 = text.slice(0, idx).trim();
-  const rest = text.slice(idx).trim();
-  const line2 = rest.length > maxChars ? `${rest.slice(0, maxChars - 1)}\u2026` : rest;
-  return [line1, line2 || null];
+function displayWidthUnit(ch) {
+  const cp2 = ch.codePointAt(0) ?? 0;
+  return cp2 >= 4352 && cp2 <= 4447 || cp2 >= 11904 && cp2 <= 40959 || cp2 >= 44032 && cp2 <= 55215 || cp2 >= 63744 && cp2 <= 64255 || cp2 >= 65040 && cp2 <= 65135 || cp2 >= 65281 && cp2 <= 65376 || cp2 >= 65504 && cp2 <= 65510 || cp2 >= 127744 ? 2 : 1;
+}
+function clipSvgLabel(text, maxUnits) {
+  const chars = [...text];
+  let width = 0;
+  let out = "";
+  for (const ch of chars) {
+    const w = displayWidthUnit(ch);
+    if (width + w > maxUnits) break;
+    width += w;
+    out += ch;
+  }
+  if (out.length === text.length) return text;
+  const ellipsisBudget = Math.max(1, maxUnits - 1);
+  let clipped = "";
+  let cWidth = 0;
+  for (const ch of chars) {
+    const w = displayWidthUnit(ch);
+    if (cWidth + w > ellipsisBudget) break;
+    cWidth += w;
+    clipped += ch;
+  }
+  return `${clipped.trimEnd()}\u2026`;
+}
+function wrapSvgLabel(text, maxUnits) {
+  const chars = [...text];
+  const widths = chars.map(displayWidthUnit);
+  const total = widths.reduce((sum, w) => sum + w, 0);
+  if (total <= maxUnits) return [text, null];
+  let cum = 0;
+  let fitIdx = 0;
+  let lastSpaceIdx = -1;
+  let lastSpaceWidth = 0;
+  for (let i = 0; i < chars.length; i += 1) {
+    const next = cum + widths[i];
+    if (next > maxUnits) break;
+    cum = next;
+    fitIdx = i + 1;
+    if (chars[i] === " ") {
+      lastSpaceIdx = i;
+      lastSpaceWidth = cum;
+    }
+  }
+  const splitIdx = lastSpaceIdx >= 0 && lastSpaceWidth >= Math.floor(maxUnits * 0.45) ? lastSpaceIdx : Math.max(1, fitIdx);
+  const line1 = chars.slice(0, splitIdx).join("").trim();
+  const rest = chars.slice(splitIdx).join("").trim();
+  if (!rest) return [line1, null];
+  return [line1, clipSvgLabel(rest, maxUnits)];
 }
 function renderWorkflowSvg(steps) {
   const boxW = 212;
@@ -6922,7 +6964,7 @@ function renderPlacementSvg(doc) {
       const cy = a.y + boxH / 2;
       parts.push(`<line x1="${x1}" y1="${cy}" x2="${x2 - 2}" y2="${cy}" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#ff-arrow)"/>`);
       if (edge.label) {
-        parts.push(`<text x="${(x1 + x2) / 2}" y="${cy - 7}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(edge.label.slice(0, 18))}</text>`);
+        parts.push(`<text x="${(x1 + x2) / 2}" y="${cy - 7}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(clipSvgLabel(edge.label, 18))}</text>`);
       }
     } else {
       const above = delta > 1;
@@ -6933,7 +6975,7 @@ function renderPlacementSvg(doc) {
       const midX = (x1 + x2) / 2;
       parts.push(`<path d="M ${x1} ${yEdge} Q ${midX} ${arcY} ${x2} ${yEdge}" fill="none" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#ff-arrow)"/>`);
       if (edge.label) {
-        parts.push(`<text x="${midX}" y="${above ? arcY + 10 : arcY + 4}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(edge.label.slice(0, 22))}</text>`);
+        parts.push(`<text x="${midX}" y="${above ? arcY + 10 : arcY + 4}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(clipSvgLabel(edge.label, 22))}</text>`);
       }
     }
   }
@@ -9111,43 +9153,36 @@ async function executeAmendmentApprove(rt, before) {
   let secOverride;
   let perfOverride;
   if (ui.formDialog) {
-    while (true) {
-      const sliceList = amend.plan.slices.map(
-        (s) => `<li><code>${escapeHtml2(s.id)}</code>${s.status === "done" ? " [DONE]" : " [NEW/PENDING]"}: ${escapeHtml2(s.behavior)}</li>`
-      ).join("");
-      const html = [
-        "<form>",
-        `<p><strong>\u5BA1\u6279\u4E2D\u671F\u65B9\u6848\u8C03\u6574 (${escapeHtml2(rt.live.runId)} r${cand.revision})</strong></p>`,
-        `<p><strong>\u6458\u8981\uFF1A</strong>${escapeHtml2(amend.summary ?? cand.scope)}</p>`,
-        `<p>${escapeHtml2(tierDelta)} \xB7 ${escapeHtml2(secDelta)} \xB7 ${escapeHtml2(perfDelta)}</p>`,
-        ...coldError ? [`<p><strong>\u26A0\uFE0F \u51B7\u8BFB\u6821\u9A8C\u672A\u901A\u8FC7\uFF1A</strong>${escapeHtml2(coldError)}\uFF08\u4ECD\u53EF\u9009\u62E9\u9000\u56DE\u672C\u6B21\u8C03\u6574\uFF09</p>`] : [],
-        ...amend.techDesignHtmlPath ? [`<p><strong>\u8BBE\u8BA1\u89C6\u56FE\uFF1A</strong><code>${escapeHtml2(amend.techDesignHtmlPath)}</code></p>`] : [],
-        `<ul>${sliceList}</ul>`,
-        "<fieldset><legend>\u8C03\u6574\u5BA1\u6279</legend>",
-        `<label>\u64CD\u4F5C <select name="decision"><option value="approve"${coldError ? "" : " selected"}>\u6279\u51C6\u65B9\u6848\u8C03\u6574\u5E76\u7EE7\u7EED\u5269\u4F59\u5B9E\u73B0</option>` + (amend.techDesignHtmlPath ? `<option value="open_design">\u91CD\u65B0\u6253\u5F00 tech-design.html \u67E5\u770B\u8C03\u6574\u56FE</option>` : "") + `<option value="reject"${coldError ? " selected" : ""}>\u9000\u56DE\u672C\u6B21\u8C03\u6574\uFF08\u4FDD\u7559\u539F\u5DF2\u6279\u51C6\u65B9\u6848\uFF09</option></select></label>`,
-        `<label>Security \u5BA1\u8BA1 <select name="securityReview"><option value="keep" selected>\u4FDD\u6301</option><option value="force_on">\u5F3A\u5236\u5F00\u542F</option><option value="waive_off">\u8C41\u514D\u5173\u95ED</option></select></label>`,
-        `<label>Performance \u5BA1\u8BA1 <select name="performanceReview"><option value="keep" selected>\u4FDD\u6301</option><option value="force_on">\u5F3A\u5236\u5F00\u542F</option><option value="waive_off">\u8C41\u514D\u5173\u95ED</option></select></label>`,
-        "</fieldset>",
-        "</form>"
-      ].join("");
-      const res = await ui.formDialog(html);
-      if (!res) throw new Error("Cancelled amendment decision.");
-      if (res.decision === "open_design" && amend.techDesignHtmlPath) {
-        await rt.host.openExternal?.(amend.techDesignHtmlPath).catch(() => false);
-        continue;
-      }
-      if (res.decision === "reject") {
-        await rt.live.kernel.apply({ kind: "amendment.cancel" }, rt.live.binding);
-        rt.host.notify("\u5DF2\u9000\u56DE\u65B9\u6848\u8C03\u6574\uFF0C\u539F\u6279\u51C6\u65B9\u6848\u4E0E\u5DF2\u5B8C\u6210\u5207\u7247\u4FDD\u6301\u4E0D\u53D8\u3002");
-        return;
-      }
-      if (coldError) throw new Error(coldError);
-      if (res.securityReview === "force_on") secOverride = true;
-      else if (res.securityReview === "waive_off") secOverride = false;
-      if (res.performanceReview === "force_on") perfOverride = true;
-      else if (res.performanceReview === "waive_off") perfOverride = false;
-      break;
+    const sliceList = amend.plan.slices.map(
+      (s) => `<li><code>${escapeHtml2(s.id)}</code>${s.status === "done" ? " [DONE]" : " [NEW/PENDING]"}: ${escapeHtml2(s.behavior)}</li>`
+    ).join("");
+    const html = [
+      "<form>",
+      `<p><strong>\u5BA1\u6279\u4E2D\u671F\u65B9\u6848\u8C03\u6574 (${escapeHtml2(rt.live.runId)} r${cand.revision})</strong></p>`,
+      `<p><strong>\u6458\u8981\uFF1A</strong>${escapeHtml2(amend.summary ?? cand.scope)}</p>`,
+      `<p>${escapeHtml2(tierDelta)} \xB7 ${escapeHtml2(secDelta)} \xB7 ${escapeHtml2(perfDelta)}</p>`,
+      ...coldError ? [`<p><strong>\u26A0\uFE0F \u51B7\u8BFB\u6821\u9A8C\u672A\u901A\u8FC7\uFF1A</strong>${escapeHtml2(coldError)}\uFF08\u4ECD\u53EF\u9009\u62E9\u9000\u56DE\u672C\u6B21\u8C03\u6574\uFF09</p>`] : [],
+      ...amend.techDesignHtmlPath ? [`<p><strong>\u8BBE\u8BA1\u89C6\u56FE\uFF1A</strong><code>${escapeHtml2(amend.techDesignHtmlPath)}</code></p>`] : [],
+      `<ul>${sliceList}</ul>`,
+      "<fieldset><legend>\u8C03\u6574\u5BA1\u6279</legend>",
+      `<label>\u64CD\u4F5C <select name="decision"><option value="approve"${coldError ? "" : " selected"}>\u6279\u51C6\u65B9\u6848\u8C03\u6574\u5E76\u7EE7\u7EED\u5269\u4F59\u5B9E\u73B0</option><option value="reject"${coldError ? " selected" : ""}>\u9000\u56DE\u672C\u6B21\u8C03\u6574\uFF08\u4FDD\u7559\u539F\u5DF2\u6279\u51C6\u65B9\u6848\uFF09</option></select></label>`,
+      `<label>Security \u5BA1\u8BA1 <select name="securityReview"><option value="keep" selected>\u4FDD\u6301</option><option value="force_on">\u5F3A\u5236\u5F00\u542F</option><option value="waive_off">\u8C41\u514D\u5173\u95ED</option></select></label>`,
+      `<label>Performance \u5BA1\u8BA1 <select name="performanceReview"><option value="keep" selected>\u4FDD\u6301</option><option value="force_on">\u5F3A\u5236\u5F00\u542F</option><option value="waive_off">\u8C41\u514D\u5173\u95ED</option></select></label>`,
+      "</fieldset>",
+      "</form>"
+    ].join("");
+    const res = await ui.formDialog(html);
+    if (!res) throw new Error("Cancelled amendment decision.");
+    if (res.decision === "reject") {
+      await rt.live.kernel.apply({ kind: "amendment.cancel" }, rt.live.binding);
+      rt.host.notify("\u5DF2\u9000\u56DE\u65B9\u6848\u8C03\u6574\uFF0C\u539F\u6279\u51C6\u65B9\u6848\u4E0E\u5DF2\u5B8C\u6210\u5207\u7247\u4FDD\u6301\u4E0D\u53D8\u3002");
+      return;
     }
+    if (coldError) throw new Error(coldError);
+    if (res.securityReview === "force_on") secOverride = true;
+    else if (res.securityReview === "waive_off") secOverride = false;
+    if (res.performanceReview === "force_on") perfOverride = true;
+    else if (res.performanceReview === "waive_off") perfOverride = false;
   } else {
     const ok = !coldError && await rt.host.confirm(
       `Approve plan amendment for ${rt.live.runId} (r${cand.revision})?`,
@@ -9238,50 +9273,42 @@ async function executeApprove(rt) {
   let perfOverride;
   let chosenMidSliceId = null;
   if (ui.formDialog) {
-    while (true) {
-      const tierText = profile ? `${profile.tier.toUpperCase()} (${profile.tierSource})` : "MEDIUM";
-      const secStatus = profile?.reviews.security.enabled ? `ON (${profile.reviews.security.reason})` : `OFF (${profile?.reviews.security.reason ?? "none"})`;
-      const perfStatus = profile?.reviews.performance.enabled ? `ON (${profile.reviews.performance.reason})` : `OFF (${profile?.reviews.performance.reason ?? "none"})`;
-      const sliceList = slices.map((s) => `<li><code>${escapeHtml2(s.id)}</code>: ${escapeHtml2(s.behavior)}</li>`).join("");
-      const actList = activities.map((a) => `<li><b>${escapeHtml2(a.kind)}</b> (<code>${escapeHtml2(a.seam)}</code>): ${escapeHtml2(a.reason)}</li>`).join("");
-      const html = [
-        "<form>",
-        `<p><strong>Gate 1 \u2014 \u5BA1\u6279\u8BBE\u8BA1\u65B9\u6848 (${escapeHtml2(rt.live.runId)} r${candidate.revision})</strong></p>`,
-        `<p><strong>\u6458\u8981\uFF1A</strong>${escapeHtml2(summaryText)}</p>`,
-        `<p><strong>\u8303\u56F4\uFF1A</strong><code>${escapeHtml2(candidate.scope)}</code> \xB7 <strong>\u5206\u7EA7\uFF1A</strong>${escapeHtml2(tierText)} \xB7 <strong>Linear\uFF1A</strong>${escapeHtml2(effectiveLinearMode(proj))}${readyBefore.issue ? ` (${escapeHtml2(readyBefore.issue)})` : ""}</p>`,
-        `<p><strong>Security Review\uFF1A</strong>${escapeHtml2(secStatus)}<br><strong>Performance Review\uFF1A</strong>${escapeHtml2(perfStatus)}</p>`,
-        ...readyBefore.techDesignHtmlPath ? [`<p><strong>\u8BBE\u8BA1\u89C6\u56FE\uFF1A</strong><code>${escapeHtml2(readyBefore.techDesignHtmlPath)}</code></p>`] : [],
-        ...actList ? [`<p><strong>\u524D\u7F6E\u4E0D\u786E\u5B9A\u6027\u6D3B\u52A8\uFF1A</strong></p><ul>${actList}</ul>`] : [],
-        ...sliceList ? [`<ul>${sliceList}</ul>`] : [],
-        "<fieldset><legend>\u5BA1\u6279\u51B3\u7B56</legend>",
-        `<label>\u64CD\u4F5C <select name="decision"><option value="approve" selected>\u6279\u51C6\u8FDB\u5165\u5B9E\u73B0\uFF08\u4FDD\u6301 Gate 2 \u4EBA\u5DE5\u4EA4\u4ED8\u786E\u8BA4\uFF09</option>` + (canAutoDeliver ? `<option value="approve_auto">\u6279\u51C6\u5E76\u5728\u4E0D\u8D85\u58F0\u660E\u6587\u4EF6\u65F6\u81EA\u52A8\u4EA4\u4ED8 (${profile.declaredFiles.length} \u6587\u4EF6)</option>` : "") + (readyBefore.techDesignHtmlPath ? `<option value="open_design">\u91CD\u65B0\u6253\u5F00 tech-design.html \u67E5\u770B\u6D41\u7A0B\u56FE</option>` : "") + `<option value="cancel">\u6682\u4E0D\u6279\u51C6\uFF08\u7559\u5728\u5BF9\u9F50\u9636\u6BB5\uFF09</option></select></label>`,
-        ...offerCadence ? [
-          `<label>\u5927\u578B/\u591A\u5207\u7247\u6267\u884C\u8282\u594F <select name="cadence"><option value="full"${activities.length === 0 ? " selected" : ""}>\u5168\u7A0B\u81EA\u52A8\u63A8\u8FDB\u81F3 Gate 2 \u4EA4\u4ED8\u524D\u786E\u8BA4\uFF082 \u4E2A Gate\uFF09</option><option value="mid"${activities.length > 0 ? " selected" : ""}>\u542F\u7528\u4E2D\u6BB5\u590D\u6838\uFF08\u5728\u5207\u7247${defaultMidSlice ? ` ${escapeHtml2(defaultMidSlice)}` : ""}\u5B8C\u6210\u540E\u6682\u505C\u68C0\u67E5\uFF09</option></select></label>`
-        ] : [],
-        `<label>Security \u72EC\u7ACB\u5BA1\u8BA1\u8986\u5199 <select name="securityReview"><option value="keep" selected>\u4FDD\u6301\u5F53\u524D (${profile?.reviews.security.enabled ? "ON" : "OFF"})</option><option value="force_on">\u5F3A\u5236\u5F00\u542F Security Review</option><option value="waive_off">\u4EBA\u5DE5\u8C41\u514D\u5173\u95ED</option></select></label>`,
-        `<label>Performance \u72EC\u7ACB\u5BA1\u8BA1\u8986\u5199 <select name="performanceReview"><option value="keep" selected>\u4FDD\u6301\u5F53\u524D (${profile?.reviews.performance.enabled ? "ON" : "OFF"})</option><option value="force_on">\u5F3A\u5236\u5F00\u542F Performance Review</option><option value="waive_off">\u4EBA\u5DE5\u8C41\u514D\u5173\u95ED</option></select></label>`,
-        "</fieldset>",
-        "</form>"
-      ].join("");
-      const res = await ui.formDialog(html);
-      if (!res || res.decision === "cancel") {
-        throw new Error("Cancelled: implementation stays closed.");
-      }
-      if (res.decision === "open_design" && readyBefore.techDesignHtmlPath) {
-        const opened = rt.host.openExternal ? await rt.host.openExternal(readyBefore.techDesignHtmlPath) : false;
-        rt.host.notify(opened ? `Opened: ${readyBefore.techDesignHtmlPath}` : `Design HTML: ${readyBefore.techDesignHtmlPath}`);
-        continue;
-      }
-      humanAutoDeliver = canAutoDeliver && res.decision === "approve_auto";
-      if (offerCadence && res.cadence === "mid" && defaultMidSlice) {
-        chosenMidSliceId = defaultMidSlice;
-      }
-      if (res.securityReview === "force_on") secOverride = true;
-      else if (res.securityReview === "waive_off") secOverride = false;
-      if (res.performanceReview === "force_on") perfOverride = true;
-      else if (res.performanceReview === "waive_off") perfOverride = false;
-      break;
+    const tierText = profile ? `${profile.tier.toUpperCase()} (${profile.tierSource})` : "MEDIUM";
+    const secStatus = profile?.reviews.security.enabled ? `ON (${profile.reviews.security.reason})` : `OFF (${profile?.reviews.security.reason ?? "none"})`;
+    const perfStatus = profile?.reviews.performance.enabled ? `ON (${profile.reviews.performance.reason})` : `OFF (${profile?.reviews.performance.reason ?? "none"})`;
+    const sliceList = slices.map((s) => `<li><code>${escapeHtml2(s.id)}</code>: ${escapeHtml2(s.behavior)}</li>`).join("");
+    const actList = activities.map((a) => `<li><b>${escapeHtml2(a.kind)}</b> (<code>${escapeHtml2(a.seam)}</code>): ${escapeHtml2(a.reason)}</li>`).join("");
+    const html = [
+      "<form>",
+      `<p><strong>Gate 1 \u2014 \u5BA1\u6279\u8BBE\u8BA1\u65B9\u6848 (${escapeHtml2(rt.live.runId)} r${candidate.revision})</strong></p>`,
+      `<p><strong>\u6458\u8981\uFF1A</strong>${escapeHtml2(summaryText)}</p>`,
+      `<p><strong>\u8303\u56F4\uFF1A</strong><code>${escapeHtml2(candidate.scope)}</code> \xB7 <strong>\u5206\u7EA7\uFF1A</strong>${escapeHtml2(tierText)} \xB7 <strong>Linear\uFF1A</strong>${escapeHtml2(effectiveLinearMode(proj))}${readyBefore.issue ? ` (${escapeHtml2(readyBefore.issue)})` : ""}</p>`,
+      `<p><strong>Security Review\uFF1A</strong>${escapeHtml2(secStatus)}<br><strong>Performance Review\uFF1A</strong>${escapeHtml2(perfStatus)}</p>`,
+      ...readyBefore.techDesignHtmlPath ? [`<p><strong>\u8BBE\u8BA1\u89C6\u56FE\uFF1A</strong><code>${escapeHtml2(readyBefore.techDesignHtmlPath)}</code></p>`] : [],
+      ...actList ? [`<p><strong>\u524D\u7F6E\u4E0D\u786E\u5B9A\u6027\u6D3B\u52A8\uFF1A</strong></p><ul>${actList}</ul>`] : [],
+      ...sliceList ? [`<ul>${sliceList}</ul>`] : [],
+      "<fieldset><legend>\u5BA1\u6279\u51B3\u7B56</legend>",
+      `<label>\u64CD\u4F5C <select name="decision"><option value="approve" selected>\u6279\u51C6\u8FDB\u5165\u5B9E\u73B0\uFF08\u4FDD\u6301 Gate 2 \u4EBA\u5DE5\u4EA4\u4ED8\u786E\u8BA4\uFF09</option>` + (canAutoDeliver ? `<option value="approve_auto">\u6279\u51C6\u5E76\u5728\u4E0D\u8D85\u58F0\u660E\u6587\u4EF6\u65F6\u81EA\u52A8\u4EA4\u4ED8 (${profile.declaredFiles.length} \u6587\u4EF6)</option>` : "") + `<option value="cancel">\u6682\u7F13\uFF1A\u5148\u5728\u5BF9\u8BDD\u91CC\u7EE7\u7EED\u8BA8\u8BBA / \u4FEE\u6539\u65B9\u6848</option></select></label>`,
+      ...offerCadence ? [
+        `<label>\u5927\u578B/\u591A\u5207\u7247\u6267\u884C\u8282\u594F <select name="cadence"><option value="full"${activities.length === 0 ? " selected" : ""}>\u5168\u7A0B\u81EA\u52A8\u63A8\u8FDB\u81F3 Gate 2 \u4EA4\u4ED8\u524D\u786E\u8BA4\uFF082 \u4E2A Gate\uFF09</option><option value="mid"${activities.length > 0 ? " selected" : ""}>\u542F\u7528\u4E2D\u6BB5\u590D\u6838\uFF08\u5728\u5207\u7247${defaultMidSlice ? ` ${escapeHtml2(defaultMidSlice)}` : ""}\u5B8C\u6210\u540E\u6682\u505C\u68C0\u67E5\uFF09</option></select></label>`
+      ] : [],
+      `<label>Security \u72EC\u7ACB\u5BA1\u8BA1\u8986\u5199 <select name="securityReview"><option value="keep" selected>\u4FDD\u6301\u5F53\u524D (${profile?.reviews.security.enabled ? "ON" : "OFF"})</option><option value="force_on">\u5F3A\u5236\u5F00\u542F Security Review</option><option value="waive_off">\u4EBA\u5DE5\u8C41\u514D\u5173\u95ED</option></select></label>`,
+      `<label>Performance \u72EC\u7ACB\u5BA1\u8BA1\u8986\u5199 <select name="performanceReview"><option value="keep" selected>\u4FDD\u6301\u5F53\u524D (${profile?.reviews.performance.enabled ? "ON" : "OFF"})</option><option value="force_on">\u5F3A\u5236\u5F00\u542F Performance Review</option><option value="waive_off">\u4EBA\u5DE5\u8C41\u514D\u5173\u95ED</option></select></label>`,
+      "</fieldset>",
+      "</form>"
+    ].join("");
+    const res = await ui.formDialog(html);
+    if (!res || res.decision === "cancel") {
+      throw new Error("Cancelled: implementation stays closed.");
     }
+    humanAutoDeliver = canAutoDeliver && res.decision === "approve_auto";
+    if (offerCadence && res.cadence === "mid" && defaultMidSlice) {
+      chosenMidSliceId = defaultMidSlice;
+    }
+    if (res.securityReview === "force_on") secOverride = true;
+    else if (res.securityReview === "waive_off") secOverride = false;
+    if (res.performanceReview === "force_on") perfOverride = true;
+    else if (res.performanceReview === "waive_off") perfOverride = false;
   } else {
     const lines2 = [
       `Summary: ${summaryText}`,
@@ -11312,54 +11339,39 @@ function buildStageWidget(view, _usage) {
   const tierSuffix = tierText ? ` \xB7 ${tierText}` : "";
   const line1 = `${chain}${issueSuffix}${tierSuffix}`;
   let line2 = "";
-  let shortStage = "";
   if (view.readiness === "blocked") {
     line2 = `\u26D4 \u5DF2\u6682\u505C\uFF08${waitingReasonLabel(view.waitingReason)}\uFF09\uFF0C\u8FD0\u884C /feat-flow-start \u6062\u590D`;
-    shortStage = "\u5DF2\u6682\u505C";
   } else if (view.contextWrapUp) {
     if (view.contextWrapUp.checkpointed) {
       line2 = "\u2713 \u8FDB\u5EA6\u5DF2\u4FDD\u5B58\uFF1A\u76F4\u63A5\u8F93\u5165 /clear \u6E05\u7A7A\u540E\u56DE\u590D\u300C\u7EE7\u7EED\u300D\u5373\u53EF\u65E0\u7F1D\u8854\u63A5";
-      shortStage = "\u8BF7 /clear";
     } else {
-      line2 = `\u26A0\uFE0F \u672C\u7A97\u53E3\u5BF9\u8BDD\u8F83\u957F\uFF08${Math.round(view.contextWrapUp.atPct)}%\uFF09\uFF0CAI \u6B63\u5728\u6536\u5C3E\u5F53\u524D\u6B65\u5E76\u4FDD\u5B58\u65AD\u70B9\uFF0C\u7A0D\u540E\u53EF /clear`;
-      shortStage = "\u5373\u5C06\u5B58\u65AD\u70B9";
+      line2 = `\u26A0\uFE0F \u5BF9\u8BDD\u8F83\u957F\uFF08${Math.round(view.contextWrapUp.atPct)}%\uFF09\uFF0CAI \u6B63\u5728\u4FDD\u5B58\u5F53\u524D\u6B65\u65AD\u70B9\uFF0C\u7A0D\u540E\u53EF /clear`;
     }
   } else if (view.knowledgeCandidate) {
-    line2 = `\u23F8 \u63D0\u8BAE\u66F4\u65B0\u9879\u76EE\u6587\u6863 ${view.knowledgeCandidate.path}\uFF1A\u8BF7\u786E\u8BA4\u662F\u5426\u5199\u5165\uFF08/feat-flow-approve\uFF09`;
-    shortStage = "\u5F85\u6279\u6587\u6863";
+    line2 = `\u23F8 \u63D0\u8BAE\u66F4\u65B0\u6587\u6863 ${view.knowledgeCandidate.path}\uFF1A\u53EF\u5148\u8BA8\u8BBA\uFF0C\u89C9\u5F97 OK \u540E\u8F93\u5165 /feat-flow-approve \u5199\u5165\u5E76\u7EE7\u7EED`;
   } else if (gateKind === "plan-approval") {
-    line2 = "\u23F8 \u65B9\u6848\u5DF2\u751F\u6210\uFF1A\u8BF7\u5728\u5F39\u51FA\u6846\u786E\u8BA4\uFF0C\u6216\u804A\u5B8C\u540E\u8F93\u5165 /feat-flow-approve";
-    shortStage = "\u5F85\u5BA1\u65B9\u6848";
+    line2 = "\u23F8 \u65B9\u6848\u5DF2\u5C31\u7EEA\uFF1A\u53EF\u5148\u770B\u8BBE\u8BA1\u56FE\u6216\u5728\u5BF9\u8BDD\u8BA8\u8BBA\uFF0C\u89C9\u5F97 OK \u540E\u8F93\u5165 /feat-flow-approve \u8FDB\u5165\u5F00\u53D1";
   } else if (gateKind === "checkpoint-review") {
-    line2 = `\u23F8 \u5DF2\u5B8C\u6210\u524D ${doneSlices} \u6B65\uFF1A\u8BF7\u786E\u8BA4\u662F\u5426\u6309\u539F\u8BA1\u5212\u7EE7\u7EED\uFF08/feat-flow-approve\uFF09`;
-    shortStage = "\u5F85\u4E2D\u6BB5\u68C0\u67E5";
+    line2 = `\u23F8 \u5DF2\u5B8C\u6210\u524D ${doneSlices} \u6B65\uFF1A\u53EF\u5148\u6838\u67E5\u6216\u8BA8\u8BBA\u8C03\u6574\uFF0C\u89C9\u5F97 OK \u540E\u8F93\u5165 /feat-flow-approve \u7EE7\u7EED\u5F00\u53D1`;
   } else if (gateKind === "amendment-approval") {
-    line2 = "\u23F8 \u53D1\u73B0\u65B0\u60C5\u51B5\u5E76\u8C03\u6574\u4E86\u540E\u7EED\u8BA1\u5212\uFF1A\u8BF7\u786E\u8BA4\u65B0\u65B9\u6848\uFF08/feat-flow-approve\uFF09";
-    shortStage = "\u5F85\u6279\u8C03\u6574";
+    line2 = "\u23F8 \u5DF2\u8C03\u6574\u540E\u7EED\u8BA1\u5212\uFF1A\u53EF\u5148\u786E\u8BA4\u53D8\u66F4\u7EC6\u8282\uFF0C\u89C9\u5F97 OK \u540E\u8F93\u5165 /feat-flow-approve \u6309\u65B0\u65B9\u6848\u7EE7\u7EED";
   } else if (gateKind === "delivery") {
-    line2 = "\u23F8 \u4EE3\u7801\u4E0E\u6D4B\u8BD5\u5DF2\u5C31\u7EEA\uFF1A\u8BF7\u786E\u8BA4\u63D0\u4EA4 PR\uFF08\u6216\u8F93\u5165 /feat-flow-finish\uFF09";
-    shortStage = "\u5F85\u786E\u8BA4\u63D0PR";
+    line2 = "\u23F8 \u4EE3\u7801\u4E0E\u6D4B\u8BD5\u5DF2\u5C31\u7EEA\uFF1A\u53EF\u5148\u5BA1\u9605\u6539\u52A8\uFF0C\u89C9\u5F97 OK \u540E\u8F93\u5165 /feat-flow-approve \u5B8C\u6210\u63D0 PR\uFF08\u6216 /feat-flow-finish\uFF09";
   } else if (view.phase === "alignment") {
-    line2 = "\u6B63\u5728\u4E0E\u4F60\u6838\u5BF9\u9700\u6C42\u76EE\u6807\u4E0E\u8FB9\u754C\uFF08\u786E\u8BA4\u6E05\u540E\u4F1A\u5148\u51FA\u65B9\u6848\u7ED9\u4F60\u62CD\u677F\uFF09";
-    shortStage = "\u9700\u6C42\u786E\u8BA4";
+    line2 = "\u6B63\u5728\u4E0E\u4F60\u6838\u5BF9\u9700\u6C42\u76EE\u6807\u4E0E\u8FB9\u754C\uFF08\u786E\u8BA4\u6E05\u540E\u4F1A\u5148\u51FA\u65B9\u6848\u7ED9\u4F60\u628A\u5173\uFF09";
   } else if (view.phase === "implementation") {
     if (nextSlice) {
       const behavior = nextSlice.behavior.replace(/\s+/g, " ").slice(0, 60);
       line2 = `\u6B63\u5728\u63A8\u8FDB\u7B2C ${curStep}/${totalSlices} \u6B65\uFF1A${behavior}\uFF08\u65E0\u9700\u64CD\u4F5C\uFF0C\u968F\u65F6\u53EF\u53D1\u6D88\u606F\u7EA0\u504F\uFF09`;
-      shortStage = `\u5F00\u53D1 ${curStep}/${totalSlices}`;
     } else {
-      line2 = `\u5168\u90E8 ${totalSlices} \u6B65\u5DF2\u5B8C\u6210\uFF0C\u51C6\u5907\u63D0\u4EA4 PR`;
-      shortStage = "\u5F00\u53D1\u5B8C\u6210";
+      line2 = `\u5168\u90E8 ${totalSlices} \u6B65\u5DF2\u5B8C\u6210\uFF0C\u51C6\u5907\u8FDB\u5165\u4EA4\u4ED8\u524D\u68C0\u67E5`;
     }
   } else if (view.phase === "delivery") {
     line2 = "\u23F3 \u6B63\u5728\u540C\u6B65\u4E3B\u5206\u652F\u3001\u72EC\u7ACB\u4EE3\u7801\u5BA1\u67E5\uFF08CR\uFF09\u5E76\u521B\u5EFA GitHub PR\u2026";
-    shortStage = "\u6B63\u5728\u63D0PR";
   } else {
     line2 = "\u2705 PR \u5DF2\u521B\u5EFA\uFF0C\u672C\u9700\u6C42\u4EA4\u4ED8\u5B8C\u6210";
-    shortStage = "\u5DF2\u5B8C\u6210";
   }
-  const statusText = `feat-flow \xB7 ${view.issue ? `${view.issue} \xB7 ` : ""}${shortStage}`;
-  return { statusText, lines: [line1, line2] };
+  return { lines: [line1, line2] };
 }
 function readAlignmentSummaryForBrief(view) {
   const docPath = view.alignmentDocPath;
@@ -11456,8 +11468,8 @@ function buildStagePrompt(view, usage, packDir) {
     if (gateKind === "plan-approval") {
       return [
         `[feat-flow \xB7 Plan Gate Pending \xB7 ${view.runId}]`,
-        "Plan candidate is submitted and awaiting human approval. Writes stay CLOSED.",
-        "Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, then STOP and ask the user to approve via the prompt (or /feat-flow-approve).",
+        "Plan candidate is submitted and awaiting human review. Writes stay CLOSED.",
+        "Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, share the HTML alignment doc path if present, then STOP and invite the user to review/discuss and run /feat-flow-approve when ready.",
         ...view.techDesignHtmlPath ? [`HTML alignment doc generated at: ${view.techDesignHtmlPath}`] : []
       ].join("\n");
     }
@@ -11469,7 +11481,7 @@ function buildStagePrompt(view, usage, packDir) {
       `Method reference (read on demand, private pack): ${methodFile("grilling")} and ${methodFile("domain-modeling")}.`,
       `Open boundaries (${open2.length}): ${open2.join(", ") || "none"}.`,
       `Ask focused \`ask\` rounds with recommendations without re-asking decided items. Record settled GLOSSARY/ADR updates via ${STEERING_INTENT_HINTS.knowledge}.`,
-      `Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} with unused fields set to null (do NOT pass \`task\` or \`prdPath\` alongside \`boundaries\`/\`plan\`, and never write temp JSON files).`
+      `Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} with unused fields set to null (do NOT pass \`task\` or \`prdPath\` alongside \`boundaries\`/\`plan\`, write alignmentDoc prose and diagram node/edge labels in the user's conversation language, and never write temp JSON files).`
     ].join("\n");
   }
   if (view.phase === "implementation") {
@@ -11489,7 +11501,7 @@ function buildStagePrompt(view, usage, packDir) {
     if (gateKind === "delivery") {
       return [
         `[feat-flow \xB7 Delivery Gate Pending \xB7 ${view.runId}]`,
-        "All slices are complete. Summarize changes + verified test output and STOP so the user can trigger Delivery Gate (or /feat-flow-finish)."
+        "All slices are complete. Summarize changes + verified test output and STOP so the user can review/discuss and run /feat-flow-approve (or /feat-flow-finish) when ready."
       ].join("\n");
     }
     const nextSlice = activeSlice(view);
@@ -12025,7 +12037,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "07f92eb84cf65ae159a01183953d082fc3d2cc31526e4e0e51554cf0d42a9b67";
+var BUILD_ID = "a99824f5184a5aa8ba12f89b700e08ffec588634e9226b741f7f9097a13866e8";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -12130,13 +12142,12 @@ function featFlow(pi) {
   };
   const refreshUI = (ctx) => {
     if (!ctx || agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
+    ctx.ui.setStatus("feat-flow", void 0);
     const widget = controller().stageWidget();
     if (!widget) {
-      ctx.ui.setStatus("feat-flow", void 0);
       ctx.ui.setWidget("feat-flow-stage", void 0);
       return;
     }
-    ctx.ui.setStatus("feat-flow", widget.statusText);
     ctx.ui.setWidget("feat-flow-stage", widget.lines, { placement: "aboveEditor" });
   };
   const modelStatus = async () => {
@@ -12407,23 +12418,53 @@ function featFlow(pi) {
     }
     return;
   });
+  const deferHint = (kind) => {
+    switch (kind) {
+      case "knowledge-approval":
+        return "\u5DF2\u7559\u5728\u6587\u6863\u5BA1\u6279\u9636\u6BB5\uFF1A\u53EF\u5728\u5BF9\u8BDD\u91CC\u7EE7\u7EED\u8BA8\u8BBA\uFF1B\u786E\u8BA4 OK \u540E\u8F93\u5165 /feat-flow-approve \u5199\u5165\u5E76\u7EE7\u7EED\u3002";
+      case "checkpoint-review":
+        return "\u5DF2\u7559\u5728\u4E2D\u6BB5\u68C0\u67E5\uFF1A\u53EF\u5728\u5BF9\u8BDD\u91CC\u7EE7\u7EED\u8BA8\u8BBA\u6216\u8BA9 AI \u8C03\u6574\u540E\u7EED\u5207\u7247\uFF1B\u786E\u8BA4 OK \u540E\u8F93\u5165 /feat-flow-approve \u7EE7\u7EED\u5F00\u53D1\u3002";
+      case "amendment-approval":
+        return "\u5DF2\u7559\u5728\u65B9\u6848\u8C03\u6574\u9636\u6BB5\uFF1A\u53EF\u5728\u5BF9\u8BDD\u91CC\u7EE7\u7EED\u8BA8\u8BBA\uFF1B\u786E\u8BA4 OK \u540E\u8F93\u5165 /feat-flow-approve \u6309\u65B0\u65B9\u6848\u7EE7\u7EED\u3002";
+      case "delivery":
+        return "\u5DF2\u7559\u5728\u4EA4\u4ED8\u524D\u786E\u8BA4\uFF1A\u53EF\u5148\u5728\u5BF9\u8BDD\u91CC\u68C0\u67E5\u6216\u5FAE\u8C03\uFF1B\u786E\u8BA4 OK \u540E\u8F93\u5165 /feat-flow-approve \u5B8C\u6210\u4EA4\u4ED8\u3002";
+      default:
+        return "\u5DF2\u7559\u5728\u65B9\u6848\u8BA8\u8BBA\u9636\u6BB5\uFF1A\u53EF\u76F4\u63A5\u804A\u4FEE\u6539\u610F\u89C1\uFF1B\u82E5\u6CBF\u7528\u539F\u65B9\u6848\uFF0C\u804A\u5B8C\u8F93\u5165 /feat-flow-approve \u5373\u53EF\u8FDB\u5165\u5F00\u53D1\u3002";
+    }
+  };
   pi.on("agent_end", (event, ctx) => {
     if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
     if (event.willContinue || event.awaitingAsyncWork) return;
+    const view = controller().context().view;
     const token = controller().context().gateToken;
     const scheduledSessionId = sessionId;
-    if (!token || promptedGateId === token.id) return;
+    const eligibleAutoDeliver = token?.kind === "delivery" && view?.autoDeliverGrant?.grantedByHuman === true && !view.autoDeliverGrant.revoked && view.autoDeliverGrant.candidateDigest === view.approvedScope?.digest;
+    if (!token || !eligibleAutoDeliver || promptedGateId === token.id) {
+      refreshUI(ctx);
+      return;
+    }
     setTimeout(() => {
       if (!ctx.isIdle() || sessionId !== scheduledSessionId) return;
       const liveToken = controller().context().gateToken;
       if (!liveToken || liveToken.id !== token.id || liveToken.contextEpoch !== token.contextEpoch || promptedGateId === token.id) return;
       promptedGateId = token.id;
       void controller().decideGate({ tokenId: token.id, silentAuto: true }).then((decided) => {
-        if (!decided) promptedGateId = null;
+        if (!decided) {
+          promptedGateId = null;
+          const afterToken = controller().context().gateToken;
+          if (afterToken && afterToken.id === token.id) {
+            ctx.ui.notify(deferHint(token.kind), "info");
+          }
+        }
         refreshUI(ctx);
       }).catch((err) => {
         promptedGateId = null;
-        ctx.ui.notify(err instanceof Error ? err.message : String(err), "warning");
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/(?:Cancelled|was cancelled)/i.test(msg)) {
+          ctx.ui.notify(deferHint(token.kind), "info");
+        } else {
+          ctx.ui.notify(msg, "warning");
+        }
         refreshUI(ctx);
       });
     }, 0);
@@ -12433,13 +12474,18 @@ function featFlow(pi) {
       description: flowCommandDescription(name),
       handler: async (args, ctx) => {
         await start(ctx);
+        const activeGateKind = controller().context().gateToken?.kind;
         try {
           await controller().command(name, args);
           refreshUI(ctx);
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           pi.logger.info(`feat-flow-${name} error: ${msg}`);
-          ctx.ui.notify(msg, "error");
+          if ((name === "approve" || name === "finish") && /(?:Cancelled|was cancelled)/i.test(msg)) {
+            ctx.ui.notify(deferHint(activeGateKind), "info");
+          } else {
+            ctx.ui.notify(msg, "error");
+          }
           refreshUI(ctx);
           throw error;
         }
@@ -12522,13 +12568,13 @@ function featFlow(pi) {
           constraints: pi.zod.array(pi.zod.string().min(1)).optional(),
           nodes: pi.zod.array(pi.zod.object({
             id: pi.zod.string().min(1),
-            label: pi.zod.string().min(1),
+            label: pi.zod.string().min(1).describe("Concise node label in the user's conversation language."),
             kind: pi.zod.enum(["module", "external", "store", "boundary", "focal"]).optional()
           }).strict()).optional(),
           edges: pi.zod.array(pi.zod.object({
             from: pi.zod.string().min(1),
             to: pi.zod.string().min(1),
-            label: pi.zod.string().optional()
+            label: pi.zod.string().optional().describe("Concise relation label in the user's conversation language.")
           }).strict()).optional()
         }).strict(),
         mechanism: pi.zod.object({
@@ -12551,7 +12597,7 @@ function featFlow(pi) {
         }).strict()).optional(),
         risksAndAssumptions: pi.zod.array(pi.zod.string().min(1)).optional(),
         verification: pi.zod.string().min(1)
-      }).strict().optional(),
+      }).strict().optional().describe("Technical alignment content; write prose and diagram node/edge labels in the user's conversation language."),
       sliceUpdate: pi.zod.object({
         sliceId: pi.zod.string().min(1),
         status: pi.zod.enum(["pending", "in_progress", "partial", "done"]),

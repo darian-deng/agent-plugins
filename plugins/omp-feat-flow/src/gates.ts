@@ -482,47 +482,39 @@ async function executeAmendmentApprove(rt: FlowRuntime, before: RunView): Promis
 	let secOverride: boolean | undefined;
 	let perfOverride: boolean | undefined;
 	if (ui.formDialog) {
-		while (true) {
-			const sliceList = amend.plan.slices.map(s =>
-				`<li><code>${escapeHtml(s.id)}</code>${s.status === "done" ? " [DONE]" : " [NEW/PENDING]"}: ${escapeHtml(s.behavior)}</li>`,
-			).join("");
-			const html = [
-				"<form>",
-				`<p><strong>审批中期方案调整 (${escapeHtml(rt.live!.runId)} r${cand.revision})</strong></p>`,
-				`<p><strong>摘要：</strong>${escapeHtml(amend.summary ?? cand.scope)}</p>`,
-				`<p>${escapeHtml(tierDelta)} · ${escapeHtml(secDelta)} · ${escapeHtml(perfDelta)}</p>`,
-				...(coldError ? [`<p><strong>⚠️ 冷读校验未通过：</strong>${escapeHtml(coldError)}（仍可选择退回本次调整）</p>`] : []),
-				...(amend.techDesignHtmlPath ? [`<p><strong>设计视图：</strong><code>${escapeHtml(amend.techDesignHtmlPath)}</code></p>`] : []),
-				`<ul>${sliceList}</ul>`,
-				"<fieldset><legend>调整审批</legend>",
-				`<label>操作 <select name="decision">`
-				+ `<option value="approve"${coldError ? "" : " selected"}>批准方案调整并继续剩余实现</option>`
-				+ (amend.techDesignHtmlPath ? `<option value="open_design">重新打开 tech-design.html 查看调整图</option>` : "")
-				+ `<option value="reject"${coldError ? " selected" : ""}>退回本次调整（保留原已批准方案）</option>`
-				+ `</select></label>`,
-				`<label>Security 审计 <select name="securityReview"><option value="keep" selected>保持</option><option value="force_on">强制开启</option><option value="waive_off">豁免关闭</option></select></label>`,
-				`<label>Performance 审计 <select name="performanceReview"><option value="keep" selected>保持</option><option value="force_on">强制开启</option><option value="waive_off">豁免关闭</option></select></label>`,
-				"</fieldset>",
-				"</form>",
-			].join("");
-			const res = await ui.formDialog(html);
-			if (!res) throw new Error("Cancelled amendment decision.");
-			if (res.decision === "open_design" && amend.techDesignHtmlPath) {
-				await rt.host.openExternal?.(amend.techDesignHtmlPath).catch(() => false);
-				continue;
-			}
-			if (res.decision === "reject") {
-				await rt.live!.kernel.apply({ kind: "amendment.cancel" }, rt.live!.binding);
-				rt.host.notify("已退回方案调整，原批准方案与已完成切片保持不变。");
-				return;
-			}
-			if (coldError) throw new Error(coldError);
-			if (res.securityReview === "force_on") secOverride = true;
-			else if (res.securityReview === "waive_off") secOverride = false;
-			if (res.performanceReview === "force_on") perfOverride = true;
-			else if (res.performanceReview === "waive_off") perfOverride = false;
-			break;
+		const sliceList = amend.plan.slices.map(s =>
+			`<li><code>${escapeHtml(s.id)}</code>${s.status === "done" ? " [DONE]" : " [NEW/PENDING]"}: ${escapeHtml(s.behavior)}</li>`,
+		).join("");
+		const html = [
+			"<form>",
+			`<p><strong>审批中期方案调整 (${escapeHtml(rt.live!.runId)} r${cand.revision})</strong></p>`,
+			`<p><strong>摘要：</strong>${escapeHtml(amend.summary ?? cand.scope)}</p>`,
+			`<p>${escapeHtml(tierDelta)} · ${escapeHtml(secDelta)} · ${escapeHtml(perfDelta)}</p>`,
+			...(coldError ? [`<p><strong>⚠️ 冷读校验未通过：</strong>${escapeHtml(coldError)}（仍可选择退回本次调整）</p>`] : []),
+			...(amend.techDesignHtmlPath ? [`<p><strong>设计视图：</strong><code>${escapeHtml(amend.techDesignHtmlPath)}</code></p>`] : []),
+			`<ul>${sliceList}</ul>`,
+			"<fieldset><legend>调整审批</legend>",
+			`<label>操作 <select name="decision">`
+			+ `<option value="approve"${coldError ? "" : " selected"}>批准方案调整并继续剩余实现</option>`
+			+ `<option value="reject"${coldError ? " selected" : ""}>退回本次调整（保留原已批准方案）</option>`
+			+ `</select></label>`,
+			`<label>Security 审计 <select name="securityReview"><option value="keep" selected>保持</option><option value="force_on">强制开启</option><option value="waive_off">豁免关闭</option></select></label>`,
+			`<label>Performance 审计 <select name="performanceReview"><option value="keep" selected>保持</option><option value="force_on">强制开启</option><option value="waive_off">豁免关闭</option></select></label>`,
+			"</fieldset>",
+			"</form>",
+		].join("");
+		const res = await ui.formDialog(html);
+		if (!res) throw new Error("Cancelled amendment decision.");
+		if (res.decision === "reject") {
+			await rt.live!.kernel.apply({ kind: "amendment.cancel" }, rt.live!.binding);
+			rt.host.notify("已退回方案调整，原批准方案与已完成切片保持不变。");
+			return;
 		}
+		if (coldError) throw new Error(coldError);
+		if (res.securityReview === "force_on") secOverride = true;
+		else if (res.securityReview === "waive_off") secOverride = false;
+		if (res.performanceReview === "force_on") perfOverride = true;
+		else if (res.performanceReview === "waive_off") perfOverride = false;
 	} else {
 		const ok = !coldError && await rt.host.confirm(
 			`Approve plan amendment for ${rt.live!.runId} (r${cand.revision})?`,
@@ -620,67 +612,58 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 	let chosenMidSliceId: string | null = null;
 
 	if (ui.formDialog) {
-		while (true) {
-			const tierText = profile ? `${profile.tier.toUpperCase()} (${profile.tierSource})` : "MEDIUM";
-			const secStatus = profile?.reviews.security.enabled ? `ON (${profile.reviews.security.reason})` : `OFF (${profile?.reviews.security.reason ?? "none"})`;
-			const perfStatus = profile?.reviews.performance.enabled ? `ON (${profile.reviews.performance.reason})` : `OFF (${profile?.reviews.performance.reason ?? "none"})`;
-			const sliceList = slices.map(s => `<li><code>${escapeHtml(s.id)}</code>: ${escapeHtml(s.behavior)}</li>`).join("");
-			const actList = activities.map(a => `<li><b>${escapeHtml(a.kind)}</b> (<code>${escapeHtml(a.seam)}</code>): ${escapeHtml(a.reason)}</li>`).join("");
-			const html = [
-				"<form>",
-				`<p><strong>Gate 1 — 审批设计方案 (${escapeHtml(rt.live.runId)} r${candidate.revision})</strong></p>`,
-				`<p><strong>摘要：</strong>${escapeHtml(summaryText)}</p>`,
-				`<p><strong>范围：</strong><code>${escapeHtml(candidate.scope)}</code> · <strong>分级：</strong>${escapeHtml(tierText)} · <strong>Linear：</strong>${escapeHtml(effectiveLinearMode(proj))}${readyBefore.issue ? ` (${escapeHtml(readyBefore.issue)})` : ""}</p>`,
-				`<p><strong>Security Review：</strong>${escapeHtml(secStatus)}<br><strong>Performance Review：</strong>${escapeHtml(perfStatus)}</p>`,
-				...(readyBefore.techDesignHtmlPath ? [`<p><strong>设计视图：</strong><code>${escapeHtml(readyBefore.techDesignHtmlPath)}</code></p>`] : []),
-				...(actList ? [`<p><strong>前置不确定性活动：</strong></p><ul>${actList}</ul>`] : []),
-				...(sliceList ? [`<ul>${sliceList}</ul>`] : []),
-				"<fieldset><legend>审批决策</legend>",
-				`<label>操作 <select name="decision">`
-				+ `<option value="approve" selected>批准进入实现（保持 Gate 2 人工交付确认）</option>`
-				+ (canAutoDeliver ? `<option value="approve_auto">批准并在不超声明文件时自动交付 (${profile!.declaredFiles.length} 文件)</option>` : "")
-				+ (readyBefore.techDesignHtmlPath ? `<option value="open_design">重新打开 tech-design.html 查看流程图</option>` : "")
-				+ `<option value="cancel">暂不批准（留在对齐阶段）</option>`
+		const tierText = profile ? `${profile.tier.toUpperCase()} (${profile.tierSource})` : "MEDIUM";
+		const secStatus = profile?.reviews.security.enabled ? `ON (${profile.reviews.security.reason})` : `OFF (${profile?.reviews.security.reason ?? "none"})`;
+		const perfStatus = profile?.reviews.performance.enabled ? `ON (${profile.reviews.performance.reason})` : `OFF (${profile?.reviews.performance.reason ?? "none"})`;
+		const sliceList = slices.map(s => `<li><code>${escapeHtml(s.id)}</code>: ${escapeHtml(s.behavior)}</li>`).join("");
+		const actList = activities.map(a => `<li><b>${escapeHtml(a.kind)}</b> (<code>${escapeHtml(a.seam)}</code>): ${escapeHtml(a.reason)}</li>`).join("");
+		const html = [
+			"<form>",
+			`<p><strong>Gate 1 — 审批设计方案 (${escapeHtml(rt.live.runId)} r${candidate.revision})</strong></p>`,
+			`<p><strong>摘要：</strong>${escapeHtml(summaryText)}</p>`,
+			`<p><strong>范围：</strong><code>${escapeHtml(candidate.scope)}</code> · <strong>分级：</strong>${escapeHtml(tierText)} · <strong>Linear：</strong>${escapeHtml(effectiveLinearMode(proj))}${readyBefore.issue ? ` (${escapeHtml(readyBefore.issue)})` : ""}</p>`,
+			`<p><strong>Security Review：</strong>${escapeHtml(secStatus)}<br><strong>Performance Review：</strong>${escapeHtml(perfStatus)}</p>`,
+			...(readyBefore.techDesignHtmlPath ? [`<p><strong>设计视图：</strong><code>${escapeHtml(readyBefore.techDesignHtmlPath)}</code></p>`] : []),
+			...(actList ? [`<p><strong>前置不确定性活动：</strong></p><ul>${actList}</ul>`] : []),
+			...(sliceList ? [`<ul>${sliceList}</ul>`] : []),
+			"<fieldset><legend>审批决策</legend>",
+			`<label>操作 <select name="decision">`
+			+ `<option value="approve" selected>批准进入实现（保持 Gate 2 人工交付确认）</option>`
+			+ (canAutoDeliver ? `<option value="approve_auto">批准并在不超声明文件时自动交付 (${profile!.declaredFiles.length} 文件)</option>` : "")
+			+ `<option value="cancel">暂缓：先在对话里继续讨论 / 修改方案</option>`
+			+ `</select></label>`,
+			...(offerCadence ? [
+				`<label>大型/多切片执行节奏 <select name="cadence">`
+				+ `<option value="full"${activities.length === 0 ? " selected" : ""}>全程自动推进至 Gate 2 交付前确认（2 个 Gate）</option>`
+				+ `<option value="mid"${activities.length > 0 ? " selected" : ""}>启用中段复核（在切片${defaultMidSlice ? ` ${escapeHtml(defaultMidSlice)}` : ""}完成后暂停检查）</option>`
 				+ `</select></label>`,
-				...(offerCadence ? [
-					`<label>大型/多切片执行节奏 <select name="cadence">`
-					+ `<option value="full"${activities.length === 0 ? " selected" : ""}>全程自动推进至 Gate 2 交付前确认（2 个 Gate）</option>`
-					+ `<option value="mid"${activities.length > 0 ? " selected" : ""}>启用中段复核（在切片${defaultMidSlice ? ` ${escapeHtml(defaultMidSlice)}` : ""}完成后暂停检查）</option>`
-					+ `</select></label>`,
-				] : []),
-				`<label>Security 独立审计覆写 <select name="securityReview">`
-				+ `<option value="keep" selected>保持当前 (${profile?.reviews.security.enabled ? "ON" : "OFF"})</option>`
-				+ `<option value="force_on">强制开启 Security Review</option>`
-				+ `<option value="waive_off">人工豁免关闭</option>`
-				+ `</select></label>`,
-				`<label>Performance 独立审计覆写 <select name="performanceReview">`
-				+ `<option value="keep" selected>保持当前 (${profile?.reviews.performance.enabled ? "ON" : "OFF"})</option>`
-				+ `<option value="force_on">强制开启 Performance Review</option>`
-				+ `<option value="waive_off">人工豁免关闭</option>`
-				+ `</select></label>`,
-				"</fieldset>",
-				"</form>",
-			].join("");
+			] : []),
+			`<label>Security 独立审计覆写 <select name="securityReview">`
+			+ `<option value="keep" selected>保持当前 (${profile?.reviews.security.enabled ? "ON" : "OFF"})</option>`
+			+ `<option value="force_on">强制开启 Security Review</option>`
+			+ `<option value="waive_off">人工豁免关闭</option>`
+			+ `</select></label>`,
+			`<label>Performance 独立审计覆写 <select name="performanceReview">`
+			+ `<option value="keep" selected>保持当前 (${profile?.reviews.performance.enabled ? "ON" : "OFF"})</option>`
+			+ `<option value="force_on">强制开启 Performance Review</option>`
+			+ `<option value="waive_off">人工豁免关闭</option>`
+			+ `</select></label>`,
+			"</fieldset>",
+			"</form>",
+		].join("");
 
-			const res = await ui.formDialog(html);
-			if (!res || res.decision === "cancel") {
-				throw new Error("Cancelled: implementation stays closed.");
-			}
-			if (res.decision === "open_design" && readyBefore.techDesignHtmlPath) {
-				const opened = rt.host.openExternal ? await rt.host.openExternal(readyBefore.techDesignHtmlPath) : false;
-				rt.host.notify(opened ? `Opened: ${readyBefore.techDesignHtmlPath}` : `Design HTML: ${readyBefore.techDesignHtmlPath}`);
-				continue;
-			}
-			humanAutoDeliver = canAutoDeliver && res.decision === "approve_auto";
-			if (offerCadence && res.cadence === "mid" && defaultMidSlice) {
-				chosenMidSliceId = defaultMidSlice;
-			}
-			if (res.securityReview === "force_on") secOverride = true;
-			else if (res.securityReview === "waive_off") secOverride = false;
-			if (res.performanceReview === "force_on") perfOverride = true;
-			else if (res.performanceReview === "waive_off") perfOverride = false;
-			break;
+		const res = await ui.formDialog(html);
+		if (!res || res.decision === "cancel") {
+			throw new Error("Cancelled: implementation stays closed.");
 		}
+		humanAutoDeliver = canAutoDeliver && res.decision === "approve_auto";
+		if (offerCadence && res.cadence === "mid" && defaultMidSlice) {
+			chosenMidSliceId = defaultMidSlice;
+		}
+		if (res.securityReview === "force_on") secOverride = true;
+		else if (res.securityReview === "waive_off") secOverride = false;
+		if (res.performanceReview === "force_on") perfOverride = true;
+		else if (res.performanceReview === "waive_off") perfOverride = false;
 	} else {
 		const lines = [
 			`Summary: ${summaryText}`,

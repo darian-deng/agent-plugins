@@ -175,14 +175,70 @@ export function buildAlignmentReadModel(doc: AlignmentDocument, profile: Require
 	};
 }
 
-function wrapSvgLabel(text: string, maxChars: number): [string, string | null] {
-	if (text.length <= maxChars) return [text, null];
-	const splitAt = text.lastIndexOf(" ", maxChars);
-	const idx = splitAt >= Math.floor(maxChars * 0.45) ? splitAt : maxChars;
-	const line1 = text.slice(0, idx).trim();
-	const rest = text.slice(idx).trim();
-	const line2 = rest.length > maxChars ? `${rest.slice(0, maxChars - 1)}…` : rest;
-	return [line1, line2 || null];
+function displayWidthUnit(ch: string): number {
+	const cp = ch.codePointAt(0) ?? 0;
+	return (
+		(cp >= 0x1100 && cp <= 0x115f)
+		|| (cp >= 0x2e80 && cp <= 0x9fff)
+		|| (cp >= 0xac00 && cp <= 0xd7af)
+		|| (cp >= 0xf900 && cp <= 0xfaff)
+		|| (cp >= 0xfe10 && cp <= 0xfe6f)
+		|| (cp >= 0xff01 && cp <= 0xff60)
+		|| (cp >= 0xffe0 && cp <= 0xffe6)
+		|| cp >= 0x1f300
+	) ? 2 : 1;
+}
+
+export function clipSvgLabel(text: string, maxUnits: number): string {
+	const chars = [...text];
+	let width = 0;
+	let out = "";
+	for (const ch of chars) {
+		const w = displayWidthUnit(ch);
+		if (width + w > maxUnits) break;
+		width += w;
+		out += ch;
+	}
+	if (out.length === text.length) return text;
+	const ellipsisBudget = Math.max(1, maxUnits - 1);
+	let clipped = "";
+	let cWidth = 0;
+	for (const ch of chars) {
+		const w = displayWidthUnit(ch);
+		if (cWidth + w > ellipsisBudget) break;
+		cWidth += w;
+		clipped += ch;
+	}
+	return `${clipped.trimEnd()}…`;
+}
+
+export function wrapSvgLabel(text: string, maxUnits: number): [string, string | null] {
+	const chars = [...text];
+	const widths = chars.map(displayWidthUnit);
+	const total = widths.reduce((sum, w) => sum + w, 0);
+	if (total <= maxUnits) return [text, null];
+
+	let cum = 0;
+	let fitIdx = 0;
+	let lastSpaceIdx = -1;
+	let lastSpaceWidth = 0;
+	for (let i = 0; i < chars.length; i += 1) {
+		const next = cum + widths[i]!;
+		if (next > maxUnits) break;
+		cum = next;
+		fitIdx = i + 1;
+		if (chars[i] === " ") {
+			lastSpaceIdx = i;
+			lastSpaceWidth = cum;
+		}
+	}
+	const splitIdx = lastSpaceIdx >= 0 && lastSpaceWidth >= Math.floor(maxUnits * 0.45)
+		? lastSpaceIdx
+		: Math.max(1, fitIdx);
+	const line1 = chars.slice(0, splitIdx).join("").trim();
+	const rest = chars.slice(splitIdx).join("").trim();
+	if (!rest) return [line1, null];
+	return [line1, clipSvgLabel(rest, maxUnits)];
 }
 
 function renderWorkflowSvg(steps: AlignmentReadModel["workflowSteps"]): string {
@@ -264,7 +320,7 @@ function renderPlacementSvg(doc: AlignmentDocument): string {
 			const cy = a.y + boxH / 2;
 			parts.push(`<line x1="${x1}" y1="${cy}" x2="${x2 - 2}" y2="${cy}" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#ff-arrow)"/>`);
 			if (edge.label) {
-				parts.push(`<text x="${(x1 + x2) / 2}" y="${cy - 7}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(edge.label.slice(0, 18))}</text>`);
+				parts.push(`<text x="${(x1 + x2) / 2}" y="${cy - 7}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(clipSvgLabel(edge.label, 18))}</text>`);
 			}
 		} else {
 			// Route non-adjacent or backward edges cleanly above/below boxes to avoid crossing through intermediate nodes.
@@ -276,7 +332,7 @@ function renderPlacementSvg(doc: AlignmentDocument): string {
 			const midX = (x1 + x2) / 2;
 			parts.push(`<path d="M ${x1} ${yEdge} Q ${midX} ${arcY} ${x2} ${yEdge}" fill="none" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#ff-arrow)"/>`);
 			if (edge.label) {
-				parts.push(`<text x="${midX}" y="${above ? arcY + 10 : arcY + 4}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(edge.label.slice(0, 22))}</text>`);
+				parts.push(`<text x="${midX}" y="${above ? arcY + 10 : arcY + 4}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(clipSvgLabel(edge.label, 22))}</text>`);
 			}
 		}
 	}

@@ -160,7 +160,7 @@ test("extension supports inline alignment submission, spreads systemPrompt, guar
 	}
 });
 
-test("session_switch updates sessionId and agent_end clears promptedGateId when gate fails or cancels", async () => {
+test("session_switch updates sessionId, agent_end guides without modal hijack, and /feat-flow-approve handles gentle defer + approve", async () => {
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
 	await git(fixture.seed, ["push", "origin", "main:staging"]);
@@ -189,23 +189,26 @@ test("session_switch updates sessionId and agent_end clears promptedGateId when 
 
 		let currentSess = "sess-A";
 		let confirmAnswer = false;
-		const notifyTexts: string[] = [];
-		let gateSettled!: () => void;
-		let waitGate = new Promise<void>(r => { gateSettled = r; });
-		const resetGateWait = () => { waitGate = new Promise<void>(r => { gateSettled = r; }); };
-		const { handlers, toolDef } = createFakePi();
+		let confirmCalls = 0;
+		const notifyEntries: Array<{ msg: string; level?: string | undefined }> = [];
+		const statusUpdates: Array<string | undefined> = [];
+		const { handlers, commands, toolDef } = createFakePi();
 		const dynCtx = () => makeCtx({
 			hasUI: true,
 			sessionManager: { getSessionId: () => currentSess },
 			ui: {
-				notify: (msg: string) => {
-					notifyTexts.push(msg);
-					if (msg.includes("Cancelled") || msg.includes("approved")) gateSettled();
+				notify: (msg: string, level?: string) => {
+					notifyEntries.push({ msg, level });
 				},
-				confirm: async () => confirmAnswer,
+				confirm: async () => {
+					confirmCalls += 1;
+					return confirmAnswer;
+				},
 				select: async () => undefined,
 				input: async () => undefined,
-				setStatus: () => {},
+				setStatus: (_key: string, val: string | undefined) => {
+					statusUpdates.push(val);
+				},
 				setWidget: () => {},
 			},
 		});
@@ -214,7 +217,6 @@ test("session_switch updates sessionId and agent_end clears promptedGateId when 
 		currentSess = "sess-B";
 		await (handlers.get("session_switch") as (e: unknown, c: unknown) => Promise<void>)({ type: "session_switch", reason: "resume" }, dynCtx());
 
-		// Submit small-tier plan -> gateToken minted; first agent_end confirm=false must reset promptedGateId so second agent_end retries!
 		await toolDef.execute("req-1", {
 			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
 			declaredFiles: ["a.txt"],
@@ -226,14 +228,20 @@ test("session_switch updates sessionId and agent_end clears promptedGateId when 
 		});
 		const agentEnd = handlers.get("agent_end") as (e: unknown, c: unknown) => void;
 		agentEnd({ type: "agent_end", willContinue: false, awaitingAsyncWork: false }, dynCtx());
-		await waitGate;
-		expect(notifyTexts.some(t => t.includes("Cancelled"))).toBe(true);
+		await new Promise(r => setTimeout(r, 20));
+		// agent_end must NOT hijack the terminal with a blocking Gate 1 dialog, and bottom status stays cleared.
+		expect(confirmCalls).toBe(0);
+		expect(statusUpdates.every(s => s === undefined)).toBe(true);
 
-		resetGateWait();
+		const approveCmd = commands.get("feat-flow-approve")!.handler;
+		await expect(approveCmd("", dynCtx())).rejects.toThrow(/Cancelled: implementation stays closed/);
+		expect(confirmCalls).toBe(1);
+		expect(notifyEntries.some(e => e.level === "info" && e.msg.includes("已留在方案讨论阶段") && e.msg.includes("/feat-flow-approve"))).toBe(true);
+
 		confirmAnswer = true;
-		agentEnd({ type: "agent_end", willContinue: false, awaitingAsyncWork: false }, dynCtx());
-		await waitGate;
-		expect(notifyTexts.some(t => t.includes("approved"))).toBe(true);
+		await approveCmd("", dynCtx());
+		expect(confirmCalls).toBe(2);
+		expect(notifyEntries.some(e => e.msg.includes("approved"))).toBe(true);
 		await (handlers.get("session_shutdown") as (e: unknown, c: unknown) => Promise<void>)({ type: "session_shutdown" }, dynCtx());
 
 		const locRepo = await inspectRepository(wt);

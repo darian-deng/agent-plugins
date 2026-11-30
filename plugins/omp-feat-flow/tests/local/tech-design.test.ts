@@ -123,3 +123,11 @@ test("renderTechDesignHtml produces offline self-contained HTML with workflow ma
 	expect(html).toContain("src/webhook/limiter.ts");
 	expect(html).toContain("<svg");
 });
+
+test("wrapSvgLabel and clipSvgLabel account for CJK double-width glyphs without box overflow", async () => {
+	const { wrapSvgLabel, clipSvgLabel } = await import("../../src/tech-design");
+	const [line1, line2] = wrapSvgLabel("本地开发维持宿主二十二版本与原生模块兼容验证节点", 19);
+	expect(line1).toBe("本地开发维持宿主二");
+	expect(line2).toBe("十二版本与原生模块…");
+	expect(clipSvgLabel("双向实时状态同步链路", 12)).toBe("双向实时状…");
+});

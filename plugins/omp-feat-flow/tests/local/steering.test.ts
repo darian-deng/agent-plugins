@@ -104,20 +104,20 @@ function baseView(overrides: Partial<RunView> = {}): RunView {
 	};
 }
 
-test("buildStageWidget renders minimal 2-line widget and concise status without duplicate or internal jargon", () => {
+test("buildStageWidget renders 2-line above-editor guidance across all stages without duplicate bottom status", () => {
 	const implWidget = buildStageWidget(baseView(), { tokens: 34000, contextWindow: 100000, percent: 34 });
 	expect(implWidget.lines).toHaveLength(2);
 	expect(implWidget.lines[0]).toContain("DESK-805");
 	expect(implWidget.lines[0]).toContain("中型");
 	expect(implWidget.lines[1]).toContain("第 2/2 步");
-	expect(implWidget.statusText).toBe("feat-flow · DESK-805 · 开发 2/2");
+	expect("statusText" in implWidget).toBe(false);
 
 	const alignUnbound = buildStageWidget(baseView({
 		phase: "alignment", issue: null, profile: null, plan: null, approvedScope: null,
 	}), { tokens: 10000, contextWindow: 100000, percent: 10 });
 	expect(alignUnbound.lines[0]).not.toContain("未绑单");
 	expect(alignUnbound.lines[0]).not.toContain("align");
-	expect(alignUnbound.statusText).toBe("feat-flow · 需求确认");
+	expect(alignUnbound.lines[1]).toContain("核对需求目标与边界");
 
 	const gateView = baseView({
 		phase: "alignment",
@@ -126,11 +126,30 @@ test("buildStageWidget renders minimal 2-line widget and concise status without 
 	});
 	const gateWidget = buildStageWidget(gateView, undefined);
 	expect(gateWidget.lines[1]).toContain("/feat-flow-approve");
-	expect(gateWidget.statusText).toContain("待审方案");
+	expect(gateWidget.lines[1]).not.toContain("弹出框");
+
+	const knowledgeWidget = buildStageWidget(baseView({
+		knowledgeCandidate: { path: "GLOSSARY.md", reason: "fix term", proposed: "# G" },
+	}), undefined);
+	expect(knowledgeWidget.lines[1]).toContain("/feat-flow-approve 写入并继续");
+
+	const checkpointWidget = buildStageWidget(baseView({
+		pendingGate: { kind: "checkpoint-review", candidateDigest: "c".repeat(64), afterSliceId: "s1", summary: null },
+	}), undefined);
+	expect(checkpointWidget.lines[1]).toContain("/feat-flow-approve 继续开发");
+
+	const amendWidget = buildStageWidget(baseView({
+		pendingGate: { kind: "amendment-approval", candidateDigest: "c".repeat(64), afterSliceId: null, summary: null },
+	}), undefined);
+	expect(amendWidget.lines[1]).toContain("/feat-flow-approve 按新方案继续");
+
+	const deliveryGateWidget = buildStageWidget(baseView({
+		pendingGate: { kind: "delivery", candidateDigest: "c".repeat(64), afterSliceId: null, summary: null },
+	}), undefined);
+	expect(deliveryGateWidget.lines[1]).toContain("/feat-flow-approve 完成提 PR");
 
 	const blockedWidget = buildStageWidget(baseView({ readiness: "blocked", waitingReason: "owner-recovery" }), undefined);
 	expect(blockedWidget.lines[1]).toContain("需重新接管权限");
-	expect(blockedWidget.statusText).toContain("已暂停");
 });
 
 test("buildRecoveryBrief includes decided boundaries, approved scope, slice progress, git state, and discoveries", () => {

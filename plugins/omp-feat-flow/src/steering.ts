@@ -11,7 +11,6 @@ export interface GitRecoverySnapshot {
 }
 
 export interface StageWidgetView {
-	statusText: string;
 	lines: [string, string];
 }
 
@@ -72,55 +71,40 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 	const line1 = `${chain}${issueSuffix}${tierSuffix}`;
 
 	let line2 = "";
-	let shortStage = "";
 	if (view.readiness === "blocked") {
 		line2 = `⛔ 已暂停（${waitingReasonLabel(view.waitingReason)}），运行 /feat-flow-start 恢复`;
-		shortStage = "已暂停";
 	} else if (view.contextWrapUp) {
 		if (view.contextWrapUp.checkpointed) {
 			line2 = "✓ 进度已保存：直接输入 /clear 清空后回复「继续」即可无缝衔接";
-			shortStage = "请 /clear";
 		} else {
-			line2 = `⚠️ 本窗口对话较长（${Math.round(view.contextWrapUp.atPct)}%），AI 正在收尾当前步并保存断点，稍后可 /clear`;
-			shortStage = "即将存断点";
+			line2 = `⚠️ 对话较长（${Math.round(view.contextWrapUp.atPct)}%），AI 正在保存当前步断点，稍后可 /clear`;
 		}
 	} else if (view.knowledgeCandidate) {
-		line2 = `⏸ 提议更新项目文档 ${view.knowledgeCandidate.path}：请确认是否写入（/feat-flow-approve）`;
-		shortStage = "待批文档";
+		line2 = `⏸ 提议更新文档 ${view.knowledgeCandidate.path}：可先讨论，觉得 OK 后输入 /feat-flow-approve 写入并继续`;
 	} else if (gateKind === "plan-approval") {
-		line2 = "⏸ 方案已生成：请在弹出框确认，或聊完后输入 /feat-flow-approve";
-		shortStage = "待审方案";
+		line2 = "⏸ 方案已就绪：可先看设计图或在对话讨论，觉得 OK 后输入 /feat-flow-approve 进入开发";
 	} else if (gateKind === "checkpoint-review") {
-		line2 = `⏸ 已完成前 ${doneSlices} 步：请确认是否按原计划继续（/feat-flow-approve）`;
-		shortStage = "待中段检查";
+		line2 = `⏸ 已完成前 ${doneSlices} 步：可先核查或讨论调整，觉得 OK 后输入 /feat-flow-approve 继续开发`;
 	} else if (gateKind === "amendment-approval") {
-		line2 = "⏸ 发现新情况并调整了后续计划：请确认新方案（/feat-flow-approve）";
-		shortStage = "待批调整";
+		line2 = "⏸ 已调整后续计划：可先确认变更细节，觉得 OK 后输入 /feat-flow-approve 按新方案继续";
 	} else if (gateKind === "delivery") {
-		line2 = "⏸ 代码与测试已就绪：请确认提交 PR（或输入 /feat-flow-finish）";
-		shortStage = "待确认提PR";
+		line2 = "⏸ 代码与测试已就绪：可先审阅改动，觉得 OK 后输入 /feat-flow-approve 完成提 PR（或 /feat-flow-finish）";
 	} else if (view.phase === "alignment") {
-		line2 = "正在与你核对需求目标与边界（确认清后会先出方案给你拍板）";
-		shortStage = "需求确认";
+		line2 = "正在与你核对需求目标与边界（确认清后会先出方案给你把关）";
 	} else if (view.phase === "implementation") {
 		if (nextSlice) {
 			const behavior = nextSlice.behavior.replace(/\s+/g, " ").slice(0, 60);
 			line2 = `正在推进第 ${curStep}/${totalSlices} 步：${behavior}（无需操作，随时可发消息纠偏）`;
-			shortStage = `开发 ${curStep}/${totalSlices}`;
 		} else {
-			line2 = `全部 ${totalSlices} 步已完成，准备提交 PR`;
-			shortStage = "开发完成";
+			line2 = `全部 ${totalSlices} 步已完成，准备进入交付前检查`;
 		}
 	} else if (view.phase === "delivery") {
 		line2 = "⏳ 正在同步主分支、独立代码审查（CR）并创建 GitHub PR…";
-		shortStage = "正在提PR";
 	} else {
 		line2 = "✅ PR 已创建，本需求交付完成";
-		shortStage = "已完成";
 	}
 
-	const statusText = `feat-flow · ${view.issue ? `${view.issue} · ` : ""}${shortStage}`;
-	return { statusText, lines: [line1, line2] };
+	return { lines: [line1, line2] };
 }
 
 function readAlignmentSummaryForBrief(view: RunView): string[] {
@@ -226,8 +210,8 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 		if (gateKind === "plan-approval") {
 			return [
 				`[feat-flow · Plan Gate Pending · ${view.runId}]`,
-				"Plan candidate is submitted and awaiting human approval. Writes stay CLOSED.",
-				"Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, then STOP and ask the user to approve via the prompt (or /feat-flow-approve).",
+				"Plan candidate is submitted and awaiting human review. Writes stay CLOSED.",
+				"Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, share the HTML alignment doc path if present, then STOP and invite the user to review/discuss and run /feat-flow-approve when ready.",
 				...(view.techDesignHtmlPath ? [`HTML alignment doc generated at: ${view.techDesignHtmlPath}`] : []),
 			].join("\n");
 		}
@@ -239,7 +223,7 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 			`Method reference (read on demand, private pack): ${methodFile("grilling")} and ${methodFile("domain-modeling")}.`,
 			`Open boundaries (${open.length}): ${open.join(", ") || "none"}.`,
 			`Ask focused \`ask\` rounds with recommendations without re-asking decided items. Record settled GLOSSARY/ADR updates via ${STEERING_INTENT_HINTS.knowledge}.`,
-			`Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} with unused fields set to null (do NOT pass \`task\` or \`prdPath\` alongside \`boundaries\`/\`plan\`, and never write temp JSON files).`,
+			`Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} with unused fields set to null (do NOT pass \`task\` or \`prdPath\` alongside \`boundaries\`/\`plan\`, write alignmentDoc prose and diagram node/edge labels in the user's conversation language, and never write temp JSON files).`,
 		].join("\n");
 	}
 
@@ -260,7 +244,7 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 		if (gateKind === "delivery") {
 			return [
 				`[feat-flow · Delivery Gate Pending · ${view.runId}]`,
-				"All slices are complete. Summarize changes + verified test output and STOP so the user can trigger Delivery Gate (or /feat-flow-finish).",
+				"All slices are complete. Summarize changes + verified test output and STOP so the user can review/discuss and run /feat-flow-approve (or /feat-flow-finish) when ready.",
 			].join("\n");
 		}
 		const nextSlice = activeSlice(view);
