@@ -7059,7 +7059,8 @@ var READ_ONLY_TOOLS = {
   web_search: true,
   web_fetch: true,
   todo: true,
-  ask: true
+  ask: true,
+  wait: true
 };
 var LSP_READONLY_ACTIONS = /* @__PURE__ */ new Set([
   "diagnostics",
@@ -11464,11 +11465,11 @@ function buildStagePrompt(view, usage, packDir) {
     return [
       `[feat-flow \xB7 Align Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
       ...view.initialTask ? [`Requirement goal: ${view.initialTask}`] : [],
-      "Writes are CLOSED. Use read-only tools (and read-only `scout` subagents for broad codebase/research discovery \u2014 do not write research markdown files during alignment).",
+      "Writes are CLOSED (`bash` and `eval` are blocked \u2014 do NOT run `--help` via `bash`). Use read-only tools (`read`/`grep`/`glob`/read-only MCP tools) and read-only `scout` subagents + `wait` for discovery.",
       `Method reference (read on demand, private pack): ${methodFile("grilling")} and ${methodFile("domain-modeling")}.`,
       `Open boundaries (${open2.length}): ${open2.join(", ") || "none"}.`,
       `Ask focused \`ask\` rounds with recommendations without re-asking decided items. Record settled GLOSSARY/ADR updates via ${STEERING_INTENT_HINTS.knowledge}.`,
-      `Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} \u2014 do not write temp JSON files.`
+      `Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} with unused fields set to null (do NOT pass \`task\` or \`prdPath\` alongside \`boundaries\`/\`plan\`, and never write temp JSON files).`
     ].join("\n");
   }
   if (view.phase === "implementation") {
@@ -12009,8 +12010,22 @@ function grillFromConversation(answers, facts) {
   return { decided: answers, open: openBoundaries(answers, facts) };
 }
 
+// src/strict-params.ts
+var NULL_IS_A_VALUE = {
+  activeSliceId: true
+};
+function stripStrictNulls(value) {
+  if (Array.isArray(value)) return value.map(stripStrictNulls);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).flatMap((entry) => entry[1] === null && !NULL_IS_A_VALUE[entry[0]] ? [] : [[entry[0], stripStrictNulls(entry[1])]])
+    );
+  }
+  return value;
+}
+
 // src/index.ts
-var BUILD_ID = "922f9e0c91c22fb9e58ad9007a90fabd6d7d7e1db50092fba571370e502fd816";
+var BUILD_ID = "a4ba8485f540e6de3344fed08c07f67d21c3abd45864812d097a3fb0337e55a4";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -12101,6 +12116,7 @@ function featFlow(pi) {
   let appliedAuthorForSession = false;
   let promptedGateId = null;
   let warnedCorruptConfig = false;
+  const deniedToolCallIds = /* @__PURE__ */ new Set();
   const safeUserConfig = () => {
     const res = readUserConfigSafe();
     if (!res.ok) {
@@ -12355,12 +12371,17 @@ function featFlow(pi) {
     const input = event.input;
     const admission = controller().beforeTool({ toolCallId: event.toolCallId, toolName: event.toolName, input });
     if (admission.allow) return;
+    if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
     pi.logger.info(`denied ${event.toolName} (${effectOf(event.toolName, input)}): ${admission.reason}`);
     return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}` };
   });
   pi.on("tool_result", async (event, ctx) => {
     context = ctx;
     if (agentKindOf(ctx) !== "main") return;
+    if (event.toolCallId && deniedToolCallIds.delete(event.toolCallId)) {
+      refreshUI(ctx);
+      return;
+    }
     const ctrl = controller();
     const input = event.input;
     const details = event.details;
@@ -12450,10 +12471,11 @@ function featFlow(pi) {
     name: "feat_flow_request",
     label: "Feat Flow Request",
     loadMode: "essential",
-    description: "Submit a structured intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), sliceUpdate, checkpoint, readyForDelivery, knowledge, or task. Small-tier runs may submit boundaries + plan together (or plan directly). Never write temp JSON files in alignment.",
+    strict: true,
+    description: "Submit a structured intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), sliceUpdate, checkpoint, readyForDelivery, knowledge, or task. Pass null for unused fields. Small-tier runs may submit boundaries + plan together. Never write temp JSON files in alignment.",
     parameters: pi.zod.object({
-      task: pi.zod.string().min(1).optional(),
-      prdPath: pi.zod.string().min(1).optional().describe("Optional read-only PRD markdown path with ## Decisions."),
+      task: pi.zod.string().min(1).optional().describe("Standalone task-description update ONLY; do not combine with boundaries, plan, or other intents."),
+      prdPath: pi.zod.string().min(1).optional().describe("Optional local markdown PRD file path with ## Decisions (never a Linear URL/ID, and do not combine with boundaries)."),
       boundaries: pi.zod.object({
         decided: pi.zod.array(pi.zod.object({
           category: pi.zod.enum(["goals", "non-goals", "business-boundary", "error-path", "acceptance"]),
@@ -12547,27 +12569,26 @@ function featFlow(pi) {
         lastVerification: pi.zod.string().nullable().optional()
       }).strict().optional(),
       readyForDelivery: pi.zod.union([
-        pi.zod.boolean(),
+        pi.zod.literal(true),
         pi.zod.object({ summary: pi.zod.string().optional() }).strict()
       ]).optional(),
       knowledgePath: pi.zod.string().min(1).optional(),
       knowledgeReason: pi.zod.string().min(1).optional(),
       knowledgeProposed: pi.zod.string().optional()
     }).strict(),
-    async execute(toolCallId, params) {
+    async execute(toolCallId, rawParams) {
+      const params = stripStrictNulls(rawParams);
       const hasPlan = params.plan !== void 0 || params.planPath !== void 0;
       const hasBoundaries = params.boundaries !== void 0 || params.boundariesPath !== void 0 || params.prdPath !== void 0;
       const hasPropose = (params.proposalContent !== void 0 || params.proposalScope !== void 0) && !hasPlan;
-      if (params.readyForDelivery === false) {
-        throw new Error("readyForDelivery cannot be false; pass true or { summary } when ready.");
-      }
+      const hasReadyForDelivery = params.readyForDelivery !== void 0;
       const providedIntents = countProvidedIntents({
         boundaries: hasBoundaries ? true : void 0,
         plan: hasPlan ? true : void 0,
         knowledge: params.knowledgePath !== void 0 ? true : void 0,
         sliceUpdate: params.sliceUpdate,
         checkpoint: params.checkpoint,
-        readyForDelivery: params.readyForDelivery ? params.readyForDelivery : void 0
+        readyForDelivery: hasReadyForDelivery ? params.readyForDelivery : void 0
       });
       const extraIntents = [params.task !== void 0, hasPropose].filter(Boolean).length;
       if (extraIntents > 0) {
@@ -12577,8 +12598,38 @@ function featFlow(pi) {
       } else if (!isAllowedIntentCombination(providedIntents)) {
         throw new Error("Provide exactly one intent (or boundaries+plan together): task, boundaries/prdPath, plan, sliceUpdate, checkpoint, readyForDelivery, or knowledgePath.");
       }
+      if (params.readyForDelivery === false) {
+        throw new Error("readyForDelivery cannot be false; pass true or { summary } when ready.");
+      }
+      const boundarySources = [
+        params.prdPath !== void 0,
+        params.boundaries !== void 0,
+        params.boundariesPath !== void 0
+      ].filter(Boolean).length;
+      if (boundarySources > 1) {
+        throw new Error("Provide only one boundary source: prdPath, boundaries, or boundariesPath (cannot combine prdPath with inline boundaries).");
+      }
+      const resolveBoundaries = async () => {
+        if (params.prdPath !== void 0) {
+          const prd = params.prdPath.trim();
+          if (/^https?:\/\//i.test(prd) || /^[A-Z][A-Z0-9]+-\d+$/i.test(prd)) {
+            throw new Error("prdPath must be a local markdown file path, not a Linear URL or issue ID (record confirmed decisions in boundaries instead).");
+          }
+          let text;
+          try {
+            text = await readFile3(prd, "utf8");
+          } catch {
+            throw new Error(`prdPath '${prd}' is not a readable local file; pass confirmed decisions in boundaries instead.`);
+          }
+          return grillFromPrd(text, []);
+        }
+        if (params.boundaries !== void 0) {
+          return grillFromConversation(params.boundaries.decided, []);
+        }
+        return grillFromConversation(recordedAnswers(parseJson(await readFile3(params.boundariesPath, "utf8"), "boundariesPath")), []);
+      };
       if (hasBoundaries && hasPlan) {
-        const grilled = params.prdPath !== void 0 ? grillFromPrd(await readFile3(params.prdPath, "utf8"), []) : params.boundaries !== void 0 ? grillFromConversation(params.boundaries.decided, []) : grillFromConversation(recordedAnswers(parseJson(await readFile3(params.boundariesPath, "utf8"), "boundariesPath")), []);
+        const grilled = await resolveBoundaries();
         await controller().request({
           kind: "boundaries",
           decided: grilled.decided,
@@ -12594,7 +12645,7 @@ function featFlow(pi) {
         }
         intent = { kind: "knowledge", path: params.knowledgePath, reason: params.knowledgeReason, proposed: params.knowledgeProposed };
       } else if (hasBoundaries && !hasPlan) {
-        const grilled = params.prdPath !== void 0 ? grillFromPrd(await readFile3(params.prdPath, "utf8"), []) : params.boundaries !== void 0 ? grillFromConversation(params.boundaries.decided, []) : grillFromConversation(recordedAnswers(parseJson(await readFile3(params.boundariesPath, "utf8"), "boundariesPath")), []);
+        const grilled = await resolveBoundaries();
         intent = { kind: "boundaries", decided: grilled.decided, open: grilled.open.map((b) => b.category) };
       } else if (hasPlan) {
         if (!params.signals && params.plan) {

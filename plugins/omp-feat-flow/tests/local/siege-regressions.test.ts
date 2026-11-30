@@ -12,8 +12,9 @@ import { REQUEST_INTENT_KEYS } from "../../src/intents";
 import featFlow from "../../src/index";
 import { proposeKnowledge } from "../../src/knowledge";
 import { materializeMethodPack, openPinnedMethodPack } from "../../src/methods";
-import { deriveRequirementProfile } from "../../src/profile";
+import { alignmentDocumentSchema, deriveRequirementProfile } from "../../src/profile";
 import { locateRun, openRun } from "../../src/run";
+import { stripStrictNulls } from "../../src/strict-params";
 import { git, gitFixture, type GitFixture } from "../support/git-fixture";
 
 const fixtures: GitFixture[] = [];
@@ -406,13 +407,51 @@ test("Neon sign-off blockers: restart between plan & approve succeeds, MCP mutat
 	expect(STEERING_INTENT_HINTS.knowledge).toContain("knowledgePath");
 	expect(STEERING_INTENT_HINTS.knowledge).toContain("knowledgeReason");
 	expect(STEERING_INTENT_HINTS.knowledge).toContain("knowledgeProposed");
-	let registeredTool: { execute: (id: string, params: unknown) => Promise<unknown> } | null = null;
+	let registeredTool: { strict?: boolean; execute: (id: string, params: unknown) => Promise<unknown> } | null = null;
 	featFlow({
 		on: () => {}, registerCommand: () => {},
-		registerTool: (def: { execute: (id: string, params: unknown) => Promise<unknown> }) => { registeredTool = def; },
+		registerTool: (def: { strict?: boolean; execute: (id: string, params: unknown) => Promise<unknown> }) => { registeredTool = def; },
 		getActiveTools: () => [], logger: { info: () => {} }, zod: z, pi: {},
 	} as never);
+	expect(registeredTool!.strict).toBe(true);
 	await expect(registeredTool!.execute("rfd-false", { readyForDelivery: false })).rejects.toThrow(/readyForDelivery cannot be false/);
+	await expect(registeredTool!.execute("multi-intent", {
+		task: "DESK-1328",
+		boundaries: { decided: [{ category: "goals", answer: "Upgrade" }] },
+		readyForDelivery: false,
+	})).rejects.toThrow(/Provide a single intent/);
+	await expect(registeredTool!.execute("prd-and-boundaries", {
+		prdPath: "docs/prd.md",
+		boundaries: { decided: [{ category: "goals", answer: "Upgrade" }] },
+	})).rejects.toThrow(/only one boundary source/);
+	await expect(registeredTool!.execute("prd-url", {
+		prdPath: "https://linear.app/plaud/issue/DESK-1328/upgrade",
+	})).rejects.toThrow(/not a Linear URL or issue ID/);
+	await expect(registeredTool!.execute("strict-nulls", {
+		boundaries: { decided: [{ category: "goals", answer: "Upgrade" }], open: null },
+		plan: null,
+		checkpoint: null,
+		readyForDelivery: null,
+		knowledgePath: null,
+	})).rejects.toThrow(/No run is available|run-not-initialized|No active feat-flow/);
+	const strictNulls = stripStrictNulls({
+		task: null,
+		checkpoint: { reason: "manual", activeSliceId: null, currentState: "s", discoveries: null, pendingQuestions: null, lastVerification: null },
+		readyForDelivery: { summary: null },
+		alignmentDoc: { tldr: "t", placement: { summary: "s", upstreamDownstream: null, nodes: null, edges: [{ from: "a", to: "b", label: null }] } },
+	}) as Record<string, unknown>;
+	expect(strictNulls).toEqual({
+		checkpoint: { reason: "manual", activeSliceId: null, currentState: "s" },
+		readyForDelivery: {},
+		alignmentDoc: { tldr: "t", placement: { summary: "s", edges: [{ from: "a", to: "b" }] } },
+	});
+	const strictNullsDoc = {
+		tldr: "t", problem: "p", goals: ["g"], nonGoals: ["ng"],
+		placement: { summary: "s", upstreamDownstream: null }, mechanism: { overview: "o", contracts: null, failureModes: null, persistenceOrMigration: null },
+		changeSurface: [{ path: "f", action: "modify", summary: "m" }], decisions: null, risksAndAssumptions: null, verification: "v",
+	};
+	expect(() => alignmentDocumentSchema.parse(strictNullsDoc)).toThrow();
+	expect(alignmentDocumentSchema.parse(stripStrictNulls(strictNullsDoc)).placement.upstreamDownstream).toEqual([]);
 });
 
 test("P1 & P2 audit fixes: async bash ignored, monorepo verifiers/workSubdir, Gate 2 reopen on review reject, amendment reject without cold-read, /new sessionId, SHA-256 & FF sync", async () => {

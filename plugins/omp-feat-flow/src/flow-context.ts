@@ -132,7 +132,7 @@ export interface FlowController {
 }
 
 const READ_ONLY_TOOLS: Record<string, true> = {
-	read: true, grep: true, glob: true, ls: true, web_search: true, web_fetch: true, todo: true, ask: true,
+	read: true, grep: true, glob: true, ls: true, web_search: true, web_fetch: true, todo: true, ask: true, wait: true,
 };
 const LSP_READONLY_ACTIONS = new Set([
 	"diagnostics", "definition", "type_definition", "implementation", "references", "hover", "symbols", "status", "capabilities",

@@ -18,6 +18,7 @@ import { countProvidedIntents, isAllowedIntentCombination } from "./intents";
 import type { ImplementationPlan } from "./plan";
 import { alignmentDocumentSchema, deriveRequirementProfile, type RiskFlag } from "./profile";
 import type { RequestIntent } from "./run";
+import { stripStrictNulls } from "./strict-params";
 import { isCmuxEnabled } from "./workspace";
 
 const BUILD_ID = process.env.OMP_FEAT_FLOW_BUILD_ID ?? "unknown";
@@ -126,6 +127,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 	let appliedAuthorForSession = false;
 	let promptedGateId: string | null = null;
 	let warnedCorruptConfig = false;
+	const deniedToolCallIds = new Set<string>();
 
 	const safeUserConfig = (): UserConfigV1 | null => {
 		const res = readUserConfigSafe();
@@ -387,6 +389,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 		const input = (event as { input?: Record<string, unknown> }).input;
 		const admission = controller().beforeTool({ toolCallId: event.toolCallId, toolName: event.toolName, input });
 		if (admission.allow) return;
+		if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
 		pi.logger.info(`denied ${event.toolName} (${effectOf(event.toolName, input)}): ${admission.reason}`);
 		return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}` };
 	});
@@ -394,6 +397,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 	pi.on("tool_result", async (event, ctx) => {
 		context = ctx;
 		if (agentKindOf(ctx) !== "main") return;
+		if (event.toolCallId && deniedToolCallIds.delete(event.toolCallId)) {
+			refreshUI(ctx);
+			return;
+		}
 		const ctrl = controller();
 		const input = (event as { input?: Record<string, unknown> }).input;
 		const details = (event as { details?: unknown }).details;
@@ -481,11 +488,12 @@ export default function featFlow(pi: ExtensionAPI): void {
 		name: "feat_flow_request",
 		label: "Feat Flow Request",
 		loadMode: "essential",
+		strict: true,
 		description: "Submit a structured intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), sliceUpdate, checkpoint, readyForDelivery, knowledge, or task. "
-			+ "Small-tier runs may submit boundaries + plan together (or plan directly). Never write temp JSON files in alignment.",
+			+ "Pass null for unused fields. Small-tier runs may submit boundaries + plan together. Never write temp JSON files in alignment.",
 		parameters: pi.zod.object({
-			task: pi.zod.string().min(1).optional(),
-			prdPath: pi.zod.string().min(1).optional().describe("Optional read-only PRD markdown path with ## Decisions."),
+			task: pi.zod.string().min(1).optional().describe("Standalone task-description update ONLY; do not combine with boundaries, plan, or other intents."),
+			prdPath: pi.zod.string().min(1).optional().describe("Optional local markdown PRD file path with ## Decisions (never a Linear URL/ID, and do not combine with boundaries)."),
 			boundaries: pi.zod.object({
 				decided: pi.zod.array(pi.zod.object({
 					category: pi.zod.enum(["goals", "non-goals", "business-boundary", "error-path", "acceptance"]),
@@ -579,27 +587,26 @@ export default function featFlow(pi: ExtensionAPI): void {
 				lastVerification: pi.zod.string().nullable().optional(),
 			}).strict().optional(),
 			readyForDelivery: pi.zod.union([
-				pi.zod.boolean(),
+				pi.zod.literal(true),
 				pi.zod.object({ summary: pi.zod.string().optional() }).strict(),
 			]).optional(),
 			knowledgePath: pi.zod.string().min(1).optional(),
 			knowledgeReason: pi.zod.string().min(1).optional(),
 			knowledgeProposed: pi.zod.string().optional(),
 		}).strict(),
-		async execute(toolCallId, params) {
+		async execute(toolCallId, rawParams) {
+			const params = stripStrictNulls(rawParams) as typeof rawParams;
 			const hasPlan = params.plan !== undefined || params.planPath !== undefined;
 			const hasBoundaries = params.boundaries !== undefined || params.boundariesPath !== undefined || params.prdPath !== undefined;
 			const hasPropose = (params.proposalContent !== undefined || params.proposalScope !== undefined) && !hasPlan;
-			if (params.readyForDelivery === false) {
-				throw new Error("readyForDelivery cannot be false; pass true or { summary } when ready.");
-			}
+			const hasReadyForDelivery = params.readyForDelivery !== undefined;
 			const providedIntents = countProvidedIntents({
 				boundaries: hasBoundaries ? true : undefined,
 				plan: hasPlan ? true : undefined,
 				knowledge: params.knowledgePath !== undefined ? true : undefined,
 				sliceUpdate: params.sliceUpdate,
 				checkpoint: params.checkpoint,
-				readyForDelivery: params.readyForDelivery ? params.readyForDelivery : undefined,
+				readyForDelivery: hasReadyForDelivery ? params.readyForDelivery : undefined,
 			});
 			const extraIntents = [params.task !== undefined, hasPropose].filter(Boolean).length;
 
@@ -610,14 +617,40 @@ export default function featFlow(pi: ExtensionAPI): void {
 			} else if (!isAllowedIntentCombination(providedIntents)) {
 				throw new Error("Provide exactly one intent (or boundaries+plan together): task, boundaries/prdPath, plan, sliceUpdate, checkpoint, readyForDelivery, or knowledgePath.");
 			}
+			if ((params.readyForDelivery as unknown) === false) {
+				throw new Error("readyForDelivery cannot be false; pass true or { summary } when ready.");
+			}
+			const boundarySources = [
+				params.prdPath !== undefined,
+				params.boundaries !== undefined,
+				params.boundariesPath !== undefined,
+			].filter(Boolean).length;
+			if (boundarySources > 1) {
+				throw new Error("Provide only one boundary source: prdPath, boundaries, or boundariesPath (cannot combine prdPath with inline boundaries).");
+			}
+			const resolveBoundaries = async () => {
+				if (params.prdPath !== undefined) {
+					const prd = params.prdPath.trim();
+					if (/^https?:\/\//i.test(prd) || /^[A-Z][A-Z0-9]+-\d+$/i.test(prd)) {
+						throw new Error("prdPath must be a local markdown file path, not a Linear URL or issue ID (record confirmed decisions in boundaries instead).");
+					}
+					let text: string;
+					try {
+						text = await readFile(prd, "utf8");
+					} catch {
+						throw new Error(`prdPath '${prd}' is not a readable local file; pass confirmed decisions in boundaries instead.`);
+					}
+					return grillFromPrd(text, []);
+				}
+				if (params.boundaries !== undefined) {
+					return grillFromConversation(params.boundaries.decided as BoundaryDecision[], []);
+				}
+				return grillFromConversation(recordedAnswers(parseJson(await readFile(params.boundariesPath!, "utf8"), "boundariesPath")), []);
+			};
 
 			// Atomic boundaries + plan submission when both are passed in one call.
 			if (hasBoundaries && hasPlan) {
-				const grilled = params.prdPath !== undefined
-					? grillFromPrd(await readFile(params.prdPath, "utf8"), [])
-					: params.boundaries !== undefined
-						? grillFromConversation(params.boundaries.decided as BoundaryDecision[], [])
-						: grillFromConversation(recordedAnswers(parseJson(await readFile(params.boundariesPath!, "utf8"), "boundariesPath")), []);
+				const grilled = await resolveBoundaries();
 				await controller().request({
 					kind: "boundaries",
 					decided: grilled.decided,
@@ -634,11 +667,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 				}
 				intent = { kind: "knowledge", path: params.knowledgePath, reason: params.knowledgeReason, proposed: params.knowledgeProposed };
 			} else if (hasBoundaries && !hasPlan) {
-				const grilled = params.prdPath !== undefined
-					? grillFromPrd(await readFile(params.prdPath, "utf8"), [])
-					: params.boundaries !== undefined
-						? grillFromConversation(params.boundaries.decided as BoundaryDecision[], [])
-						: grillFromConversation(recordedAnswers(parseJson(await readFile(params.boundariesPath!, "utf8"), "boundariesPath")), []);
+				const grilled = await resolveBoundaries();
 				intent = { kind: "boundaries", decided: grilled.decided, open: grilled.open.map(b => b.category) };
 			} else if (hasPlan) {
 				if (!params.signals && params.plan) {

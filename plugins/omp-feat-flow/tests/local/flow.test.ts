@@ -50,8 +50,8 @@ test("non-feat-flow repositories and non-git directories allow normal tools whil
 	expect(effectOf("lsp", { action: "rename" })).toBe("write");
 	expect(effectOf("lsp")).toBe("write");
 	expect(effectOf("task")).toBe("spawn");
+	expect(effectOf("wait")).toBe("read");
 	expect(effectOf("feat_flow_request")).toBe("read");
-
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
 	const unstarted = createFlow(host(fixture.source));

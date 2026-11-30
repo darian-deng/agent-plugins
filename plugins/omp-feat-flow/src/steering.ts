@@ -235,11 +235,11 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 		return [
 			`[feat-flow · Align Stage · ${view.runId} · ctx ${pct}]`,
 			...(view.initialTask ? [`Requirement goal: ${view.initialTask}`] : []),
-			"Writes are CLOSED. Use read-only tools (and read-only `scout` subagents for broad codebase/research discovery — do not write research markdown files during alignment).",
+			"Writes are CLOSED (`bash` and `eval` are blocked — do NOT run `--help` via `bash`). Use read-only tools (`read`/`grep`/`glob`/read-only MCP tools) and read-only `scout` subagents + `wait` for discovery.",
 			`Method reference (read on demand, private pack): ${methodFile("grilling")} and ${methodFile("domain-modeling")}.`,
 			`Open boundaries (${open.length}): ${open.join(", ") || "none"}.`,
 			`Ask focused \`ask\` rounds with recommendations without re-asking decided items. Record settled GLOSSARY/ADR updates via ${STEERING_INTENT_HINTS.knowledge}.`,
-			`Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} — do not write temp JSON files.`,
+			`Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} with unused fields set to null (do NOT pass \`task\` or \`prdPath\` alongside \`boundaries\`/\`plan\`, and never write temp JSON files).`,
 		].join("\n");
 	}
 
