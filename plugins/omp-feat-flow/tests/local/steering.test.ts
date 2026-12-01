@@ -181,7 +181,11 @@ test("buildStageWidget renders 2-line above-editor guidance across all stages wi
 	expect(wakingWidget.lines[1]).toContain("正在自动启动 AI");
 });
 test("buildRecoveryBrief includes decided boundaries, approved scope, slice progress, git state, and discoveries", () => {
-	const brief = buildRecoveryBrief(baseView(), { head: "1111111", logOneline: ["1111111 feat(s1): queue"], dirtyFiles: [] }, "/packs/m");
+	const brief = buildRecoveryBrief(
+		baseView({ midCheckpointAfterSliceId: "s1", pendingGate: null }),
+		{ head: "1111111", logOneline: ["1111111 feat(s1): queue"], dirtyFiles: [] },
+		"/packs/m",
+	);
 	expect(brief).toContain("Offline sync queue");
 	expect(brief).toContain("No server schema rewrite");
 	expect(brief).toContain("src/sync/*");
@@ -189,6 +193,17 @@ test("buildRecoveryBrief includes decided boundaries, approved scope, slice prog
 	expect(brief).toContain("[>] s2");
 	expect(brief).toContain("Use exponential jitter capped at 30s");
 	expect(brief).toContain("/packs/m/tdd/SKILL.md");
+	expect(brief).not.toContain("Mid-Checkpoint:");
+
+	const activeCkBrief = buildRecoveryBrief(
+		baseView({
+			midCheckpointAfterSliceId: "s1",
+			pendingGate: { kind: "checkpoint-review", candidateDigest: "c".repeat(64), afterSliceId: "s1", summary: null },
+		}),
+		{ head: "1111111", logOneline: [], dirtyFiles: [] },
+		null,
+	);
+	expect(activeCkBrief).toContain("Mid-Checkpoint: after s1 (pending)");
 });
 
 test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and private pack path", () => {
@@ -237,6 +252,9 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 			steps: { push: "settled", pr: "settled", linearState: "not-started", linearComment: "not-started" },
 		},
 	}), undefined, "/packs/m");
+
+	const implPrompt = buildStagePrompt(baseView(), undefined, "/packs/m");
+	expect(implPrompt).toContain("need NO `amendPlan` or approval command");
 	expect(deliveredPrompt).toContain("mcp__linear_save_comment");
 	expect(deliveredPrompt).toContain("DESK-1328");
 	expect(deliveredPrompt).toContain("CLAUDE.md, docs/adr/");

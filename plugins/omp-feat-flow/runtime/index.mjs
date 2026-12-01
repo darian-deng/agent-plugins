@@ -4361,6 +4361,7 @@ async function detectProjectDrift(_cwd, config, probe) {
 }
 
 // src/flow.ts
+import { existsSync as existsSync11, readFileSync as readFileSync9 } from "node:fs";
 import { mkdir as mkdir6 } from "node:fs/promises";
 import { join as join12 } from "node:path";
 
@@ -5039,11 +5040,33 @@ function deriveRequirementProfile(input) {
     declaredFiles
   };
 }
+var tierRank = (tier) => tier === "large" ? 2 : tier === "medium" ? 1 : 0;
 function preserveAmendedReviewOverrides(previous, next) {
   if (!previous) return next;
-  const security = previous.reviews.security.overridden && previous.reviews.security.enabled && !next.reviews.security.enabled ? { ...next.reviews.security, enabled: true, reason: `${previous.reviews.security.reason} (preserved across amendment)`, overridden: true } : next.reviews.security;
-  const performance = previous.reviews.performance.overridden && previous.reviews.performance.enabled && !next.reviews.performance.enabled ? { ...next.reviews.performance, enabled: true, reason: `${previous.reviews.performance.reason} (preserved across amendment)`, overridden: true } : next.reviews.performance;
-  return { ...next, reviews: { security, performance } };
+  const security = previous.reviews.security.enabled && !next.reviews.security.enabled ? {
+    enabled: true,
+    reason: `${previous.reviews.security.reason} (preserved across amendment)`,
+    triggers: [.../* @__PURE__ */ new Set([...previous.reviews.security.triggers, ...next.reviews.security.triggers])],
+    overridden: previous.reviews.security.overridden || next.reviews.security.overridden
+  } : {
+    ...next.reviews.security,
+    triggers: [.../* @__PURE__ */ new Set([...previous.reviews.security.triggers, ...next.reviews.security.triggers])],
+    overridden: previous.reviews.security.overridden || next.reviews.security.overridden
+  };
+  const performance = previous.reviews.performance.enabled && !next.reviews.performance.enabled ? {
+    enabled: true,
+    reason: `${previous.reviews.performance.reason} (preserved across amendment)`,
+    triggers: [.../* @__PURE__ */ new Set([...previous.reviews.performance.triggers, ...next.reviews.performance.triggers])],
+    overridden: previous.reviews.performance.overridden || next.reviews.performance.overridden
+  } : {
+    ...next.reviews.performance,
+    triggers: [.../* @__PURE__ */ new Set([...previous.reviews.performance.triggers, ...next.reviews.performance.triggers])],
+    overridden: previous.reviews.performance.overridden || next.reviews.performance.overridden
+  };
+  const tier = tierRank(previous.tier) > tierRank(next.tier) ? previous.tier : next.tier;
+  const autoDeliver = previous.autoDeliver ? next.autoDeliver : false;
+  const declaredFiles = [.../* @__PURE__ */ new Set([...previous.declaredFiles, ...next.declaredFiles])];
+  return { ...next, tier, autoDeliver, declaredFiles, reviews: { security, performance } };
 }
 var diagramNodeSchema = external_exports.object({
   id: external_exports.string().min(1),
@@ -6144,9 +6167,9 @@ var RunKernel = class _RunKernel {
               };
             });
             const stagedPlan = { ...intent.plan, slices: stagedSlices };
-            const stagedProfile = intent.profile ?? state.profile;
-            const scopeStr = intent.scope ?? state.approvedScope.scope;
-            const summaryStr = intent.summary ?? intent.alignmentDoc?.tldr ?? state.pendingAmendment?.summary ?? scopeStr;
+            const stagedProfile = intent.profile ? preserveAmendedReviewOverrides(state.profile, intent.profile) : state.profile;
+            const scopeStr = state.approvedScope.scope;
+            const summaryStr = intent.summary ?? intent.alignmentDoc?.tldr ?? scopeStr;
             const payloadContent = JSON.stringify({
               amendment: true,
               summary: summaryStr,
@@ -6173,29 +6196,22 @@ var RunKernel = class _RunKernel {
               inputRevision: state.inputRevision
             };
             state.candidate = cand;
-            state.pendingAmendment = {
-              candidate: cand,
-              plan: stagedPlan,
-              profile: stagedProfile,
-              alignmentDocPath: null,
-              techDesignHtmlPath: null,
-              readModelDigest: null,
-              summary: summaryStr
-            };
-            state.pendingGate = {
-              kind: "amendment-approval",
-              candidateDigest: cand.digest,
-              afterSliceId: null,
-              summary: summaryStr
-            };
-            state.gateToken = {
-              id: `gate-amend-${state.candidateRevision}-${cand.digest.slice(0, 12)}`,
-              kind: "amendment-approval",
-              ownerEpoch: state.ownerEpoch,
-              contextEpoch: state.owner?.contextEpoch ?? 0,
-              gateRevision: state.revision + 1,
-              candidateDigest: cand.digest
-            };
+            state.approvedScope = cand;
+            state.plan = stagedPlan;
+            if (stagedProfile) state.profile = stagedProfile;
+            if (state.autoDeliverGrant && state.autoDeliverGrant.candidateDigest !== cand.digest) {
+              state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
+            }
+            if (state.currentTask && !stagedPlan.slices.some((s) => s.id === state.currentTask && s.status !== "done")) {
+              state.currentTask = null;
+            }
+            state.alignmentDocPath = null;
+            state.techDesignHtmlPath = null;
+            state.pendingAmendment = null;
+            if (state.pendingGate?.kind === "amendment-approval") {
+              state.pendingGate = null;
+              state.gateToken = null;
+            }
           } else if (intent.kind === "slice.update") {
             if (state.phase !== "implementation" || !state.plan) throw new Error("Slices can only update during implementation with an active plan.");
             if (state.pendingGate) throw new Error(`Cannot update slices while gate "${state.pendingGate.kind}" is pending.`);
@@ -6220,26 +6236,8 @@ var RunKernel = class _RunKernel {
             if (intent.testProof !== void 0) slice.testProof = intent.testProof;
             if (intent.remaining !== void 0) slice.remaining = intent.remaining;
             state.currentTask = intent.status === "done" ? null : intent.sliceId;
-            if (intent.status === "done" && state.midCheckpointAfterSliceId === slice.id && !state.midCheckpointCompleted && state.approvedScope) {
-              const hasRemaining = state.plan.slices.some((s) => s.status !== "done");
-              if (hasRemaining) {
-                state.pendingGate = {
-                  kind: "checkpoint-review",
-                  candidateDigest: state.approvedScope.digest,
-                  afterSliceId: slice.id,
-                  summary: `Mid-implementation checkpoint after slice ${slice.id}`
-                };
-                state.gateToken = {
-                  id: `gate-checkpoint-${state.revision + 1}-${slice.id}`,
-                  kind: "checkpoint-review",
-                  ownerEpoch: state.ownerEpoch,
-                  contextEpoch: state.owner?.contextEpoch ?? 0,
-                  gateRevision: state.revision + 1,
-                  candidateDigest: state.approvedScope.digest
-                };
-              } else {
-                state.midCheckpointCompleted = true;
-              }
+            if (intent.status === "done" && state.midCheckpointAfterSliceId === slice.id && !state.midCheckpointCompleted) {
+              state.midCheckpointCompleted = true;
             }
           } else if (intent.kind === "checkpoint") {
             state.handoff = {
@@ -6699,7 +6697,7 @@ var RunKernel = class _RunKernel {
         throw error;
       }
       durableMutation = true;
-      if (request.kind === "approve" || request.kind === "owner.authorize") certificate = state.approvedScope?.digest ?? null;
+      if (request.kind === "approve" || request.kind === "owner.authorize" || request.kind === "request.submit" && request.intent.kind === "plan.amend") certificate = state.approvedScope?.digest ?? null;
       else if (request.kind === "propose" || request.kind === "reopenAlignment") certificate = null;
       if (rebound) {
         this.#binding = rebound;
@@ -9361,28 +9359,11 @@ async function executeApprove(rt) {
     await rt.live.kernel.apply({ kind: "coldRead.record", proof: coldProof }, rt.live.binding);
   }
   const profile = readyBefore.profile;
-  const slices = readyBefore.plan?.slices ?? [];
-  const activities = readyBefore.plan?.activities ?? [];
-  const offerCadence = (profile?.tier === "large" || slices.length >= 4 || activities.length > 0) && slices.length >= 2;
-  const defaultMidSlice = activities.some((a) => a.kind === "prototype" || a.kind === "research") ? slices[0].id : slices[Math.max(0, Math.ceil(slices.length / 2) - 1)]?.id ?? null;
-  const chosenMidSliceId = offerCadence && activities.length > 0 ? defaultMidSlice : null;
-  if (chosenMidSliceId !== null || readyBefore.midCheckpointAfterSliceId !== null) {
-    await rt.live.kernel.apply({ kind: "cadence.set", midCheckpointAfterSliceId: chosenMidSliceId }, rt.live.binding);
+  if (readyBefore.midCheckpointAfterSliceId !== null) {
+    await rt.live.kernel.apply({ kind: "cadence.set", midCheckpointAfterSliceId: null }, rt.live.binding);
   }
   if (profile && (Boolean(readyBefore.autoDeliverGrant) || Boolean(profile.autoDeliver))) {
     await rt.live.kernel.apply({ kind: "profile.override", profile: { ...profile, autoDeliver: false }, autoDeliverGrant: null }, rt.live.binding);
-  }
-  if (chosenMidSliceId && profile && readyBefore.alignmentDocPath && readyBefore.techDesignHtmlPath && existsSync6(readyBefore.alignmentDocPath)) {
-    try {
-      const rawDoc = JSON.parse(readFileSync6(readyBefore.alignmentDocPath, "utf8"));
-      if (rawDoc.doc && rawDoc.meta) {
-        await Bun.write(readyBefore.techDesignHtmlPath, renderTechDesignHtml(rawDoc.doc, profile, {
-          ...rawDoc.meta,
-          midCheckpointAfterSliceId: chosenMidSliceId
-        }));
-      }
-    } catch {
-    }
   }
   await ensureLinearIssueForApproval(rt, rt.live.kernel.inspect(), proj);
   const after = rt.live.kernel.inspect();
@@ -9874,6 +9855,11 @@ async function ensureWorkspace(request, run = defaultRun) {
 function buildSpecContextForReview(view) {
   const lines2 = [];
   if (view.initialTask) lines2.push(`Initial requirement: ${view.initialTask.slice(0, 400)}`);
+  if (view.approvedScope?.scope) lines2.push(`Gate 1 Approved Scope (immutable): ${view.approvedScope.scope}`);
+  if (view.grilling?.decided?.length) {
+    lines2.push(`Gate 1 Approved Boundaries (immutable):
+${view.grilling.decided.map((b) => `- [${b.category}] ${b.answer}`).join("\n")}`);
+  }
   if (view.plan?.slices.length) {
     lines2.push(`Planned slices:
 ${view.plan.slices.map((s) => `- ${s.id}: ${s.behavior} (test: ${s.test})`).join("\n")}`);
@@ -11548,7 +11534,7 @@ function isAllowedIntentCombination(keys) {
 var STEERING_INTENT_HINTS = {
   knowledge: `\`feat_flow_request({ knowledgePath, knowledgeReason, knowledgeProposed })\``,
   alignFastOrFull: `\`feat_flow_request\` (either \`${REQUEST_INTENT_KEYS[0]}\` then \`${REQUEST_INTENT_KEYS[1]}\`, or both together in one call with \`${REQUEST_INTENT_KEYS[1]}: { activities, ${REQUEST_PLAN_FIELDS.slices}, invariant }\`, \`${REQUEST_PLAN_FIELDS.proposalScope}\`, \`${REQUEST_PLAN_FIELDS.summary}\`, \`${REQUEST_PLAN_FIELDS.signals}\`, \`${REQUEST_PLAN_FIELDS.declaredFiles}\`, and \`${REQUEST_PLAN_FIELDS.alignmentDoc}\`)`,
-  amendPlan: `\`feat_flow_request({ amendPlan: true, ${REQUEST_INTENT_KEYS[1]}, ${REQUEST_PLAN_FIELDS.proposalScope}, ${REQUEST_PLAN_FIELDS.summary}, ${REQUEST_PLAN_FIELDS.signals}, ${REQUEST_PLAN_FIELDS.declaredFiles}, ${REQUEST_PLAN_FIELDS.alignmentDoc} })\``,
+  amendPlan: `\`feat_flow_request({ amendPlan: true, ${REQUEST_INTENT_KEYS[1]}, ${REQUEST_PLAN_FIELDS.summary}, ${REQUEST_PLAN_FIELDS.signals}, ${REQUEST_PLAN_FIELDS.declaredFiles}, ${REQUEST_PLAN_FIELDS.alignmentDoc} })\``,
   sliceUpdate: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[3]} })\``,
   checkpoint: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[4]} })\``,
   readyForDelivery: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[5]}: true })\``,
@@ -11687,7 +11673,7 @@ function buildRecoveryBrief(view, gitSnap, packDir) {
     `Issue: ${view.issue ?? "unbound"} | Branch: ${view.branch} -> ${view.git.prBase} | HEAD: ${gitSnap.head.slice(0, 12)}`,
     ...view.initialTask ? [`Initial Requirement: ${view.initialTask}`] : [],
     `Approved Scope: ${view.approvedScope?.scope ?? "(not yet approved)"}`,
-    ...view.midCheckpointAfterSliceId ? [`Mid-Checkpoint: after ${view.midCheckpointAfterSliceId} (${view.midCheckpointCompleted ? "completed" : "pending"})`] : [],
+    ...view.pendingGate?.kind === "checkpoint-review" && view.midCheckpointAfterSliceId ? [`Mid-Checkpoint: after ${view.midCheckpointAfterSliceId} (pending)`] : [],
     "",
     "Decided Boundaries:",
     decided
@@ -11720,7 +11706,7 @@ function jitCommandGuidance(view) {
   return [
     "Just-in-time user guidance (no modal hijacking \u2014 explain impact/answers first, then give the exact command):",
     `- ${syncHint}`,
-    "- Pivot / re-align from scratch: explain (a) keeping current base and letting you overwrite via `amendPlan`, vs (b) resetting to `alignment` via `/feat-flow-start reopen` (or `/feat-flow-start reopen stash` to auto-stash uncommitted changes; requires 0 `done` slices and no local commits).",
+    "- Pivot / re-align from scratch: explain (a) keeping current base and updating remaining slices via non-blocking `amendPlan` (or discussing tradeoffs normally in chat/`ask`), vs (b) resetting to `alignment` via `/feat-flow-start reopen` (or `/feat-flow-start reopen stash` to auto-stash uncommitted changes; requires 0 `done` slices and no local commits).",
     "- Deliver PR: `/feat-flow-finish` (requires all slices `done` & clean tree -> sync -> CR -> push -> open PR); close cmux workspace after wrap-up: `/feat-flow-finish close`.",
     "- Bind Linear issue / reconfigure settings / inspect status or build: `/feat-flow-start <DESK-123>`, `/feat-flow-start config`, `/feat-flow-status`, `/feat-flow-update`."
   ].join("\n");
@@ -11808,7 +11794,7 @@ function buildStagePrompt(view, usage, packDir) {
       `Autonomous serial TDD loop (read ${methodFile("tdd")} and ${methodFile("tdd", "tests.md")}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
       nextSlice ? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}` : `All slices appear done \u2014 verify clean tree + run final checks, then call ${STEERING_INTENT_HINTS.readyForDelivery}.`,
       `After each slice passes tests and is committed cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate} and immediately advance to the next slice without stopping to ask.`,
-      `If a mid-flight discovery forces re-slicing remaining work, submit ${STEERING_INTENT_HINTS.amendPlan} (preserving completed slices verbatim).`,
+      `Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command \u2014 edit directly and use normal chat/\`ask\` if user tradeoffs arise. Only call ${STEERING_INTENT_HINTS.amendPlan} if updating remaining slices/roadmap (applied immediately without locking writes; Gate 1 boundaries, completed slices, and review flags stay locked).`,
       "Workflow guard: do NOT run `git push` or `gh pr` in bash \u2014 delivery runs exclusively via Delivery Gate (`/feat-flow-finish`).",
       jit
     ].join("\n");
@@ -12138,11 +12124,22 @@ function createFlow(host) {
           }
         })();
         normalizedIntent = { ...intent, gitHead: head, gitDirty: dirty };
-      } else if (intent.kind === "plan.amend") {
+      }
+      let gate1FixedBoundaries = null;
+      if (intent.kind === "plan.amend") {
         const currentView = rt.live.kernel.inspect();
         if (intent.profile) {
           const adjusted = preserveAmendedReviewOverrides(currentView.profile, intent.profile);
           normalizedIntent = { ...intent, profile: adjusted };
+        }
+        if (currentView.alignmentDocPath && existsSync11(currentView.alignmentDocPath)) {
+          try {
+            const parsed = JSON.parse(readFileSync9(currentView.alignmentDocPath, "utf8"));
+            if (parsed.doc?.goals?.length && parsed.doc?.nonGoals?.length) {
+              gate1FixedBoundaries = { goals: parsed.doc.goals, nonGoals: parsed.doc.nonGoals };
+            }
+          } catch {
+          }
         }
       }
       let outcome;
@@ -12156,16 +12153,16 @@ function createFlow(host) {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         const existingView = rt.live.kernel.inspect();
-        const missingDesign = intent.kind === "plan" && existingView.candidate && !existingView.techDesignHtmlPath || intent.kind === "plan.amend" && existingView.pendingAmendment && !existingView.pendingAmendment.techDesignHtmlPath;
+        const missingDesign = (intent.kind === "plan" || intent.kind === "plan.amend") && Boolean(existingView.candidate) && (!existingView.alignmentDocPath || !existingView.techDesignHtmlPath || !existsSync11(existingView.alignmentDocPath) || !existsSync11(existingView.techDesignHtmlPath));
         if (!missingDesign || !/already consumed/i.test(msg)) throw err;
         outcome = { view: existingView };
       }
       if ((intent.kind === "plan" || intent.kind === "plan.amend") && outcome.view.candidate) {
         const v = outcome.view;
         const isAmend = intent.kind === "plan.amend";
-        const cand = isAmend && v.pendingAmendment ? v.pendingAmendment.candidate : v.candidate;
-        const activePlan = isAmend && v.pendingAmendment ? v.pendingAmendment.plan : v.plan;
-        const activeProfile = isAmend && v.pendingAmendment ? v.pendingAmendment.profile : v.profile;
+        const cand = v.candidate;
+        const activePlan = v.plan;
+        const activeProfile = v.profile;
         const profile = activeProfile ?? deriveRequirementProfile({
           signals: {
             expectedFiles: Math.max(1, activePlan?.slices.length ?? 1),
@@ -12176,12 +12173,13 @@ function createFlow(host) {
           },
           actualSlices: activePlan?.slices.length ?? 1
         });
-        const doc = intent.alignmentDoc ?? fallbackAlignmentDoc(
+        const rawDoc = intent.alignmentDoc ?? fallbackAlignmentDoc(
           cand.scope,
           intent.summary ?? cand.scope,
           v.grilling?.decided ?? [],
           activePlan?.slices ?? []
         );
+        const doc = isAmend && gate1FixedBoundaries ? { ...rawDoc, goals: gate1FixedBoundaries.goals, nonGoals: gate1FixedBoundaries.nonGoals } : rawDoc;
         const meta = {
           runId: v.runId,
           candidateRevision: cand.revision,
@@ -12200,31 +12198,27 @@ function createFlow(host) {
         const htmlPath = join12(materials, `tech-design-${cand.digest.slice(0, 12)}.html`);
         await Bun.write(docPath, JSON.stringify({ doc, profile, meta, readModelDigest: readModel.digest }, null, 2) + "\n");
         await Bun.write(htmlPath, renderTechDesignHtml(doc, profile, meta));
-        const updated = isAmend ? await rt.live.kernel.apply({
-          kind: "amendment.record",
-          candidateDigest: cand.digest,
-          alignmentDocPath: docPath,
-          techDesignHtmlPath: htmlPath,
-          readModelDigest: readModel.digest
-        }, rt.live.binding) : await rt.live.kernel.apply({
+        const updated = await rt.live.kernel.apply({
           kind: "techDesign.record",
           alignmentDocPath: docPath,
           techDesignHtmlPath: htmlPath,
           candidateDigest: cand.digest,
           readModelDigest: readModel.digest
         }, rt.live.binding);
-        const ui = defaultUiFromHost(host);
-        if (ui.hasUI && host.openExternal && !rt.openedDesignDigests.has(cand.digest)) {
-          rt.openedDesignDigests.add(cand.digest);
-          const opened = await host.openExternal(htmlPath).catch(() => false);
-          host.notify(opened ? `\u5DF2\u81EA\u52A8\u6253\u5F00\u8BBE\u8BA1\u89C6\u56FE: ${htmlPath}` : `\u8BBE\u8BA1\u89C6\u56FE\u5DF2\u751F\u6210: ${htmlPath}`);
-        }
-        if (profile.tier !== "small") {
-          const bgPromise = runColdReadForCandidate(rt, updated.view, readModel);
-          bgPromise.catch(() => {
-            if (rt.backgroundColdRead?.promise === bgPromise) rt.backgroundColdRead = null;
-          });
-          rt.backgroundColdRead = { digest: cand.digest, promise: bgPromise };
+        if (!isAmend) {
+          const ui = defaultUiFromHost(host);
+          if (ui.hasUI && host.openExternal && !rt.openedDesignDigests.has(cand.digest)) {
+            rt.openedDesignDigests.add(cand.digest);
+            const opened = await host.openExternal(htmlPath).catch(() => false);
+            host.notify(opened ? `\u5DF2\u81EA\u52A8\u6253\u5F00\u8BBE\u8BA1\u89C6\u56FE: ${htmlPath}` : `\u8BBE\u8BA1\u89C6\u56FE\u5DF2\u751F\u6210: ${htmlPath}`);
+          }
+          if (profile.tier !== "small") {
+            const bgPromise = runColdReadForCandidate(rt, updated.view, readModel);
+            bgPromise.catch(() => {
+              if (rt.backgroundColdRead?.promise === bgPromise) rt.backgroundColdRead = null;
+            });
+            rt.backgroundColdRead = { digest: cand.digest, promise: bgPromise };
+          }
         }
         return updated;
       }
@@ -12352,7 +12346,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "8402ad469bcc04d21985bfaacc43ed128f428809fe77c570d72ba4494d63fa08";
+var BUILD_ID = "92cf978c39ce4f2afdb3cf28218c843215f46d9ed1b6c878a0826b75263a1c49";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -13046,7 +13040,7 @@ function featFlow(pi) {
         invariant: pi.zod.string().min(8)
       }).strict().optional(),
       planPath: pi.zod.string().min(1).optional().describe("Legacy read-only JSON plan path."),
-      amendPlan: pi.zod.boolean().optional().describe("Set true with `plan` during implementation to propose a mid-flight amendment of remaining slices."),
+      amendPlan: pi.zod.boolean().optional().describe("Optional non-blocking update to remaining slices during implementation (preserves Gate 1 scope/boundaries, completed slices, and review flags without pausing writes). Routine in-slice fixes need no amendPlan."),
       proposalContent: pi.zod.string().min(1).optional(),
       proposalScope: pi.zod.string().min(1).optional(),
       summary: pi.zod.string().min(1).optional(),

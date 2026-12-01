@@ -630,16 +630,16 @@ test("P1 & P2 audit fixes: async bash ignored, monorepo verifiers/workSubdir, Ga
 	expect(wtFlow.context().gateToken).toBeNull();
 	expect(wtFlow.beforeTool({ toolCallId: "fix-write", toolName: "write", input: { path: "apps/desktop/src/index.ts", content: "export const x = 2;\n" } }).allow).toBe(true);
 
-	// 8) Amendment rejection still clears pendingAmendment even if cold-read fails!
+	// 8) Non-blocking plan.amend updates remaining slices immediately without locking writes or running cold-read!
 	coldReadFail = true;
 	await wtFlow.request({
 		kind: "plan.amend",
-		scope: "src/index.ts",
+		scope: "hijack-scope.ts",
 		summary: "Add s2",
 		profile: deriveRequirementProfile({
-			signals: { expectedFiles: 4, distinctModules: 2, riskFlags: [], externalEffects: false, estimatedSlices: 2 },
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 2 },
 			actualSlices: 2,
-			declaredFiles: ["src/index.ts"],
+			declaredFiles: ["apps/desktop/src/helper.ts"],
 		}),
 		plan: {
 			activities: [],
@@ -650,11 +650,14 @@ test("P1 & P2 audit fixes: async bash ignored, monorepo verifiers/workSubdir, Ga
 			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
 		},
 	}, "amend-1");
-	confirmGate1 = false;
-	await expect(wtFlow.command("approve", "")).rejects.toThrow(/cold-read transient outage/i);
-	expect(wtFlow.context().view?.pendingAmendment).toBeNull();
 	expect(wtFlow.context().gateToken).toBeNull();
-
+	expect(wtFlow.context().view?.approvedScope?.scope).toBe("src/index.ts");
+	expect(wtFlow.beforeTool({ toolCallId: "write-s2", toolName: "write", input: { path: "apps/desktop/src/helper.ts", content: "export const h = 1;\n" } }).allow).toBe(true);
+	await writeFile(join(wt, "apps", "desktop", "src", "helper.ts"), "export const h = 1;\n");
+	await git(wt, ["add", "apps/desktop/src/helper.ts"]);
+	await git(wt, ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-m", "feat: s2 helper"]);
+	wtFlow.recordToolOutcome("sync-2", "bash", { command: "pnpm --filter desktop exec vitest run" }, false, { exitCode: 0 });
+	await wtFlow.request({ kind: "slice.update", sliceId: "s2", status: "done" }, "su-s2-ok");
 	// 9) Fix & finish cleanly
 	void head; void viewNow;
 	reviewAction = "accept";

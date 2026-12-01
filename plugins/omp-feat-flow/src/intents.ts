@@ -39,7 +39,7 @@ export const STEERING_INTENT_HINTS = {
 	alignFastOrFull:
 		`\`feat_flow_request\` (either \`${REQUEST_INTENT_KEYS[0]}\` then \`${REQUEST_INTENT_KEYS[1]}\`, or both together in one call with \`${REQUEST_INTENT_KEYS[1]}: { activities, ${REQUEST_PLAN_FIELDS.slices}, invariant }\`, \`${REQUEST_PLAN_FIELDS.proposalScope}\`, \`${REQUEST_PLAN_FIELDS.summary}\`, \`${REQUEST_PLAN_FIELDS.signals}\`, \`${REQUEST_PLAN_FIELDS.declaredFiles}\`, and \`${REQUEST_PLAN_FIELDS.alignmentDoc}\`)`,
 	amendPlan:
-		`\`feat_flow_request({ amendPlan: true, ${REQUEST_INTENT_KEYS[1]}, ${REQUEST_PLAN_FIELDS.proposalScope}, ${REQUEST_PLAN_FIELDS.summary}, ${REQUEST_PLAN_FIELDS.signals}, ${REQUEST_PLAN_FIELDS.declaredFiles}, ${REQUEST_PLAN_FIELDS.alignmentDoc} })\``,
+		`\`feat_flow_request({ amendPlan: true, ${REQUEST_INTENT_KEYS[1]}, ${REQUEST_PLAN_FIELDS.summary}, ${REQUEST_PLAN_FIELDS.signals}, ${REQUEST_PLAN_FIELDS.declaredFiles}, ${REQUEST_PLAN_FIELDS.alignmentDoc} })\``,
 	sliceUpdate: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[3]} })\``,
 	checkpoint: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[4]} })\``,
 	readyForDelivery: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[5]}: true })\``,

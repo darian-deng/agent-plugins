@@ -18,7 +18,7 @@ import type { ProofKind } from "./evidence";
 import type { PreparedWorktree, RepositoryLocation } from "./git";
 import type { BoundaryCategory, BoundaryDecision } from "./grilling";
 import { validatePlan, type ImplementationPlan, type SliceStatus } from "./plan";
-import { alignmentDocumentSchema, requirementProfileSchema, type AlignmentDocument, type RequirementProfile } from "./profile";
+import { alignmentDocumentSchema, preserveAmendedReviewOverrides, requirementProfileSchema, type AlignmentDocument, type RequirementProfile } from "./profile";
 
 export { readProject, saveProject, type ProjectConfigV2, type ResolvedProject };
 const OPERATION_TYPES = ["git-sync", "git-commit", "git-push", "github-pr", "linear-issue", "linear-state", "dependency-update"] as const;
@@ -1405,9 +1405,12 @@ export class RunKernel {
 								};
 						});
 						const stagedPlan: ImplementationPlan = { ...intent.plan, slices: stagedSlices };
-						const stagedProfile = intent.profile ?? state.profile;
-						const scopeStr = intent.scope ?? state.approvedScope.scope;
-						const summaryStr = intent.summary ?? intent.alignmentDoc?.tldr ?? state.pendingAmendment?.summary ?? scopeStr;
+						const stagedProfile = intent.profile
+							? preserveAmendedReviewOverrides(state.profile, intent.profile)
+							: state.profile;
+						// Keep Gate 1 human-approved scope verbatim; mid-flight plan updates never relax approved scope or non-goals.
+						const scopeStr = state.approvedScope.scope;
+						const summaryStr = intent.summary ?? intent.alignmentDoc?.tldr ?? scopeStr;
 						const payloadContent = JSON.stringify({
 							amendment: true,
 							summary: summaryStr,
@@ -1429,31 +1432,24 @@ export class RunKernel {
 							configDigest: state.scopePolicyDigest,
 							inputRevision: state.inputRevision,
 						};
-						// Keep approvedScope, state.plan, state.profile, and active artifacts untouched until human approves!
 						state.candidate = cand;
-						state.pendingAmendment = {
-							candidate: cand,
-							plan: stagedPlan,
-							profile: stagedProfile,
-							alignmentDocPath: null,
-							techDesignHtmlPath: null,
-							readModelDigest: null,
-							summary: summaryStr,
-						};
-						state.pendingGate = {
-							kind: "amendment-approval",
-							candidateDigest: cand.digest,
-							afterSliceId: null,
-							summary: summaryStr,
-						};
-						state.gateToken = {
-							id: `gate-amend-${state.candidateRevision}-${cand.digest.slice(0, 12)}`,
-							kind: "amendment-approval",
-							ownerEpoch: state.ownerEpoch,
-							contextEpoch: state.owner?.contextEpoch ?? 0,
-							gateRevision: state.revision + 1,
-							candidateDigest: cand.digest,
-						};
+						state.approvedScope = cand;
+						state.plan = stagedPlan;
+						if (stagedProfile) state.profile = stagedProfile;
+						if (state.autoDeliverGrant && state.autoDeliverGrant.candidateDigest !== cand.digest) {
+							state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
+						}
+						if (state.currentTask && !stagedPlan.slices.some(s => s.id === state.currentTask && s.status !== "done")) {
+							state.currentTask = null;
+						}
+						// Clear stale design artifact paths until techDesign.record persists matching artifacts for this candidate.
+						state.alignmentDocPath = null;
+						state.techDesignHtmlPath = null;
+						state.pendingAmendment = null;
+						if (state.pendingGate?.kind === "amendment-approval") {
+							state.pendingGate = null;
+							state.gateToken = null;
+						}
 					} else if (intent.kind === "slice.update") {
 						if (state.phase !== "implementation" || !state.plan) throw new Error("Slices can only update during implementation with an active plan.");
 						if (state.pendingGate) throw new Error(`Cannot update slices while gate "${state.pendingGate.kind}" is pending.`);
@@ -1478,26 +1474,8 @@ export class RunKernel {
 						if (intent.testProof !== undefined) slice.testProof = intent.testProof;
 						if (intent.remaining !== undefined) slice.remaining = intent.remaining;
 						state.currentTask = intent.status === "done" ? null : intent.sliceId;
-						if (intent.status === "done" && state.midCheckpointAfterSliceId === slice.id && !state.midCheckpointCompleted && state.approvedScope) {
-							const hasRemaining = state.plan.slices.some(s => s.status !== "done");
-							if (hasRemaining) {
-								state.pendingGate = {
-									kind: "checkpoint-review",
-									candidateDigest: state.approvedScope.digest,
-									afterSliceId: slice.id,
-									summary: `Mid-implementation checkpoint after slice ${slice.id}`,
-								};
-								state.gateToken = {
-									id: `gate-checkpoint-${state.revision + 1}-${slice.id}`,
-									kind: "checkpoint-review",
-									ownerEpoch: state.ownerEpoch,
-									contextEpoch: state.owner?.contextEpoch ?? 0,
-									gateRevision: state.revision + 1,
-									candidateDigest: state.approvedScope.digest,
-								};
-							} else {
-								state.midCheckpointCompleted = true;
-							}
+						if (intent.status === "done" && state.midCheckpointAfterSliceId === slice.id && !state.midCheckpointCompleted) {
+							state.midCheckpointCompleted = true;
 						}
 					} else if (intent.kind === "checkpoint") {
 						state.handoff = {
@@ -1950,7 +1928,11 @@ export class RunKernel {
 			try { await writeAtomic(this.#statePath, JSON.stringify(state, null, 2) + "\n"); }
 			catch (error) { this.#storageFailed = true; throw error; }
 			durableMutation = true;
-			if (request.kind === "approve" || request.kind === "owner.authorize") certificate = state.approvedScope?.digest ?? null;
+			if (
+				request.kind === "approve"
+				|| request.kind === "owner.authorize"
+				|| (request.kind === "request.submit" && request.intent.kind === "plan.amend")
+			) certificate = state.approvedScope?.digest ?? null;
 			else if (request.kind === "propose" || request.kind === "reopenAlignment") certificate = null;
 			if (rebound) { this.#binding = rebound; this.#ownerEpoch = state.ownerEpoch; }
 		}, { retries: 50, retryDelayMs: 10 }).catch(error => {

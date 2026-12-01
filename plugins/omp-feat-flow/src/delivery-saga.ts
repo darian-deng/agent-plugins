@@ -19,6 +19,10 @@ import { closeWorkspace, defaultRun } from "./workspace";
 function buildSpecContextForReview(view: RunView): string {
 	const lines: string[] = [];
 	if (view.initialTask) lines.push(`Initial requirement: ${view.initialTask.slice(0, 400)}`);
+	if (view.approvedScope?.scope) lines.push(`Gate 1 Approved Scope (immutable): ${view.approvedScope.scope}`);
+	if (view.grilling?.decided?.length) {
+		lines.push(`Gate 1 Approved Boundaries (immutable):\n${view.grilling.decided.map(b => `- [${b.category}] ${b.answer}`).join("\n")}`);
+	}
 	if (view.plan?.slices.length) {
 		lines.push(`Planned slices:\n${view.plan.slices.map(s => `- ${s.id}: ${s.behavior} (test: ${s.test})`).join("\n")}`);
 	}

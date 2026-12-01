@@ -262,11 +262,11 @@
         <li>只读查询类 MCP（<code>mcpReadOnlyHint === true</code>，如读 Linear 单、查 PostHog/Notion）正常放行，但会拦截交付类远端写 MCP（如 <code>mcp__linear_save_issue</code> / <code>mcp__linear_save_comment</code> / <code>mcp__linear_merge_diff</code>），确保所有对外交付收敛到 Gate 2。</li>
       </ul>
     </li>
-    <li><b>大型需求中途发现偏差怎么办？（中段复核 + 原子 <code>plan.amend</code> + 实现期 <code>scout</code>）：</b>
+    <li><b>实现期遇到新发现或需要调整计划怎么办？（回归自然对话 + 无阻塞 <code>plan.amend</code>）：</b>
       <ul class="steps">
-        <li><b>实现期继续使用 <code>scout</code>：</b>主会话在实现大型多模块需求时仍可派发只读 <code>scout</code> 子代理跨模块探路，避免把 60% 上下文全耗在读文件上；</li>
-        <li><b>中段复核 Gate（<code>checkpoint-review</code>）：</b>若 Gate 1 开启了中段复核，当指定切片标为 <code>done</code> 时，内核会自动挂起 <code>pendingGate</code> 锁住后续写权（即使重启也不会丢失该停顿），展示已完成切片提交、<code>git diff --stat</code> 与途中发现，由你拍板「继续剩余切片」或「停下来调整方案」；</li>
-        <li><b>原子改案与无损退回（<code>plan.amend</code>）：</b>若中途踩坑需要拆分/重排剩余切片，AI 提交 <code>plan.amend</code> 后宿主会强制校验「<b>已完成切片的 id/行为/测试/依赖必须原样保留在前缀并继承宿主 commitSha</b>」，把新方案暂存在独立的 <code>pendingAmendment</code> 并自动打开更新后的设计图——批准后原子切换并保留原有的安全/性能强开开关；若你点击退回，原 <code>approvedScope</code> 与原切片计划毫秒级无损恢复，绝不卡死。</li>
+        <li><b>实现期按正常方式交互：</b>只有 Gate 1（方案批准）、Gate 2（远端交付）与共享团队规范修改（<code>knowledge</code>）是硬门禁；实现期内遇到预期外 bug、增删辅助/测试文件或需要与用户确认实现细节，直接改代码并用正常对话 / <code>ask</code> 沟通，不再强加中段硬锁或中断要求敲 <code>/feat-flow-approve</code>；</li>
+        <li><b>实现期继续使用只读子代理：</b>主会话仍可派发 <code>scout</code>、<code>adversarial-review-*</code> 等只读子代理探路与局部复核，避免上下文膨胀；</li>
+        <li><b>无阻塞路线图更新（<code>plan.amend</code>）：</b>若确实需要重排剩余切片，AI 可调用 <code>plan.amend</code> 立即生效，<b>不锁写入、不弹窗</b>：宿主强制保留 Gate 1 批准的范围/边界、已完成切片前缀及安全/性能审计开关，只同步刷新后续切片与设计稿。</li>
       </ul>
     </li>
   </ul>

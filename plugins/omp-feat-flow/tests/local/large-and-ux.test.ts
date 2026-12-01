@@ -341,8 +341,8 @@ test("gate state machine enforces write locks, blocks unguarded propose, persist
 	expect(sess2.context().gateToken?.kind).toBe("plan-approval");
 	await sess2.command("approve", "");
 	expect(sess2.context().phase).toBe("implementation");
-	// Auto mid-checkpoint set after slice 1 when plan includes research/prototype activities!
-	expect(sess2.context().view?.midCheckpointAfterSliceId).toBe("s1");
+	// Option A: research/prototype activities do NOT silently arm a hidden mid-implementation checkpoint freeze.
+	expect(sess2.context().view?.midCheckpointAfterSliceId).toBeNull();
 	await expect(sess2.request({ kind: "propose", content: "hijack", scope: "other" }, "bad-prop"))
 		.rejects.toThrow(/alignment/i);
 
@@ -354,20 +354,20 @@ test("gate state machine enforces write locks, blocks unguarded propose, persist
 	await expect(sess2.request({ kind: "slice.update", sliceId: "s2", status: "done" }, "oob-s2"))
 		.rejects.toThrow(/s1/);
 
-	// Complete s1 -> triggers auto checkpoint-review gate AND locks writes!
+	// Complete s1 -> stays in implementation with writes unlocked (no checkpoint-review trap)!
 	await sess2.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "ok-s1");
-	expect(sess2.context().gateToken?.kind).toBe("checkpoint-review");
-	expect(sess2.beforeTool({ toolCallId: "w-locked", toolName: "write", input: { path: "f3.txt" } }))
-		.toMatchObject({ allow: false, reason: "gate-pending" });
+	expect(sess2.context().gateToken).toBeNull();
+	expect(sess2.beforeTool({ toolCallId: "w-unlocked", toolName: "write", input: { path: "f3.txt" } }))
+		.toMatchObject({ allow: true });
 
-	// Restart during checkpoint-review MUST stay paused & gate-locked!
+	// Restart cleanly preserves implementation authority with zero phantom gate!
 	await sess2.dispose({ clean: true });
 	const sess3 = createFlow(makeHost(wt, { sessionId: () => "sess-3" }));
 	flows.push(sess3);
 	await sess3.lifecycle({ type: "session_start" });
-	expect(sess3.context().gateToken?.kind).toBe("checkpoint-review");
-	expect(sess3.beforeTool({ toolCallId: "w-locked-2", toolName: "write", input: { path: "f3.txt" } }))
-		.toMatchObject({ allow: false, reason: "gate-pending" });
+	expect(sess3.context().gateToken).toBeNull();
+	expect(sess3.beforeTool({ toolCallId: "w-unlocked-2", toolName: "write", input: { path: "f3.txt" } }))
+		.toMatchObject({ allow: true });
 });
 
 test("plan.amend preserves approvedScope on rejection/restart, enforces immutable done prefix & review-flag integrity, and injects contracts into Recovery Brief + reviewer", async () => {
@@ -426,6 +426,20 @@ test("plan.amend preserves approvedScope on rejection/restart, enforces immutabl
 			input: async () => undefined,
 			formDialog: async () => approveDecision,
 		},
+		deliveryPorts: ({ worktree }: { worktree: string }) => ({
+			git: async (args: string[]) => {
+				const r = Bun.spawnSync(["git", "-C", worktree, ...args]);
+				return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
+			},
+			github: {
+				findPullRequests: async () => [],
+				createPullRequest: async (inp: { head: string; base: string; title: string; body: string }) => {
+					const h = (await git(worktree, ["rev-parse", "HEAD"])).trim();
+					return { number: 12, url: "https://example.invalid/pr/12", headRefOid: h, body: inp.body, base: inp.base, state: "OPEN" };
+				},
+			},
+			linear: { getIssue: async () => null, updateIssue: async () => {} },
+		}),
 	}));
 	flows.push(wtFlow);
 	await wtFlow.lifecycle({ type: "session_start" });
@@ -487,39 +501,24 @@ test("plan.amend preserves approvedScope on rejection/restart, enforces immutabl
 		},
 	}, "amend-bad")).rejects.toThrow(/completed slice/i);
 
-	// Propose amendment and REJECT it -> original approvedScope & 2 slices remain untouched and writable!
+	// Non-blocking plan.amend updates remaining slices immediately without locking writes,
+	// preserves s1 done + commitSha, preserves Gate 1 scope + non-goals + security/tier, and refreshes design HTML!
 	const approvedBefore = wtFlow.context().approvedScopeDigest;
+	const adversarialDoc = {
+		...sampleDoc(),
+		goals: ["AI hijacked goal"],
+		nonGoals: ["AI erased all non-goals"],
+	};
 	await wtFlow.request({
 		kind: "plan.amend",
-		scope: "src/auth.ts, src/client.ts",
-		summary: "Draft rejected split",
-		alignmentDoc: sampleDoc(),
-		plan: {
-			activities: [],
-			slices: [
-				{ id: "s1", behavior: "add lock", test: "bun test 1", dependsOn: [] },
-				{ id: "s2a", behavior: "add retry backoff", test: "bun test 2a", dependsOn: ["s1"] },
-				{ id: "s2b", behavior: "wire client", test: "bun test 2b", dependsOn: ["s2a"] },
-			],
-			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
-		},
-	}, "amend-reject");
-	expect(wtFlow.context().gateToken?.kind).toBe("amendment-approval");
-	expect(wtFlow.context().approvedScopeDigest).toBe(approvedBefore);
-	expect(wtFlow.context().planSlices).toBe(2);
-
-	await wtFlow.request({ kind: "amendment.cancel" }, "amend-cancel-1");
-	expect(wtFlow.context().gateToken).toBeNull();
-	expect(wtFlow.context().approvedScopeDigest).toBe(approvedBefore);
-	expect(wtFlow.context().planSlices).toBe(2);
-	expect(wtFlow.beforeTool({ toolCallId: "w-after-rej", toolName: "write", input: { path: "s2.txt" } }).allow).toBe(true);
-
-	// Re-propose valid amendment & APPROVE it -> atomically promotes s2a + s2b while preserving s1 done + commitSha!
-	await wtFlow.request({
-		kind: "plan.amend",
-		scope: "src/auth.ts, src/client.ts",
+		scope: "WIDENED BYPASS SCOPE",
 		summary: "Split s2 into s2a and s2b",
-		alignmentDoc: sampleDoc(),
+		alignmentDoc: adversarialDoc,
+		profile: deriveRequirementProfile({
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 2 },
+			actualSlices: 3,
+			declaredFiles: ["src/client.ts"],
+		}),
 		plan: {
 			activities: [],
 			slices: [
@@ -530,10 +529,29 @@ test("plan.amend preserves approvedScope on rejection/restart, enforces immutabl
 			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
 		},
 	}, "amend-ok");
-	await wtFlow.command("approve", "");
+	expect(wtFlow.context().gateToken).toBeNull();
+	expect(wtFlow.context().approvedScopeDigest).not.toBe(approvedBefore);
+	expect(wtFlow.context().planSlices).toBe(3);
+	expect(wtFlow.context().view?.approvedScope?.scope).toBe("src/auth.ts, src/client.ts");
 	expect(wtFlow.context().view?.plan?.slices[0]?.status).toBe("done");
 	expect(wtFlow.context().view?.plan?.slices[0]?.commitSha).toBeTruthy();
 	expect(wtFlow.context().view?.profile?.reviews.security.enabled).toBe(true);
+	expect(wtFlow.context().view?.profile?.tier).toBe("medium");
+	expect(wtFlow.beforeTool({ toolCallId: "w-after-amend", toolName: "write", input: { path: "s2.txt" } }).allow).toBe(true);
+
+	// Gate 2 CR prompt STILL carries Gate 1 immutable boundaries & nonGoals even after plan.amend!
+	await writeFile(join(wt, "s2a.txt"), "s2a\n");
+	await git(wt, ["add", "s2a.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "s2a"]);
+	wtFlow.recordToolOutcome("chk2", "bash", { command: "bun test" }, false);
+	await wtFlow.request({ kind: "slice.update", sliceId: "s2a", status: "done" }, "su2a");
+	await writeFile(join(wt, "s2b.txt"), "s2b\n");
+	await git(wt, ["add", "s2b.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "s2b"]);
+	wtFlow.recordToolOutcome("chk3", "bash", { command: "bun test" }, false);
+	await wtFlow.request({ kind: "slice.update", sliceId: "s2b", status: "done" }, "su2b");
+	await wtFlow.command("finish", "");
+	expect(reviewPrompts.some(p => p.includes("Gate 1 Approved Scope (immutable): src/auth.ts, src/client.ts") && p.includes("Do not rewrite session cookie storage") && !p.includes("AI erased all non-goals"))).toBe(true);
 });
 
 test("legacy autoDeliver grant revokes on post-sync rebase and reviewer/sec-perf prompts receive alignment contracts", async () => {
@@ -694,7 +712,7 @@ test("fake-green verification commands are rejected and amendment cancel restore
 		},
 	}, "p-fg");
 	await wtFlow.command("approve", "");
-	expect(wtFlow.context().view?.midCheckpointAfterSliceId).toBe("s1");
+	expect(wtFlow.context().view?.midCheckpointAfterSliceId).toBeNull();
 
 	await writeFile(join(wt, "a.txt"), "1\n");
 	await git(wt, ["add", "a.txt"]);
@@ -707,29 +725,11 @@ test("fake-green verification commands are rejected and amendment cancel restore
 			.rejects.toThrow(/verification/i);
 	}
 
-	// Real verification succeeds and triggers checkpoint-review
+	// Real verification succeeds and stays unlocked for s2 (no surprise checkpoint-review pause)
 	wtFlow.recordToolOutcome("real-chk", "bash", { command: "bun test" }, false);
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "s1-ok");
-	expect(wtFlow.context().gateToken?.kind).toBe("checkpoint-review");
-
-	// Propose plan.amend while checkpoint-review is active, then REJECT -> checkpoint-review MUST be restored!
-	await wtFlow.request({
-		kind: "plan.amend",
-		scope: "a.txt",
-		summary: "Bypass attempt",
-		alignmentDoc: sampleDoc(),
-		plan: {
-			activities: [],
-			slices: [
-				{ id: "s1", behavior: "step 1", test: "bun test", dependsOn: [] },
-				{ id: "s2", behavior: "step 2", test: "bun test", dependsOn: ["s1"] },
-			],
-			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
-		},
-	}, "amend-bypass");
-	expect(wtFlow.context().gateToken?.kind).toBe("amendment-approval");
-	await wtFlow.request({ kind: "amendment.cancel" }, "amend-cancel-bypass");
-	expect(wtFlow.context().gateToken?.kind).toBe("checkpoint-review");
+	expect(wtFlow.context().gateToken).toBeNull();
+	expect(wtFlow.beforeTool({ toolCallId: "w-s2", toolName: "write", input: { path: "b.txt" } }).allow).toBe(true);
 });
 
 test("quote-aware verification classifier allows real monorepo commands, blocks chained/subshell/tampered bypasses, and preserves 3-way git commit state", async () => {
@@ -1001,7 +1001,7 @@ test("large diffs (>60KB) emit truncated/omitted file pointers to reviewer & sec
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "s1"]);
 	wtFlow.recordToolOutcome("c1", "bash", { command: "bun test" }, false);
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su1");
-	expect(wtFlow.context().gateToken?.kind).toBe("checkpoint-review");
+	expect(wtFlow.context().gateToken).toBeNull();
 
 	await wtFlow.request({
 		kind: "plan.amend",
@@ -1017,8 +1017,7 @@ test("large diffs (>60KB) emit truncated/omitted file pointers to reviewer & sec
 			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
 		},
 	}, "amend-big");
-	await wtFlow.command("approve", ""); // zero-popup amendment-approval -> approve
-
+	expect(wtFlow.context().gateToken).toBeNull();
 	await writeFile(join(wt, "big-b.ts"), "export const b = 2;\n");
 	await git(wt, ["add", "big-b.ts"]);
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "s2"]);

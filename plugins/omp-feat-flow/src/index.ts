@@ -801,7 +801,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 				invariant: pi.zod.string().min(8),
 			}).strict().optional(),
 			planPath: pi.zod.string().min(1).optional().describe("Legacy read-only JSON plan path."),
-			amendPlan: pi.zod.boolean().optional().describe("Set true with `plan` during implementation to propose a mid-flight amendment of remaining slices."),
+			amendPlan: pi.zod.boolean().optional().describe("Optional non-blocking update to remaining slices during implementation (preserves Gate 1 scope/boundaries, completed slices, and review flags without pausing writes). Routine in-slice fixes need no amendPlan."),
 			proposalContent: pi.zod.string().min(1).optional(),
 			proposalScope: pi.zod.string().min(1).optional(),
 			summary: pi.zod.string().min(1).optional(),

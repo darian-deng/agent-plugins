@@ -6,7 +6,6 @@ import { defaultUiFromHost, effectiveLinearMode, type FlowRuntime } from "./flow
 import { runHelper } from "./helpers";
 import { proposeKnowledge } from "./knowledge";
 import { linearClient, resolveLinearKey } from "./linear";
-import type { AlignmentDocument } from "./profile";
 import {
 	alignmentColdReadPrompt,
 	approvalPacket,
@@ -16,7 +15,7 @@ import {
 	validateApprovalPacket,
 } from "./questions";
 import type { ColdReadProof, RunView } from "./run";
-import { renderTechDesignHtml, type AlignmentReadModel } from "./tech-design";
+import type { AlignmentReadModel } from "./tech-design";
 
 function escapeHtml(raw: string): string {
 	return raw
@@ -473,35 +472,12 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 	}
 
 	const profile = readyBefore.profile;
-	const slices = readyBefore.plan?.slices ?? [];
-	const activities = readyBefore.plan?.activities ?? [];
-	const offerCadence = (profile?.tier === "large" || slices.length >= 4 || activities.length > 0) && slices.length >= 2;
-	const defaultMidSlice = activities.some(a => a.kind === "prototype" || a.kind === "research")
-		? slices[0]!.id
-		: slices[Math.max(0, Math.ceil(slices.length / 2) - 1)]?.id ?? null;
-	const chosenMidSliceId = offerCadence && activities.length > 0 ? defaultMidSlice : null;
-
-	if (chosenMidSliceId !== null || readyBefore.midCheckpointAfterSliceId !== null) {
-		await rt.live.kernel.apply({ kind: "cadence.set", midCheckpointAfterSliceId: chosenMidSliceId }, rt.live.binding);
+	if (readyBefore.midCheckpointAfterSliceId !== null) {
+		await rt.live.kernel.apply({ kind: "cadence.set", midCheckpointAfterSliceId: null }, rt.live.binding);
 	}
 
 	if (profile && (Boolean(readyBefore.autoDeliverGrant) || Boolean(profile.autoDeliver))) {
 		await rt.live.kernel.apply({ kind: "profile.override", profile: { ...profile, autoDeliver: false }, autoDeliverGrant: null }, rt.live.binding);
-	}
-
-	if (chosenMidSliceId && profile && readyBefore.alignmentDocPath && readyBefore.techDesignHtmlPath && existsSync(readyBefore.alignmentDocPath)) {
-		try {
-			const rawDoc = JSON.parse(readFileSync(readyBefore.alignmentDocPath, "utf8")) as {
-				doc?: AlignmentDocument;
-				meta?: Parameters<typeof renderTechDesignHtml>[2];
-			};
-			if (rawDoc.doc && rawDoc.meta) {
-				await Bun.write(readyBefore.techDesignHtmlPath, renderTechDesignHtml(rawDoc.doc, profile, {
-					...rawDoc.meta,
-					midCheckpointAfterSliceId: chosenMidSliceId,
-				}));
-			}
-		} catch { /* ignore HTML refresh failure */ }
 	}
 
 	await ensureLinearIssueForApproval(rt, rt.live.kernel.inspect(), proj);

@@ -181,7 +181,7 @@ export function buildRecoveryBrief(view: RunView, gitSnap: GitRecoverySnapshot, 
 		`Issue: ${view.issue ?? "unbound"} | Branch: ${view.branch} -> ${view.git.prBase} | HEAD: ${gitSnap.head.slice(0, 12)}`,
 		...(view.initialTask ? [`Initial Requirement: ${view.initialTask}`] : []),
 		`Approved Scope: ${view.approvedScope?.scope ?? "(not yet approved)"}`,
-		...(view.midCheckpointAfterSliceId ? [`Mid-Checkpoint: after ${view.midCheckpointAfterSliceId} (${view.midCheckpointCompleted ? "completed" : "pending"})`] : []),
+		...(view.pendingGate?.kind === "checkpoint-review" && view.midCheckpointAfterSliceId ? [`Mid-Checkpoint: after ${view.midCheckpointAfterSliceId} (pending)`] : []),
 		"",
 		"Decided Boundaries:",
 		decided,
@@ -217,7 +217,7 @@ function jitCommandGuidance(view: RunView): string {
 	return [
 		"Just-in-time user guidance (no modal hijacking — explain impact/answers first, then give the exact command):",
 		`- ${syncHint}`,
-		"- Pivot / re-align from scratch: explain (a) keeping current base and letting you overwrite via `amendPlan`, vs (b) resetting to `alignment` via `/feat-flow-start reopen` (or `/feat-flow-start reopen stash` to auto-stash uncommitted changes; requires 0 `done` slices and no local commits).",
+		"- Pivot / re-align from scratch: explain (a) keeping current base and updating remaining slices via non-blocking `amendPlan` (or discussing tradeoffs normally in chat/`ask`), vs (b) resetting to `alignment` via `/feat-flow-start reopen` (or `/feat-flow-start reopen stash` to auto-stash uncommitted changes; requires 0 `done` slices and no local commits).",
 		"- Deliver PR: `/feat-flow-finish` (requires all slices `done` & clean tree -> sync -> CR -> push -> open PR); close cmux workspace after wrap-up: `/feat-flow-finish close`.",
 		"- Bind Linear issue / reconfigure settings / inspect status or build: `/feat-flow-start <DESK-123>`, `/feat-flow-start config`, `/feat-flow-status`, `/feat-flow-update`.",
 	].join("\n");
@@ -318,7 +318,7 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 				? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}`
 				: `All slices appear done — verify clean tree + run final checks, then call ${STEERING_INTENT_HINTS.readyForDelivery}.`,
 			`After each slice passes tests and is committed cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate} and immediately advance to the next slice without stopping to ask.`,
-			`If a mid-flight discovery forces re-slicing remaining work, submit ${STEERING_INTENT_HINTS.amendPlan} (preserving completed slices verbatim).`,
+			`Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command — edit directly and use normal chat/\`ask\` if user tradeoffs arise. Only call ${STEERING_INTENT_HINTS.amendPlan} if updating remaining slices/roadmap (applied immediately without locking writes; Gate 1 boundaries, completed slices, and review flags stay locked).`,
 			"Workflow guard: do NOT run `git push` or `gh pr` in bash — delivery runs exclusively via Delivery Gate (`/feat-flow-finish`).",
 			jit,
 		].join("\n");

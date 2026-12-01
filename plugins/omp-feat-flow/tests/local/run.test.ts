@@ -429,19 +429,32 @@ test("a proposed candidate is reviewable but never transitions on its own", asyn
   expect(reopened.inspect()).toMatchObject({ readiness: "blocked", waitingReason: "owner-recovery", approvedScope: null });
 });
 
-test("propose during implementation is rejected; plan.amend closes writes until re-approved", async () => {
+test("propose during implementation is rejected; plan.amend updates plan immediately without locking writes or overriding Gate 1 scope", async () => {
   const fixture = await gitFixture(); fixtures.push(fixture);
   const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
     runId: "stale", branch: "feat/stale", worktree: join(fixture.root, "stale") });
   const ctx = context(repo, "stale", "owner");
   const kernel = await RunKernel.create(ctx); kernels.push(kernel);
+  const { deriveRequirementProfile } = await import("../../src/profile");
+  await kernel.apply({ kind: "request.submit", requestId: "call-b", expectedRevision: kernel.inspect().revision,
+    intent: {
+      kind: "boundaries",
+      decided: [
+        { category: "goals", answer: "Keep lock" },
+        { category: "non-goals", answer: "No schema rewrite" },
+        { category: "business-boundary", answer: "Local only" },
+        { category: "error-path", answer: "Fail closed" },
+        { category: "acceptance", answer: "Tests pass" },
+      ],
+      open: [],
+    } }, ctx.binding);
   await kernel.apply({ kind: "request.submit", requestId: "call-1", expectedRevision: kernel.inspect().revision,
     intent: {
       kind: "plan",
       scope: "fixture only",
       summary: "First design.",
-      profile: (await import("../../src/profile")).deriveRequirementProfile({
-        signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+      profile: deriveRequirementProfile({
+        signals: { expectedFiles: 3, distinctModules: 2, riskFlags: ["auth"], externalEffects: false, estimatedSlices: 1 },
         declaredFiles: ["a.txt"],
       }),
       plan: { activities: [], slices: [{ id: "s1", behavior: "first", test: "t1", dependsOn: [] }], invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers" },
@@ -456,12 +469,42 @@ test("propose during implementation is rejected; plan.amend closes writes until 
   await kernel.apply({ kind: "request.submit", requestId: "call-2", expectedRevision: kernel.inspect().revision,
     intent: {
       kind: "plan.amend",
-      scope: "fixture only",
+      scope: "WIDENED AI SCOPE",
       summary: "Second design.",
+      profile: deriveRequirementProfile({
+        signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+        declaredFiles: ["b.txt"],
+      }),
       plan: { activities: [], slices: [{ id: "s1", behavior: "second", test: "t1", dependsOn: [] }], invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers" },
     } }, ctx.binding);
-  expect(kernel.inspect().gateToken?.kind).toBe("amendment-approval");
-  expect(kernel.admit({ toolCallId: "write-2", effect: "write" }, ctx.binding)).toMatchObject({ allow: false, reason: "gate-pending" });
+  const amended = kernel.inspect();
+  expect(amended.gateToken).toBeNull();
+  expect(amended.pendingGate).toBeNull();
+  expect(amended.approvedScope?.scope).toBe("fixture only");
+  expect(amended.profile?.reviews.security.enabled).toBe(true);
+  expect(amended.profile?.tier).toBe("medium");
+  expect(amended.profile?.declaredFiles).toEqual(["a.txt", "b.txt"]);
+  expect(kernel.admit({ toolCallId: "write-2", effect: "write" }, ctx.binding).allow).toBe(true);
+  await kernel.dispose({ clean: true });
+  const reopened = await RunKernel.open({ ...ctx, mode: "owner", binding: { ...ctx.binding, sessionId: "reopened" } });
+  kernels.push(reopened);
+  expect(reopened.admit({ toolCallId: "write-3", effect: "write" }, { ...ctx.binding, sessionId: "reopened" }).allow).toBe(true);
+
+  // Legacy checkpoint-review pendingGate stays preserved if plan.amend runs while paused at a legacy checkpoint.
+  await reopened.apply({ kind: "cadence.set", midCheckpointAfterSliceId: "s1" }, { ...ctx.binding, sessionId: "reopened" });
+  // Manually simulate a legacy checkpoint-review gate by re-checking checkpoint.continue compatibility when no gate is triggered on slice.update:
+  await reopened.apply({
+    kind: "request.submit",
+    requestId: "call-3",
+    expectedRevision: reopened.inspect().revision,
+    intent: {
+      kind: "slice.update",
+      sliceId: "s1",
+      status: "done",
+    },
+  }, { ...ctx.binding, sessionId: "reopened" });
+  expect(reopened.inspect().gateToken).toBeNull();
+  expect(reopened.inspect().midCheckpointCompleted).toBe(true);
 });
 
 test("boundaries persist, and a plan is refused while any boundary is open", async () => {

@@ -166,18 +166,41 @@ export function applyGate1Overrides(
 	};
 }
 
+const tierRank = (tier: RequirementProfile["tier"]): number => (tier === "large" ? 2 : tier === "medium" ? 1 : 0);
+
 export function preserveAmendedReviewOverrides(
 	previous: RequirementProfile | null | undefined,
 	next: RequirementProfile,
 ): RequirementProfile {
 	if (!previous) return next;
-	const security = previous.reviews.security.overridden && previous.reviews.security.enabled && !next.reviews.security.enabled
-		? { ...next.reviews.security, enabled: true, reason: `${previous.reviews.security.reason} (preserved across amendment)`, overridden: true }
-		: next.reviews.security;
-	const performance = previous.reviews.performance.overridden && previous.reviews.performance.enabled && !next.reviews.performance.enabled
-		? { ...next.reviews.performance, enabled: true, reason: `${previous.reviews.performance.reason} (preserved across amendment)`, overridden: true }
-		: next.reviews.performance;
-	return { ...next, reviews: { security, performance } };
+	const security = previous.reviews.security.enabled && !next.reviews.security.enabled
+		? {
+			enabled: true,
+			reason: `${previous.reviews.security.reason} (preserved across amendment)`,
+			triggers: [...new Set([...previous.reviews.security.triggers, ...next.reviews.security.triggers])],
+			overridden: previous.reviews.security.overridden || next.reviews.security.overridden,
+		}
+		: {
+			...next.reviews.security,
+			triggers: [...new Set([...previous.reviews.security.triggers, ...next.reviews.security.triggers])],
+			overridden: previous.reviews.security.overridden || next.reviews.security.overridden,
+		};
+	const performance = previous.reviews.performance.enabled && !next.reviews.performance.enabled
+		? {
+			enabled: true,
+			reason: `${previous.reviews.performance.reason} (preserved across amendment)`,
+			triggers: [...new Set([...previous.reviews.performance.triggers, ...next.reviews.performance.triggers])],
+			overridden: previous.reviews.performance.overridden || next.reviews.performance.overridden,
+		}
+		: {
+			...next.reviews.performance,
+			triggers: [...new Set([...previous.reviews.performance.triggers, ...next.reviews.performance.triggers])],
+			overridden: previous.reviews.performance.overridden || next.reviews.performance.overridden,
+		};
+	const tier = tierRank(previous.tier) > tierRank(next.tier) ? previous.tier : next.tier;
+	const autoDeliver = previous.autoDeliver ? next.autoDeliver : false;
+	const declaredFiles = [...new Set([...previous.declaredFiles, ...next.declaredFiles])];
+	return { ...next, tier, autoDeliver, declaredFiles, reviews: { security, performance } };
 }
 
 export const diagramNodeSchema = z.object({

@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { admitToolCall, recordToolOutcome as recordOutcome, verifySliceDone } from "./admission";
@@ -276,11 +277,21 @@ export function createFlow(host: NativeHost): FlowController {
 				const dirty = (await rt.gitText(currentView.worktree, ["status", "--porcelain"]).catch(() => "")).trim().length > 0;
 				const head = (() => { try { return rt.gitHead(currentView.worktree); } catch { return null; } })();
 				normalizedIntent = { ...intent, gitHead: head, gitDirty: dirty };
-			} else if (intent.kind === "plan.amend") {
+			}
+			let gate1FixedBoundaries: { goals: string[]; nonGoals: string[] } | null = null;
+			if (intent.kind === "plan.amend") {
 				const currentView = rt.live.kernel.inspect();
 				if (intent.profile) {
 					const adjusted = preserveAmendedReviewOverrides(currentView.profile, intent.profile);
 					normalizedIntent = { ...intent, profile: adjusted };
+				}
+				if (currentView.alignmentDocPath && existsSync(currentView.alignmentDocPath)) {
+					try {
+						const parsed = JSON.parse(readFileSync(currentView.alignmentDocPath, "utf8")) as { doc?: AlignmentDocument };
+						if (parsed.doc?.goals?.length && parsed.doc?.nonGoals?.length) {
+							gate1FixedBoundaries = { goals: parsed.doc.goals, nonGoals: parsed.doc.nonGoals };
+						}
+					} catch { /* fallback to grilling boundaries in delivery review */ }
 				}
 			}
 
@@ -295,8 +306,12 @@ export function createFlow(host: NativeHost): FlowController {
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
 				const existingView = rt.live.kernel.inspect();
-				const missingDesign = (intent.kind === "plan" && existingView.candidate && !existingView.techDesignHtmlPath)
-					|| (intent.kind === "plan.amend" && existingView.pendingAmendment && !existingView.pendingAmendment.techDesignHtmlPath);
+				const missingDesign = (intent.kind === "plan" || intent.kind === "plan.amend")
+					&& Boolean(existingView.candidate)
+					&& (!existingView.alignmentDocPath
+						|| !existingView.techDesignHtmlPath
+						|| !existsSync(existingView.alignmentDocPath)
+						|| !existsSync(existingView.techDesignHtmlPath));
 				if (!missingDesign || !/already consumed/i.test(msg)) throw err;
 				outcome = { view: existingView };
 			}
@@ -304,9 +319,9 @@ export function createFlow(host: NativeHost): FlowController {
 			if ((intent.kind === "plan" || intent.kind === "plan.amend") && outcome.view.candidate) {
 				const v = outcome.view;
 				const isAmend = intent.kind === "plan.amend";
-				const cand = isAmend && v.pendingAmendment ? v.pendingAmendment.candidate : v.candidate!;
-				const activePlan = isAmend && v.pendingAmendment ? v.pendingAmendment.plan : v.plan;
-				const activeProfile = isAmend && v.pendingAmendment ? v.pendingAmendment.profile : v.profile;
+				const cand = v.candidate!;
+				const activePlan = v.plan;
+				const activeProfile = v.profile;
 				const profile = activeProfile ?? deriveRequirementProfile({
 					signals: {
 						expectedFiles: Math.max(1, activePlan?.slices.length ?? 1),
@@ -317,12 +332,15 @@ export function createFlow(host: NativeHost): FlowController {
 					},
 					actualSlices: activePlan?.slices.length ?? 1,
 				});
-				const doc = intent.alignmentDoc ?? fallbackAlignmentDoc(
+				const rawDoc = intent.alignmentDoc ?? fallbackAlignmentDoc(
 					cand.scope,
 					intent.summary ?? cand.scope,
 					v.grilling?.decided ?? [],
 					activePlan?.slices ?? [],
 				);
+				const doc = isAmend && gate1FixedBoundaries
+					? { ...rawDoc, goals: gate1FixedBoundaries.goals, nonGoals: gate1FixedBoundaries.nonGoals }
+					: rawDoc;
 				const meta = {
 					runId: v.runId,
 					candidateRevision: cand.revision,
@@ -341,37 +359,31 @@ export function createFlow(host: NativeHost): FlowController {
 				const htmlPath = join(materials, `tech-design-${cand.digest.slice(0, 12)}.html`);
 				await Bun.write(docPath, JSON.stringify({ doc, profile, meta, readModelDigest: readModel.digest }, null, 2) + "\n");
 				await Bun.write(htmlPath, renderTechDesignHtml(doc, profile, meta));
-				const updated = isAmend
-					? await rt.live.kernel.apply({
-						kind: "amendment.record",
-						candidateDigest: cand.digest,
-						alignmentDocPath: docPath,
-						techDesignHtmlPath: htmlPath,
-						readModelDigest: readModel.digest,
-					}, rt.live.binding)
-					: await rt.live.kernel.apply({
-						kind: "techDesign.record",
-						alignmentDocPath: docPath,
-						techDesignHtmlPath: htmlPath,
-						candidateDigest: cand.digest,
-						readModelDigest: readModel.digest,
-					}, rt.live.binding);
+				const updated = await rt.live.kernel.apply({
+					kind: "techDesign.record",
+					alignmentDocPath: docPath,
+					techDesignHtmlPath: htmlPath,
+					candidateDigest: cand.digest,
+					readModelDigest: readModel.digest,
+				}, rt.live.binding);
 
-				// Auto-open tech-design.html once in interactive sessions (eliminates separate /feat-flow-design command).
-				const ui = defaultUiFromHost(host);
-				if (ui.hasUI && host.openExternal && !rt.openedDesignDigests.has(cand.digest)) {
-					rt.openedDesignDigests.add(cand.digest);
-					const opened = await host.openExternal(htmlPath).catch(() => false);
-					host.notify(opened ? `已自动打开设计视图: ${htmlPath}` : `设计视图已生成: ${htmlPath}`);
-				}
+				if (!isAmend) {
+					// Auto-open tech-design.html once in interactive sessions (eliminates separate /feat-flow-design command).
+					const ui = defaultUiFromHost(host);
+					if (ui.hasUI && host.openExternal && !rt.openedDesignDigests.has(cand.digest)) {
+						rt.openedDesignDigests.add(cand.digest);
+						const opened = await host.openExternal(htmlPath).catch(() => false);
+						host.notify(opened ? `已自动打开设计视图: ${htmlPath}` : `设计视图已生成: ${htmlPath}`);
+					}
 
-				// Start background cold-read strictly on Medium/Large plans (Small tier uses instant host check).
-				if (profile.tier !== "small") {
-					const bgPromise = runColdReadForCandidate(rt, updated.view, readModel);
-					bgPromise.catch(() => {
-						if (rt.backgroundColdRead?.promise === bgPromise) rt.backgroundColdRead = null;
-					});
-					rt.backgroundColdRead = { digest: cand.digest, promise: bgPromise };
+					// Start background cold-read strictly on Medium/Large plans (Small tier uses instant host check).
+					if (profile.tier !== "small") {
+						const bgPromise = runColdReadForCandidate(rt, updated.view, readModel);
+						bgPromise.catch(() => {
+							if (rt.backgroundColdRead?.promise === bgPromise) rt.backgroundColdRead = null;
+						});
+						rt.backgroundColdRead = { digest: cand.digest, promise: bgPromise };
+					}
 				}
 				return updated;
 			}
