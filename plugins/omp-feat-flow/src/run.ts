@@ -306,6 +306,7 @@ export type RunInput =
 	| { kind: "knowledge.cancel" }
 	| { kind: "returnToImplementation"; reason?: string }
 	| { kind: "completeDelivery"; deliveredAt?: string }
+	| { kind: "reopenAlignment" }
 	| { kind: "sync"; previousIntegrationSha: string; newIntegrationSha: string }
 	| { kind: "restore" };
 export interface RunOutcome { view: Readonly<RunView> }
@@ -610,6 +611,7 @@ const inputSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("knowledge.cancel") }).strict(),
 	z.object({ kind: z.literal("returnToImplementation"), reason: z.string().optional() }).strict(),
 	z.object({ kind: z.literal("completeDelivery"), deliveredAt: z.string().optional() }).strict(),
+	z.object({ kind: z.literal("reopenAlignment") }).strict(),
 	z.object({ kind: z.literal("bindIssue"), issue: z.string().regex(/^[A-Z][A-Z0-9]+-\d+$/), issueId: z.string().nullable().optional() }).strict(),
 	z.object({ kind: z.literal("workspace.record"), workspace: workspaceSchema.nullable() }).strict(),
 	z.object({ kind: z.literal("sync"), previousIntegrationSha: z.string().regex(/^[a-f0-9]{40,64}$/), newIntegrationSha: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
@@ -1705,6 +1707,36 @@ export class RunKernel {
 					state.gateToken = null;
 					break;
 				}
+				case "reopenAlignment": {
+					if (state.phase === "alignment") throw new Error("Run is already in alignment phase.");
+					if (state.phase === "delivered") throw new Error("Delivered runs cannot be reopened; start a new run instead.");
+					if (state.readiness !== "ready") throw new Error(`Cannot reopen while recovery is blocked (${state.waitingReason ?? state.readiness}).`);
+					if (state.operations.some(op => op.status === "dispatched" || op.status === "unknown")) {
+						throw new Error("Cannot reopen alignment while external operations remain unsettled; reconcile first.");
+					}
+					if (state.plan?.slices.some(s => s.status === "done")) {
+						throw new Error("Cannot reopen alignment after slices have already been committed; use plan.amend or start a new run.");
+					}
+					state.phase = "alignment";
+					state.approvedScope = null;
+					state.plan = null;
+					state.candidate = null;
+					state.pendingAmendment = null;
+					state.pendingGate = null;
+					state.gateToken = null;
+					state.alignmentDocPath = null;
+					state.techDesignHtmlPath = null;
+					state.coldReadProof = null;
+					state.autoDeliverGrant = null;
+					state.midCheckpointAfterSliceId = null;
+					state.midCheckpointCompleted = false;
+					state.proofs = [];
+					state.lastVerifiedCheckHead = null;
+					state.deliveryReceipt = null;
+					state.contextWrapUp = null;
+					state.currentTask = null;
+					break;
+				}
 				case "rebind": {
 					if (request.contextEpoch <= binding.contextEpoch) throw new Error("Context generation must advance.");
 					rebound = { ...binding, contextEpoch: request.contextEpoch };
@@ -1919,7 +1951,7 @@ export class RunKernel {
 			catch (error) { this.#storageFailed = true; throw error; }
 			durableMutation = true;
 			if (request.kind === "approve" || request.kind === "owner.authorize") certificate = state.approvedScope?.digest ?? null;
-			else if (request.kind === "propose") certificate = null;
+			else if (request.kind === "propose" || request.kind === "reopenAlignment") certificate = null;
 			if (rebound) { this.#binding = rebound; this.#ownerEpoch = state.ownerEpoch; }
 		}, { retries: 50, retryDelayMs: 10 }).catch(error => {
 			if (durableMutation) this.#storageFailed = true;

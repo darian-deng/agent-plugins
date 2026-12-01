@@ -1,7 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { admitToolCall, recordToolOutcome as recordOutcome, verifySliceDone } from "./admission";
-import { executeFinish, syncRun } from "./delivery-saga";
+import { executeFinish, executeFinishClose, syncRun } from "./delivery-saga";
 import { deliveryBlockers } from "./evidence";
 import {
 	createFlowRuntime,
@@ -9,6 +9,7 @@ import {
 	effectiveLinearMode,
 	effectOf,
 	flowCommandDescription,
+	READ_ONLY_SUBAGENTS,
 	recoveryReceipt,
 	type FlowCommand,
 	type FlowController,
@@ -31,6 +32,7 @@ import { inspectUpdate } from "./update";
 export {
 	effectOf,
 	flowCommandDescription,
+	READ_ONLY_SUBAGENTS,
 	recoveryReceipt,
 	type FlowCommand,
 	type FlowController,
@@ -210,6 +212,10 @@ export function createFlow(host: NativeHost): FlowController {
 				return;
 			}
 			if (name === "finish") {
+				if (arguments_.trim().toLowerCase() === "close") {
+					await executeFinishClose(rt);
+					return;
+				}
 				await executeFinish(rt);
 				return;
 			}
@@ -241,7 +247,7 @@ export function createFlow(host: NativeHost): FlowController {
 				host.notify(`baseline ${run.currentIntegrationSha.slice(0, 12)} (start ${run.startSha.slice(0, 12)}), head ${head.slice(0, 12)}, `
 					+ `issue ${run.issue ?? "unbound"}, proofs ${run.proofs.length}${stale.length ? ` (${stale.length} stale)` : ""}, build ${build.relation}`);
 				host.notify(`next: ${run.knowledgeCandidate ? `approve knowledge diff for ${run.knowledgeCandidate.path}`
-					: !run.approvedScope ? "align & approve plan" : run.phase === "delivered" ? "done (optional retro)" : "implement slices, then finish"}`);
+					: !run.approvedScope ? "align & approve plan" : run.phase === "delivered" ? "check Linear/knowledge wrap-up, or /feat-flow-finish close" : "implement slices, then finish"}`);
 			}
 			host.notify(view.located
 				? `run ${view.runId} r${view.revision} ${view.phase} ${view.readiness}${view.waitingReason ? ` (${view.waitingReason})` : ""}, owner ${view.ownerStatus}, approved ${view.approvedScopeDigest ? "yes" : "no"}`

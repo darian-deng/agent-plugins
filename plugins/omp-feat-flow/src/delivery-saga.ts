@@ -4,7 +4,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { readProject, sha256Hex } from "./config";
 import { deliver, type DeliveryPorts, type DeliveryStepStates } from "./delivery";
-import { defaultUiFromHost, effectiveLinearMode, type FlowRuntime } from "./flow-context";
+import { effectiveLinearMode, type FlowRuntime } from "./flow-context";
 import { ensureLinearIssueForApproval } from "./gates";
 import { sync } from "./git";
 import { githubClient } from "./github";
@@ -511,25 +511,32 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 
 	const prText = delivered.pr ? `PR #${delivered.pr.number} (${delivered.pr.url})` : "PR opened";
 	const linearText = delivered.linear ? `Linear ${delivered.linear.identifier} ${delivered.linear.state}` : "GitHub-only";
-	rt.host.notify(`delivered ${rt.live.runId}: ${prText}; ${linearText}. PR, branch and worktree remain intact.`);
+	rt.host.notify(`delivered ${rt.live.runId}: ${prText}; ${linearText}. 正在检查 Linear 收尾与架构保养；全部完成后可输入 /feat-flow-finish close 关闭工作区。`);
+}
 
-	// Persist workspace: null and clean dispose BEFORE closing own cmux workspace (since closing kills our PTY).
-	const owned = rt.live.kernel.inspect().workspace;
-	const ui = defaultUiFromHost(rt.host);
-	if (owned?.workspaceId && owned.ownedByRun && ui.hasUI) {
-		const shouldClose = await ui.confirm(
-			`交付成功 (${prText})`,
-			"已完成交付。现在关闭当前 cmux 工作区吗？（选 Cancel 将保留工作区以便查看或手动运行 Retro）",
-		);
-		if (shouldClose) {
-			const runCmd = rt.host.workspace.enabled ? rt.host.workspace.run ?? defaultRun : async () => ({ code: 127, stdout: "", stderr: "cmux disabled" });
-			await rt.live.kernel.apply({ kind: "workspace.record", workspace: null }, rt.live.binding);
-			await rt.live.kernel.dispose({ clean: true });
-			rt.live = null;
-			const closed = await closeWorkspace(owned.workspaceId, runCmd);
-			if (!closed) {
-				rt.host.notify(`workspace ${owned.workspaceId} close returned non-zero; state already cleared.`, "warning");
-			}
-		}
+export async function executeFinishClose(rt: FlowRuntime): Promise<void> {
+	if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+	const view = rt.live.kernel.inspect();
+	if (view.phase !== "delivered") {
+		throw new Error(`Cannot close workspace while run is in phase "${view.phase}"; deliver first with /feat-flow-finish.`);
+	}
+	if (view.pendingGate || view.knowledgeCandidate) {
+		throw new Error("Resolve pending gate or knowledge approval before closing workspace.");
+	}
+	if (view.operations.some(op => op.status === "dispatched" || op.status === "unknown")) {
+		throw new Error("Reconcile unsettled operations before closing workspace.");
+	}
+	const owned = view.workspace;
+	if (!owned?.workspaceId || !owned.ownedByRun) {
+		rt.host.notify(`${view.runId} 已交付，当前没有需要关闭的托管 cmux 工作区。`);
+		return;
+	}
+	const runCmd = rt.host.workspace.enabled ? rt.host.workspace.run ?? defaultRun : async () => ({ code: 127, stdout: "", stderr: "cmux disabled" });
+	await rt.live.kernel.apply({ kind: "workspace.record", workspace: null }, rt.live.binding);
+	await rt.live.kernel.dispose({ clean: true });
+	rt.live = null;
+	const closed = await closeWorkspace(owned.workspaceId, runCmd);
+	if (!closed) {
+		rt.host.notify(`workspace ${owned.workspaceId} close returned non-zero; state already cleared.`, "warning");
 	}
 }

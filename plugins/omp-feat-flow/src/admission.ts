@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	effectOf,
+	READ_ONLY_SUBAGENTS,
 	resolveContainedWorktreePath,
 	type FlowRuntime,
 	type NativeToolAttempt,
@@ -15,7 +16,68 @@ const REMOTE_DELIVERY_MCP_MUTATORS = new Set([
 	"mcp__linear_merge_diff",
 	"mcp__linear_submit_diff_review",
 ]);
+const FORBIDDEN_POST_DELIVERY_COMMENT_KEYS = new Set([
+	"id",
+	"parentId",
+	"projectId",
+	"initiativeId",
+	"documentId",
+	"milestoneId",
+	"statusUpdateId",
+	"statusUpdateType",
+]);
+const ALLOWED_POST_DELIVERY_ISSUE_KEYS = new Set(["id", "state", "links"]);
+const LOCAL_SCRATCH_DOC_RE = /^local:\/\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md$/;
 
+function targetPathOf(input?: Record<string, unknown>): string | undefined {
+	if (typeof input?.path === "string") return input.path;
+	if (typeof input?.file_path === "string") return input.file_path;
+	return undefined;
+}
+
+function isLocalScheme(rawPath: string): boolean {
+	return rawPath.trim().toLowerCase().startsWith("local:");
+}
+
+function isValidLocalScratchDoc(rawPath: string): boolean {
+	if (rawPath.includes("..") || rawPath.includes("\\") || rawPath.includes("%")) return false;
+	return LOCAL_SCRATCH_DOC_RE.test(rawPath);
+}
+
+function matchesBoundLinearIssue(candidate: unknown, boundIdentifier: string, boundUuid: string | null): boolean {
+	if (typeof candidate !== "string") return false;
+	const trimmed = candidate.trim();
+	if (!trimmed) return false;
+	if (trimmed === boundIdentifier) return true;
+	return boundUuid !== null && trimmed === boundUuid;
+}
+
+function isAllowedPostDeliveryLinearCall(
+	toolName: string,
+	input: Record<string, unknown> | undefined,
+	boundIdentifier: string,
+	boundUuid: string | null,
+): boolean {
+	if (!input) return false;
+	if (toolName === "mcp__linear_save_comment") {
+		for (const key of FORBIDDEN_POST_DELIVERY_COMMENT_KEYS) {
+			if (input[key] !== undefined && input[key] !== null) return false;
+		}
+		if (!matchesBoundLinearIssue(input.issueId, boundIdentifier, boundUuid)) return false;
+		return typeof input.body === "string" && input.body.trim().length > 0;
+	}
+	if (toolName === "mcp__linear_save_issue") {
+		if (!matchesBoundLinearIssue(input.id, boundIdentifier, boundUuid)) return false;
+		let hasMutation = false;
+		for (const [key, val] of Object.entries(input)) {
+			if (val === undefined) continue;
+			if (!ALLOWED_POST_DELIVERY_ISSUE_KEYS.has(key)) return false;
+			if (key === "state" || key === "links") hasMutation = true;
+		}
+		return hasMutation;
+	}
+	return false;
+}
 function isRemoteGitOrGhCommand(cmd: string): boolean {
 	if (/api\.linear\.app\/graphql/i.test(cmd)) return true;
 	// Split shell pipelines/chains roughly to inspect each command segment.
@@ -51,12 +113,26 @@ function isRemoteGitOrGhCommand(cmd: string): boolean {
 	return false;
 }
 
-function isScoutSpawn(input?: Record<string, unknown>): boolean {
+function isStrictlyScoutSpawn(input?: Record<string, unknown>): boolean {
 	if (!input) return false;
 	if (input.agent === "scout") return true;
 	if (Array.isArray(input.tasks) && input.tasks.length > 0) {
 		return input.tasks.every(item =>
 			item !== null && typeof item === "object" && (item as { agent?: unknown }).agent === "scout",
+		);
+	}
+	return false;
+}
+
+function isReadOnlySubagentSpawn(input?: Record<string, unknown>): boolean {
+	if (!input) return false;
+	if (typeof input.agent === "string" && READ_ONLY_SUBAGENTS.has(input.agent)) return true;
+	if (Array.isArray(input.tasks) && input.tasks.length > 0) {
+		return input.tasks.every(item =>
+			item !== null
+			&& typeof item === "object"
+			&& typeof (item as { agent?: unknown }).agent === "string"
+			&& READ_ONLY_SUBAGENTS.has((item as { agent: string }).agent),
 		);
 	}
 	return false;
@@ -338,6 +414,9 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			// Synchronous fallback when tool_call fires before async session_start finishes.
 			void rt.checkSubagentWorkspace();
 		}
+		if (call.toolName === "feat_flow_request") {
+			return rt.deny("subagent-read-only");
+		}
 		if (effect === "read") {
 			return { allow: true, reason: "subagent-read", runId: "", revision: null, ownerEpoch: null };
 		}
@@ -358,6 +437,21 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 
 	if (call.toolName.startsWith("mcp__")) {
 		if (REMOTE_DELIVERY_MCP_MUTATORS.has(call.toolName)) {
+			const deliveredView = rt.live.kernel.inspect();
+			if (
+				deliveredView.phase === "delivered"
+				&& deliveredView.readiness === "ready"
+				&& deliveredView.issue
+				&& isAllowedPostDeliveryLinearCall(call.toolName, call.input, deliveredView.issue, deliveredView.issueId)
+			) {
+				return {
+					allow: true,
+					reason: "allowed-post-delivery-linear",
+					runId: deliveredView.runId,
+					revision: deliveredView.revision,
+					ownerEpoch: deliveredView.ownerEpoch,
+				};
+			}
 			return rt.deny("workflow-guard");
 		}
 		if (rt.host.isReadOnlyMcpTool?.(call.toolName)) {
@@ -365,11 +459,12 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		}
 	}
 
-	// Allow read-only scout subagents (flat or batch tasks[]) while blocking mutating subagents.
+	// Allow read-only/review/vision subagents (runtime subagent hook enforces read-only inside them).
 	if (effect === "spawn") {
-		if (isScoutSpawn(call.input)) {
+		if (isReadOnlySubagentSpawn(call.input)) {
 			const view = rt.live.kernel.inspect();
-			return { allow: true, reason: "allowed-scout", runId: rt.live.runId, revision: view.revision, ownerEpoch: view.ownerEpoch };
+			const reason = isStrictlyScoutSpawn(call.input) ? "allowed-scout" : "allowed-readonly-subagent";
+			return { allow: true, reason, runId: view.runId, revision: view.revision, ownerEpoch: view.ownerEpoch };
 		}
 		return rt.deny("scope-not-approved");
 	}
@@ -380,16 +475,17 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		if (cmd && isRemoteGitOrGhCommand(cmd)) return rt.deny("workflow-guard");
 	}
 
-	// Enforce worktree realpath containment on file-writing tools (write, edit).
-	if (call.toolName === "write" || call.toolName === "edit") {
-		const targetPath = typeof call.input?.path === "string"
-			? call.input.path
-			: typeof call.input?.file_path === "string"
-				? call.input.file_path
-				: undefined;
-		if (targetPath && !resolveContainedWorktreePath(view.worktree, targetPath)) {
-			return rt.deny("path-outside-worktree");
+	// Inspect local:// scratch doc scheme BEFORE worktree filesystem containment so valid local://*.md writes skip worktree resolution safely.
+	const targetPath = (call.toolName === "write" || call.toolName === "edit") ? targetPathOf(call.input) : undefined;
+	const localSchemeTarget = targetPath !== undefined && isLocalScheme(targetPath);
+	let allowedLocalScratchWrite = false;
+	if (localSchemeTarget) {
+		if (call.toolName !== "write" || !isValidLocalScratchDoc(targetPath!)) {
+			return rt.deny("invalid-local-doc-path");
 		}
+		allowedLocalScratchWrite = true;
+	} else if ((call.toolName === "write" || call.toolName === "edit") && targetPath && !resolveContainedWorktreePath(view.worktree, targetPath)) {
+		return rt.deny("path-outside-worktree");
 	}
 
 	const wrapMode = view.contextWrapUp?.mode ?? rt.pendingWrapUpMode;
@@ -421,6 +517,18 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		return rt.deny(denyReason);
 	}
 
+	if (allowedLocalScratchWrite) {
+		if (view.readiness !== "ready") {
+			return rt.deny(view.waitingReason ?? "recovery-not-ready");
+		}
+		return {
+			allow: true,
+			reason: "allowed-local-scratch-doc",
+			runId: view.runId,
+			revision: view.revision,
+			ownerEpoch: view.ownerEpoch,
+		};
+	}
 	return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
 }
 
@@ -470,7 +578,8 @@ export function recordToolOutcome(
 		}
 		return;
 	}
-	if (effect === "write") {
+	const writtenPath = targetPathOf(input);
+	if (effect === "write" && !(toolName === "write" && writtenPath && isLocalScheme(writtenPath))) {
 		rt.sawPassingCheck = false;
 	}
 }

@@ -12,7 +12,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/registry";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { readUserConfigSafe, type RoleEffort, type UserConfigV1 } from "./config";
-import { createFlow, effectOf, flowCommandDescription, recoveryReceipt, type FlowController, type ModelStatus } from "./flow";
+import { createFlow, effectOf, flowCommandDescription, READ_ONLY_SUBAGENTS, recoveryReceipt, type FlowController, type ModelStatus } from "./flow";
 import { grillFromConversation, grillFromPrd, type BoundaryDecision } from "./grilling";
 import { countProvidedIntents, isAllowedIntentCombination } from "./intents";
 import type { ImplementationPlan } from "./plan";
@@ -180,18 +180,20 @@ export default function featFlow(pi: ExtensionAPI): void {
 		dedupeKey: string,
 		customType: string,
 		promptText: string,
+		options?: { allowDelivered?: boolean },
 	): void => {
 		if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
 		if (wakeScheduledKey === dedupeKey) return;
 		wakeScheduledKey = dedupeKey;
 		const expectedSessionId = sessionId;
+		const allowDelivered = options?.allowDelivered === true;
 		scheduleManagedTimer(ctx, 50, () => {
 			if (disposed || sessionId !== expectedSessionId || flow !== expectedCtrl) {
 				if (wakeScheduledKey === dedupeKey) wakeScheduledKey = null;
 				return;
 			}
 			const snap = expectedCtrl.context();
-			if (!snap.located || snap.readiness !== "ready" || snap.view?.phase === "delivered") {
+			if (!snap.located || snap.readiness !== "ready" || (!allowDelivered && snap.view?.phase === "delivered")) {
 				if (wakeScheduledKey === dedupeKey) wakeScheduledKey = null;
 				return;
 			}
@@ -461,16 +463,18 @@ export default function featFlow(pi: ExtensionAPI): void {
 		if (agentKindOf(ctx) !== "main") return;
 		const view = controller().context();
 		if (!view.located) return;
-		if (event.agent !== "scout") {
+		if (!READ_ONLY_SUBAGENTS.has(event.agent)) {
 			return {
 				block: true,
-				reason: "feat-flow permits only read-only `scout` subagents; code edits must run serially in the main session.",
+				reason: "feat-flow permits only read-only/review subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`); code edits must run serially in the main session.",
 			};
 		}
-		const userCfg: UserConfigV1 | null = controller().userConfig() ?? safeUserConfig();
-		const scoutSpec = userCfg?.roles.scout;
-		if (scoutSpec) {
-			return { model: `${scoutSpec.model}:${scoutSpec.effort}` };
+		if (event.agent === "scout") {
+			const userCfg: UserConfigV1 | null = controller().userConfig() ?? safeUserConfig();
+			const scoutSpec = userCfg?.roles.scout;
+			if (scoutSpec) {
+				return { model: `${scoutSpec.model}:${scoutSpec.effort}` };
+			}
 		}
 		return;
 	});
@@ -597,19 +601,70 @@ export default function featFlow(pi: ExtensionAPI): void {
 					refreshUI(ctx);
 					const afterSnap = activeCtrl.context();
 					const afterView = afterSnap.view;
-					if (name === "approve" && afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate && afterView?.phase !== "delivered") {
-						const wakeMsg = beforeGateKind === "plan-approval"
-							? "Gate 1 方案已批准。请立即按已批准方案开始第 1 切片的实现与验证。"
-							: beforeGateKind === "checkpoint-review"
-								? "Mid-Checkpoint 已通过。请继续按计划推进剩余切片的实现与验证。"
-								: beforeGateKind === "amendment-approval"
-									? "方案调整已批准。请按更新后的切片计划继续执行。"
-									: beforeGateKind === "knowledge-approval"
-										? "知识库更新审批已处理。请继续完成当前阶段任务。"
-										: null;
-						if (wakeMsg) {
-							scheduleWakeTurn(ctx, activeCtrl, `approve:${afterSnap.runId}:${afterView?.revision ?? 0}`, "feat-flow-approve-wake", wakeMsg);
+					if (name === "approve" && afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate) {
+						if (beforeSnap.phase !== "delivered" && afterView?.phase === "delivered") {
+							scheduleWakeTurn(
+								ctx,
+								activeCtrl,
+								`post-delivery:${afterSnap.runId}:${afterView.revision}`,
+								"feat-flow-post-delivery",
+								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与架构保养自检，并在结束后提醒用户可运行 /feat-flow-finish close 关闭工作区。",
+								{ allowDelivered: true },
+							);
+						} else if (beforeGateKind === "knowledge-approval" && afterView?.phase === "delivered") {
+							scheduleWakeTurn(
+								ctx,
+								activeCtrl,
+								`post-delivery-knowledge:${afterSnap.runId}:${afterView.revision}`,
+								"feat-flow-post-delivery",
+								"架构文档更新已审批写入。请确认交付收尾是否还有未完事项（如 Linear 状态），并提醒用户可运行 /feat-flow-finish close 关闭工作区。",
+								{ allowDelivered: true },
+							);
+						} else if (afterView?.phase !== "delivered") {
+							const wakeMsg = beforeGateKind === "plan-approval"
+								? "Gate 1 方案已批准。请立即按已批准方案开始第 1 切片的实现与验证。"
+								: beforeGateKind === "checkpoint-review"
+									? "Mid-Checkpoint 已通过。请继续按计划推进剩余切片的实现与验证。"
+									: beforeGateKind === "amendment-approval"
+										? "方案调整已批准。请按更新后的切片计划继续执行。"
+										: beforeGateKind === "knowledge-approval"
+											? "知识库更新审批已处理。请继续完成当前阶段任务。"
+											: null;
+							if (wakeMsg) {
+								scheduleWakeTurn(ctx, activeCtrl, `approve:${afterSnap.runId}:${afterView?.revision ?? 0}`, "feat-flow-approve-wake", wakeMsg);
+							}
 						}
+					} else if (
+						name === "finish"
+						&& args.trim().toLowerCase() !== "close"
+						&& beforeSnap.phase !== "delivered"
+						&& afterSnap.located
+						&& afterSnap.readiness === "ready"
+						&& afterView?.phase === "delivered"
+					) {
+						scheduleWakeTurn(
+							ctx,
+							activeCtrl,
+							`post-delivery:${afterSnap.runId}:${afterView.revision}`,
+							"feat-flow-post-delivery",
+							"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与架构保养自检，并在结束后提醒用户可运行 /feat-flow-finish close 关闭工作区。",
+							{ allowDelivered: true },
+						);
+					} else if (
+						name === "start"
+						&& /^reopen$/i.test(args.trim())
+						&& beforeSnap.phase !== "alignment"
+						&& afterSnap.located
+						&& afterSnap.readiness === "ready"
+						&& afterView?.phase === "alignment"
+					) {
+						scheduleWakeTurn(
+							ctx,
+							activeCtrl,
+							`start-reopen:${afterSnap.runId}:${afterView.revision}`,
+							"feat-flow-start-reopen",
+							"当前 run 已退回对齐阶段（alignment）。请结合现有需求背景与用户反馈继续调研并重新对齐方案。",
+						);
 					} else if (
 						name === "start"
 						&& beforeSnap.readiness === "blocked"

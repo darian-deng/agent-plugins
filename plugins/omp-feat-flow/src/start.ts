@@ -186,7 +186,40 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		await runReconfigureMenu(rt, subMode);
 		return;
 	}
-
+	if (/^reopen$/i.test(trimmedArg)) {
+		if (!rt.live) await rt.ensureLoaded();
+		if (!rt.live) throw new Error(`No run is available to reopen: ${rt.unavailable ?? "run-loading"}.`);
+		const view = rt.live.kernel.inspect();
+		if (view.phase === "alignment") throw new Error("Run is already in alignment phase.");
+		if (view.phase === "delivered") throw new Error("Delivered runs cannot be reopened; start a new run instead.");
+		if (view.readiness !== "ready") throw new Error(`Cannot reopen while recovery is blocked (${view.waitingReason ?? view.readiness}).`);
+		if (view.operations.some(op => op.status === "dispatched" || op.status === "unknown")) {
+			throw new Error("Cannot reopen while external operations remain unsettled; run /feat-flow-sync or /feat-flow-approve first.");
+		}
+		if (view.plan?.slices.some(s => s.status === "done")) {
+			throw new Error("已有已提交的完成切片，不能退回清零；请用 amendPlan 调整后续切片，或新开需求。");
+		}
+		const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
+		if (dirty) {
+			throw new Error("Worktree has uncommitted changes; commit or discard them before running /feat-flow-start reopen.");
+		}
+		const head = rt.gitHead(view.worktree);
+		if (head !== view.currentIntegrationSha) {
+			throw new Error(`Worktree HEAD (${head.slice(0, 12)}) has unmerged commits beyond base ${view.currentIntegrationSha.slice(0, 12)}; reset or start a new run before reopening.`);
+		}
+		const confirmed = await rt.host.confirm(
+			`将 ${view.runId} 退回对齐阶段？`,
+			"将撤销当前已批准范围与待审方案，保留已绑 Linear 单号、需求背景与历史边界草稿，退回对齐阶段重新调研。",
+		);
+		if (!confirmed) throw new Error("Cancelled: run remains in current phase.");
+		await rt.live.kernel.apply({ kind: "reopenAlignment" }, rt.live.binding);
+		rt.backgroundColdRead = null;
+		rt.pendingWrapUpMode = null;
+		rt.sawPassingCheck = false;
+		rt.needsRecoveryBrief = true;
+		rt.host.notify(`已将 ${view.runId} 退回对齐阶段（alignment）；可继续调研并重提方案。`);
+		return;
+	}
 	if (rt.host.onboarding?.enabled) {
 		rt.cachedUserConfig = await ensureUserOnboarding({
 			ui,

@@ -115,7 +115,7 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 	} else if (view.phase === "delivery") {
 		line2 = "⏳ 正在同步主分支、独立代码审查（CR）并创建 GitHub PR…";
 	} else {
-		line2 = "✅ PR 已创建，本需求交付完成";
+		line2 = "✅ PR 已创建，本需求交付完成（收尾后可运行 /feat-flow-finish close 关闭工作区）";
 	}
 
 	return { lines: [line1, line2] };
@@ -222,9 +222,9 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 		if (gateKind === "plan-approval") {
 			return [
 				`[feat-flow · Plan Gate Pending · ${view.runId}]`,
-				"Plan candidate is submitted and awaiting human review. Writes stay CLOSED.",
-				"Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, share the HTML alignment doc path if present, then STOP and invite the user to review/discuss and run /feat-flow-approve when ready.",
-				`If the user asks to revise or translate the design/HTML, re-submit ${STEERING_INTENT_HINTS.alignFastOrFull} with updated plan + signals + alignmentDoc (do NOT re-submit boundaries or edit .html via write/eval).`,
+				"Plan candidate is submitted and awaiting human review. Repo code writes stay CLOSED, while read-only tools, allowed review/vision subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`), and `write` to `local://<name>.md` scratch docs remain OPEN.",
+				"Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, share the HTML alignment doc path if present, then invite the user to review/discuss and run /feat-flow-approve when ready.",
+				`If the user asks to revise or translate the design/HTML or requests deeper exploration, keep researching directly and re-submit ${STEERING_INTENT_HINTS.alignFastOrFull} with updated plan + signals + alignmentDoc (do NOT re-submit boundaries or edit .html via write/eval).`,
 				...(view.techDesignHtmlPath ? [`HTML alignment doc generated at: ${view.techDesignHtmlPath}`] : []),
 			].join("\n");
 		}
@@ -239,7 +239,7 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 			`[feat-flow · Align Stage · ${view.runId} · ctx ${pct}]`,
 			...(view.initialTask ? [`Requirement goal: ${view.initialTask}`] : []),
 			issueHint,
-			"Writes are CLOSED (`bash` and `eval` are blocked — do NOT run `--help` via `bash`). Use read-only tools (`read`/`grep`/`glob`/read-only MCP tools) and read-only `scout` subagents + `wait` for discovery.",
+			"Repo writes and `bash`/`eval` are CLOSED in alignment. Read-only tools (`read`/`grep`/`glob`/read-only MCP), read-only/review/vision subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`) + `wait`, and `write` to `local://<name>.md` standalone scratch docs are OPEN.",
 			`Method reference (read on demand, private pack): ${methodFile("grilling")} and ${methodFile("domain-modeling")}.`,
 			`Open boundaries (${open.length}): ${open.join(", ") || "none"}.`,
 			`Ask focused \`ask\` rounds with recommendations without re-asking decided items. Record settled GLOSSARY/ADR updates via ${STEERING_INTENT_HINTS.knowledge}.`,
@@ -251,14 +251,15 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 		if (gateKind === "checkpoint-review") {
 			return [
 				`[feat-flow · Mid-Checkpoint Pending · ${view.runId}]`,
-				`Paused after slice ${view.pendingGate?.afterSliceId ?? ""}. Writes stay CLOSED until the user approves continuing (/feat-flow-approve) or requests amending remaining slices.`,
+				`Paused after slice ${view.pendingGate?.afterSliceId ?? ""}. Repo code writes stay CLOSED until the user approves continuing (/feat-flow-approve) or requests amending remaining slices; read-only research, allowed review subagents, and \`local://<name>.md\` scratch docs remain OPEN.`,
 				`If amending remaining slices, preserve all completed slices verbatim and submit ${STEERING_INTENT_HINTS.amendPlan}.`,
 			].join("\n");
 		}
 		if (gateKind === "amendment-approval") {
 			return [
 				`[feat-flow · Plan Amendment Pending · ${view.runId}]`,
-				`Amended plan is awaiting human approval (/feat-flow-approve). Summarize the delta and STOP. If the user rejects this amendment and asks to keep the original plan, call ${STEERING_INTENT_HINTS.cancelAmendment}.`,
+				`Amended plan is awaiting human approval (/feat-flow-approve). Repo code writes stay CLOSED, while read-only research, allowed review/vision subagents, and \`write\` to \`local://<name>.md\` standalone decision docs remain OPEN.`,
+				`If the user pivots direction or asks for broader exploration, start researching immediately and overwrite with updated ${STEERING_INTENT_HINTS.amendPlan} (or tell the user they can run \`/feat-flow-start reopen\` when 0 slices are done to reset to alignment); if they reject this amendment and want the original plan, call ${STEERING_INTENT_HINTS.cancelAmendment}.`,
 			].join("\n");
 		}
 		if (gateKind === "delivery") {
@@ -270,7 +271,7 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 		const nextSlice = activeSlice(view);
 		return [
 			`[feat-flow · Implement Stage · ${view.runId} · ctx ${pct}]`,
-			`Autonomous serial TDD loop (read ${methodFile("tdd")} and ${methodFile("tdd", "tests.md")}). Read-only \`scout\` subagents remain allowed for cross-module reads to keep main context lean.`,
+			`Autonomous serial TDD loop (read ${methodFile("tdd")} and ${methodFile("tdd", "tests.md")}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
 			nextSlice
 				? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}`
 				: `All slices appear done — verify clean tree + run final checks, then call ${STEERING_INTENT_HINTS.readyForDelivery}.`,
@@ -280,5 +281,24 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 		].join("\n");
 	}
 
-	return `[feat-flow · ${view.phase} · ${view.runId} · ctx ${pct}] Follow host delivery/retro prompts.`;
+	if (view.phase === "delivered") {
+		const entryPaths = view.project?.config.knowledge?.entryPaths ?? [];
+		const linearDone = view.deliveryReceipt?.steps.linearState === "settled" && view.deliveryReceipt?.steps.linearComment === "settled";
+		const prHint = view.deliveryReceipt?.pr ? `PR #${view.deliveryReceipt.pr.number} (${view.deliveryReceipt.pr.url})` : "PR opened";
+		return [
+			`[feat-flow · Delivered Wrap-Up · ${view.runId} · ctx ${pct}]`,
+			`Delivery finished (${prHint}). Run this concise post-delivery wrap-up once:`,
+			view.issue
+				? (linearDone
+					? `1. Linear (${view.issue}): already updated by host during delivery — do not duplicate.`
+					: `1. Linear (${view.issue}): host skipped API backwrite. Call \`mcp__linear_save_comment\` (with \`issueId: "${view.issue}"\` + PR link & brief change/verification summary) and \`mcp__linear_save_issue\` (with \`id: "${view.issue}"\` + \`state\` e.g. "In Review" and/or \`links\` attaching the PR URL).`)
+				: "1. Linear: unbound — skip Linear closeout.",
+			entryPaths.length > 0
+				? `2. Architecture maintenance: check configured knowledge paths (${entryPaths.join(", ")}) and touched module docs/ADRs/skills for genuinely stale contracts or reusable pitfalls. If none, skip cleanly without doc noise; if warranted, propose a minimal diff via ${STEERING_INTENT_HINTS.knowledge} for human approval (/feat-flow-approve).`
+				: `2. Architecture maintenance: check touched module docs/ADRs/CLAUDE.md for genuinely stale contracts or reusable pitfalls; if none, skip cleanly without doc noise, else propose via ${STEERING_INTENT_HINTS.knowledge}.`,
+			"3. Finish by summarizing the PR, Linear status, and architecture check in <=5 lines, and remind the user they can run `/feat-flow-finish close` when ready to close the cmux workspace.",
+		].join("\n");
+	}
+
+	return `[feat-flow · ${view.phase} · ${view.runId} · ctx ${pct}] Follow host workflow prompts.`;
 }

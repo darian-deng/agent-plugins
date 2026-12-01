@@ -117,10 +117,13 @@ test("extension supports inline alignment submission, spreads systemPrompt, guar
 		expect(bas?.systemPrompt?.length).toBe(2);
 		expect(bas?.message?.customType).toBe("feat-flow-recovery");
 
-		const beforeSpawn = childPi.handlers.get("before_subagent_spawn") as (e: unknown, ctx: unknown) => Promise<{ block?: boolean } | undefined>;
+		const beforeSpawn = childPi.handlers.get("before_subagent_spawn") as (e: unknown, ctx: unknown) => Promise<{ block?: boolean; model?: string } | undefined>;
 		expect(await beforeSpawn({ type: "before_subagent_spawn", agent: "task", invocationKind: "task", patterns: [] }, childCtx)).toMatchObject({ block: true });
+		expect(await beforeSpawn({ type: "before_subagent_spawn", agent: "sonic", invocationKind: "task", patterns: [] }, childCtx)).toMatchObject({ block: true });
 		const scoutSpawn = await beforeSpawn({ type: "before_subagent_spawn", agent: "scout", invocationKind: "task", patterns: [] }, childCtx);
 		expect(scoutSpawn?.block).not.toBe(true);
+		const reviewSpawn = await beforeSpawn({ type: "before_subagent_spawn", agent: "adversarial-review-glm", invocationKind: "task", patterns: [] }, childCtx);
+		expect(reviewSpawn).toBeUndefined();
 		void handlers;
 		void toolDef;
 

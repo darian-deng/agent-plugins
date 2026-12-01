@@ -519,3 +519,193 @@ test("git commit does not count as verification and thrown delivery ports reconc
 	expect(wtFlow.context().phase).toBe("delivered");
 	expect(prs).toHaveLength(1);
 });
+
+test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.md scratch docs, /feat-flow-start reopen, scoped post-delivery Linear MCP, and /feat-flow-finish close", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	await git(fixture.seed, ["push", "origin", "main:staging"]);
+	await git(fixture.source, ["fetch", "origin"]);
+	const loc = await inspectRepository(fixture.source);
+	await saveProject(loc.commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "staging", remote: "origin", startRef: "origin/staging", worktreeRoot: "../wts" },
+		github: { repository: "acme/app" },
+		linear: { mode: "disabled" },
+	}, 0);
+
+	const launcher = createFlow(makeHost(fixture.source));
+	flows.push(launcher);
+	await launcher.lifecycle({ type: "session_start" });
+	await launcher.command("start", "v0211-ux");
+	const wt = join(fixture.source, "..", "wts", "v0211-ux");
+
+	// Subagent inside feat-flow worktree must NOT call feat_flow_request.
+	const subFlow = createFlow(makeHost(wt, { agentKind: () => "sub" }));
+	flows.push(subFlow);
+	await subFlow.lifecycle({ type: "session_start" });
+	expect(subFlow.beforeTool({ toolCallId: "sub-req", toolName: "feat_flow_request", input: {} }))
+		.toMatchObject({ allow: false, reason: "subagent-read-only" });
+
+	const closedWorkspaces: string[] = [];
+	let pct = 10;
+	const prs: Array<{ number: number; url: string; headRefOid: string; body: string; base: string; state: string }> = [];
+	const wtFlow = createFlow(makeHost(wt, {
+		contextUsage: () => ({ tokens: pct * 1000, contextWindow: 100000, percent: pct }),
+		confirm: async () => true,
+		workspace: {
+			enabled: true,
+			run: async (_cmd: string, args: string[]) => {
+				if (args[0] === "workspace" && args[1] === "close" && args[2]) closedWorkspaces.push(args[2]);
+				return { code: 0, stdout: "", stderr: "" };
+			},
+		},
+		helperSdk: () => ({
+			SessionManager: { inMemory: () => ({}) },
+			createAgentSession: async () => ({
+				session: {
+					model: { provider: "p", id: "m" },
+					prompt: async () => true,
+					waitForIdle: async () => {},
+					getLastAssistantText: () => '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
+					dispose: () => {},
+				},
+			}),
+		}),
+		deliveryPorts: ({ worktree }: { worktree: string }) => ({
+			git: async (args: string[]) => {
+				const r = Bun.spawnSync(["git", "-C", worktree, ...args]);
+				return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
+			},
+			github: {
+				findPullRequests: async () => prs,
+				createPullRequest: async (inp: { head: string; base: string; title: string; body: string }) => {
+					const h = (await git(worktree, ["rev-parse", "HEAD"])).trim();
+					const pr = { number: 7, url: "https://example.invalid/pr/7", headRefOid: h, body: inp.body, base: inp.base, state: "OPEN" };
+					prs.push(pr);
+					return pr;
+				},
+			},
+			linear: { getIssue: async () => null, updateIssue: async () => {} },
+		}),
+	}));
+	flows.push(wtFlow);
+	await wtFlow.lifecycle({ type: "session_start" });
+
+	// Alignment: review subagents + local://*.md allowed, malformed local:// & repo writes blocked.
+	expect(wtFlow.beforeTool({ toolCallId: "sp-rev", toolName: "task", input: { agent: "adversarial-review-glm" } }).allow).toBe(true);
+	expect(wtFlow.beforeTool({
+		toolCallId: "sp-batch",
+		toolName: "task",
+		input: { tasks: [{ agent: "scout" }, { agent: "reviewer" }, { agent: "security-reviewer" }, { agent: "vision-describer" }] },
+	}).allow).toBe(true);
+	expect(wtFlow.beforeTool({
+		toolCallId: "sp-bad",
+		toolName: "task",
+		input: { tasks: [{ agent: "scout" }, { agent: "task" }] },
+	})).toMatchObject({ allow: false, reason: "scope-not-approved" });
+	expect(wtFlow.beforeTool({ toolCallId: "loc-ok", toolName: "write", input: { path: "local://upgrade-decision.md" } }).allow).toBe(true);
+	expect(wtFlow.beforeTool({ toolCallId: "loc-edit", toolName: "edit", input: { path: "local://upgrade-decision.md" } }))
+		.toMatchObject({ allow: false, reason: "invalid-local-doc-path" });
+	expect(wtFlow.beforeTool({ toolCallId: "loc-trav", toolName: "write", input: { path: "local://../escape.md" } }))
+		.toMatchObject({ allow: false, reason: "invalid-local-doc-path" });
+	expect(wtFlow.beforeTool({ toolCallId: "repo-w", toolName: "write", input: { path: "a.txt" } }))
+		.toMatchObject({ allow: false, reason: "scope-not-approved" });
+
+	await wtFlow.request({
+		kind: "boundaries",
+		decided: [
+			{ category: "goals", answer: "g" }, { category: "non-goals", answer: "n" },
+			{ category: "business-boundary", answer: "b" }, { category: "error-path", answer: "e" }, { category: "acceptance", answer: "a" },
+		],
+		open: [],
+	}, "b1");
+	await wtFlow.request({
+		kind: "plan",
+		scope: "a.txt",
+		summary: "Do a",
+		profile: deriveRequirementProfile({ signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 } }),
+		plan: { activities: [], slices: [{ id: "s1", behavior: "b", test: "t", dependsOn: [] }], invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers" },
+	}, "p1");
+	await wtFlow.command("approve", "");
+	expect(wtFlow.context().phase).toBe("implementation");
+
+	// /feat-flow-start reopen returns clean 0-done-slice run back to alignment!
+	await wtFlow.command("start", "reopen");
+	expect(wtFlow.context().phase).toBe("alignment");
+	expect(wtFlow.context().approvedScopeDigest).toBeNull();
+	expect(wtFlow.beforeTool({ toolCallId: "repo-after-reopen", toolName: "write", input: { path: "a.txt" } }))
+		.toMatchObject({ allow: false, reason: "scope-not-approved" });
+
+	// Re-submit plan, approve, implement, and deliver.
+	await wtFlow.request({
+		kind: "plan",
+		scope: "a.txt",
+		summary: "Do a v2",
+		profile: deriveRequirementProfile({ signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 } }),
+		plan: { activities: [], slices: [{ id: "s1", behavior: "b", test: "t", dependsOn: [] }], invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers" },
+	}, "p2");
+	await wtFlow.command("approve", "");
+	await wtFlow.request({ kind: "issue.bind", issue: "DESK-77" }, "ib-1").catch(() => {});
+	const kernelMod = await import("../../src/run");
+	const kRepo = await inspectRepository(wt);
+	const runLoc = kernelMod.locateRun(kRepo)!;
+	await writeFile(join(wt, "a.txt"), "v2\n");
+	await git(wt, ["add", "a.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: a"]);
+	wtFlow.recordToolOutcome("bt2", "bash", { command: "bun test" }, false);
+	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "s1-done");
+	await expect(wtFlow.command("start", "reopen")).rejects.toThrow(/已完成切片|完成切片|committed/i);
+
+	await wtFlow.command("finish", "");
+	expect(wtFlow.context().phase).toBe("delivered");
+	expect(closedWorkspaces.length).toBe(0);
+
+	await wtFlow.dispose({ clean: true });
+	const directK = await kernelMod.openRun({
+		repo: runLoc.repo, runId: runLoc.runId, buildId: "test-build", mode: "owner",
+		binding: { processInstanceId: "p-d", sessionId: "s-d", contextEpoch: 0 },
+	});
+	await directK.apply({ kind: "bindIssue", issue: "DESK-77", issueId: null }, { processInstanceId: "p-d", sessionId: "s-d", contextEpoch: 0 });
+	await directK.apply({
+		kind: "workspace.record",
+		workspace: { workspaceId: "ws-close-1", ownedByRun: true, launchNonce: "n1", verified: true, continuation: "omp", handoff: "switched" },
+	}, { processInstanceId: "p-d", sessionId: "s-d", contextEpoch: 0 });
+	await directK.dispose({ clean: true });
+
+	await wtFlow.rebindSession();
+	await wtFlow.lifecycle({ type: "session_start" });
+	await wtFlow.command("start", "");
+	expect(wtFlow.beforeTool({
+		toolCallId: "lin-cmt-ok",
+		toolName: "mcp__linear_save_comment",
+		input: { issueId: "DESK-77", body: "PR #7 opened" },
+	}).allow).toBe(true);
+	expect(wtFlow.beforeTool({
+		toolCallId: "lin-cmt-reply",
+		toolName: "mcp__linear_save_comment",
+		input: { issueId: "DESK-77", parentId: "c-1", body: "reply hijack" },
+	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "lin-cmt-other",
+		toolName: "mcp__linear_save_comment",
+		input: { issueId: "DESK-99", body: "wrong issue" },
+	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "lin-iss-ok",
+		toolName: "mcp__linear_save_issue",
+		input: { id: "DESK-77", state: "In Review" },
+	}).allow).toBe(true);
+	expect(wtFlow.beforeTool({
+		toolCallId: "lin-iss-blocks",
+		toolName: "mcp__linear_save_issue",
+		input: { id: "DESK-77", blocks: ["DESK-1"] },
+	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "lin-status-upd",
+		toolName: "mcp__linear_save_status_update",
+		input: { body: "x" },
+	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+
+	await wtFlow.command("finish", "close");
+	expect(closedWorkspaces).toEqual(["ws-close-1"]);
+});

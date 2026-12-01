@@ -139,7 +139,15 @@ const LSP_READONLY_ACTIONS = new Set([
 ]);
 const REQUEST_TOOLS: Record<string, true> = { feat_flow_request: true };
 const SPAWNING_TOOLS: Record<string, true> = { task: true };
-
+export const READ_ONLY_SUBAGENTS: ReadonlySet<string> = new Set([
+	"scout",
+	"adversarial-review-glm",
+	"adversarial-review-kimi",
+	"adversarial-review-sol",
+	"reviewer",
+	"security-reviewer",
+	"vision-describer",
+]);
 export function effectOf(toolName: string, input?: Record<string, unknown>): ToolEffect {
 	if (SPAWNING_TOOLS[toolName]) return "spawn";
 	if (toolName === "lsp") {
@@ -167,10 +175,10 @@ export function recoveryReceipt(projection: RecoveryProjection): string {
 
 const COMMAND_DESCRIPTIONS: Record<FlowCommand, string> = {
 	status: "Report the current run: phase, readiness, wait reason, owner, tier and approved scope.",
-	start: "Start or resume a requirement from a natural-language description or Linear ID/URL (pass `config` to reconfigure).",
+	start: "Start or resume a requirement from natural language or Linear ID/URL (pass `config` or `reopen` for sub-actions).",
 	update: "Report bundled private MethodPack ref, local overrides, and running vs installed build.",
 	sync: "Fetch the configured PR base into the run's private ref, rebase owned work and record the new review base.",
-	finish: "Delivery Gate: sync, independent review (+ optional sec/perf audit), push, open 1 PR, and update Linear.",
+	finish: "Delivery Gate: sync, independent review (+ optional sec/perf audit), push, open 1 PR, and wrap up (`close` to close cmux workspace).",
 	approve: "Plan/Checkpoint/Knowledge Gate: open design review & confirm approval (creates/binds Linear issue when required).",
 };
 export function flowCommandDescription(name: FlowCommand): string {

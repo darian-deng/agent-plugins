@@ -196,4 +196,36 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	expect(wrapUpPrompt).toContain("checkpoint");
 	expect(wrapUpPrompt).toContain(">=55%");
 	expect(wrapUpPrompt).toContain("75%");
+
+	const deliveredPrompt = buildStagePrompt(baseView({
+		phase: "delivered",
+		issue: "DESK-1328",
+		project: {
+			revision: 1,
+			policyDigest: "0".repeat(64),
+			legacyV1: false,
+			config: {
+				schemaVersion: 2,
+				revision: 1,
+				git: { prBase: "staging", remote: "origin" },
+				github: { repository: "acme/app" },
+				linear: { mode: "required" },
+				knowledge: { entryPaths: ["CLAUDE.md", "docs/adr/"] },
+			},
+		},
+		deliveryReceipt: {
+			repository: "acme/app",
+			branch: "feat/desk-1328",
+			prBase: "staging",
+			targetHead: "abc",
+			expectedRemoteTip: null,
+			pr: { number: 88, url: "https://github.com/acme/app/pull/88" },
+			steps: { push: "settled", pr: "settled", linearState: "not-started", linearComment: "not-started" },
+		},
+	}), undefined, "/packs/m");
+	expect(deliveredPrompt).toContain("mcp__linear_save_comment");
+	expect(deliveredPrompt).toContain("DESK-1328");
+	expect(deliveredPrompt).toContain("CLAUDE.md, docs/adr/");
+	expect(deliveredPrompt).toContain("/feat-flow-finish close");
+	expect(buildStageWidget(baseView({ phase: "delivered" }), undefined).lines[1]).toContain("/feat-flow-finish close");
 });
