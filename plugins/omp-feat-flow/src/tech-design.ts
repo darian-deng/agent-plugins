@@ -269,7 +269,7 @@ function localizeWorkflowStep(
 			};
 		case "plan-gate":
 			return {
-				label: meta.isAmendment ? "审批：调整计划" : "Gate 1：审批方案",
+				label: meta.isAmendment ? "审批：调整计划" : "关卡 1：审批方案",
 				detail: meta.issue ? `已绑单 ${meta.issue}` : meta.linearMode === "required" ? "待绑定/新建 Linear 单" : "Linear 可选/未绑单",
 				badge,
 			};
@@ -299,7 +299,7 @@ function localizeWorkflowStep(
 			};
 		case "delivery-gate":
 			return {
-				label: "Gate 2：确认交付",
+				label: "关卡 2：确认交付",
 				detail: "同步基线 -> 独立 CR -> 推送分支 -> 创建单个 PR",
 				badge,
 			};
@@ -465,7 +465,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
       <span class="badge ${profile.reviews.security.enabled ? "on" : ""}">${isZh ? `安全审计：${profile.reviews.security.enabled ? "开启" : "关闭"}` : `Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}`}</span>
       <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}">${isZh ? `性能审计：${profile.reviews.performance.enabled ? "开启" : "关闭"}` : `Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}`}</span>
       ${!isZh ? `<span class="badge ${profile.autoDeliver ? "gate" : ""}">Auto-Deliver: ${profile.autoDeliver ? "ON (bounded small)" : "OFF (Gate 2 required)"}</span>` : ""}
-      <span class="badge">${isZh ? `Linear：${meta.issue ? escapeHtml(meta.issue) : meta.linearMode}` : `Linear: ${escapeHtml(meta.linearMode)}${meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}`}</span>
+      <span class="badge">${isZh ? `Linear：${meta.issue ? escapeHtml(meta.issue) : meta.linearMode === "required" ? "必选（待绑定）" : meta.linearMode === "optional" ? "可选" : "未启用"}` : `Linear: ${escapeHtml(meta.linearMode)}${meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}`}</span>
       <span class="badge">${isZh ? "基线" : "Base"}: <code>${escapeHtml(meta.baseSha.slice(0, 12))}</code></span>
     </div>
     <p><b>${isZh ? "一句话概览：" : "TL;DR:"}</b> ${escapeHtml(doc.tldr)}</p>

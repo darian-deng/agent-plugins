@@ -15,6 +15,7 @@ afterEach(async () => {
 function createFakePi() {
 	const handlers = new Map<string, (...args: unknown[]) => unknown>();
 	const commands = new Map<string, { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }>();
+	const sentMessages: Array<{ msg: Record<string, unknown>; options?: Record<string, unknown> | undefined }> = [];
 	let toolDef: { name: string; execute: (id: string, params: unknown) => Promise<unknown> } | null = null;
 	const pi = {
 		on: (name: string, fn: (...args: unknown[]) => unknown) => { handlers.set(name, fn); },
@@ -27,13 +28,15 @@ function createFakePi() {
 		getActiveTools: () => [],
 		setModel: async () => true,
 		setThinkingLevel: () => {},
-		sendMessage: () => {},
+		sendMessage: (msg: Record<string, unknown>, options?: Record<string, unknown>) => {
+			sentMessages.push({ msg, options });
+		},
 		logger: { info: () => {} },
 		zod: z,
 		pi: {},
 	};
 	featFlow(pi as never);
-	return { handlers, commands, toolDef: toolDef! };
+	return { handlers, commands, sentMessages, toolDef: toolDef! };
 }
 
 function makeCtx(overrides: Record<string, unknown> = {}) {
@@ -142,10 +145,11 @@ test("extension supports inline alignment submission, spreads systemPrompt, guar
 		const compRes = await compacting({ type: "session.compacting", sessionId: "child-ext-session", messages: [] }, childCtx);
 		expect(compRes?.context?.[0]).toContain("Recovery Brief");
 
-		// Trigger wrap-up latch via tool_result at >= 60% and verify session_stop bounces once!
+		// Trigger wrap-up latch via tool_result at >= 55% and verify session_stop bounces once!
 		const toolResult = childPi.handlers.get("tool_result") as (e: unknown, ctx: unknown) => Promise<{ additionalContext?: string } | undefined>;
 		const highCtx = makeCtx({ sessionManager: { getSessionId: () => "child-ext-session" }, getContextUsage: () => ({ tokens: 65000, contextWindow: 100000, percent: 65 }) });
 		const trRes = await toolResult({ type: "tool_result", toolCallId: "r1", toolName: "read", input: {}, isError: false }, highCtx);
+		expect(trRes?.additionalContext).toContain(">=55%");
 		expect(trRes?.additionalContext).toContain("WRAP_UP");
 		expect(sessionStop({ type: "session_stop", stop_hook_active: false }, highCtx)).toMatchObject({ continue: true });
 		expect(sessionStop({ type: "session_stop", stop_hook_active: true }, highCtx)).toBeUndefined();
@@ -192,9 +196,10 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		let confirmCalls = 0;
 		const notifyEntries: Array<{ msg: string; level?: string | undefined }> = [];
 		const statusUpdates: Array<string | undefined> = [];
-		const { handlers, commands, toolDef } = createFakePi();
-		const dynCtx = () => makeCtx({
+		const { handlers, commands, sentMessages, toolDef } = createFakePi();
+		const dynCtx = (pct = 20) => makeCtx({
 			hasUI: true,
+			getContextUsage: () => ({ tokens: pct * 1000, contextWindow: 100000, percent: pct }),
 			sessionManager: { getSessionId: () => currentSess },
 			ui: {
 				notify: (msg: string, level?: string) => {
@@ -243,6 +248,30 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		await approveCmd("", dynCtx());
 		expect(confirmCalls).toBe(0);
 		expect(notifyEntries.some(e => e.msg.includes("approved") && e.msg.includes("写入仅限已批准范围"))).toBe(true);
+		await new Promise(r => setTimeout(r, 70));
+		// /feat-flow-approve immediately triggers a user-attributed wake turn so AI starts Slice 1 without stalling.
+		expect(sentMessages.length).toBe(1);
+		expect(sentMessages[0]?.msg).toMatchObject({ attribution: "user", display: true });
+		expect(sentMessages[0]?.options).toMatchObject({ triggerTurn: true });
+
+		// Manual /clear without an active wrap-up does NOT auto-fire a turn, even if a prior checkpoint/handoff exists.
+		await toolDef.execute("req-chk-manual", {
+			checkpoint: { reason: "between-slices", activeSliceId: "s1", currentState: "manual save" },
+		});
+		const sessionClear = handlers.get("session_clear") as (e: unknown, c: unknown) => Promise<void>;
+		await sessionClear({ type: "session_clear" }, dynCtx(20));
+		await new Promise(r => setTimeout(r, 70));
+		expect(sentMessages.length).toBe(1);
+
+		// Crossing 55% wrap-up + checkpoint + /clear DOES auto-continue with a user-attributed wake turn!
+		const toolResult = handlers.get("tool_result") as (e: unknown, c: unknown) => Promise<unknown>;
+		await toolResult({ toolCallId: "t-56", toolName: "read", input: {}, isError: false }, dynCtx(56));
+		await sessionClear({ type: "session_clear" }, dynCtx(56));
+		await new Promise(r => setTimeout(r, 70));
+		expect(sentMessages.length).toBe(2);
+		expect(sentMessages[1]?.msg).toMatchObject({ customType: "feat-flow-clear-resume", attribution: "user", display: true });
+		expect(sentMessages[1]?.options).toMatchObject({ triggerTurn: true });
+
 		await (handlers.get("session_shutdown") as (e: unknown, c: unknown) => Promise<void>)({ type: "session_shutdown" }, dynCtx());
 		const locRepo = await inspectRepository(wt);
 		const runLoc = (await import("../../src/run")).locateRun(locRepo)!;

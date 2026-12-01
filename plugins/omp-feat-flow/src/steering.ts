@@ -11,6 +11,11 @@ export interface GitRecoverySnapshot {
 	dirtyFiles: string[];
 }
 
+export interface StageWidgetStatus {
+	awaitingManualContinue?: boolean;
+	autoResuming?: boolean;
+}
+
 export interface StageWidgetView {
 	lines: [string, string];
 }
@@ -37,7 +42,7 @@ function waitingReasonLabel(reason: string | null): string {
 	}
 }
 
-export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined): StageWidgetView {
+export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined, status?: StageWidgetStatus): StageWidgetView {
 	const totalSlices = view.plan?.slices.length ?? 0;
 	const doneSlices = view.plan?.slices.filter(s => s.status === "done").length ?? 0;
 	const nextSlice = activeSlice(view);
@@ -76,10 +81,18 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 		line2 = `⛔ 已暂停（${waitingReasonLabel(view.waitingReason)}），运行 /feat-flow-start 恢复`;
 	} else if (view.contextWrapUp) {
 		if (view.contextWrapUp.checkpointed) {
-			line2 = "✓ 进度已保存：直接输入 /clear 清空后回复「继续」即可无缝衔接";
+			line2 = `⏸ 接续断点已保存（${Math.round(view.contextWrapUp.atPct)}%）：输入 /clear 清空对话后将自动继续`;
 		} else {
-			line2 = `⚠️ 对话较长（${Math.round(view.contextWrapUp.atPct)}%），AI 正在保存当前步断点，稍后可 /clear`;
+			line2 = `⏳ 上下文已达 ${Math.round(view.contextWrapUp.atPct)}%（≥55%）：AI 正在收尾并保存断点，请先勿 /clear`;
 		}
+	} else if (status?.autoResuming) {
+		line2 = totalSlices > 0
+			? `⏳ 上下文已清空，正在从断点自动接续第 ${curStep}/${totalSlices} 步…`
+			: "⏳ 上下文已清空，正在从断点自动接续刚才的任务…";
+	} else if (status?.awaitingManualContinue) {
+		line2 = totalSlices > 0
+			? `✓ 上下文已清空，断点已就绪：发送「继续」或新要求即可续跑第 ${curStep}/${totalSlices} 步`
+			: "✓ 上下文已清空，运行状态已就绪：发送「继续」或新要求即可续跑";
 	} else if (view.knowledgeCandidate) {
 		line2 = `⏸ 提议更新文档 ${view.knowledgeCandidate.path}：可先讨论，觉得 OK 后输入 /feat-flow-approve 写入并继续`;
 	} else if (gateKind === "plan-approval") {
@@ -187,16 +200,14 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 		if (view.contextWrapUp.checkpointed) {
 			return [
 				`[feat-flow · Checkpoint Saved · ctx ${pct}]`,
-				"Checkpoint is already saved. Do not start new edits; tell the user to run /clear and say '继续' to resume cleanly.",
+				"Checkpoint is already saved. Do not start new edits; tell the user: 接续断点已保存，直接输入 /clear 清空对话后会自动继续当前任务。",
 			].join("\n");
 		}
 		return [
 			`[feat-flow · ${view.contextWrapUp.mode === "finalizing_slice" ? "FINALIZING_SLICE" : "WRAP_UP"} · ctx ${pct}]`,
-			"Context budget threshold reached. New behavior edits are locked.",
-			view.contextWrapUp.mode === "finalizing_slice"
-				? `You may finish running tests and git commit ONLY for the active slice, then MUST call ${STEERING_INTENT_HINTS.checkpoint}.`
-				: `Call ${STEERING_INTENT_HINTS.checkpoint} with your exact current state and discoveries.`,
-			"End your reply by telling the user: checkpoint is saved — run /clear and say '继续' to resume seamlessly.",
+			"Context soft-wrap threshold (>=55%) reached. Do not start new unrelated slices; complete any wrap-up, tests, or git commit needed for the active step (writes remain open below 75% until checkpoint is saved),",
+			`then MUST call ${STEERING_INTENT_HINTS.checkpoint} with your exact current state and discoveries.`,
+			"End your reply by telling the user: 接续断点已保存，直接输入 /clear 清空对话后会自动继续当前任务。",
 		].join("\n");
 	}
 

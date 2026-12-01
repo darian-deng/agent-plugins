@@ -195,9 +195,15 @@ test("implementation enforces bash workflow guard, FINALIZING_SLICE wrap-up, hos
 	});
 	expect(flow.beforeTool({ toolCallId: "b-test", toolName: "bash", input: { command: "bun test" } }).allow).toBe(true);
 
-	// Crossing 60% latches FINALIZING_SLICE: denies new edit/write, still allows bash (tests/commit) and checkpoint!
-	pct = 62;
-	await flow.onContextSample();
+	// Crossing 55% latches FINALIZING_SLICE in soft-wrap mode: edit/write stay allowed below 75% so handoff prep/commit is never blocked!
+	pct = 56;
+	const sampled56 = await flow.onContextSample();
+	expect(sampled56.latched).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "e-soft-56", toolName: "edit" }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-soft-56", toolName: "bash", input: { command: "git commit -m s1" } }).allow).toBe(true);
+
+	// Reaching 75% without saving checkpoint enforces hard edit/write lock, while bash (commit) remains open below 85%.
+	pct = 76;
 	expect(flow.beforeTool({ toolCallId: "e-latched", toolName: "edit" })).toMatchObject({ allow: false, reason: "finalizing-slice" });
 	expect(flow.beforeTool({ toolCallId: "b-latched", toolName: "bash", input: { command: "git commit -m s1" } }).allow).toBe(true);
 
@@ -210,15 +216,23 @@ test("implementation enforces bash workflow guard, FINALIZING_SLICE wrap-up, hos
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat(s1): done"]);
 	flow.recordToolOutcome("b-test", "bash", { command: "bun test" }, false);
 	const sha = (await git(wt, ["rev-parse", "HEAD"])).trim();
-	await flow.request({ kind: "slice.update", sliceId: "s1", status: "done", commitSha: sha, testProof: "bun test pass" }, "s1-ok");
+	// At 58% (past the 55% wrap threshold) the between-slices advisory (window 45–55%) must NOT fire; wrap-up owns the guidance.
+	pct = 58;
+	const s1Done = await flow.request({ kind: "slice.update", sliceId: "s1", status: "done", commitSha: sha, testProof: "bun test pass" }, "s1-ok");
+	expect(s1Done.advisory ?? null).toBeNull();
 
-	// Same-process /clear keeps writes unlocked and clears wrap-up latch once checkpointed!
+	// Saving checkpoint locks new edits even back at 58% until /clear runs!
+	pct = 58;
 	await flow.request({
 		kind: "checkpoint",
 		reason: "context-wrap-up",
 		activeSliceId: "s2",
 		currentState: "s1 committed, s2 pending",
 	}, "chk-1");
+	expect(flow.beforeTool({ toolCallId: "e-after-chk", toolName: "edit" })).toMatchObject({
+		allow: false,
+		reason: "checkpoint-saved-awaiting-clear",
+	});
 	pct = 8;
 	await flow.lifecycle({ type: "session_clear" });
 	expect(flow.context().readiness).toBe("ready");

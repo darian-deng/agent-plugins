@@ -4136,7 +4136,7 @@ var projectConfigSchemaV2 = external_exports.object({
   context: external_exports.object({
     stageClearPct: external_exports.number().int().min(10).max(50).default(25),
     betweenSlicePct: external_exports.number().int().min(25).max(70).default(45),
-    wrapUpPct: external_exports.number().int().min(40).max(85).default(60)
+    wrapUpPct: external_exports.number().int().min(40).max(85).default(55)
   }).strict().optional()
 }).strict();
 var legacyProjectSnapshotSchemaV1 = external_exports.object({
@@ -6905,7 +6905,7 @@ function localizeWorkflowStep(step, profile, meta, isZh) {
       };
     case "plan-gate":
       return {
-        label: meta.isAmendment ? "\u5BA1\u6279\uFF1A\u8C03\u6574\u8BA1\u5212" : "Gate 1\uFF1A\u5BA1\u6279\u65B9\u6848",
+        label: meta.isAmendment ? "\u5BA1\u6279\uFF1A\u8C03\u6574\u8BA1\u5212" : "\u5173\u5361 1\uFF1A\u5BA1\u6279\u65B9\u6848",
         detail: meta.issue ? `\u5DF2\u7ED1\u5355 ${meta.issue}` : meta.linearMode === "required" ? "\u5F85\u7ED1\u5B9A/\u65B0\u5EFA Linear \u5355" : "Linear \u53EF\u9009/\u672A\u7ED1\u5355",
         badge
       };
@@ -6935,7 +6935,7 @@ function localizeWorkflowStep(step, profile, meta, isZh) {
       };
     case "delivery-gate":
       return {
-        label: "Gate 2\uFF1A\u786E\u8BA4\u4EA4\u4ED8",
+        label: "\u5173\u5361 2\uFF1A\u786E\u8BA4\u4EA4\u4ED8",
         detail: "\u540C\u6B65\u57FA\u7EBF -> \u72EC\u7ACB CR -> \u63A8\u9001\u5206\u652F -> \u521B\u5EFA\u5355\u4E2A PR",
         badge
       };
@@ -7089,7 +7089,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
       <span class="badge ${profile.reviews.security.enabled ? "on" : ""}">${isZh ? `\u5B89\u5168\u5BA1\u8BA1\uFF1A${profile.reviews.security.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}`}</span>
       <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}">${isZh ? `\u6027\u80FD\u5BA1\u8BA1\uFF1A${profile.reviews.performance.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}`}</span>
       ${!isZh ? `<span class="badge ${profile.autoDeliver ? "gate" : ""}">Auto-Deliver: ${profile.autoDeliver ? "ON (bounded small)" : "OFF (Gate 2 required)"}</span>` : ""}
-      <span class="badge">${isZh ? `Linear\uFF1A${meta.issue ? escapeHtml(meta.issue) : meta.linearMode}` : `Linear: ${escapeHtml(meta.linearMode)}${meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}`}</span>
+      <span class="badge">${isZh ? `Linear\uFF1A${meta.issue ? escapeHtml(meta.issue) : meta.linearMode === "required" ? "\u5FC5\u9009\uFF08\u5F85\u7ED1\u5B9A\uFF09" : meta.linearMode === "optional" ? "\u53EF\u9009" : "\u672A\u542F\u7528"}` : `Linear: ${escapeHtml(meta.linearMode)}${meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}`}</span>
       <span class="badge">${isZh ? "\u57FA\u7EBF" : "Base"}: <code>${escapeHtml(meta.baseSha.slice(0, 12))}</code></span>
     </div>
     <p><b>${isZh ? "\u4E00\u53E5\u8BDD\u6982\u89C8\uFF1A" : "TL;DR:"}</b> ${escapeHtml(doc.tldr)}</p>
@@ -7891,10 +7891,19 @@ function admitToolCall(rt, call) {
   }
   const wrapMode = view.contextWrapUp?.mode ?? rt.pendingWrapUpMode;
   if (wrapMode) {
-    if (wrapMode === "finalizing_slice" && call.toolName === "bash") {
+    const usage = rt.host.contextUsage?.();
+    const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
+    const hardCutoffPct = 75;
+    const bashFinalizingCutoffPct = 85;
+    const softWrapOpen = Boolean(view.contextWrapUp) && !view.contextWrapUp.checkpointed && hasValidUsage && usage.percent < hardCutoffPct;
+    if (softWrapOpen) {
       return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
     }
-    return rt.deny(wrapMode === "finalizing_slice" ? "finalizing-slice" : "context-wrap-up");
+    if (wrapMode === "finalizing_slice" && !view.contextWrapUp?.checkpointed && call.toolName === "bash" && (!hasValidUsage || usage.percent < bashFinalizingCutoffPct)) {
+      return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
+    }
+    const denyReason = view.contextWrapUp?.checkpointed ? "checkpoint-saved-awaiting-clear" : wrapMode === "finalizing_slice" ? "finalizing-slice" : "context-wrap-up";
+    return rt.deny(denyReason);
   }
   return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
 }
@@ -9257,15 +9266,10 @@ async function executeApprove(rt) {
     clearAutoDeliverGrant: true,
     ...after.gateToken ? { gateTokenId: after.gateToken.id } : {}
   }, rt.live.binding);
-  const approvedView = rt.live.kernel.inspect();
   const usage = rt.host.contextUsage?.();
-  const stageClearPct = proj?.context?.stageClearPct ?? 25;
   const scopeNotice = "\u5199\u5165\u4EC5\u9650\u5DF2\u6279\u51C6\u8303\u56F4\uFF0C\u7981\u6B62 merge/push/deliver\u3002";
-  if (usage && usage.percent >= stageClearPct || (approvedView.plan?.slices.length ?? 0) >= 3) {
-    rt.host.notify(`approved ${rt.live.runId} r${candidate.revision}\uFF08${scopeNotice}\uFF09\u5EFA\u8BAE\uFF1A\u5F53\u524D\u4E0A\u4E0B\u6587 ${Math.round(usage?.percent ?? 0)}%\uFF08\u6216 \u22653 \u5207\u7247\uFF09\uFF0C\u53EF\u5148\u6572 /clear \u540E\u8BF4\u300C\u7EE7\u7EED\u300D\u8F7B\u88C5\u5F00\u59CB\u7B2C 1 \u5207\u7247\u3002`);
-  } else {
-    rt.host.notify(`approved ${rt.live.runId} revision ${candidate.revision}\uFF08${scopeNotice}\uFF09`);
-  }
+  const highCtxSuffix = usage && usage.percent >= 55 ? `\uFF08\u5F53\u524D\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${Math.round(usage.percent)}%\uFF0C\u7A0D\u540E AI \u505A\u597D\u63A5\u7EED\u65AD\u70B9\u5373\u53EF /clear \u7EED\u8DD1\uFF09` : "";
+  rt.host.notify(`approved ${rt.live.runId} r${candidate.revision}\uFF08${scopeNotice}\u6B63\u5728\u81EA\u52A8\u5F00\u59CB\u7B2C 1 \u5207\u7247\u2026\uFF09${highCtxSuffix}`);
 }
 async function decideGate(rt, options) {
   if (!rt.isMainAgent() || !rt.live) return false;
@@ -11352,7 +11356,7 @@ function waitingReasonLabel(reason) {
       return reason || "\u7B49\u5F85\u6062\u590D";
   }
 }
-function buildStageWidget(view, _usage) {
+function buildStageWidget(view, _usage, status) {
   const totalSlices = view.plan?.slices.length ?? 0;
   const doneSlices = view.plan?.slices.filter((s) => s.status === "done").length ?? 0;
   const nextSlice = activeSlice(view);
@@ -11378,10 +11382,14 @@ function buildStageWidget(view, _usage) {
     line2 = `\u26D4 \u5DF2\u6682\u505C\uFF08${waitingReasonLabel(view.waitingReason)}\uFF09\uFF0C\u8FD0\u884C /feat-flow-start \u6062\u590D`;
   } else if (view.contextWrapUp) {
     if (view.contextWrapUp.checkpointed) {
-      line2 = "\u2713 \u8FDB\u5EA6\u5DF2\u4FDD\u5B58\uFF1A\u76F4\u63A5\u8F93\u5165 /clear \u6E05\u7A7A\u540E\u56DE\u590D\u300C\u7EE7\u7EED\u300D\u5373\u53EF\u65E0\u7F1D\u8854\u63A5";
+      line2 = `\u23F8 \u63A5\u7EED\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF08${Math.round(view.contextWrapUp.atPct)}%\uFF09\uFF1A\u8F93\u5165 /clear \u6E05\u7A7A\u5BF9\u8BDD\u540E\u5C06\u81EA\u52A8\u7EE7\u7EED`;
     } else {
-      line2 = `\u26A0\uFE0F \u5BF9\u8BDD\u8F83\u957F\uFF08${Math.round(view.contextWrapUp.atPct)}%\uFF09\uFF0CAI \u6B63\u5728\u4FDD\u5B58\u5F53\u524D\u6B65\u65AD\u70B9\uFF0C\u7A0D\u540E\u53EF /clear`;
+      line2 = `\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u8FBE ${Math.round(view.contextWrapUp.atPct)}%\uFF08\u226555%\uFF09\uFF1AAI \u6B63\u5728\u6536\u5C3E\u5E76\u4FDD\u5B58\u65AD\u70B9\uFF0C\u8BF7\u5148\u52FF /clear`;
     }
+  } else if (status?.autoResuming) {
+    line2 = totalSlices > 0 ? `\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u6B63\u5728\u4ECE\u65AD\u70B9\u81EA\u52A8\u63A5\u7EED\u7B2C ${curStep}/${totalSlices} \u6B65\u2026` : "\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u6B63\u5728\u4ECE\u65AD\u70B9\u81EA\u52A8\u63A5\u7EED\u521A\u624D\u7684\u4EFB\u52A1\u2026";
+  } else if (status?.awaitingManualContinue) {
+    line2 = totalSlices > 0 ? `\u2713 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u65AD\u70B9\u5DF2\u5C31\u7EEA\uFF1A\u53D1\u9001\u300C\u7EE7\u7EED\u300D\u6216\u65B0\u8981\u6C42\u5373\u53EF\u7EED\u8DD1\u7B2C ${curStep}/${totalSlices} \u6B65` : "\u2713 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u8FD0\u884C\u72B6\u6001\u5DF2\u5C31\u7EEA\uFF1A\u53D1\u9001\u300C\u7EE7\u7EED\u300D\u6216\u65B0\u8981\u6C42\u5373\u53EF\u7EED\u8DD1";
   } else if (view.knowledgeCandidate) {
     line2 = `\u23F8 \u63D0\u8BAE\u66F4\u65B0\u6587\u6863 ${view.knowledgeCandidate.path}\uFF1A\u53EF\u5148\u8BA8\u8BBA\uFF0C\u89C9\u5F97 OK \u540E\u8F93\u5165 /feat-flow-approve \u5199\u5165\u5E76\u7EE7\u7EED`;
   } else if (gateKind === "plan-approval") {
@@ -11483,14 +11491,14 @@ function buildStagePrompt(view, usage, packDir) {
     if (view.contextWrapUp.checkpointed) {
       return [
         `[feat-flow \xB7 Checkpoint Saved \xB7 ctx ${pct}]`,
-        "Checkpoint is already saved. Do not start new edits; tell the user to run /clear and say '\u7EE7\u7EED' to resume cleanly."
+        "Checkpoint is already saved. Do not start new edits; tell the user: \u63A5\u7EED\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u76F4\u63A5\u8F93\u5165 /clear \u6E05\u7A7A\u5BF9\u8BDD\u540E\u4F1A\u81EA\u52A8\u7EE7\u7EED\u5F53\u524D\u4EFB\u52A1\u3002"
       ].join("\n");
     }
     return [
       `[feat-flow \xB7 ${view.contextWrapUp.mode === "finalizing_slice" ? "FINALIZING_SLICE" : "WRAP_UP"} \xB7 ctx ${pct}]`,
-      "Context budget threshold reached. New behavior edits are locked.",
-      view.contextWrapUp.mode === "finalizing_slice" ? `You may finish running tests and git commit ONLY for the active slice, then MUST call ${STEERING_INTENT_HINTS.checkpoint}.` : `Call ${STEERING_INTENT_HINTS.checkpoint} with your exact current state and discoveries.`,
-      "End your reply by telling the user: checkpoint is saved \u2014 run /clear and say '\u7EE7\u7EED' to resume seamlessly."
+      "Context soft-wrap threshold (>=55%) reached. Do not start new unrelated slices; complete any wrap-up, tests, or git commit needed for the active step (writes remain open below 75% until checkpoint is saved),",
+      `then MUST call ${STEERING_INTENT_HINTS.checkpoint} with your exact current state and discoveries.`,
+      "End your reply by telling the user: \u63A5\u7EED\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u76F4\u63A5\u8F93\u5165 /clear \u6E05\u7A7A\u5BF9\u8BDD\u540E\u4F1A\u81EA\u52A8\u7EE7\u7EED\u5F53\u524D\u4EFB\u52A1\u3002"
     ].join("\n");
   }
   if (gateKind === "knowledge-approval") {
@@ -11658,7 +11666,7 @@ function createFlow(host) {
           rt.live.binding = { ...rt.live.binding, contextEpoch: rt.live.binding.contextEpoch + 1 };
           rt.pendingWrapUpMode = null;
           rt.needsRecoveryBrief = true;
-          host.notify(`${rt.live.runId}: \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u76F4\u63A5\u53D1\u6D88\u606F\uFF08\u5982\u300C\u7EE7\u7EED\u300D\uFF09\u5373\u53EF\u63A5\u7EED\u6267\u884C\u3002`);
+          host.notify(`${rt.live.runId}: \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u8FD0\u884C\u65AD\u70B9\u5DF2\u5C31\u7EEA\u3002`);
         }
       } else if (event.type === "session_compact") {
         if (rt.live) rt.needsRecoveryBrief = true;
@@ -11757,7 +11765,7 @@ function createFlow(host) {
       const usage = host.contextUsage?.();
       if (!usage || usage.contextWindow <= 0) return { latched: false };
       const view = rt.live.kernel.inspect();
-      const wrapUpPct = view.project?.config.context?.wrapUpPct ?? 60;
+      const wrapUpPct = view.project?.config.context?.wrapUpPct ?? 55;
       if (view.contextWrapUp || rt.pendingWrapUpMode || usage.percent < wrapUpPct) return { latched: false };
       const mode = view.phase === "implementation" && view.plan?.slices.some((s) => s.status !== "done") ? "finalizing_slice" : "wrap_up";
       rt.pendingWrapUpMode = mode;
@@ -11773,7 +11781,7 @@ function createFlow(host) {
       return {
         latched: true,
         mode,
-        advisory: mode === "finalizing_slice" ? `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%): FINALIZING_SLICE latched. Finish testing & commit ONLY the active slice, then call feat_flow_request({ checkpoint }) and ask user to /clear.` : `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%): WRAP_UP latched. Call feat_flow_request({ checkpoint }) and ask user to /clear.`
+        advisory: mode === "finalizing_slice" ? `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below 75% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user /clear will auto-resume.` : `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, WRAP_UP): prepare handoff cleanly. Finish any wrap-up needed, then call feat_flow_request({ checkpoint }) and tell the user /clear will auto-resume.`
       };
     },
     async command(name, arguments_) {
@@ -11956,7 +11964,7 @@ function createFlow(host) {
         const pendingLeft = outcome.view.plan?.slices.some((s) => s.status !== "done") ?? false;
         const usage = host.contextUsage?.();
         const betweenPct = outcome.view.project?.config.context?.betweenSlicePct ?? 45;
-        const wrapUpPct = outcome.view.project?.config.context?.wrapUpPct ?? 60;
+        const wrapUpPct = outcome.view.project?.config.context?.wrapUpPct ?? 55;
         if (pendingLeft && usage && usage.percent >= betweenPct && usage.percent < wrapUpPct && !outcome.view.gateToken) {
           const advisory = `\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${Math.round(usage.percent)}% (>=${betweenPct}%)\uFF0C\u4E14\u4ECD\u6709\u672A\u5B8C\u6210\u5207\u7247\u3002\u5EFA\u8BAE\u7ACB\u5373\u8C03\u7528 feat_flow_request({ checkpoint }) \u4FDD\u5B58\u65AD\u70B9\uFF0C\u5E76\u63D0\u793A\u7528\u6237\u6572 /clear \u540E\u8BF4\u300C\u7EE7\u7EED\u300D\u518D\u8FDB\u5165\u4E0B\u4E00\u5207\u7247\u3002`;
           host.notify(advisory);
@@ -11993,9 +12001,9 @@ function createFlow(host) {
       if (consumeTurnFlag) rt.needsRecoveryBrief = false;
       return buildRecoveryBrief(view, snap, rt.cachedPack?.packDir ?? null);
     },
-    stageWidget() {
+    stageWidget(status) {
       if (!rt.isMainAgent() || !rt.live) return null;
-      return buildStageWidget(rt.live.kernel.inspect(), host.contextUsage?.());
+      return buildStageWidget(rt.live.kernel.inspect(), host.contextUsage?.(), status);
     },
     userConfig() {
       return rt.cachedUserConfig;
@@ -12076,7 +12084,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "1bde07ff96c88e42529c747c851fe803f51f3f2ac1a7d0975d0a326246941796";
+var BUILD_ID = "de00b6f32d8c222d9c34254863dbde3355cb7f4a64f7155d60cb9d46e1614557";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -12167,7 +12175,26 @@ function featFlow(pi) {
   let appliedAuthorForSession = false;
   let promptedGateId = null;
   let warnedCorruptConfig = false;
+  let awaitingManualContinue = false;
+  let autoResuming = false;
+  let wakeScheduledKey = null;
+  let disposed = false;
   const deniedToolCallIds = /* @__PURE__ */ new Set();
+  const pendingTimers = /* @__PURE__ */ new Set();
+  const clearPendingTimers = () => {
+    for (const timer of pendingTimers) clearTimeout(timer);
+    pendingTimers.clear();
+  };
+  const scheduleManagedTimer = (ctx, ms, fn) => {
+    let timer;
+    const run = () => {
+      pendingTimers.delete(timer);
+      if (disposed) return;
+      fn();
+    };
+    timer = typeof ctx.setTimeout === "function" ? ctx.setTimeout(run, ms) : setTimeout(run, ms);
+    pendingTimers.add(timer);
+  };
   const safeUserConfig = () => {
     const res = readUserConfigSafe();
     if (!res.ok) {
@@ -12182,12 +12209,42 @@ function featFlow(pi) {
   const refreshUI = (ctx) => {
     if (!ctx || agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
     ctx.ui.setStatus("feat-flow", void 0);
-    const widget = controller().stageWidget();
+    const widget = controller().stageWidget({ awaitingManualContinue, autoResuming });
     if (!widget) {
       ctx.ui.setWidget("feat-flow-stage", void 0);
       return;
     }
     ctx.ui.setWidget("feat-flow-stage", widget.lines, { placement: "aboveEditor" });
+  };
+  const scheduleWakeTurn = (ctx, expectedCtrl, dedupeKey, customType, promptText) => {
+    if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
+    if (wakeScheduledKey === dedupeKey) return;
+    wakeScheduledKey = dedupeKey;
+    const expectedSessionId = sessionId;
+    scheduleManagedTimer(ctx, 50, () => {
+      if (disposed || sessionId !== expectedSessionId || flow !== expectedCtrl) {
+        if (wakeScheduledKey === dedupeKey) wakeScheduledKey = null;
+        return;
+      }
+      const snap = expectedCtrl.context();
+      if (!snap.located || snap.readiness !== "ready" || snap.view?.phase === "delivered") {
+        if (wakeScheduledKey === dedupeKey) wakeScheduledKey = null;
+        return;
+      }
+      autoResuming = false;
+      awaitingManualContinue = false;
+      if (wakeScheduledKey === dedupeKey) wakeScheduledKey = null;
+      refreshUI(ctx);
+      pi.sendMessage(
+        {
+          customType,
+          content: promptText,
+          display: true,
+          attribution: "user"
+        },
+        ctx.isIdle() ? { triggerTurn: true } : { deliverAs: "followUp", triggerTurn: true }
+      );
+    });
   };
   const modelStatus = async () => {
     if (!context) return { ready: false, reason: "session-not-started", provider: null, model: null, guidance: null };
@@ -12327,16 +12384,42 @@ function featFlow(pi) {
     context = ctx;
     if (agentKindOf(ctx) !== "main") return;
     promptedGateId = null;
-    await flow?.lifecycle({ type: "session_clear" }).catch(() => {
+    const activeCtrl = controller();
+    const beforeClearView = activeCtrl.context().view;
+    const hadWrapUp = Boolean(beforeClearView?.contextWrapUp);
+    await activeCtrl.lifecycle({ type: "session_clear" }).catch(() => {
     });
+    const afterSnap = activeCtrl.context();
+    const afterView = afterSnap.view;
+    const canResume = afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate && afterView?.phase !== "delivered";
+    if (hadWrapUp && canResume && ctx.hasUI) {
+      autoResuming = true;
+      awaitingManualContinue = false;
+      refreshUI(ctx);
+      ctx.ui.notify("\u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u6B63\u5728\u81EA\u52A8\u63A5\u7EED\u521A\u624D\u7684\u4EFB\u52A1\u2026", "info");
+      scheduleWakeTurn(
+        ctx,
+        activeCtrl,
+        `clear:${sessionId}:${afterView?.revision ?? 0}`,
+        "feat-flow-clear-resume",
+        "\u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\u3002\u8BF7\u8BFB\u53D6 feat-flow-recovery \u6062\u590D\u6458\u8981\u4E0E\u65AD\u70B9\uFF0C\u65E0\u7F1D\u7EE7\u7EED\u521A\u624D\u672A\u5B8C\u6210\u7684\u4EFB\u52A1\u3002"
+      );
+      return;
+    }
+    autoResuming = false;
+    awaitingManualContinue = canResume;
     refreshUI(ctx);
   });
   pi.on("session_switch", async (event, ctx) => {
     context = ctx;
     if (agentKindOf(ctx) !== "main") return;
+    clearPendingTimers();
     sessionId = ctx.sessionManager.getSessionId();
     appliedAuthorForSession = false;
     promptedGateId = null;
+    awaitingManualContinue = false;
+    autoResuming = false;
+    wakeScheduledKey = null;
     await flow?.lifecycle({ type: "session_switch", reason: event.reason }).catch((err) => {
       pi.logger.info(`session_switch error: ${err instanceof Error ? err.message : String(err)}`);
     });
@@ -12357,6 +12440,11 @@ function featFlow(pi) {
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     if (agentKindOf(ctx) !== "main") return;
+    disposed = true;
+    clearPendingTimers();
+    awaitingManualContinue = false;
+    autoResuming = false;
+    wakeScheduledKey = null;
     await flow?.dispose({ clean: true });
     flow = null;
     loading = null;
@@ -12364,6 +12452,8 @@ function featFlow(pi) {
   pi.on("before_agent_start", async (event, ctx) => {
     context = ctx;
     if (agentKindOf(ctx) !== "main") return;
+    awaitingManualContinue = false;
+    autoResuming = false;
     await start(ctx);
     const ctrl = controller();
     const view = ctrl.context();
@@ -12482,15 +12572,16 @@ function featFlow(pi) {
       refreshUI(ctx);
       return;
     }
-    setTimeout(() => {
-      if (!ctx.isIdle() || sessionId !== scheduledSessionId) return;
-      const liveToken = controller().context().gateToken;
+    const activeCtrl = controller();
+    scheduleManagedTimer(ctx, 0, () => {
+      if (disposed || !ctx.isIdle() || sessionId !== scheduledSessionId || flow !== activeCtrl) return;
+      const liveToken = activeCtrl.context().gateToken;
       if (!liveToken || liveToken.id !== token.id || liveToken.contextEpoch !== token.contextEpoch || promptedGateId === token.id) return;
       promptedGateId = token.id;
-      void controller().decideGate({ tokenId: token.id, silentAuto: true }).then((decided) => {
+      void activeCtrl.decideGate({ tokenId: token.id, silentAuto: true }).then((decided) => {
         if (!decided) {
           promptedGateId = null;
-          const afterToken = controller().context().gateToken;
+          const afterToken = activeCtrl.context().gateToken;
           if (afterToken && afterToken.id === token.id) {
             ctx.ui.notify(deferHint(token.kind), "info");
           }
@@ -12506,22 +12597,40 @@ function featFlow(pi) {
         }
         refreshUI(ctx);
       });
-    }, 0);
+    });
   });
   const registerSimpleCommand = (name) => {
     pi.registerCommand(`feat-flow-${name}`, {
       description: flowCommandDescription(name),
       handler: async (args, ctx) => {
         await start(ctx);
-        const activeGateKind = controller().context().gateToken?.kind;
+        const activeCtrl = controller();
+        const beforeSnap = activeCtrl.context();
+        const beforeGateKind = beforeSnap.view?.pendingGate?.kind ?? beforeSnap.gateToken?.kind ?? (beforeSnap.view?.knowledgeCandidate ? "knowledge-approval" : void 0);
         try {
-          await controller().command(name, args);
+          await activeCtrl.command(name, args);
           refreshUI(ctx);
+          const afterSnap = activeCtrl.context();
+          const afterView = afterSnap.view;
+          if (name === "approve" && afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate && afterView?.phase !== "delivered") {
+            const wakeMsg = beforeGateKind === "plan-approval" ? "Gate 1 \u65B9\u6848\u5DF2\u6279\u51C6\u3002\u8BF7\u7ACB\u5373\u6309\u5DF2\u6279\u51C6\u65B9\u6848\u5F00\u59CB\u7B2C 1 \u5207\u7247\u7684\u5B9E\u73B0\u4E0E\u9A8C\u8BC1\u3002" : beforeGateKind === "checkpoint-review" ? "Mid-Checkpoint \u5DF2\u901A\u8FC7\u3002\u8BF7\u7EE7\u7EED\u6309\u8BA1\u5212\u63A8\u8FDB\u5269\u4F59\u5207\u7247\u7684\u5B9E\u73B0\u4E0E\u9A8C\u8BC1\u3002" : beforeGateKind === "amendment-approval" ? "\u65B9\u6848\u8C03\u6574\u5DF2\u6279\u51C6\u3002\u8BF7\u6309\u66F4\u65B0\u540E\u7684\u5207\u7247\u8BA1\u5212\u7EE7\u7EED\u6267\u884C\u3002" : beforeGateKind === "knowledge-approval" ? "\u77E5\u8BC6\u5E93\u66F4\u65B0\u5BA1\u6279\u5DF2\u5904\u7406\u3002\u8BF7\u7EE7\u7EED\u5B8C\u6210\u5F53\u524D\u9636\u6BB5\u4EFB\u52A1\u3002" : null;
+            if (wakeMsg) {
+              scheduleWakeTurn(ctx, activeCtrl, `approve:${afterSnap.runId}:${afterView?.revision ?? 0}`, "feat-flow-approve-wake", wakeMsg);
+            }
+          } else if (name === "start" && beforeSnap.readiness === "blocked" && afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate && afterView?.phase !== "delivered") {
+            scheduleWakeTurn(
+              ctx,
+              activeCtrl,
+              `start-restore:${afterSnap.runId}:${afterView?.revision ?? 0}`,
+              "feat-flow-start-resume",
+              "\u5F53\u524D\u8FD0\u884C\u5DF2\u6062\u590D\u5E76\u6388\u6743\uFF0C\u8BF7\u67E5\u770B\u6062\u590D\u6458\u8981\u5E76\u7EE7\u7EED\u63A8\u8FDB\u5F53\u524D\u9636\u6BB5\u4EFB\u52A1\u3002"
+            );
+          }
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           pi.logger.info(`feat-flow-${name} error: ${msg}`);
           if ((name === "approve" || name === "finish") && /(?:Cancelled|was cancelled)/i.test(msg)) {
-            ctx.ui.notify(deferHint(activeGateKind), "info");
+            ctx.ui.notify(deferHint(beforeGateKind), "info");
           } else {
             ctx.ui.notify(msg, "error");
           }

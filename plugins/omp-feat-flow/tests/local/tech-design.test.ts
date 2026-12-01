@@ -162,4 +162,6 @@ test("renderTechDesignHtml auto-localizes Chinese content while preserving revie
 	expect(html).toContain("人工卡点");
 	expect(html).toContain("安全审计：开启");
 	expect(html).toContain('stroke="#2563eb"');
+	expect(html).toContain("关卡 1：审批方案");
+	expect(html).toContain("Linear：DESK-1328");
 });

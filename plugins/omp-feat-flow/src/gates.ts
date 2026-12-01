@@ -516,15 +516,12 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 		clearAutoDeliverGrant: true,
 		...(after.gateToken ? { gateTokenId: after.gateToken.id } : {}),
 	}, rt.live.binding);
-	const approvedView = rt.live.kernel.inspect();
 	const usage = rt.host.contextUsage?.();
-	const stageClearPct = proj?.context?.stageClearPct ?? 25;
 	const scopeNotice = "写入仅限已批准范围，禁止 merge/push/deliver。";
-	if ((usage && usage.percent >= stageClearPct) || (approvedView.plan?.slices.length ?? 0) >= 3) {
-		rt.host.notify(`approved ${rt.live.runId} r${candidate.revision}（${scopeNotice}）建议：当前上下文 ${Math.round(usage?.percent ?? 0)}%（或 ≥3 切片），可先敲 /clear 后说「继续」轻装开始第 1 切片。`);
-	} else {
-		rt.host.notify(`approved ${rt.live.runId} revision ${candidate.revision}（${scopeNotice}）`);
-	}
+	const highCtxSuffix = usage && usage.percent >= 55
+		? `（当前上下文已达 ${Math.round(usage.percent)}%，稍后 AI 做好接续断点即可 /clear 续跑）`
+		: "";
+	rt.host.notify(`approved ${rt.live.runId} r${candidate.revision}（${scopeNotice}正在自动开始第 1 切片…）${highCtxSuffix}`);
 }
 
 export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; silentAuto?: boolean }): Promise<boolean> {

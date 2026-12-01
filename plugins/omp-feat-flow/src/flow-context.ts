@@ -32,7 +32,7 @@ import {
 	type RunOutcome,
 	type RunView,
 } from "./run";
-import type { StageWidgetView } from "./steering";
+import type { StageWidgetStatus, StageWidgetView } from "./steering";
 import { buildAlignmentReadModel, type AlignmentReadModel } from "./tech-design";
 import type { Run } from "./workspace";
 
@@ -124,7 +124,7 @@ export interface FlowController {
 	decideGate(options?: { tokenId?: string; silentAuto?: boolean }): Promise<boolean>;
 	stagePrompt(): string | null;
 	recoveryBrief(consumeTurnFlag?: boolean): Promise<string | null>;
-	stageWidget(): StageWidgetView | null;
+	stageWidget(status?: StageWidgetStatus): StageWidgetView | null;
 	userConfig(): UserConfigV1 | null;
 	packDir(): string | null;
 	rebindSession(): Promise<void>;

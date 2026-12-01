@@ -394,10 +394,31 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 
 	const wrapMode = view.contextWrapUp?.mode ?? rt.pendingWrapUpMode;
 	if (wrapMode) {
-		if (wrapMode === "finalizing_slice" && call.toolName === "bash") {
+		const usage = rt.host.contextUsage?.();
+		const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
+		const hardCutoffPct = 75;
+		const bashFinalizingCutoffPct = 85;
+		const softWrapOpen = Boolean(view.contextWrapUp)
+			&& !view.contextWrapUp!.checkpointed
+			&& hasValidUsage
+			&& usage!.percent < hardCutoffPct;
+		if (softWrapOpen) {
 			return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
 		}
-		return rt.deny(wrapMode === "finalizing_slice" ? "finalizing-slice" : "context-wrap-up");
+		if (
+			wrapMode === "finalizing_slice"
+			&& !view.contextWrapUp?.checkpointed
+			&& call.toolName === "bash"
+			&& (!hasValidUsage || usage!.percent < bashFinalizingCutoffPct)
+		) {
+			return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
+		}
+		const denyReason = view.contextWrapUp?.checkpointed
+			? "checkpoint-saved-awaiting-clear"
+			: wrapMode === "finalizing_slice"
+				? "finalizing-slice"
+				: "context-wrap-up";
+		return rt.deny(denyReason);
 	}
 
 	return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);

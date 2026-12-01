@@ -99,7 +99,7 @@ export function createFlow(host: NativeHost): FlowController {
 					rt.live.binding = { ...rt.live.binding, contextEpoch: rt.live.binding.contextEpoch + 1 };
 					rt.pendingWrapUpMode = null;
 					rt.needsRecoveryBrief = true;
-					host.notify(`${rt.live.runId}: 上下文已清空，直接发消息（如「继续」）即可接续执行。`);
+					host.notify(`${rt.live.runId}: 上下文已清空，运行断点已就绪。`);
 				}
 			} else if (event.type === "session_compact") {
 				if (rt.live) rt.needsRecoveryBrief = true;
@@ -171,7 +171,7 @@ export function createFlow(host: NativeHost): FlowController {
 			const usage = host.contextUsage?.();
 			if (!usage || usage.contextWindow <= 0) return { latched: false };
 			const view = rt.live.kernel.inspect();
-			const wrapUpPct = view.project?.config.context?.wrapUpPct ?? 60;
+			const wrapUpPct = view.project?.config.context?.wrapUpPct ?? 55;
 			if (view.contextWrapUp || rt.pendingWrapUpMode || usage.percent < wrapUpPct) return { latched: false };
 			const mode = view.phase === "implementation" && view.plan?.slices.some(s => s.status !== "done")
 				? "finalizing_slice"
@@ -190,8 +190,8 @@ export function createFlow(host: NativeHost): FlowController {
 				latched: true,
 				mode,
 				advisory: mode === "finalizing_slice"
-					? `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%): FINALIZING_SLICE latched. Finish testing & commit ONLY the active slice, then call feat_flow_request({ checkpoint }) and ask user to /clear.`
-					: `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%): WRAP_UP latched. Call feat_flow_request({ checkpoint }) and ask user to /clear.`,
+					? `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below 75% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user /clear will auto-resume.`
+					: `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, WRAP_UP): prepare handoff cleanly. Finish any wrap-up needed, then call feat_flow_request({ checkpoint }) and tell the user /clear will auto-resume.`,
 			};
 		},
 
@@ -374,7 +374,7 @@ export function createFlow(host: NativeHost): FlowController {
 				const pendingLeft = outcome.view.plan?.slices.some(s => s.status !== "done") ?? false;
 				const usage = host.contextUsage?.();
 				const betweenPct = outcome.view.project?.config.context?.betweenSlicePct ?? 45;
-				const wrapUpPct = outcome.view.project?.config.context?.wrapUpPct ?? 60;
+				const wrapUpPct = outcome.view.project?.config.context?.wrapUpPct ?? 55;
 				if (pendingLeft && usage && usage.percent >= betweenPct && usage.percent < wrapUpPct && !outcome.view.gateToken) {
 					const advisory = `上下文已达 ${Math.round(usage.percent)}% (>=${betweenPct}%)，且仍有未完成切片。建议立即调用 feat_flow_request({ checkpoint }) 保存断点，并提示用户敲 /clear 后说「继续」再进入下一切片。`;
 					host.notify(advisory);
@@ -408,9 +408,9 @@ export function createFlow(host: NativeHost): FlowController {
 			return buildRecoveryBrief(view, snap, rt.cachedPack?.packDir ?? null);
 		},
 
-		stageWidget() {
+		stageWidget(status) {
 			if (!rt.isMainAgent() || !rt.live) return null;
-			return buildStageWidget(rt.live.kernel.inspect(), host.contextUsage?.());
+			return buildStageWidget(rt.live.kernel.inspect(), host.contextUsage?.(), status);
 		},
 
 		userConfig() {

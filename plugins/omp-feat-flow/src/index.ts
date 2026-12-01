@@ -127,7 +127,29 @@ export default function featFlow(pi: ExtensionAPI): void {
 	let appliedAuthorForSession = false;
 	let promptedGateId: string | null = null;
 	let warnedCorruptConfig = false;
+	let awaitingManualContinue = false;
+	let autoResuming = false;
+	let wakeScheduledKey: string | null = null;
+	let disposed = false;
 	const deniedToolCallIds = new Set<string>();
+	type TimerHandle = ReturnType<typeof setTimeout> | ReturnType<ExtensionContext["setTimeout"]>;
+	const pendingTimers = new Set<TimerHandle>();
+
+	const clearPendingTimers = (): void => {
+		for (const timer of pendingTimers) clearTimeout(timer as Parameters<typeof clearTimeout>[0]);
+		pendingTimers.clear();
+	};
+
+	const scheduleManagedTimer = (ctx: ExtensionContext, ms: number, fn: () => void): void => {
+		let timer: TimerHandle;
+		const run = () => {
+			pendingTimers.delete(timer);
+			if (disposed) return;
+			fn();
+		};
+		timer = typeof ctx.setTimeout === "function" ? ctx.setTimeout(run, ms) : setTimeout(run, ms);
+		pendingTimers.add(timer);
+	};
 
 	const safeUserConfig = (): UserConfigV1 | null => {
 		const res = readUserConfigSafe();
@@ -144,12 +166,49 @@ export default function featFlow(pi: ExtensionAPI): void {
 	const refreshUI = (ctx: ExtensionContext | null): void => {
 		if (!ctx || agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
 		ctx.ui.setStatus("feat-flow", undefined);
-		const widget = controller().stageWidget();
+		const widget = controller().stageWidget({ awaitingManualContinue, autoResuming });
 		if (!widget) {
 			ctx.ui.setWidget("feat-flow-stage", undefined);
 			return;
 		}
 		ctx.ui.setWidget("feat-flow-stage", widget.lines, { placement: "aboveEditor" });
+	};
+
+	const scheduleWakeTurn = (
+		ctx: ExtensionContext,
+		expectedCtrl: FlowController,
+		dedupeKey: string,
+		customType: string,
+		promptText: string,
+	): void => {
+		if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
+		if (wakeScheduledKey === dedupeKey) return;
+		wakeScheduledKey = dedupeKey;
+		const expectedSessionId = sessionId;
+		scheduleManagedTimer(ctx, 50, () => {
+			if (disposed || sessionId !== expectedSessionId || flow !== expectedCtrl) {
+				if (wakeScheduledKey === dedupeKey) wakeScheduledKey = null;
+				return;
+			}
+			const snap = expectedCtrl.context();
+			if (!snap.located || snap.readiness !== "ready" || snap.view?.phase === "delivered") {
+				if (wakeScheduledKey === dedupeKey) wakeScheduledKey = null;
+				return;
+			}
+			autoResuming = false;
+			awaitingManualContinue = false;
+			if (wakeScheduledKey === dedupeKey) wakeScheduledKey = null;
+			refreshUI(ctx);
+			pi.sendMessage(
+				{
+					customType,
+					content: promptText,
+					display: true,
+					attribution: "user",
+				},
+				ctx.isIdle() ? { triggerTurn: true } : { deliverAs: "followUp", triggerTurn: true },
+			);
+		});
 	};
 
 	const modelStatus = async (): Promise<ModelStatus> => {
@@ -287,17 +346,46 @@ export default function featFlow(pi: ExtensionAPI): void {
 		context = ctx;
 		if (agentKindOf(ctx) !== "main") return;
 		promptedGateId = null;
-		await flow?.lifecycle({ type: "session_clear" }).catch(() => {});
+		const activeCtrl = controller();
+		const beforeClearView = activeCtrl.context().view;
+		const hadWrapUp = Boolean(beforeClearView?.contextWrapUp);
+		await activeCtrl.lifecycle({ type: "session_clear" }).catch(() => {});
+		const afterSnap = activeCtrl.context();
+		const afterView = afterSnap.view;
+		const canResume = afterSnap.located
+			&& afterSnap.readiness === "ready"
+			&& !afterView?.pendingGate
+			&& afterView?.phase !== "delivered";
+		if (hadWrapUp && canResume && ctx.hasUI) {
+			autoResuming = true;
+			awaitingManualContinue = false;
+			refreshUI(ctx);
+			ctx.ui.notify("上下文已清空，正在自动接续刚才的任务…", "info");
+			scheduleWakeTurn(
+				ctx,
+				activeCtrl,
+				`clear:${sessionId}:${afterView?.revision ?? 0}`,
+				"feat-flow-clear-resume",
+				"上下文已清空。请读取 feat-flow-recovery 恢复摘要与断点，无缝继续刚才未完成的任务。",
+			);
+			return;
+		}
+		autoResuming = false;
+		awaitingManualContinue = canResume;
 		refreshUI(ctx);
 	});
 
 	pi.on("session_switch", async (event, ctx) => {
 		context = ctx;
 		if (agentKindOf(ctx) !== "main") return;
+		clearPendingTimers();
 		// Always update sessionId before lifecycle() so re-opened/switched runs bind the new identity.
 		sessionId = ctx.sessionManager.getSessionId();
 		appliedAuthorForSession = false;
 		promptedGateId = null;
+		awaitingManualContinue = false;
+		autoResuming = false;
+		wakeScheduledKey = null;
 		await flow?.lifecycle({ type: "session_switch", reason: event.reason }).catch(err => {
 			pi.logger.info(`session_switch error: ${err instanceof Error ? err.message : String(err)}`);
 		});
@@ -320,6 +408,11 @@ export default function featFlow(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		if (agentKindOf(ctx) !== "main") return;
+		disposed = true;
+		clearPendingTimers();
+		awaitingManualContinue = false;
+		autoResuming = false;
+		wakeScheduledKey = null;
 		await flow?.dispose({ clean: true });
 		flow = null;
 		loading = null;
@@ -328,11 +421,12 @@ export default function featFlow(pi: ExtensionAPI): void {
 	pi.on("before_agent_start", async (event, ctx) => {
 		context = ctx;
 		if (agentKindOf(ctx) !== "main") return;
+		awaitingManualContinue = false;
+		autoResuming = false;
 		await start(ctx);
 		const ctrl = controller();
 		const view = ctrl.context();
 		if (!view.located) return;
-
 		if (!appliedAuthorForSession) {
 			appliedAuthorForSession = true;
 			const authorSpec = (ctrl.userConfig() ?? safeUserConfig())?.roles.author;
@@ -458,16 +552,17 @@ export default function featFlow(pi: ExtensionAPI): void {
 			refreshUI(ctx);
 			return;
 		}
-		setTimeout(() => {
-			if (!ctx.isIdle() || sessionId !== scheduledSessionId) return;
-			const liveToken = controller().context().gateToken;
+		const activeCtrl = controller();
+		scheduleManagedTimer(ctx, 0, () => {
+			if (disposed || !ctx.isIdle() || sessionId !== scheduledSessionId || flow !== activeCtrl) return;
+			const liveToken = activeCtrl.context().gateToken;
 			if (!liveToken || liveToken.id !== token.id || liveToken.contextEpoch !== token.contextEpoch || promptedGateId === token.id) return;
 			promptedGateId = token.id;
-			void controller().decideGate({ tokenId: token.id, silentAuto: true })
+			void activeCtrl.decideGate({ tokenId: token.id, silentAuto: true })
 				.then(decided => {
 					if (!decided) {
 						promptedGateId = null;
-						const afterToken = controller().context().gateToken;
+						const afterToken = activeCtrl.context().gateToken;
 						if (afterToken && afterToken.id === token.id) {
 							ctx.ui.notify(deferHint(token.kind), "info");
 						}
@@ -484,7 +579,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 					}
 					refreshUI(ctx);
 				});
-		}, 0);
+		});
 	});
 
 	const registerSimpleCommand = (name: "status" | "start" | "approve" | "sync" | "finish" | "update") => {
@@ -492,15 +587,50 @@ export default function featFlow(pi: ExtensionAPI): void {
 			description: flowCommandDescription(name),
 			handler: async (args, ctx) => {
 				await start(ctx);
-				const activeGateKind = controller().context().gateToken?.kind;
+				const activeCtrl = controller();
+				const beforeSnap = activeCtrl.context();
+				const beforeGateKind = beforeSnap.view?.pendingGate?.kind
+					?? beforeSnap.gateToken?.kind
+					?? (beforeSnap.view?.knowledgeCandidate ? "knowledge-approval" : undefined);
 				try {
-					await controller().command(name, args);
+					await activeCtrl.command(name, args);
 					refreshUI(ctx);
+					const afterSnap = activeCtrl.context();
+					const afterView = afterSnap.view;
+					if (name === "approve" && afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate && afterView?.phase !== "delivered") {
+						const wakeMsg = beforeGateKind === "plan-approval"
+							? "Gate 1 方案已批准。请立即按已批准方案开始第 1 切片的实现与验证。"
+							: beforeGateKind === "checkpoint-review"
+								? "Mid-Checkpoint 已通过。请继续按计划推进剩余切片的实现与验证。"
+								: beforeGateKind === "amendment-approval"
+									? "方案调整已批准。请按更新后的切片计划继续执行。"
+									: beforeGateKind === "knowledge-approval"
+										? "知识库更新审批已处理。请继续完成当前阶段任务。"
+										: null;
+						if (wakeMsg) {
+							scheduleWakeTurn(ctx, activeCtrl, `approve:${afterSnap.runId}:${afterView?.revision ?? 0}`, "feat-flow-approve-wake", wakeMsg);
+						}
+					} else if (
+						name === "start"
+						&& beforeSnap.readiness === "blocked"
+						&& afterSnap.located
+						&& afterSnap.readiness === "ready"
+						&& !afterView?.pendingGate
+						&& afterView?.phase !== "delivered"
+					) {
+						scheduleWakeTurn(
+							ctx,
+							activeCtrl,
+							`start-restore:${afterSnap.runId}:${afterView?.revision ?? 0}`,
+							"feat-flow-start-resume",
+							"当前运行已恢复并授权，请查看恢复摘要并继续推进当前阶段任务。",
+						);
+					}
 				} catch (error) {
 					const msg = error instanceof Error ? error.message : String(error);
 					pi.logger.info(`feat-flow-${name} error: ${msg}`);
 					if ((name === "approve" || name === "finish") && /(?:Cancelled|was cancelled)/i.test(msg)) {
-						ctx.ui.notify(deferHint(activeGateKind), "info");
+						ctx.ui.notify(deferHint(beforeGateKind), "info");
 					} else {
 						ctx.ui.notify(msg, "error");
 					}
