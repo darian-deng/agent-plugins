@@ -629,6 +629,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 				pi.zod.literal(true),
 				pi.zod.object({ summary: pi.zod.string().optional() }).strict(),
 			]).optional(),
+			issue: pi.zod.string().min(1).optional().describe("Bind an existing or newly created Linear issue ID/URL (e.g. DESK-1234) during alignment."),
+			cancelAmendment: pi.zod.literal(true).optional().describe("Set true during amendment-approval when the user rejects the amendment and wants to restore the original plan."),
 			knowledgePath: pi.zod.string().min(1).optional(),
 			knowledgeReason: pi.zod.string().min(1).optional(),
 			knowledgeProposed: pi.zod.string().optional(),
@@ -646,15 +648,17 @@ export default function featFlow(pi: ExtensionAPI): void {
 				sliceUpdate: params.sliceUpdate,
 				checkpoint: params.checkpoint,
 				readyForDelivery: hasReadyForDelivery ? params.readyForDelivery : undefined,
+				issue: params.issue,
+				cancelAmendment: params.cancelAmendment,
 			});
 			const extraIntents = [params.task !== undefined, hasPropose].filter(Boolean).length;
 
 			if (extraIntents > 0) {
 				if (extraIntents !== 1 || providedIntents.length > 0) {
-					throw new Error("Provide a single intent: task, proposalContent+proposalScope, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, readyForDelivery, or knowledgePath.");
+					throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, cancelAmendment, readyForDelivery, or knowledgePath.");
 				}
 			} else if (!isAllowedIntentCombination(providedIntents)) {
-				throw new Error("Provide exactly one intent (or boundaries+plan together): task, boundaries/prdPath, plan, sliceUpdate, checkpoint, readyForDelivery, or knowledgePath.");
+				throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, sliceUpdate, checkpoint, cancelAmendment, readyForDelivery, or knowledgePath.");
 			}
 			if ((params.readyForDelivery as unknown) === false) {
 				throw new Error("readyForDelivery cannot be false; pass true or { summary } when ready.");
@@ -700,6 +704,16 @@ export default function featFlow(pi: ExtensionAPI): void {
 			let intent: RequestIntent;
 			if (params.task !== undefined) {
 				intent = { kind: "task", task: params.task };
+			} else if (params.issue !== undefined) {
+				const rawIssue = params.issue.trim();
+				const urlHit = /https?:\/\/linear\.app\/[^/\s]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:[/?#\s]|$)/i.exec(rawIssue);
+				const normalizedIssue = urlHit ? `${urlHit[1]!.toUpperCase()}-${urlHit[2]}` : rawIssue.toUpperCase();
+				if (!/^[A-Z][A-Z0-9]+-\d+$/.test(normalizedIssue)) {
+					throw new Error("issue must be a valid Linear issue key (e.g. DESK-1234) or Linear issue URL.");
+				}
+				intent = { kind: "issue.bind", issue: normalizedIssue };
+			} else if (params.cancelAmendment === true) {
+				intent = { kind: "amendment.cancel" };
 			} else if (params.knowledgePath !== undefined) {
 				if (!params.knowledgeReason || params.knowledgeProposed === undefined) {
 					throw new Error("A knowledge correction needs knowledgePath, knowledgeReason and knowledgeProposed together.");

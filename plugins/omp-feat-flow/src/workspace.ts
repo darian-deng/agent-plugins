@@ -13,6 +13,8 @@ export interface WorkspaceRequest {
 	startCommand: string;
 	displayTitle?: string;
 	launchNonce?: string;
+	currentWorkspaceId?: string | null;
+	currentSurfaceId?: string | null;
 }
 
 export interface WorkspaceReceipt {
@@ -27,8 +29,9 @@ export interface WorkspaceReceipt {
 	handoff: "switched" | "not-switched";
 	/** True only when cmux's own listing shows this exact workspace record under its ownership marker. */
 	verified: boolean;
+	adoptedCurrent?: boolean;
+	replacedSurfaceId?: string | null;
 }
-
 export interface CmuxWorkspaceRecord {
 	id: string;
 	title?: string;
@@ -144,9 +147,10 @@ function nonCmux(request: WorkspaceRequest, marker: string, continuation: string
 		ownershipMarker: marker,
 		handoff: "not-switched",
 		verified: false,
+		adoptedCurrent: false,
+		replacedSurfaceId: null,
 	};
 }
-
 /**
  * Find an existing cmux workspace for a run.
  * Distinguishes run-owned workspaces (matched by saved workspaceId or repo-scoped ownership marker)
@@ -198,9 +202,91 @@ export async function closeWorkspace(workspaceId: string, run: Run = defaultRun)
 	return false;
 }
 
+const FEATURE_GROUP_NAME = "Feature";
+const FEATURE_GROUP_KEY = "feature";
+
+async function ensureFeatureGroup(run: Run, fromWorkspaceId?: string): Promise<string | null> {
+	const listed = await run("cmux", ["--id-format", "uuids", "workspace-group", "list", "--json"]).catch(() => null);
+	if (listed && listed.code === 0) {
+		try {
+			const parsed = JSON.parse(listed.stdout) as {
+				groups?: Array<{ id?: string; ref?: string; name?: string; idempotency_key?: string; external_id?: string }>;
+			};
+			const found = parsed.groups?.find(g =>
+				g.idempotency_key === FEATURE_GROUP_KEY
+				|| g.external_id === FEATURE_GROUP_KEY
+				|| g.name?.trim().toLowerCase() === FEATURE_GROUP_KEY,
+			);
+			const existingRef = found?.id ?? found?.ref;
+			if (existingRef) {
+				if (fromWorkspaceId) {
+					await run("cmux", ["workspace-group", "add", "--group", existingRef, "--workspace", fromWorkspaceId]).catch(() => {});
+				}
+				return existingRef;
+			}
+		} catch { /* ignore malformed listing */ }
+	}
+	const createArgs = [
+		"--id-format", "uuids", "workspace-group", "create",
+		"--name", FEATURE_GROUP_NAME,
+		"--idempotency-key", FEATURE_GROUP_KEY,
+		...(fromWorkspaceId ? ["--from", fromWorkspaceId] : []),
+		"--json",
+	];
+	const created = await run("cmux", createArgs).catch(() => null);
+	if (!created || created.code !== 0) return null;
+	return jsonString(created.stdout, "group_id")
+		?? jsonString(created.stdout, "id")
+		?? jsonString(created.stdout, "group_ref")
+		?? jsonString(created.stdout, "ref");
+}
+
+async function inspectWorkspaceLayout(
+	workspaceId: string,
+	run: Run,
+): Promise<{ totalSurfaces: number; description: string | null } | null> {
+	const treeRes = await run("cmux", ["--id-format", "uuids", "tree", "--workspace", workspaceId, "--json"]).catch(() => null);
+	if (!treeRes || treeRes.code !== 0) return null;
+	try {
+		const parsed = JSON.parse(treeRes.stdout) as {
+			windows?: Array<{
+				workspaces?: Array<{
+					id?: string;
+					description?: string | null;
+					panes?: Array<{ surface_count?: number; surfaces?: unknown[] }>;
+				}>;
+			}>;
+		};
+		for (const win of parsed.windows ?? []) {
+			const ws = win.workspaces?.find(w => w.id === workspaceId);
+			if (!ws) continue;
+			const panes = ws.panes ?? [];
+			const totalSurfaces = panes.reduce((sum, p) => sum + (typeof p.surface_count === "number" ? p.surface_count : (p.surfaces?.length ?? 0)), 0);
+			return { totalSurfaces, description: typeof ws.description === "string" ? ws.description : null };
+		}
+	} catch { /* ignore */ }
+	return null;
+}
+
+async function verifyWorkspaceMarker(workspaceId: string, marker: string, run: Run): Promise<boolean> {
+	for (let attempt = 0; attempt < 20; attempt += 1) {
+		if (attempt > 0) await new Promise(resolve => setTimeout(resolve, 150));
+		const listing = await run("cmux", ["--id-format", "uuids", "workspace", "list", "--json"]);
+		if (listing.code !== 0) continue;
+		const records = parseWorkspaceRecords(listing.stdout);
+		const matched = records.find(record => record.id === workspaceId);
+		if (matched && recordMatchesMarker(matched, marker)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /**
- * One workspace per requirement, tagged with repo-scoped ownership marker and optional launchNonce.
- * Verifies id AND marker on the SAME JSON record rather than substring search across stdout.
+ * One workspace per requirement inside the `Feature` cmux group:
+ * - Strategy A: if invoked from a single-surface unowned workspace, adopt it in-place into `Feature`,
+ *   rename/tag it, and open a surface directly in the provisioned worktree.
+ * - Multi-surface or already-owned workspaces stay untouched; create a new workspace inside `Feature`.
  */
 export async function ensureWorkspace(request: WorkspaceRequest, run: Run = defaultRun): Promise<WorkspaceReceipt> {
 	const marker = ownershipMarker(request.runId, request.repoIdentity, request.launchNonce);
@@ -212,6 +298,52 @@ export async function ensureWorkspace(request: WorkspaceRequest, run: Run = defa
 	const name = safeTitle
 		? `${safeTitle} (${request.runId})`
 		: `${ownershipMarker(request.runId, request.repoIdentity)} ${basename(request.worktree)}`;
+
+	if (request.currentWorkspaceId) {
+		const layout = await inspectWorkspaceLayout(request.currentWorkspaceId, run);
+		if (layout && layout.totalSurfaces <= 1 && !(layout.description ?? "").startsWith("feat-flow:")) {
+			const surf = await run("cmux", [
+				"--id-format", "uuids", "new-surface",
+				"--workspace", request.currentWorkspaceId,
+				"--working-directory", request.worktree,
+				"--command", request.startCommand,
+				"--focus", "true",
+				"--json",
+			]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+			const newSurfaceId = surf.code === 0 ? (jsonString(surf.stdout, "surface_id") ?? jsonString(surf.stdout, "id")) : null;
+			if (newSurfaceId) {
+				await ensureFeatureGroup(run, request.currentWorkspaceId);
+				const renamed = await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "rename", "--title", name]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+				const tagged = await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "set-description", "--description", marker]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+				if (renamed.code === 0 && tagged.code === 0) {
+					const verified = await verifyWorkspaceMarker(request.currentWorkspaceId, marker, run);
+					if (verified) {
+						return {
+							mode: "cmux",
+							continuation,
+							workspaceId: request.currentWorkspaceId,
+							surfaceId: newSurfaceId,
+							ownedByRun: true,
+							launchNonce: request.launchNonce ?? null,
+							ownershipMarker: marker,
+							handoff: "switched",
+							verified: true,
+							adoptedCurrent: true,
+							replacedSurfaceId: request.currentSurfaceId && request.currentSurfaceId !== newSurfaceId ? request.currentSurfaceId : null,
+						};
+					}
+				}
+				// Adoption failed mid-flight after we already opened a surface (it runs the
+				// run's start command inside this worktree): close that stray surface and
+				// restore the pre-adoption description so no orphan marker or second agent
+				// survives the fallback to creating a fresh workspace.
+				await run("cmux", ["close-surface", "--surface", newSurfaceId, "--force"]).catch(() => {});
+				await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "set-description", "--description", layout.description ?? ""]).catch(() => {});
+			}
+		}
+	}
+
+	const groupRef = await ensureFeatureGroup(run);
 	const created = await run("cmux", [
 		"--id-format", "uuids", "workspace", "create",
 		"--name", name,
@@ -219,6 +351,7 @@ export async function ensureWorkspace(request: WorkspaceRequest, run: Run = defa
 		"--cwd", request.worktree,
 		"--command", request.startCommand,
 		"--focus", "true",
+		...(groupRef ? ["--group", groupRef] : []),
 		"--json",
 	]);
 	if (created.code !== 0) return nonCmux(request, marker, continuation);
@@ -226,17 +359,7 @@ export async function ensureWorkspace(request: WorkspaceRequest, run: Run = defa
 	const surfaceId = jsonString(created.stdout, "surface_id");
 	if (!createdId) return nonCmux(request, marker, continuation);
 
-	let verified = false;
-	for (let attempt = 0; attempt < 20 && !verified; attempt += 1) {
-		if (attempt > 0) await new Promise(resolve => setTimeout(resolve, 150));
-		const listing = await run("cmux", ["--id-format", "uuids", "workspace", "list", "--json"]);
-		if (listing.code !== 0) continue;
-		const records = parseWorkspaceRecords(listing.stdout);
-		const matched = records.find(record => record.id === createdId);
-		if (matched && recordMatchesMarker(matched, marker)) {
-			verified = true;
-		}
-	}
+	const verified = await verifyWorkspaceMarker(createdId, marker, run);
 	return {
 		mode: "cmux",
 		continuation,
@@ -247,5 +370,7 @@ export async function ensureWorkspace(request: WorkspaceRequest, run: Run = defa
 		ownershipMarker: marker,
 		handoff: verified ? "switched" : "not-switched",
 		verified,
+		adoptedCurrent: false,
+		replacedSurfaceId: null,
 	};
 }

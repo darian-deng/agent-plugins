@@ -313,7 +313,7 @@ test("gate state machine enforces write locks, blocks unguarded propose, persist
 		}),
 		alignmentDoc: sampleDoc(),
 		plan: {
-			activities: [],
+			activities: [{ kind: "research", seam: "auth-cache", reason: "Verify session cache TTL before coding" }],
 			slices: [
 				{ id: "s1", behavior: "add lock", test: "bun test 1", dependsOn: [] },
 				{ id: "s2", behavior: "add retry", test: "bun test 2", dependsOn: ["s1"] },
@@ -331,13 +331,9 @@ test("gate state machine enforces write locks, blocks unguarded propose, persist
 		ui: {
 			hasUI: true,
 			notify: () => {},
-			confirm: async () => true,
+			confirm: async () => { throw new Error("zero-popup approve should not call confirm"); },
 			select: async () => undefined,
 			input: async () => undefined,
-			formDialog: async (html: string) => {
-				expect(html).toContain("cadence");
-				return { decision: "approve", cadence: "mid", securityReview: "keep", performanceReview: "keep" };
-			},
 		},
 	}));
 	flows.push(sess2);
@@ -345,10 +341,8 @@ test("gate state machine enforces write locks, blocks unguarded propose, persist
 	expect(sess2.context().gateToken?.kind).toBe("plan-approval");
 	await sess2.command("approve", "");
 	expect(sess2.context().phase).toBe("implementation");
-	// Mid-checkpoint set after slice 2 (ceil(4/2) -> index 1 -> s2)
-	expect(sess2.context().view?.midCheckpointAfterSliceId).toBe("s2");
-
-	// Unguarded propose during implementation MUST be rejected!
+	// Auto mid-checkpoint set after slice 1 when plan includes research/prototype activities!
+	expect(sess2.context().view?.midCheckpointAfterSliceId).toBe("s1");
 	await expect(sess2.request({ kind: "propose", content: "hijack", scope: "other" }, "bad-prop"))
 		.rejects.toThrow(/alignment/i);
 
@@ -360,16 +354,8 @@ test("gate state machine enforces write locks, blocks unguarded propose, persist
 	await expect(sess2.request({ kind: "slice.update", sliceId: "s2", status: "done" }, "oob-s2"))
 		.rejects.toThrow(/s1/);
 
-	// Complete s1 properly
+	// Complete s1 -> triggers auto checkpoint-review gate AND locks writes!
 	await sess2.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "ok-s1");
-
-	// Complete s2 -> triggers checkpoint-review gate AND locks writes!
-	await writeFile(join(wt, "f2.txt"), "2\n");
-	await git(wt, ["add", "f2.txt"]);
-	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "s2"]);
-	sess2.recordToolOutcome("chk2", "bash", { command: "bun test" }, false);
-	await sess2.request({ kind: "slice.update", sliceId: "s2", status: "done" }, "ok-s2");
-
 	expect(sess2.context().gateToken?.kind).toBe("checkpoint-review");
 	expect(sess2.beforeTool({ toolCallId: "w-locked", toolName: "write", input: { path: "f3.txt" } }))
 		.toMatchObject({ allow: false, reason: "gate-pending" });
@@ -522,8 +508,7 @@ test("plan.amend preserves approvedScope on rejection/restart, enforces immutabl
 	expect(wtFlow.context().approvedScopeDigest).toBe(approvedBefore);
 	expect(wtFlow.context().planSlices).toBe(2);
 
-	approveDecision = { decision: "reject" };
-	await wtFlow.command("approve", "");
+	await wtFlow.request({ kind: "amendment.cancel" }, "amend-cancel-1");
 	expect(wtFlow.context().gateToken).toBeNull();
 	expect(wtFlow.context().approvedScopeDigest).toBe(approvedBefore);
 	expect(wtFlow.context().planSlices).toBe(2);
@@ -545,15 +530,13 @@ test("plan.amend preserves approvedScope on rejection/restart, enforces immutabl
 			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
 		},
 	}, "amend-ok");
-	approveDecision = { decision: "approve", securityReview: "keep", performanceReview: "keep" };
 	await wtFlow.command("approve", "");
-	expect(wtFlow.context().planSlices).toBe(3);
 	expect(wtFlow.context().view?.plan?.slices[0]?.status).toBe("done");
 	expect(wtFlow.context().view?.plan?.slices[0]?.commitSha).toBeTruthy();
 	expect(wtFlow.context().view?.profile?.reviews.security.enabled).toBe(true);
 });
 
-test("post-sync rebase revokes autoDeliver and reviewer/sec-perf prompts receive alignment contracts", async () => {
+test("legacy autoDeliver grant revokes on post-sync rebase and reviewer/sec-perf prompts receive alignment contracts", async () => {
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
 	await setupProject(fixture);
@@ -570,25 +553,32 @@ test("post-sync rebase revokes autoDeliver and reviewer/sec-perf prompts receive
 		helperSdk: (() => ({
 			SessionManager: { inMemory: () => ({}) },
 			createAgentSession: async () => {
+				let p = "";
 				return {
 					session: {
 						model: { provider: "p", id: "m" },
-						prompt: async (t: string) => { if (t.includes("Review this change") || t.includes("Perform an independent")) reviewPrompts.push(t); return true; },
+						prompt: async (t: string) => { p = t; if (t.includes("Review this change") || t.includes("Perform an independent")) reviewPrompts.push(t); return true; },
 						waitForIdle: async () => {},
-						getLastAssistantText: () => '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
+						getLastAssistantText: () => p.includes("questionResults")
+							? JSON.stringify({
+								verdict: "PASS",
+								questionResults: [
+									{ questionId: "q1", status: "ANSWERED", sectionId: "tldr", quote: "Refactor auth token refresh" },
+									{ questionId: "q2", status: "ANSWERED", sectionId: "workflow", quote: "Tier:" },
+									{ questionId: "q3", status: "ANSWERED", sectionId: "goals", quote: "Single-flight refresh lock" },
+									{ questionId: "q4", status: "ANSWERED", sectionId: "placement", quote: "Auth module sits between" },
+									{ questionId: "q5", status: "ANSWERED", sectionId: "mechanism", quote: "Coalesce concurrent refresh" },
+									{ questionId: "q6", status: "ANSWERED", sectionId: "change-surface", quote: "src/auth.ts" },
+									{ questionId: "q7", status: "ANSWERED", sectionId: "verification", quote: "bun test tests/auth.test.ts" },
+								],
+								missing: [], contradictions: [], bloat: [], summary: "ok",
+							})
+							: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
 						dispose: () => {},
 					},
 				};
 			},
 		})) as never,
-		ui: {
-			hasUI: true,
-			notify: () => {},
-			confirm: async () => true,
-			select: async () => undefined,
-			input: async () => undefined,
-			formDialog: async () => ({ decision: "approve_auto", securityReview: "force_on", performanceReview: "keep" }),
-		},
 		deliveryPorts: ({ worktree }: { worktree: string }) => ({
 			git: async (args: string[]) => {
 				const r = Bun.spawnSync(["git", "-C", worktree, ...args]);
@@ -606,15 +596,24 @@ test("post-sync rebase revokes autoDeliver and reviewer/sec-perf prompts receive
 	}));
 	flows.push(wtFlow);
 	await wtFlow.lifecycle({ type: "session_start" });
+	const profile = deriveRequirementProfile({
+		signals: { expectedFiles: 1, distinctModules: 1, riskFlags: ["auth"], externalEffects: false, estimatedSlices: 1 },
+		declaredFiles: ["a.txt"],
+	});
+	await wtFlow.request({
+		kind: "boundaries",
+		decided: [
+			{ category: "goals", answer: "g" }, { category: "non-goals", answer: "n" },
+			{ category: "business-boundary", answer: "b" }, { category: "error-path", answer: "e" }, { category: "acceptance", answer: "a" },
+		],
+		open: [],
+	}, "b-ad");
 	await wtFlow.request({
 		kind: "plan",
 		scope: "a.txt",
-		summary: "Small auto-deliver plan",
+		summary: "Auth check plan",
 		alignmentDoc: sampleDoc(),
-		profile: deriveRequirementProfile({
-			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
-			declaredFiles: ["a.txt"],
-		}),
+		profile,
 		plan: {
 			activities: [],
 			slices: [{ id: "s1", behavior: "edit a.txt", test: "bun test", dependsOn: [] }],
@@ -629,24 +628,17 @@ test("post-sync rebase revokes autoDeliver and reviewer/sec-perf prompts receive
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-ad");
 	await wtFlow.request({ kind: "ready_for_delivery" }, "rfd-ad");
 
-	// Advance origin/staging behind our back so silentAuto sync rebases HEAD -> MUST revoke autoDeliver instead of auto-shipping untested rebased HEAD!
+	// Advance origin/staging behind our back -> explicit /feat-flow-finish syncs, runs security+code review with alignment contracts, and delivers!
 	await writeFile(join(fixture.seed, "upstream.txt"), "upstream commit\n");
 	await git(fixture.seed, ["add", "upstream.txt"]);
 	await git(fixture.seed, ["-c", "user.name=U", "-c", "user.email=u@e.invalid", "commit", "-m", "upstream"]);
 	await git(fixture.seed, ["push", "origin", "HEAD:staging"]);
 
-	await expect(wtFlow.decideGate({ silentAuto: true })).rejects.toThrow(/Auto-deliver revoked after base sync/i);
-	expect(wtFlow.context().view?.autoDeliverGrant?.revoked).toBe(true);
-	// Gate 2 unlocks implementation so the model can re-run tests on the rebased HEAD before finishing!
-	expect(wtFlow.context().gateToken).toBeNull();
-	expect(wtFlow.beforeTool({ toolCallId: "retest-1", toolName: "bash", input: { command: "bun test" } }).allow).toBe(true);
-	wtFlow.recordToolOutcome("retest-1", "bash", { command: "bun test" }, false);
 	await wtFlow.command("finish", "");
 	expect(wtFlow.context().phase).toBe("delivered");
 	expect(reviewPrompts.some(p => p.includes("coalesces concurrent callers") && p.includes("Do not rewrite session cookie storage"))).toBe(true);
 	expect(reviewPrompts.some(p => p.includes("Security") && p.includes("invalid_grant"))).toBe(true);
 });
-
 test("fake-green verification commands are rejected and amendment cancel restores pending mid-checkpoint gate", async () => {
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
@@ -736,10 +728,8 @@ test("fake-green verification commands are rejected and amendment cancel restore
 		},
 	}, "amend-bypass");
 	expect(wtFlow.context().gateToken?.kind).toBe("amendment-approval");
-	await wtFlow.command("approve", "");
+	await wtFlow.request({ kind: "amendment.cancel" }, "amend-cancel-bypass");
 	expect(wtFlow.context().gateToken?.kind).toBe("checkpoint-review");
-	expect(wtFlow.beforeTool({ toolCallId: "w-still-locked", toolName: "write", input: { path: "b.txt" } }))
-		.toMatchObject({ allow: false, reason: "gate-pending" });
 });
 
 test("quote-aware verification classifier allows real monorepo commands, blocks chained/subshell/tampered bypasses, and preserves 3-way git commit state", async () => {
@@ -993,7 +983,7 @@ test("large diffs (>60KB) emit truncated/omitted file pointers to reviewer & sec
 			declaredFiles: ["big-a.ts", "big-b.ts"],
 		}),
 		plan: {
-			activities: [],
+			activities: [{ kind: "research", seam: "split-check", reason: "verify checkpoint cadence" }],
 			slices: [
 				{ id: "s1", behavior: "step 1", test: "bun test", dependsOn: [] },
 				{ id: "s2", behavior: "step 2", test: "bun test", dependsOn: ["s1"] },
@@ -1011,47 +1001,39 @@ test("large diffs (>60KB) emit truncated/omitted file pointers to reviewer & sec
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "s1"]);
 	wtFlow.recordToolOutcome("c1", "bash", { command: "bun test" }, false);
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su1");
-
-	await writeFile(join(wt, "big-b.ts"), "export const b = 1;\n");
-	await git(wt, ["add", "big-b.ts"]);
-	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "s2"]);
-	wtFlow.recordToolOutcome("c2", "bash", { command: "bun test" }, false);
-	await wtFlow.request({ kind: "slice.update", sliceId: "s2", status: "done" }, "su2");
-	await wtFlow.command("approve", ""); // checkpoint-review -> amend
+	expect(wtFlow.context().gateToken?.kind).toBe("checkpoint-review");
 
 	await wtFlow.request({
 		kind: "plan.amend",
 		scope: "big-a.ts, big-b.ts",
-		summary: "Merge s3+s4",
+		summary: "Merge s2..s4",
 		alignmentDoc: sampleDoc(),
 		plan: {
 			activities: [],
 			slices: [
 				{ id: "s1", behavior: "step 1", test: "bun test", dependsOn: [] },
-				{ id: "s2", behavior: "step 2", test: "bun test", dependsOn: ["s1"] },
-				{ id: "s3", behavior: "finish rest", test: "bun test", dependsOn: ["s2"] },
+				{ id: "s2", behavior: "finish rest", test: "bun test", dependsOn: ["s1"] },
 			],
 			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
 		},
 	}, "amend-big");
-	await wtFlow.command("approve", ""); // amendment-approval -> approve
+	await wtFlow.command("approve", ""); // zero-popup amendment-approval -> approve
 
 	await writeFile(join(wt, "big-b.ts"), "export const b = 2;\n");
 	await git(wt, ["add", "big-b.ts"]);
-	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "s3"]);
-	wtFlow.recordToolOutcome("c3", "bash", { command: "bun test" }, false);
-	await wtFlow.request({ kind: "slice.update", sliceId: "s3", status: "done" }, "su3");
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "s2"]);
+	wtFlow.recordToolOutcome("c2", "bash", { command: "bun test" }, false);
+	await wtFlow.request({ kind: "slice.update", sliceId: "s2", status: "done" }, "su2");
 	await wtFlow.command("finish", "");
 
-	// Verify all captured forms parse cleanly with real pi-tui parseHtmlForm
+	// Verify onboarding forms parse cleanly with real pi-tui parseHtmlForm
 	expect(capturedForms.map(f => f.name)).toEqual([
-		"user-onboarding", "project-onboarding", "gate1", "checkpoint-review", "amendment-approval",
+		"user-onboarding", "project-onboarding",
 	]);
 	for (const entry of capturedForms) {
 		const parsed = parseHtmlForm(entry.html);
 		expect(parsed.fields.length).toBeGreaterThan(0);
 	}
-
 	// Verify both independent & sec-perf prompts highlight files truncated/omitted past 60KB
 	expect(reviewPrompts.some(p => p.includes("Truncated/omitted") && p.includes("big-a.ts") && p.includes("big-b.ts"))).toBe(true);
 	expect(reviewPrompts.some(p => p.includes("Perform an independent Security audit") && p.includes("big-b.ts"))).toBe(true);

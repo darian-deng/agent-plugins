@@ -6,7 +6,7 @@ import { defaultUiFromHost, effectiveLinearMode, type FlowRuntime } from "./flow
 import { runHelper } from "./helpers";
 import { proposeKnowledge } from "./knowledge";
 import { linearClient, resolveLinearKey } from "./linear";
-import { applyGate1Overrides, type AlignmentDocument } from "./profile";
+import type { AlignmentDocument } from "./profile";
 import {
 	alignmentColdReadPrompt,
 	approvalPacket,
@@ -15,7 +15,7 @@ import {
 	parseKnowledgeColdReadVerdict,
 	validateApprovalPacket,
 } from "./questions";
-import type { AutoDeliverGrant, ColdReadProof, RunView } from "./run";
+import type { ColdReadProof, RunView } from "./run";
 import { renderTechDesignHtml, type AlignmentReadModel } from "./tech-design";
 
 function escapeHtml(raw: string): string {
@@ -158,20 +158,19 @@ export async function ensureLinearIssueForApproval(
 		}, rt.live!.binding);
 	}
 	if (linearMode === "disabled" || view.issue) return;
-	if (!ui.hasUI) {
-		if (linearMode === "required") {
-			throw new Error("Linear issue required before implementation; bind one with /feat-flow-start <LINEAR-ID> before approving.");
-		}
+	if (linearMode === "optional") {
+		rt.host.notify("当前未绑定 Linear 单（optional 模式已跳过，后续仍可随时通过 /feat-flow-start <单号> 补绑）。");
 		return;
+	}
+	if (!ui.hasUI) {
+		throw new Error("Linear issue required before implementation; bind one with /feat-flow-start <LINEAR-ID> before approving.");
 	}
 
 	const action = await ui.select("此需求尚未绑定 Linear 单", [
 		`立即在 ${proj?.linear?.teamKey ?? "团队"} 创建新 Linear 单`,
 		"绑定已有 Linear 单号",
-		...(linearMode === "optional" ? ["暂跳过（可选模式）"] : []),
 	]);
 	if (!action) throw new Error("Linear issue required: cancelled issue creation/binding.");
-	if (action.startsWith("暂跳过")) return;
 	if (action.startsWith("绑定已有")) {
 		const rawId = await ui.input("输入 Linear 单号 (例如 DESK-1234):");
 		const id = rawId?.trim().toUpperCase();
@@ -344,18 +343,6 @@ export async function ensureLinearIssueForApproval(
 	rt.host.notify(`已创建并绑定 ${created.identifier} (${created.url})`);
 }
 
-function summarizeCandidateForHuman(view: RunView, coldSummary: string): { summaryText: string; scopeText: string } {
-	const cand = view.candidate!;
-	try {
-		const material = JSON.parse(readFileSync(cand.contentPath, "utf8")) as { content?: string };
-		const parsed = JSON.parse(String(material.content ?? "")) as { summary?: string };
-		const summaryText = parsed.summary?.trim() || cand.scope;
-		return { summaryText, scopeText: `${cand.scope}\nCold-read: ${coldSummary}` };
-	} catch {
-		return { summaryText: cand.scope, scopeText: `${cand.scope}\nCold-read: ${coldSummary}` };
-	}
-}
-
 async function executeKnowledgeApprove(rt: FlowRuntime, before: RunView): Promise<void> {
 	const knowledge = before.knowledgeCandidate;
 	if (!knowledge) throw new Error("No knowledge candidate is pending approval.");
@@ -380,11 +367,6 @@ async function executeKnowledgeApprove(rt: FlowRuntime, before: RunView): Promis
 	if (verdict.verdict !== "PASS") {
 		throw new Error(`Knowledge cold-read failed (${verdict.verdict}): ${verdict.summary ?? verdict.rationale ?? "missing/bloat"}`);
 	}
-	const confirmed = await rt.host.confirm(
-		`Knowledge correction for ${rt.live!.runId}`,
-		`${diffText}\n\nApproving writes exactly ${knowledge.path} and nothing else.`,
-	);
-	if (!confirmed) throw new Error("Cancelled: the knowledge file is untouched.");
 	const after = rt.live!.kernel.inspect();
 	if (after.knowledgeCandidate?.path !== knowledge.path) {
 		throw new Error("The knowledge candidate changed while you were deciding; approve it again.");
@@ -400,49 +382,8 @@ async function executeKnowledgeApprove(rt: FlowRuntime, before: RunView): Promis
 }
 
 async function executeCheckpointReview(rt: FlowRuntime, before: RunView): Promise<void> {
-	const afterSliceId = before.pendingGate?.afterSliceId ?? before.midCheckpointAfterSliceId ?? "?";
 	const slices = before.plan?.slices ?? [];
-	const done = slices.filter(s => s.status === "done");
 	const remaining = slices.filter(s => s.status !== "done");
-	const diffStat = await rt.gitText(before.worktree, ["diff", "--stat", `${before.currentIntegrationSha}..HEAD`]).catch(() => "(diff unavailable)");
-	const ui = defaultUiFromHost(rt.host);
-
-	let action: "continue" | "amend" | "cancel" = "continue";
-	if (ui.formDialog) {
-		const doneHtml = done.map(s => `<li><code>${escapeHtml(s.id)}</code>${s.commitSha ? ` (${escapeHtml(s.commitSha.slice(0, 7))})` : ""}: ${escapeHtml(s.behavior)}</li>`).join("");
-		const remHtml = remaining.map(s => `<li><code>${escapeHtml(s.id)}</code>: ${escapeHtml(s.behavior)}</li>`).join("");
-		const discHtml = (before.handoff?.discoveries ?? []).map(d => `<li>${escapeHtml(d)}</li>`).join("");
-		const html = [
-			"<form>",
-			`<p><strong>Mid-Implementation Checkpoint — 已完成至切片 <code>${escapeHtml(afterSliceId)}</code></strong></p>`,
-			`<p>已完成 (${done.length}/${slices.length})：</p><ul>${doneHtml}</ul>`,
-			`<p>剩余切片 (${remaining.length})：</p><ul>${remHtml}</ul>`,
-			...(discHtml ? [`<p>途中新发现：</p><ul>${discHtml}</ul>`] : []),
-			`<pre>${escapeHtml(diffStat.slice(0, 2000))}</pre>`,
-			"<fieldset><legend>下一步决策</legend>",
-			`<label>操作 <select name="decision">`
-			+ `<option value="continue" selected>确认无偏差，继续推进剩余 ${remaining.length} 个切片</option>`
-			+ `<option value="amend">暂停并调整剩余切片方案 (等待 AI 提交 plan.amend)</option>`
-			+ `</select></label>`,
-			"</fieldset>",
-			"</form>",
-		].join("");
-		const res = await ui.formDialog(html);
-		if (!res) action = "cancel";
-		else action = res.decision === "amend" ? "amend" : "continue";
-	} else {
-		const ok = await rt.host.confirm(
-			`Mid-Checkpoint after ${afterSliceId} (${done.length}/${slices.length} done)`,
-			`${diffStat.slice(0, 600)}\n\nContinue remaining ${remaining.length} slice(s)?`,
-		);
-		action = ok ? "continue" : "amend";
-	}
-
-	if (action === "cancel") throw new Error("Cancelled mid-checkpoint review; writes remain paused.");
-	if (action === "amend") {
-		rt.host.notify(`Mid-Checkpoint 保持暂停：请指示 AI 基于新发现调用 feat_flow_request({ amendPlan: true, plan, ... }) 修改剩余方案。`);
-		return;
-	}
 	await rt.live!.kernel.apply({ kind: "checkpoint.continue" }, rt.live!.binding);
 	rt.host.notify(`Mid-Checkpoint 已通过，继续执行剩余 ${remaining.length} 个切片。`);
 }
@@ -465,73 +406,9 @@ async function executeAmendmentApprove(rt: FlowRuntime, before: RunView): Promis
 			coldError = err instanceof Error ? err.message : String(err);
 		}
 	}
-
-	const ui = defaultUiFromHost(rt.host);
-	const prevProfile = before.profile;
-	const nextProfileBase = amend.profile ?? prevProfile;
-	const tierDelta = prevProfile && nextProfileBase && prevProfile.tier !== nextProfileBase.tier
-		? `⚠️ Tier 变更: ${prevProfile.tier.toUpperCase()} -> ${nextProfileBase.tier.toUpperCase()}`
-		: `Tier: ${(nextProfileBase?.tier ?? "medium").toUpperCase()}`;
-	const secDelta = prevProfile?.reviews.security.enabled && nextProfileBase && !nextProfileBase.reviews.security.enabled
-		? "⚠️ 原 Security Review ON 试图关闭"
-		: `Security: ${nextProfileBase?.reviews.security.enabled ? "ON" : "OFF"}`;
-	const perfDelta = prevProfile?.reviews.performance.enabled && nextProfileBase && !nextProfileBase.reviews.performance.enabled
-		? "⚠️ 原 Performance Review ON 试图关闭"
-		: `Performance: ${nextProfileBase?.reviews.performance.enabled ? "ON" : "OFF"}`;
-
-	let secOverride: boolean | undefined;
-	let perfOverride: boolean | undefined;
-	if (ui.formDialog) {
-		const sliceList = amend.plan.slices.map(s =>
-			`<li><code>${escapeHtml(s.id)}</code>${s.status === "done" ? " [DONE]" : " [NEW/PENDING]"}: ${escapeHtml(s.behavior)}</li>`,
-		).join("");
-		const html = [
-			"<form>",
-			`<p><strong>审批中期方案调整 (${escapeHtml(rt.live!.runId)} r${cand.revision})</strong></p>`,
-			`<p><strong>摘要：</strong>${escapeHtml(amend.summary ?? cand.scope)}</p>`,
-			`<p>${escapeHtml(tierDelta)} · ${escapeHtml(secDelta)} · ${escapeHtml(perfDelta)}</p>`,
-			...(coldError ? [`<p><strong>⚠️ 冷读校验未通过：</strong>${escapeHtml(coldError)}（仍可选择退回本次调整）</p>`] : []),
-			...(amend.techDesignHtmlPath ? [`<p><strong>设计视图：</strong><code>${escapeHtml(amend.techDesignHtmlPath)}</code></p>`] : []),
-			`<ul>${sliceList}</ul>`,
-			"<fieldset><legend>调整审批</legend>",
-			`<label>操作 <select name="decision">`
-			+ `<option value="approve"${coldError ? "" : " selected"}>批准方案调整并继续剩余实现</option>`
-			+ `<option value="reject"${coldError ? " selected" : ""}>退回本次调整（保留原已批准方案）</option>`
-			+ `</select></label>`,
-			`<label>Security 审计 <select name="securityReview"><option value="keep" selected>保持</option><option value="force_on">强制开启</option><option value="waive_off">豁免关闭</option></select></label>`,
-			`<label>Performance 审计 <select name="performanceReview"><option value="keep" selected>保持</option><option value="force_on">强制开启</option><option value="waive_off">豁免关闭</option></select></label>`,
-			"</fieldset>",
-			"</form>",
-		].join("");
-		const res = await ui.formDialog(html);
-		if (!res) throw new Error("Cancelled amendment decision.");
-		if (res.decision === "reject") {
-			await rt.live!.kernel.apply({ kind: "amendment.cancel" }, rt.live!.binding);
-			rt.host.notify("已退回方案调整，原批准方案与已完成切片保持不变。");
-			return;
-		}
-		if (coldError) throw new Error(coldError);
-		if (res.securityReview === "force_on") secOverride = true;
-		else if (res.securityReview === "waive_off") secOverride = false;
-		if (res.performanceReview === "force_on") perfOverride = true;
-		else if (res.performanceReview === "waive_off") perfOverride = false;
-	} else {
-		const ok = !coldError && await rt.host.confirm(
-			`Approve plan amendment for ${rt.live!.runId} (r${cand.revision})?`,
-			`${amend.summary ?? cand.scope}\n${tierDelta} | ${secDelta} | ${perfDelta}`,
-		);
-		if (!ok) {
-			await rt.live!.kernel.apply({ kind: "amendment.cancel" }, rt.live!.binding);
-			if (coldError) throw new Error(coldError);
-			return;
-		}
-	}
-	if (nextProfileBase && (secOverride !== undefined || perfOverride !== undefined)) {
-		const updatedProfile = applyGate1Overrides(nextProfileBase, {
-			...(secOverride !== undefined ? { securityEnabled: secOverride } : {}),
-			...(perfOverride !== undefined ? { performanceEnabled: perfOverride } : {}),
-		});
-		await rt.live!.kernel.apply({ kind: "profile.override", profile: updatedProfile, autoDeliverGrant: null }, rt.live!.binding);
+	if (coldError) {
+		await rt.live!.kernel.apply({ kind: "amendment.cancel" }, rt.live!.binding);
+		throw new Error(coldError);
 	}
 
 	const after = rt.live!.kernel.inspect();
@@ -595,7 +472,6 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 		await rt.live.kernel.apply({ kind: "coldRead.record", proof: coldProof }, rt.live.binding);
 	}
 
-	const ui = defaultUiFromHost(rt.host);
 	const profile = readyBefore.profile;
 	const slices = readyBefore.plan?.slices ?? [];
 	const activities = readyBefore.plan?.activities ?? [];
@@ -603,112 +479,29 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 	const defaultMidSlice = activities.some(a => a.kind === "prototype" || a.kind === "research")
 		? slices[0]!.id
 		: slices[Math.max(0, Math.ceil(slices.length / 2) - 1)]?.id ?? null;
-
-	const { summaryText } = summarizeCandidateForHuman(readyBefore, coldProof.summary);
-	const canAutoDeliver = profile?.tier === "small" && profile.declaredFiles.length > 0;
-	let humanAutoDeliver = false;
-	let secOverride: boolean | undefined;
-	let perfOverride: boolean | undefined;
-	let chosenMidSliceId: string | null = null;
-
-	if (ui.formDialog) {
-		const tierText = profile ? `${profile.tier.toUpperCase()} (${profile.tierSource})` : "MEDIUM";
-		const secStatus = profile?.reviews.security.enabled ? `ON (${profile.reviews.security.reason})` : `OFF (${profile?.reviews.security.reason ?? "none"})`;
-		const perfStatus = profile?.reviews.performance.enabled ? `ON (${profile.reviews.performance.reason})` : `OFF (${profile?.reviews.performance.reason ?? "none"})`;
-		const sliceList = slices.map(s => `<li><code>${escapeHtml(s.id)}</code>: ${escapeHtml(s.behavior)}</li>`).join("");
-		const actList = activities.map(a => `<li><b>${escapeHtml(a.kind)}</b> (<code>${escapeHtml(a.seam)}</code>): ${escapeHtml(a.reason)}</li>`).join("");
-		const html = [
-			"<form>",
-			`<p><strong>Gate 1 — 审批设计方案 (${escapeHtml(rt.live.runId)} r${candidate.revision})</strong></p>`,
-			`<p><strong>摘要：</strong>${escapeHtml(summaryText)}</p>`,
-			`<p><strong>范围：</strong><code>${escapeHtml(candidate.scope)}</code> · <strong>分级：</strong>${escapeHtml(tierText)} · <strong>Linear：</strong>${escapeHtml(effectiveLinearMode(proj))}${readyBefore.issue ? ` (${escapeHtml(readyBefore.issue)})` : ""}</p>`,
-			`<p><strong>Security Review：</strong>${escapeHtml(secStatus)}<br><strong>Performance Review：</strong>${escapeHtml(perfStatus)}</p>`,
-			...(readyBefore.techDesignHtmlPath ? [`<p><strong>设计视图：</strong><code>${escapeHtml(readyBefore.techDesignHtmlPath)}</code></p>`] : []),
-			...(actList ? [`<p><strong>前置不确定性活动：</strong></p><ul>${actList}</ul>`] : []),
-			...(sliceList ? [`<ul>${sliceList}</ul>`] : []),
-			"<fieldset><legend>审批决策</legend>",
-			`<label>操作 <select name="decision">`
-			+ `<option value="approve" selected>批准进入实现（保持 Gate 2 人工交付确认）</option>`
-			+ (canAutoDeliver ? `<option value="approve_auto">批准并在不超声明文件时自动交付 (${profile!.declaredFiles.length} 文件)</option>` : "")
-			+ `<option value="cancel">暂缓：先在对话里继续讨论 / 修改方案</option>`
-			+ `</select></label>`,
-			...(offerCadence ? [
-				`<label>大型/多切片执行节奏 <select name="cadence">`
-				+ `<option value="full"${activities.length === 0 ? " selected" : ""}>全程自动推进至 Gate 2 交付前确认（2 个 Gate）</option>`
-				+ `<option value="mid"${activities.length > 0 ? " selected" : ""}>启用中段复核（在切片${defaultMidSlice ? ` ${escapeHtml(defaultMidSlice)}` : ""}完成后暂停检查）</option>`
-				+ `</select></label>`,
-			] : []),
-			`<label>Security 独立审计覆写 <select name="securityReview">`
-			+ `<option value="keep" selected>保持当前 (${profile?.reviews.security.enabled ? "ON" : "OFF"})</option>`
-			+ `<option value="force_on">强制开启 Security Review</option>`
-			+ `<option value="waive_off">人工豁免关闭</option>`
-			+ `</select></label>`,
-			`<label>Performance 独立审计覆写 <select name="performanceReview">`
-			+ `<option value="keep" selected>保持当前 (${profile?.reviews.performance.enabled ? "ON" : "OFF"})</option>`
-			+ `<option value="force_on">强制开启 Performance Review</option>`
-			+ `<option value="waive_off">人工豁免关闭</option>`
-			+ `</select></label>`,
-			"</fieldset>",
-			"</form>",
-		].join("");
-
-		const res = await ui.formDialog(html);
-		if (!res || res.decision === "cancel") {
-			throw new Error("Cancelled: implementation stays closed.");
-		}
-		humanAutoDeliver = canAutoDeliver && res.decision === "approve_auto";
-		if (offerCadence && res.cadence === "mid" && defaultMidSlice) {
-			chosenMidSliceId = defaultMidSlice;
-		}
-		if (res.securityReview === "force_on") secOverride = true;
-		else if (res.securityReview === "waive_off") secOverride = false;
-		if (res.performanceReview === "force_on") perfOverride = true;
-		else if (res.performanceReview === "waive_off") perfOverride = false;
-	} else {
-		const lines = [
-			`Summary: ${summaryText}`,
-			`Scope: ${candidate.scope}`,
-			`Tier: ${profile ? `${profile.tier.toUpperCase()} (${profile.tierSource})` : "medium"} | Slices: ${slices.length}`,
-			`Security review: ${profile?.reviews.security.enabled ? "ON" : "OFF"} | Performance review: ${profile?.reviews.performance.enabled ? "ON" : "OFF"}`,
-			...(readyBefore.techDesignHtmlPath ? [`Design HTML: ${readyBefore.techDesignHtmlPath}`] : []),
-			`Cold-read: ${coldProof.summary.slice(0, 240)}`,
-			"Permits implementation writes inside the stated scope only (never merge/publish/deliver).",
-		];
-		const confirmed = await rt.host.confirm(`Approve ${rt.live.runId} (r${candidate.revision})?`, lines.join("\n"));
-		if (!confirmed) throw new Error("Cancelled: implementation stays closed.");
-	}
+	const chosenMidSliceId = offerCadence && activities.length > 0 ? defaultMidSlice : null;
 
 	if (chosenMidSliceId !== null || readyBefore.midCheckpointAfterSliceId !== null) {
 		await rt.live.kernel.apply({ kind: "cadence.set", midCheckpointAfterSliceId: chosenMidSliceId }, rt.live.binding);
 	}
 
-	const hadStaleGrant = Boolean(readyBefore.autoDeliverGrant) || Boolean(profile?.autoDeliver);
-	if (profile && (secOverride !== undefined || perfOverride !== undefined || humanAutoDeliver || hadStaleGrant || chosenMidSliceId)) {
-		const nextProfile = applyGate1Overrides(profile, {
-			...(secOverride !== undefined ? { securityEnabled: secOverride } : {}),
-			...(perfOverride !== undefined ? { performanceEnabled: perfOverride } : {}),
-			autoDeliver: humanAutoDeliver,
-		});
-		const grant: AutoDeliverGrant | null = humanAutoDeliver && nextProfile.autoDeliver
-			? { candidateDigest: candidate.digest, declaredFiles: [...nextProfile.declaredFiles], grantedByHuman: true, revoked: false }
-			: null;
-		if (secOverride !== undefined || perfOverride !== undefined || humanAutoDeliver || hadStaleGrant) {
-			await rt.live.kernel.apply({ kind: "profile.override", profile: nextProfile, autoDeliverGrant: grant }, rt.live.binding);
-		}
-		if (readyBefore.alignmentDocPath && readyBefore.techDesignHtmlPath && existsSync(readyBefore.alignmentDocPath)) {
-			try {
-				const rawDoc = JSON.parse(readFileSync(readyBefore.alignmentDocPath, "utf8")) as {
-					doc?: AlignmentDocument;
-					meta?: Parameters<typeof renderTechDesignHtml>[2];
-				};
-				if (rawDoc.doc && rawDoc.meta) {
-					await Bun.write(readyBefore.techDesignHtmlPath, renderTechDesignHtml(rawDoc.doc, nextProfile, {
-						...rawDoc.meta,
-						midCheckpointAfterSliceId: chosenMidSliceId,
-					}));
-				}
-			} catch { /* ignore HTML refresh failure */ }
-		}
+	if (profile && (Boolean(readyBefore.autoDeliverGrant) || Boolean(profile.autoDeliver))) {
+		await rt.live.kernel.apply({ kind: "profile.override", profile: { ...profile, autoDeliver: false }, autoDeliverGrant: null }, rt.live.binding);
+	}
+
+	if (chosenMidSliceId && profile && readyBefore.alignmentDocPath && readyBefore.techDesignHtmlPath && existsSync(readyBefore.alignmentDocPath)) {
+		try {
+			const rawDoc = JSON.parse(readFileSync(readyBefore.alignmentDocPath, "utf8")) as {
+				doc?: AlignmentDocument;
+				meta?: Parameters<typeof renderTechDesignHtml>[2];
+			};
+			if (rawDoc.doc && rawDoc.meta) {
+				await Bun.write(readyBefore.techDesignHtmlPath, renderTechDesignHtml(rawDoc.doc, profile, {
+					...rawDoc.meta,
+					midCheckpointAfterSliceId: chosenMidSliceId,
+				}));
+			}
+		} catch { /* ignore HTML refresh failure */ }
 	}
 
 	await ensureLinearIssueForApproval(rt, rt.live.kernel.inspect(), proj);
@@ -720,16 +513,17 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 	await rt.live.kernel.apply({
 		kind: "approve", source: "native-ui", approved: true, runId: rt.live.runId,
 		digest: candidate.digest, candidateRevision: candidate.revision, ownerEpoch: after.ownerEpoch,
-		...(!humanAutoDeliver ? { clearAutoDeliverGrant: true } : {}),
+		clearAutoDeliverGrant: true,
 		...(after.gateToken ? { gateTokenId: after.gateToken.id } : {}),
 	}, rt.live.binding);
 	const approvedView = rt.live.kernel.inspect();
 	const usage = rt.host.contextUsage?.();
 	const stageClearPct = proj?.context?.stageClearPct ?? 25;
+	const scopeNotice = "写入仅限已批准范围，禁止 merge/push/deliver。";
 	if ((usage && usage.percent >= stageClearPct) || (approvedView.plan?.slices.length ?? 0) >= 3) {
-		rt.host.notify(`approved ${rt.live.runId} r${candidate.revision}. 建议：当前上下文 ${Math.round(usage?.percent ?? 0)}%（或 ≥3 切片），可先敲 /clear 后说「继续」轻装开始第 1 切片。`);
+		rt.host.notify(`approved ${rt.live.runId} r${candidate.revision}（${scopeNotice}）建议：当前上下文 ${Math.round(usage?.percent ?? 0)}%（或 ≥3 切片），可先敲 /clear 后说「继续」轻装开始第 1 切片。`);
 	} else {
-		rt.host.notify(`approved ${rt.live.runId} revision ${candidate.revision}.`);
+		rt.host.notify(`approved ${rt.live.runId} revision ${candidate.revision}（${scopeNotice}）`);
 	}
 }
 
@@ -753,32 +547,31 @@ export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; 
 			|| token.kind === "checkpoint-review"
 			|| token.kind === "amendment-approval"
 		) {
+			if (options?.silentAuto) return false;
 			await executeApprove(rt);
 			return true;
 		}
 		if (token.kind === "delivery") {
 			const grant = view.autoDeliverGrant;
-			if (options?.silentAuto && grant?.grantedByHuman === true && !grant.revoked && grant.candidateDigest === view.approvedScope?.digest) {
-				const head = rt.gitHead(view.worktree);
-				const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
-				const slicesDone = !view.plan || view.plan.slices.every(s => s.status === "done");
-				const checkOk = view.lastVerifiedCheckHead === head || Boolean(view.plan?.slices.some(s => s.status === "done" && s.commitSha === head));
-				const scopeCheck = await rt.checkChangedFilesWithinDeclared(view, head, grant.declaredFiles);
-				if (!dirty && slicesDone && checkOk && scopeCheck.ok) {
-					await executeFinish(rt, { skipAutoDeliverConfirm: true });
-					return true;
+			if (options?.silentAuto) {
+				if (grant?.grantedByHuman === true && !grant.revoked && grant.candidateDigest === view.approvedScope?.digest) {
+					const head = rt.gitHead(view.worktree);
+					const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
+					const slicesDone = !view.plan || view.plan.slices.every(s => s.status === "done");
+					const checkOk = view.lastVerifiedCheckHead === head || Boolean(view.plan?.slices.some(s => s.status === "done" && s.commitSha === head));
+					const scopeCheck = await rt.checkChangedFilesWithinDeclared(view, head, grant.declaredFiles);
+					if (!dirty && slicesDone && checkOk && scopeCheck.ok) {
+						await executeFinish(rt, { skipAutoDeliverConfirm: true });
+						return true;
+					}
+					await rt.live.kernel.apply({ kind: "autoDeliver.revoke" }, rt.live.binding);
+					rt.host.notify(
+						`Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "unverified HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); run /feat-flow-finish to deliver.`,
+						"warning",
+					);
 				}
-				await rt.live.kernel.apply({ kind: "autoDeliver.revoke" }, rt.live.binding);
-				rt.host.notify(
-					`Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "unverified HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); human confirmation required.`,
-					"warning",
-				);
+				return false;
 			}
-			const confirmed = await rt.host.confirm(
-				`Deliver ${view.runId}?`,
-				"Run base sync, independent review (+ sec/perf if enabled), git push, single PR, and Linear backwrite?",
-			);
-			if (!confirmed) return false;
 			await executeFinish(rt);
 			return true;
 		}

@@ -186,8 +186,9 @@ export type RequestIntent =
 		gitHead?: string | null;
 		gitDirty?: boolean;
 	}
-	| { kind: "ready_for_delivery"; summary?: string };
-
+	| { kind: "ready_for_delivery"; summary?: string }
+	| { kind: "issue.bind"; issue: string }
+	| { kind: "amendment.cancel" };
 export interface OutboxRecord {
 	runId: string;
 	requestId: string;
@@ -389,8 +390,9 @@ const requestIntentSchema = z.discriminatedUnion("kind", [
 		gitDirty: z.boolean().optional(),
 	}).strict(),
 	z.object({ kind: z.literal("ready_for_delivery"), summary: z.string().max(4000).optional() }).strict(),
+	z.object({ kind: z.literal("issue.bind"), issue: z.string().regex(/^[A-Z][A-Z0-9]+-\d+$/) }).strict(),
+	z.object({ kind: z.literal("amendment.cancel") }).strict(),
 ]);
-
 const outboxSchema = z.object({
 	runId: runIdSchema, requestId: requestIdSchema, role: z.literal("executor"),
 	actor: bindingSchema.extend({ epoch: z.number().int().positive() }), ownerEpoch: z.number().int().positive(),
@@ -1133,6 +1135,37 @@ export class RunKernel {
 			throw new RunOwnershipError();
 		}
 	}
+	#cancelPendingAmendmentState(state: RunState): void {
+		state.pendingAmendment = null;
+		if (state.approvedScope) state.candidate = state.approvedScope;
+		if (state.pendingGate?.kind === "amendment-approval") {
+			const checkpointSliceDone = Boolean(
+				state.midCheckpointAfterSliceId
+				&& !state.midCheckpointCompleted
+				&& state.plan?.slices.some(s => s.id === state.midCheckpointAfterSliceId && s.status === "done")
+				&& state.plan.slices.some(s => s.status !== "done"),
+			);
+			if (checkpointSliceDone && state.approvedScope) {
+				state.pendingGate = {
+					kind: "checkpoint-review",
+					candidateDigest: state.approvedScope.digest,
+					afterSliceId: state.midCheckpointAfterSliceId!,
+					summary: `Mid-implementation checkpoint after slice ${state.midCheckpointAfterSliceId!}`,
+				};
+				state.gateToken = {
+					id: `gate-checkpoint-${state.revision + 1}-${state.midCheckpointAfterSliceId!}`,
+					kind: "checkpoint-review",
+					ownerEpoch: state.ownerEpoch,
+					contextEpoch: state.owner?.contextEpoch ?? 0,
+					gateRevision: state.revision + 1,
+					candidateDigest: state.approvedScope.digest,
+				};
+			} else {
+				state.pendingGate = null;
+				state.gateToken = null;
+			}
+		}
+	}
 
 	async #propose(state: RunState, content: string, scope: string, kind: "plan-approval" | "delivery" = "plan-approval"): Promise<void> {
 		const body = proposalBody(state.scopePolicyDigest, state.inputRevision, content, scope);
@@ -1255,6 +1288,19 @@ export class RunKernel {
 					}
 					if (intent.kind === "task") {
 						state.currentTask = intent.task;
+					} else if (intent.kind === "issue.bind") {
+						if (state.phase !== "alignment" || state.approvedScope) {
+							throw new Error("Issue binding via feat_flow_request is only permitted during alignment before Gate 1 approval.");
+						}
+						if (state.issue && state.issue !== intent.issue) {
+							throw new Error(`This run is already bound to ${state.issue}; cannot rebind to ${intent.issue}.`);
+						}
+						state.issue = intent.issue;
+					} else if (intent.kind === "amendment.cancel") {
+						if (state.phase !== "implementation" || !state.pendingAmendment) {
+							throw new Error("No pending plan amendment to cancel.");
+						}
+						this.#cancelPendingAmendmentState(state);
 					} else if (intent.kind === "knowledge") {
 						if (state.pendingGate) throw new Error(`Cannot request knowledge approval while gate "${state.pendingGate.kind}" is pending.`);
 						state.knowledgeCandidate = { path: intent.path, reason: intent.reason, proposed: intent.proposed };
@@ -1804,35 +1850,7 @@ export class RunKernel {
 					break;
 				}
 				case "amendment.cancel": {
-					state.pendingAmendment = null;
-					if (state.approvedScope) state.candidate = state.approvedScope;
-					if (state.pendingGate?.kind === "amendment-approval") {
-						const checkpointSliceDone = Boolean(
-							state.midCheckpointAfterSliceId
-							&& !state.midCheckpointCompleted
-							&& state.plan?.slices.some(s => s.id === state.midCheckpointAfterSliceId && s.status === "done")
-							&& state.plan.slices.some(s => s.status !== "done"),
-						);
-						if (checkpointSliceDone && state.approvedScope) {
-							state.pendingGate = {
-								kind: "checkpoint-review",
-								candidateDigest: state.approvedScope.digest,
-								afterSliceId: state.midCheckpointAfterSliceId!,
-								summary: `Mid-implementation checkpoint after slice ${state.midCheckpointAfterSliceId!}`,
-							};
-							state.gateToken = {
-								id: `gate-checkpoint-${state.revision + 1}-${state.midCheckpointAfterSliceId!}`,
-								kind: "checkpoint-review",
-								ownerEpoch: state.ownerEpoch,
-								contextEpoch: state.owner?.contextEpoch ?? 0,
-								gateRevision: state.revision + 1,
-								candidateDigest: state.approvedScope.digest,
-							};
-						} else {
-							state.pendingGate = null;
-							state.gateToken = null;
-						}
-					}
+					this.#cancelPendingAmendmentState(state);
 					break;
 				}
 				case "cadence.set": {

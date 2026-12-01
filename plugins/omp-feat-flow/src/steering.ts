@@ -1,6 +1,7 @@
 import type { ContextUsage } from "@oh-my-pi/pi-coding-agent";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { effectiveLinearMode } from "./flow-context";
 import { STEERING_INTENT_HINTS } from "./intents";
 import type { AlignmentDocument } from "./profile";
 import type { RunView } from "./run";
@@ -212,13 +213,21 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 				`[feat-flow · Plan Gate Pending · ${view.runId}]`,
 				"Plan candidate is submitted and awaiting human review. Writes stay CLOSED.",
 				"Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, share the HTML alignment doc path if present, then STOP and invite the user to review/discuss and run /feat-flow-approve when ready.",
+				`If the user asks to revise or translate the design/HTML, re-submit ${STEERING_INTENT_HINTS.alignFastOrFull} with updated plan + signals + alignmentDoc (do NOT re-submit boundaries or edit .html via write/eval).`,
 				...(view.techDesignHtmlPath ? [`HTML alignment doc generated at: ${view.techDesignHtmlPath}`] : []),
 			].join("\n");
 		}
 		const open = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
+		const linearMode = effectiveLinearMode(view.project?.config);
+		const issueHint = view.issue
+			? `Linear issue: ${view.issue}.`
+			: linearMode === "disabled"
+				? "Linear issue: disabled."
+				: `Linear issue: unbound (mode: ${linearMode}). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue, create one now via your \`linear\` MCP tools${linearMode === "optional" ? ", or skip" : ""}, then record it with ${STEERING_INTENT_HINTS.issue}.`;
 		return [
 			`[feat-flow · Align Stage · ${view.runId} · ctx ${pct}]`,
 			...(view.initialTask ? [`Requirement goal: ${view.initialTask}`] : []),
+			issueHint,
 			"Writes are CLOSED (`bash` and `eval` are blocked — do NOT run `--help` via `bash`). Use read-only tools (`read`/`grep`/`glob`/read-only MCP tools) and read-only `scout` subagents + `wait` for discovery.",
 			`Method reference (read on demand, private pack): ${methodFile("grilling")} and ${methodFile("domain-modeling")}.`,
 			`Open boundaries (${open.length}): ${open.join(", ") || "none"}.`,
@@ -238,7 +247,7 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 		if (gateKind === "amendment-approval") {
 			return [
 				`[feat-flow · Plan Amendment Pending · ${view.runId}]`,
-				"Amended plan is awaiting human approval (/feat-flow-approve). Summarize the delta and STOP.",
+				`Amended plan is awaiting human approval (/feat-flow-approve). Summarize the delta and STOP. If the user rejects this amendment and asks to keep the original plan, call ${STEERING_INTENT_HINTS.cancelAmendment}.`,
 			].join("\n");
 		}
 		if (gateKind === "delivery") {

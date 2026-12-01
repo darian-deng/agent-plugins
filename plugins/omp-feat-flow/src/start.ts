@@ -26,8 +26,22 @@ import {
 	isCmuxEnabled,
 	selectWorkspace,
 	shellQuote,
+	type Run,
 } from "./workspace";
 
+function scheduleSurfaceClose(surfaceId: string, runCmd: Run, isInjectedRun: boolean): void {
+	if (isInjectedRun) {
+		void runCmd("cmux", ["close-surface", "--surface", surfaceId, "--force"]).catch(() => {});
+		return;
+	}
+	try {
+		const child = Bun.spawn(
+			["sh", "-c", "sleep 0.4 && cmux close-surface --surface \"$1\" --force >/dev/null 2>&1 || true", "_", surfaceId],
+			{ stdout: "ignore", stderr: "ignore" },
+		);
+		child.unref();
+	} catch { /* ignore */ }
+}
 function escapeRegExp(raw: string): string {
 	return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -437,6 +451,8 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 				startCommand: "omp",
 				...(foundRun.initialTask ? { displayTitle: foundRun.initialTask } : {}),
 				launchNonce,
+				currentWorkspaceId: process.env.CMUX_WORKSPACE_ID ?? null,
+				currentSurfaceId: process.env.CMUX_SURFACE_ID ?? null,
 			}, runCmd);
 			if (recreated.handoff === "switched") {
 				await recordProvisionedWorkspace(location.commonDir, foundRun.runId, {
@@ -447,7 +463,12 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 					continuation: recreated.continuation,
 					handoff: recreated.handoff,
 				});
-				rt.host.notify(`需求 ${foundRun.runId} 已存在于 ${launchCwd}（原工作区已关闭），已新建 cmux 工作区并切换过去。`);
+				if (recreated.replacedSurfaceId) {
+					scheduleSurfaceClose(recreated.replacedSurfaceId, runCmd, Boolean(rt.host.workspace.run));
+				}
+				rt.host.notify(recreated.adoptedCurrent
+					? `已将当前工作区移入 Feature 分组并切入 ${foundRun.runId} worktree (${launchCwd})。`
+					: `需求 ${foundRun.runId} 已存在于 ${launchCwd}（原工作区已关闭），已在 Feature 分组新建工作区并切换过去。`);
 				return true;
 			}
 			return false;
@@ -473,6 +494,8 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 			startCommand: initialTask ? `omp ${shellQuote("请查看 feat-flow 恢复摘要并开始对齐当前需求。")}` : "omp",
 			...(initialTask ? { displayTitle: initialTask } : {}),
 			launchNonce,
+			currentWorkspaceId: process.env.CMUX_WORKSPACE_ID ?? null,
+			currentSurfaceId: process.env.CMUX_SURFACE_ID ?? null,
 		}, runCmd);
 		const wsState = {
 			workspaceId: receipt.workspaceId,
@@ -483,14 +506,23 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 			handoff: receipt.handoff,
 		};
 		await recordProvisionedWorkspace(location.commonDir, activeSlug, wsState).catch(async error => {
-			if (receipt.workspaceId && receipt.ownedByRun) await closeWorkspace(receipt.workspaceId, runCmd).catch(() => {});
+			if (receipt.workspaceId && receipt.ownedByRun && !receipt.adoptedCurrent) {
+				await closeWorkspace(receipt.workspaceId, runCmd).catch(() => {});
+			} else if (receipt.adoptedCurrent && receipt.surfaceId) {
+				await runCmd("cmux", ["close-surface", "--surface", receipt.surfaceId, "--force"]).catch(() => {});
+			}
 			throw error;
 		});
 		return receipt;
 	}, { retries: 30, retryDelayMs: 10 });
 
 	if (wsReceipt.handoff === "switched") {
-		rt.host.notify(`已为 ${activeSlug} 建立 worktree (${repo.worktree}) 并切入 cmux 工作区 ${wsReceipt.workspaceId}。`);
+		if (wsReceipt.replacedSurfaceId) {
+			scheduleSurfaceClose(wsReceipt.replacedSurfaceId, runCmd, Boolean(rt.host.workspace.run));
+		}
+		rt.host.notify(wsReceipt.adoptedCurrent
+			? `已将当前工作区移入 Feature 分组并切入 ${activeSlug} worktree (${repo.worktree})。`
+			: `已为 ${activeSlug} 建立 worktree (${repo.worktree}) 并切入 Feature 分组工作区 ${wsReceipt.workspaceId}。`);
 	} else {
 		// Non-cmux launcher never claims RunOwner in the main checkout; user enters the provisioned worktree to start working.
 		rt.host.notify(`run ${activeSlug} provisioned at ${repo.worktree}; continue with: ${wsReceipt.continuation}`);

@@ -83,3 +83,92 @@ test("two repositories with identical runId produce distinct ownership markers a
 
 	expect(await selectWorkspace("manual-ws", runner(true, undefined, manualListing))).toBe(true);
 });
+
+test("Strategy A adopts single-surface workspace into Feature group and isolates multi-surface workspace", async () => {
+	const calls: string[] = [];
+	const marker = ownershipMarker("desk-1", request.repoIdentity, "nonce-a");
+	const makeRun = (surfaceCount: number, existingDesc: string | null = null, failRename = false): Run => async (command, args) => {
+		calls.push([command, ...args].join(" "));
+		const joined = args.join(" ");
+		if (joined.includes("workspace-group list")) {
+			return { code: 0, stdout: JSON.stringify({ groups: [{ ref: "workspace_group:1", name: "Feature", idempotency_key: "feature" }] }), stderr: "" };
+		}
+		if (joined.includes("workspace-group add")) return { code: 0, stdout: "{}", stderr: "" };
+		if (joined.includes("tree --workspace ws-cur")) {
+			return {
+				code: 0,
+				stdout: JSON.stringify({ windows: [{ workspaces: [{ id: "ws-cur", description: existingDesc, panes: [{ surface_count: surfaceCount }] }] }] }),
+				stderr: "",
+			};
+		}
+		if (joined.includes("workspace-action")) return { code: failRename && joined.includes("rename") ? 1 : 0, stdout: "{}", stderr: "" };
+		if (joined.includes("new-surface")) return { code: 0, stdout: JSON.stringify({ surface_id: "surf-new" }), stderr: "" };
+		if (joined.includes("workspace list")) {
+			return {
+				code: 0,
+				stdout: JSON.stringify({
+					workspaces: [
+						{ id: "ws-cur", description: marker, current_directory: request.worktree },
+						{ id: "ws-new", description: marker, current_directory: request.worktree },
+					],
+				}),
+				stderr: "",
+			};
+		}
+		if (joined.includes("workspace create")) return { code: 0, stdout: JSON.stringify({ workspace_id: "ws-new" }), stderr: "" };
+		return { code: 1, stdout: "", stderr: "unexpected" };
+	};
+
+	const adopted = await ensureWorkspace({
+		...request,
+		launchNonce: "nonce-a",
+		currentWorkspaceId: "ws-cur",
+		currentSurfaceId: "surf-old",
+	}, makeRun(1));
+	expect(adopted).toMatchObject({
+		mode: "cmux",
+		handoff: "switched",
+		verified: true,
+		workspaceId: "ws-cur",
+		surfaceId: "surf-new",
+		adoptedCurrent: true,
+		replacedSurfaceId: "surf-old",
+	});
+	expect(calls.some(c => c.includes("workspace-group add --group workspace_group:1 --workspace ws-cur"))).toBe(true);
+	expect(calls.some(c => c.includes("--working-directory /tmp/flow/source-worktrees/desk-1"))).toBe(true);
+
+	calls.length = 0;
+	const forked = await ensureWorkspace({
+		...request,
+		launchNonce: "nonce-a",
+		currentWorkspaceId: "ws-cur",
+		currentSurfaceId: "surf-old",
+	}, makeRun(2));
+	expect(forked).toMatchObject({
+		mode: "cmux",
+		handoff: "switched",
+		verified: true,
+		workspaceId: "ws-new",
+		adoptedCurrent: false,
+		replacedSurfaceId: null,
+	});
+	expect(calls.some(c => c.includes("workspace create") && c.includes("--group workspace_group:1"))).toBe(true);
+	calls.length = 0;
+	const rolledBack = await ensureWorkspace({
+		...request,
+		launchNonce: "nonce-a",
+		currentWorkspaceId: "ws-cur",
+		currentSurfaceId: "surf-old",
+	}, makeRun(1, "user scratch notes", true));
+	expect(rolledBack).toMatchObject({
+		mode: "cmux",
+		handoff: "switched",
+		verified: true,
+		workspaceId: "ws-new",
+		adoptedCurrent: false,
+		replacedSurfaceId: null,
+	});
+	// Mid-flight adoption failure must close the stray surface and restore the pre-adoption description before falling back.
+	expect(calls.some(c => c.includes("close-surface --surface surf-new --force"))).toBe(true);
+	expect(calls.some(c => c.includes("set-description --description user scratch notes"))).toBe(true);
+});

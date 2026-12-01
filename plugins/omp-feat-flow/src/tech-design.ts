@@ -30,6 +30,7 @@ export interface AlignmentReadModel {
 		label: string;
 		kind: "auto" | "gate" | "review" | "optional";
 		detail: string;
+		reviewOn?: boolean;
 	}>;
 }
 
@@ -69,14 +70,14 @@ function buildWorkflowSteps(profile: RequirementProfile, meta: AlignmentMeta): A
 		});
 	}
 	if (profile.reviews.security.enabled) {
-		steps.push({ id: "sec-review", label: "Security Review: ON", kind: "review", detail: profile.reviews.security.reason });
+		steps.push({ id: "sec-review", label: "Security Review: ON", kind: "review", detail: profile.reviews.security.reason, reviewOn: true });
 	} else {
-		steps.push({ id: "sec-review", label: "Security Review: OFF", kind: "review", detail: profile.reviews.security.reason });
+		steps.push({ id: "sec-review", label: "Security Review: OFF", kind: "review", detail: profile.reviews.security.reason, reviewOn: false });
 	}
 	if (profile.reviews.performance.enabled) {
-		steps.push({ id: "perf-review", label: "Performance Review: ON", kind: "review", detail: profile.reviews.performance.reason });
+		steps.push({ id: "perf-review", label: "Performance Review: ON", kind: "review", detail: profile.reviews.performance.reason, reviewOn: true });
 	} else {
-		steps.push({ id: "perf-review", label: "Performance Review: OFF", kind: "review", detail: profile.reviews.performance.reason });
+		steps.push({ id: "perf-review", label: "Performance Review: OFF", kind: "review", detail: profile.reviews.performance.reason, reviewOn: false });
 	}
 	steps.push({
 		id: "delivery-gate",
@@ -241,7 +242,82 @@ export function wrapSvgLabel(text: string, maxUnits: number): [string, string | 
 	return [line1, clipSvgLabel(rest, maxUnits)];
 }
 
-function renderWorkflowSvg(steps: AlignmentReadModel["workflowSteps"]): string {
+function isChineseAlignmentDoc(doc: AlignmentDocument): boolean {
+	const sample = [doc.tldr, doc.problem, doc.goals[0] ?? "", doc.mechanism.overview].join(" ");
+	const hanCount = (sample.match(/[\u4e00-\u9fff]/g) ?? []).length;
+	return hanCount >= 4;
+}
+
+function localizeWorkflowStep(
+	step: AlignmentReadModel["workflowSteps"][number],
+	profile: RequirementProfile,
+	meta: AlignmentMeta,
+	isZh: boolean,
+): { label: string; detail: string; badge: string } {
+	if (!isZh) {
+		const badge = step.kind === "gate" ? "HUMAN GATE" : step.kind === "review" ? "INDEPENDENT" : step.kind === "optional" ? "OPTIONAL" : "AUTO";
+		return { label: step.label, detail: step.detail, badge };
+	}
+	const badge = step.kind === "gate" ? "人工卡点" : step.kind === "review" ? "独立审计" : step.kind === "optional" ? "可选" : "自动";
+	const tierZh = profile.tier === "small" ? "小型" : profile.tier === "medium" ? "中型" : "大型";
+	switch (step.id) {
+		case "align":
+			return {
+				label: meta.isAmendment ? "调整后续方案" : "需求边界对齐",
+				detail: `${tierZh}分级 · 共 ${meta.slices.length} 个串行切片`,
+				badge,
+			};
+		case "plan-gate":
+			return {
+				label: meta.isAmendment ? "审批：调整计划" : "Gate 1：审批方案",
+				detail: meta.issue ? `已绑单 ${meta.issue}` : meta.linearMode === "required" ? "待绑定/新建 Linear 单" : "Linear 可选/未绑单",
+				badge,
+			};
+		case "implement":
+			return {
+				label: `串行开发（${meta.slices.length} 步）`,
+				detail: "按 TDD 红绿循环推进，每步经宿主校验后提交",
+				badge,
+			};
+		case "mid-checkpoint":
+			return {
+				label: `中段检查（${meta.midCheckpointAfterSliceId ?? ""} 后）`,
+				detail: "完成前半程后人工核查，确认无偏差再继续后续切片",
+				badge,
+			};
+		case "sec-review":
+			return {
+				label: step.reviewOn ? "安全审计：开启" : "安全审计：关闭",
+				detail: profile.reviews.security.reason,
+				badge,
+			};
+		case "perf-review":
+			return {
+				label: step.reviewOn ? "性能审计：开启" : "性能审计：关闭",
+				detail: profile.reviews.performance.reason,
+				badge,
+			};
+		case "delivery-gate":
+			return {
+				label: "Gate 2：确认交付",
+				detail: "同步基线 -> 独立 CR -> 推送分支 -> 创建单个 PR",
+				badge,
+			};
+		default:
+			return {
+				label: "可选复盘与关闭工作区",
+				detail: "PR 交付完成后按需沉淀经验规则",
+				badge,
+			};
+	}
+}
+
+function renderWorkflowSvg(
+	steps: AlignmentReadModel["workflowSteps"],
+	profile: RequirementProfile,
+	meta: AlignmentMeta,
+	isZh: boolean,
+): string {
 	const boxW = 212;
 	const boxH = 72;
 	const gap = 22;
@@ -249,17 +325,17 @@ function renderWorkflowSvg(steps: AlignmentReadModel["workflowSteps"]): string {
 	const width = steps.length * boxW + Math.max(0, steps.length - 1) * gap + pad * 2;
 	const height = boxH + pad * 2 + 12;
 	const parts: string[] = [
-		`<svg viewBox="0 0 ${width} ${height}" width="100%" style="min-width:${Math.min(width, 720)}px" role="img" aria-label="Requirement Workflow Map">`,
+		`<svg viewBox="0 0 ${width} ${height}" width="100%" style="min-width:${Math.min(width, 720)}px" role="img" aria-label="${isZh ? "需求交付流程图" : "Requirement Workflow Map"}">`,
 	];
 	steps.forEach((step, idx) => {
 		const x = pad + idx * (boxW + gap);
 		const y = pad;
-		const badge = step.kind === "gate" ? "HUMAN GATE" : step.kind === "review" ? "INDEPENDENT" : step.kind === "optional" ? "OPTIONAL" : "AUTO";
-		const stroke = step.kind === "gate" ? "#d97706" : step.kind === "review" && step.label.includes(": ON") ? "#2563eb" : "#64748b";
-		const fill = step.kind === "gate" ? "rgba(217,119,6,0.12)" : step.kind === "review" && step.label.includes(": ON") ? "rgba(37,99,235,0.10)" : "rgba(100,116,139,0.08)";
-		const [line1, line2] = wrapSvgLabel(step.label, 24);
+		const display = localizeWorkflowStep(step, profile, meta, isZh);
+		const stroke = step.kind === "gate" ? "#d97706" : step.kind === "review" && step.reviewOn ? "#2563eb" : "#64748b";
+		const fill = step.kind === "gate" ? "rgba(217,119,6,0.12)" : step.kind === "review" && step.reviewOn ? "rgba(37,99,235,0.10)" : "rgba(100,116,139,0.08)";
+		const [line1, line2] = wrapSvgLabel(display.label, 24);
 		parts.push(`<rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="1.5"/>`);
-		parts.push(`<text x="${x + 10}" y="${y + 18}" font-size="10" font-weight="700" fill="${stroke}">${escapeHtml(badge)}</text>`);
+		parts.push(`<text x="${x + 10}" y="${y + 18}" font-size="10" font-weight="700" fill="${stroke}">${escapeHtml(display.badge)}</text>`);
 		parts.push(`<text x="${x + 10}" y="${y + 38}" font-size="12" font-weight="600" fill="currentColor">${escapeHtml(line1)}</text>`);
 		if (line2) {
 			parts.push(`<text x="${x + 10}" y="${y + 54}" font-size="12" font-weight="600" fill="currentColor">${escapeHtml(line2)}</text>`);
@@ -341,18 +417,26 @@ function renderPlacementSvg(doc: AlignmentDocument): string {
 }
 
 export function renderTechDesignHtml(doc: AlignmentDocument, profile: RequirementProfile, meta: AlignmentMeta): string {
+	const isZh = isChineseAlignmentDoc(doc);
 	const readModel = buildAlignmentReadModel(doc, profile, meta);
-	const workflowSvg = renderWorkflowSvg(readModel.workflowSteps);
+	const workflowSvg = renderWorkflowSvg(readModel.workflowSteps, profile, meta, isZh);
 	const placementSvg = renderPlacementSvg(doc);
 	const actionsPresent = new Set(doc.changeSurface.map(r => r.action));
 	const missingActions = (["add", "modify", "delete"] as const).filter(a => !actionsPresent.has(a));
+	const tierLabel = isZh
+		? (profile.tier === "small" ? "小型" : profile.tier === "medium" ? "中型" : "大型")
+		: `${profile.tier.toUpperCase()} (${profile.tierSource})`;
+	const actionLabel = (action: "add" | "modify" | "delete") => {
+		if (!isZh) return action;
+		return action === "add" ? "新增" : action === "modify" ? "修改" : "删除";
+	};
 
 	return `<!doctype html>
-<html lang="zh-CN">
+<html lang="${isZh ? "zh-CN" : "en"}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(meta.runId)} · Technical Alignment (r${meta.candidateRevision})</title>
+<title>${escapeHtml(meta.runId)} · ${isZh ? "技术方案对齐" : "Technical Alignment"} (r${meta.candidateRevision})</title>
 <style>
 :root { --bg: #f8fafc; --card: #ffffff; --fg: #0f172a; --muted: #475569; --border: #e2e8f0; --accent: #2563eb; --warn: #d97706; }
 @media (prefers-color-scheme: dark) { :root { --bg: #0b1120; --card: #111827; --fg: #e2e8f0; --muted: #94a3b8; --border: #1e293b; --accent: #60a5fa; --warn: #fbbf24; } }
@@ -375,73 +459,76 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 <body>
 <main>
   <section>
-    <h1>${escapeHtml(meta.runId)} · Technical Design Alignment (r${meta.candidateRevision})</h1>
+    <h1>${escapeHtml(meta.runId)} · ${isZh ? "技术方案对齐视图" : "Technical Design Alignment"} (r${meta.candidateRevision})</h1>
     <div class="badges">
-      <span class="badge">Tier: ${escapeHtml(profile.tier.toUpperCase())} (${escapeHtml(profile.tierSource)})</span>
-      <span class="badge ${profile.reviews.security.enabled ? "on" : ""}">Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}</span>
-      <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}">Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}</span>
-      <span class="badge ${profile.autoDeliver ? "gate" : ""}">Auto-Deliver: ${profile.autoDeliver ? "ON (bounded small)" : "OFF (Gate 2 required)"}</span>
-      <span class="badge">Linear: ${escapeHtml(meta.linearMode)}${meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}</span>
-      <span class="badge">Base: <code>${escapeHtml(meta.baseSha.slice(0, 12))}</code></span>
+      <span class="badge">${isZh ? `分级：${escapeHtml(tierLabel)}` : `Tier: ${escapeHtml(tierLabel)}`}</span>
+      <span class="badge ${profile.reviews.security.enabled ? "on" : ""}">${isZh ? `安全审计：${profile.reviews.security.enabled ? "开启" : "关闭"}` : `Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}`}</span>
+      <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}">${isZh ? `性能审计：${profile.reviews.performance.enabled ? "开启" : "关闭"}` : `Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}`}</span>
+      ${!isZh ? `<span class="badge ${profile.autoDeliver ? "gate" : ""}">Auto-Deliver: ${profile.autoDeliver ? "ON (bounded small)" : "OFF (Gate 2 required)"}</span>` : ""}
+      <span class="badge">${isZh ? `Linear：${meta.issue ? escapeHtml(meta.issue) : meta.linearMode}` : `Linear: ${escapeHtml(meta.linearMode)}${meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}`}</span>
+      <span class="badge">${isZh ? "基线" : "Base"}: <code>${escapeHtml(meta.baseSha.slice(0, 12))}</code></span>
     </div>
-    <p><b>TL;DR:</b> ${escapeHtml(doc.tldr)}</p>
-    <p class="muted"><b>Problem:</b> ${escapeHtml(doc.problem)}</p>
+    <p><b>${isZh ? "一句话概览：" : "TL;DR:"}</b> ${escapeHtml(doc.tldr)}</p>
+    <p class="muted"><b>${isZh ? "问题背景：" : "Problem:"}</b> ${escapeHtml(doc.problem)}</p>
   </section>
 
   <section>
-    <h2>1. Workflow Map For This Requirement</h2>
+    <h2>${isZh ? "1. 本需求交付流程图" : "1. Workflow Map For This Requirement"}</h2>
     <div class="diagram-scroll">${workflowSvg}</div>
     <ul>
-      ${readModel.workflowSteps.map(s => `<li><b>${escapeHtml(s.label)}</b> <span class="muted">[${escapeHtml(s.kind)}]</span> — ${escapeHtml(s.detail)}</li>`).join("\n      ")}
+      ${readModel.workflowSteps.map(s => {
+      	const display = localizeWorkflowStep(s, profile, meta, isZh);
+      	return `<li><b>${escapeHtml(display.label)}</b> <span class="muted">[${escapeHtml(display.badge)}]</span> — ${escapeHtml(display.detail)}</li>`;
+      }).join("\n      ")}
     </ul>
   </section>
 
   <section>
-    <h2>2. Goals &amp; Non-Goals</h2>
-    <p><b>Goals</b></p>
+    <h2>${isZh ? "2. 目标与非目标" : "2. Goals &amp; Non-Goals"}</h2>
+    <p><b>${isZh ? "目标" : "Goals"}</b></p>
     <ul>${doc.goals.map(g => `<li>${escapeHtml(g)}</li>`).join("")}</ul>
-    <p><b>Non-Goals</b></p>
+    <p><b>${isZh ? "非目标（不做）" : "Non-Goals"}</b></p>
     <ul>${doc.nonGoals.map(n => `<li>${escapeHtml(n)}</li>`).join("")}</ul>
   </section>
 
   <section>
-    <h2>3. Current Architecture Placement &amp; Constraints</h2>
+    <h2>${isZh ? "3. 架构落点与约束" : "3. Current Architecture Placement &amp; Constraints"}</h2>
     <p>${escapeHtml(doc.placement.summary)}</p>
     ${placementSvg ? `<div class="diagram-scroll">${placementSvg}</div>` : ""}
     ${doc.placement.constraints.length > 0 ? `<ul>${doc.placement.constraints.map(c => `<li>${escapeHtml(c)}</li>`).join("")}</ul>` : ""}
   </section>
 
   <section>
-    <h2>4. Mechanism &amp; Failure Contracts</h2>
+    <h2>${isZh ? "4. 核心机制与异常契约" : "4. Mechanism &amp; Failure Contracts"}</h2>
     <p>${escapeHtml(doc.mechanism.overview)}</p>
-    ${doc.mechanism.contracts.length > 0 ? `<p><b>Contracts</b></p><ul>${doc.mechanism.contracts.map(c => `<li><code>${escapeHtml(c)}</code></li>`).join("")}</ul>` : ""}
-    ${doc.mechanism.failureModes.length > 0 ? `<p><b>Failure Modes</b></p><ul>${doc.mechanism.failureModes.map(f => `<li>${escapeHtml(f)}</li>`).join("")}</ul>` : ""}
-    <p class="muted"><b>Persistence / Migration:</b> ${escapeHtml(doc.mechanism.persistenceOrMigration)}</p>
+    ${doc.mechanism.contracts.length > 0 ? `<p><b>${isZh ? "核心契约" : "Contracts"}</b></p><ul>${doc.mechanism.contracts.map(c => `<li><code>${escapeHtml(c)}</code></li>`).join("")}</ul>` : ""}
+    ${doc.mechanism.failureModes.length > 0 ? `<p><b>${isZh ? "异常与降级" : "Failure Modes"}</b></p><ul>${doc.mechanism.failureModes.map(f => `<li>${escapeHtml(f)}</li>`).join("")}</ul>` : ""}
+    <p class="muted"><b>${isZh ? "持久化与迁移：" : "Persistence / Migration:"}</b> ${escapeHtml(doc.mechanism.persistenceOrMigration)}</p>
   </section>
 
   <section>
-    <h2>5. Codebase Change Surface</h2>
+    <h2>${isZh ? "5. 代码改动范围清单" : "5. Codebase Change Surface"}</h2>
     <table>
-      <tr><th>Action</th><th>Path</th><th>Change</th></tr>
-      ${doc.changeSurface.map(r => `<tr><td><code>${escapeHtml(r.action)}</code></td><td><code>${escapeHtml(r.path)}</code></td><td>${escapeHtml(r.summary)}</td></tr>`).join("\n      ")}
-      ${missingActions.map(a => `<tr><td><code>${a}</code></td><td class="muted">(none)</td><td class="muted">No ${a} changes planned</td></tr>`).join("\n      ")}
+      <tr><th>${isZh ? "操作" : "Action"}</th><th>${isZh ? "路径" : "Path"}</th><th>${isZh ? "改动说明" : "Change"}</th></tr>
+      ${doc.changeSurface.map(r => `<tr><td><code>${escapeHtml(actionLabel(r.action))}</code></td><td><code>${escapeHtml(r.path)}</code></td><td>${escapeHtml(r.summary)}</td></tr>`).join("\n      ")}
+      ${missingActions.map(a => `<tr><td><code>${escapeHtml(actionLabel(a))}</code></td><td class="muted">${isZh ? "（无）" : "(none)"}</td><td class="muted">${isZh ? `本需求不涉及${actionLabel(a)}文件` : `No ${a} changes planned`}</td></tr>`).join("\n      ")}
     </table>
   </section>
 
   <section>
-    <h2>6. Verification &amp; Serial Slices (${meta.slices.length})</h2>
-    <p><b>Verification:</b> <code>${escapeHtml(doc.verification)}</code></p>
+    <h2>${isZh ? `6. 验证方式与串行切片（${meta.slices.length} 步）` : `6. Verification &amp; Serial Slices (${meta.slices.length})`}</h2>
+    <p><b>${isZh ? "整体验证：" : "Verification:"}</b> <code>${escapeHtml(doc.verification)}</code></p>
     <table>
-      <tr><th>#</th><th>Slice</th><th>Behavior</th><th>Test</th></tr>
-      ${meta.slices.map((s, i) => `<tr><td>${i + 1}</td><td><code>${escapeHtml(s.id)}</code>${s.status === "done" ? ` <span class="badge on">DONE</span>` : ""}</td><td>${escapeHtml(s.behavior)}</td><td><code>${escapeHtml(s.test)}</code></td></tr>`).join("\n      ")}
+      <tr><th>#</th><th>${isZh ? "切片" : "Slice"}</th><th>${isZh ? "目标行为" : "Behavior"}</th><th>${isZh ? "验证方式" : "Test"}</th></tr>
+      ${meta.slices.map((s, i) => `<tr><td>${i + 1}</td><td><code>${escapeHtml(s.id)}</code>${s.status === "done" ? ` <span class="badge on">${isZh ? "已完成" : "DONE"}</span>` : ""}</td><td>${escapeHtml(s.behavior)}</td><td><code>${escapeHtml(s.test)}</code></td></tr>`).join("\n      ")}
     </table>
   </section>
 
   <section>
-    <h2>7. Decision Ledger &amp; Risks (Appendix)</h2>
+    <h2>${isZh ? "7. 关键决策与风险假设（附录）" : "7. Decision Ledger &amp; Risks (Appendix)"}</h2>
     <details>
-      <summary>Consequential Decisions (${doc.decisions.length}) &amp; Risks (${doc.risksAndAssumptions.length})</summary>
-      ${doc.decisions.length > 0 ? `<table><tr><th>Decision</th><th>Choice</th><th>Rejected</th><th>Rationale</th><th>Impact</th></tr>${doc.decisions.map(d => `<tr><td>${escapeHtml(d.decision)}</td><td>${escapeHtml(d.choice)}</td><td>${escapeHtml(d.rejected)}</td><td>${escapeHtml(d.rationale)}</td><td><code>${escapeHtml(d.impact)}</code></td></tr>`).join("")}</table>` : `<p class="muted">No separate decision ledger rows.</p>`}
+      <summary>${isZh ? `关键决策（${doc.decisions.length} 项）与风险假设（${doc.risksAndAssumptions.length} 项）` : `Consequential Decisions (${doc.decisions.length}) &amp; Risks (${doc.risksAndAssumptions.length})`}</summary>
+      ${doc.decisions.length > 0 ? `<table><tr><th>${isZh ? "决策点" : "Decision"}</th><th>${isZh ? "采用方案" : "Choice"}</th><th>${isZh ? "放弃方案" : "Rejected"}</th><th>${isZh ? "理由" : "Rationale"}</th><th>${isZh ? "影响" : "Impact"}</th></tr>${doc.decisions.map(d => `<tr><td>${escapeHtml(d.decision)}</td><td>${escapeHtml(d.choice)}</td><td>${escapeHtml(d.rejected)}</td><td>${escapeHtml(d.rationale)}</td><td><code>${escapeHtml(d.impact)}</code></td></tr>`).join("")}</table>` : `<p class="muted">${isZh ? "无单独决策台账记录。" : "No separate decision ledger entries."}</p>`}
       ${doc.risksAndAssumptions.length > 0 ? `<ul>${doc.risksAndAssumptions.map(r => `<li>${escapeHtml(r)}</li>`).join("")}</ul>` : ""}
     </details>
   </section>

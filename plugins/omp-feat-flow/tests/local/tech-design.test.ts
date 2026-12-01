@@ -131,3 +131,35 @@ test("wrapSvgLabel and clipSvgLabel account for CJK double-width glyphs without 
 	expect(line2).toBe("十二版本与原生模块…");
 	expect(clipSvgLabel("双向实时状态同步链路", 12)).toBe("双向实时状…");
 });
+
+test("renderTechDesignHtml auto-localizes Chinese content while preserving reviewOn SVG highlight and English readModel", () => {
+	const profile = deriveRequirementProfile({
+		signals: { expectedFiles: 5, distinctModules: 2, riskFlags: ["ipc"], externalEffects: true, estimatedSlices: 2 },
+		declaredFiles: ["apps/desktop/src/main.ts"],
+	});
+	const zhDoc = {
+		...baseDoc,
+		tldr: "升级桌面端内核到稳定版本并保留宿主开发体验",
+		problem: "当前运行时版本已经停止维护且存在安全隐患",
+		goals: ["精确锁定经过验证的运行基线版本"],
+		nonGoals: ["不改动全仓宿主节点版本"],
+		placement: { ...baseDoc.placement, summary: "桌面端主进程与预加载边界层" },
+		mechanism: { ...baseDoc.mechanism, overview: "先验证原生模块编译再清理旧兼容逻辑" },
+	};
+	const meta = {
+		runId: "desk-1328",
+		candidateRevision: 1,
+		baseSha: "def5678",
+		linearMode: "required" as const,
+		issue: "DESK-1328",
+		slices: [{ id: "s1", behavior: "验证基础构建", test: "vitest run", dependsOn: [] }],
+	};
+	const rm = buildAlignmentReadModel(zhDoc, profile, meta);
+	expect(rm.coreText).toContain("Security review: ON");
+	const html = renderTechDesignHtml(zhDoc, profile, meta);
+	expect(html).toContain('<html lang="zh-CN">');
+	expect(html).toContain("1. 本需求交付流程图");
+	expect(html).toContain("人工卡点");
+	expect(html).toContain("安全审计：开启");
+	expect(html).toContain('stroke="#2563eb"');
+});

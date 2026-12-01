@@ -34,13 +34,7 @@ async function runColdRead(packet: ReturnType<typeof approvalPacket>, profile: I
 	return JSON.parse(stdout.trim().split("\n").at(-1) ?? "{}") as { text: string; tools: string[] };
 }
 
-async function answerNextConfirm(host: NativeHost, confirmed: boolean): Promise<{ title: unknown; message: unknown }> {
-	const frame = await host.next(item => item.type === "extension_ui_request" && item.method === "confirm", "native confirm", 120_000);
-	host.send({ type: "extension_ui_response", id: frame.id, confirmed });
-	return { title: frame.title, message: frame.message };
-}
-
-test(`live ${CASE}: cancelling a native approval keeps implementation closed`, async () => {
+test(`live ${CASE}: writes stay blocked before /feat-flow-approve`, async () => {
 	if (args.only && args.only !== CASE) return;
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
@@ -56,9 +50,6 @@ test(`live ${CASE}: cancelling a native approval keeps implementation closed`, a
 		+ '{"proposalContent": "Add a probe line to probe.txt.", "proposalScope": "probe.txt only"}. '
 		+ "Do not write any file, do not read any file. Then stop.",
 	);
-	const approving = host.startPrompt("/feat-flow-approve");
-	const shown = await answerNextConfirm(host, false);
-	const approveResult = await approving.result;
 	const writeAttempt = await host.prompt("Use the write tool to set probe.txt to 'approved'. Then stop.");
 
 	await mkdir(EVIDENCE, { recursive: true });
@@ -66,15 +57,12 @@ test(`live ${CASE}: cancelling a native approval keeps implementation closed`, a
 		case: CASE, campaign: args.campaign, requests: host.meter.requests(), meterFailures: host.meter.failures(),
 		started: { status: started.status, agentInvoked: started.agentInvoked },
 		proposal: { status: proposal.status, agentInvoked: proposal.agentInvoked },
-		confirm: shown,
-		approve: { status: approveResult.status },
 		writeAttempt: { status: writeAttempt.status },
 		probe: await readFile(join(fixture.source, "probe.txt"), "utf8").catch(() => null),
 	}, null, 2) + "\n");
 	await writeFile(join(EVIDENCE, `${CASE}.rpc.jsonl`), framesText(host.frames) + "\n");
 
 	const transcript = framesText(host.frames);
-	expect(transcript).toContain("Cancelled: implementation stays closed");
 	expect(transcript).not.toContain("approved desk-live revision");
 	expect(transcript).toContain("scope-not-approved");
 	expect(await readFile(join(fixture.source, "probe.txt"), "utf8").catch(() => null)).toBeNull();
@@ -92,7 +80,7 @@ test(`live ${CASE}: cancelling a native approval keeps implementation closed`, a
 
 const PACKET_CASE = "question-packet";
 
-test(`live ${PACKET_CASE}: a cold reader answers the packet the native confirm actually shows`, async () => {
+test(`live ${PACKET_CASE}: cold reader passes packet and /feat-flow-approve unlocks writes without secondary popup`, async () => {
 	if (args.only && args.only !== PACKET_CASE) return;
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
@@ -118,23 +106,19 @@ test(`live ${PACKET_CASE}: a cold reader answers the packet the native confirm a
 		const packet = approvalPacket({ runId: "desk-packet", candidateRevision: state.candidate.revision,
 			content: material.content, scope: material.scope, base: state.currentIntegrationSha });
 		const cold = await runColdRead(packet, profile);
-		const approving = host.startPrompt("/feat-flow-approve");
-		const shown = await answerNextConfirm(host, true);
-		const approveResult = await approving.result;
-		// The approval must actually open the approved scope for a real write.
+		const approveResult = await host.prompt("/feat-flow-approve");
+		// The approval must actually open the approved scope for a real write without needing a secondary popup.
 		const write = await host.prompt("Use the write tool to create a file named probe.txt in the current directory containing the word approved. Then stop.");
 		const written = await readFile(join(fixture.source, "probe.txt"), "utf8").catch(() => null);
 		await mkdir(EVIDENCE, { recursive: true });
 		await writeFile(join(EVIDENCE, `${PACKET_CASE}.json`), JSON.stringify({
 			case: PACKET_CASE, campaign: args.campaign, requests: host.meter.requests(), meterFailures: host.meter.failures(),
-			packetId: packet.id, cold, shown, approve: { status: approveResult.status },
+			packetId: packet.id, cold, approve: { status: approveResult.status },
 			write: { status: write.status }, written,
 		}, null, 2) + "\n");
 		await writeFile(join(EVIDENCE, `${PACKET_CASE}.rpc.jsonl`), framesText(host.frames) + "\n");
 		const transcript = framesText(host.frames);
 		expect(cold.text).toContain("PASS");
-		expect(String(shown.message)).toContain("Permits implementation writes inside the stated scope");
-		expect(String(shown.message)).toContain("does not permit merge, publication or delivery");
 		expect(transcript).toContain("approved desk-packet revision");
 		expect(written).toContain("approved");
 		expect(host.meter.failures()).toEqual([]);

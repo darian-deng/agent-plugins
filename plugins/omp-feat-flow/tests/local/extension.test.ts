@@ -217,6 +217,11 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		currentSess = "sess-B";
 		await (handlers.get("session_switch") as (e: unknown, c: unknown) => Promise<void>)({ type: "session_switch", reason: "resume" }, dynCtx());
 
+		await toolDef.execute("req-issue", {
+			issue: "https://linear.app/plaud/issue/DESK-1328/upgrade-electron",
+		});
+		expect(commands.get("feat-flow-status")).toBeDefined();
+
 		await toolDef.execute("req-1", {
 			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
 			declaredFiles: ["a.txt"],
@@ -234,16 +239,11 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		expect(statusUpdates.every(s => s === undefined)).toBe(true);
 
 		const approveCmd = commands.get("feat-flow-approve")!.handler;
-		await expect(approveCmd("", dynCtx())).rejects.toThrow(/Cancelled: implementation stays closed/);
-		expect(confirmCalls).toBe(1);
-		expect(notifyEntries.some(e => e.level === "info" && e.msg.includes("已留在方案讨论阶段") && e.msg.includes("/feat-flow-approve"))).toBe(true);
-
-		confirmAnswer = true;
+		// /feat-flow-approve itself is zero-popup confirmation and immediately enters implementation!
 		await approveCmd("", dynCtx());
-		expect(confirmCalls).toBe(2);
-		expect(notifyEntries.some(e => e.msg.includes("approved"))).toBe(true);
+		expect(confirmCalls).toBe(0);
+		expect(notifyEntries.some(e => e.msg.includes("approved") && e.msg.includes("写入仅限已批准范围"))).toBe(true);
 		await (handlers.get("session_shutdown") as (e: unknown, c: unknown) => Promise<void>)({ type: "session_shutdown" }, dynCtx());
-
 		const locRepo = await inspectRepository(wt);
 		const runLoc = (await import("../../src/run")).locateRun(locRepo)!;
 		const k = await (await import("../../src/run")).openRun({

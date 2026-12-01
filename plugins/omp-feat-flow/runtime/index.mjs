@@ -5039,26 +5039,6 @@ function deriveRequirementProfile(input) {
     declaredFiles
   };
 }
-function applyGate1Overrides(profile, override) {
-  const security = override.securityEnabled !== void 0 && override.securityEnabled !== profile.reviews.security.enabled ? {
-    ...profile.reviews.security,
-    enabled: override.securityEnabled,
-    reason: override.securityEnabled ? "Enabled by human at Gate 1" : "Waived by human at Gate 1",
-    overridden: true
-  } : profile.reviews.security;
-  const performance = override.performanceEnabled !== void 0 && override.performanceEnabled !== profile.reviews.performance.enabled ? {
-    ...profile.reviews.performance,
-    enabled: override.performanceEnabled,
-    reason: override.performanceEnabled ? "Enabled by human at Gate 1" : "Waived by human at Gate 1",
-    overridden: true
-  } : profile.reviews.performance;
-  const autoDeliver = override.autoDeliver !== void 0 ? profile.tier === "small" && profile.declaredFiles.length > 0 ? override.autoDeliver : false : profile.autoDeliver;
-  return {
-    ...profile,
-    reviews: { security, performance },
-    autoDeliver
-  };
-}
 function preserveAmendedReviewOverrides(previous, next) {
   if (!previous) return next;
   const security = previous.reviews.security.overridden && previous.reviews.security.enabled && !next.reviews.security.enabled ? { ...next.reviews.security, enabled: true, reason: `${previous.reviews.security.reason} (preserved across amendment)`, overridden: true } : next.reviews.security;
@@ -5191,7 +5171,9 @@ var requestIntentSchema = external_exports.discriminatedUnion("kind", [
     gitHead: external_exports.string().nullable().optional(),
     gitDirty: external_exports.boolean().optional()
   }).strict(),
-  external_exports.object({ kind: external_exports.literal("ready_for_delivery"), summary: external_exports.string().max(4e3).optional() }).strict()
+  external_exports.object({ kind: external_exports.literal("ready_for_delivery"), summary: external_exports.string().max(4e3).optional() }).strict(),
+  external_exports.object({ kind: external_exports.literal("issue.bind"), issue: external_exports.string().regex(/^[A-Z][A-Z0-9]+-\d+$/) }).strict(),
+  external_exports.object({ kind: external_exports.literal("amendment.cancel") }).strict()
 ]);
 var outboxSchema = external_exports.object({
   runId: runIdSchema,
@@ -5906,6 +5888,34 @@ var RunKernel = class _RunKernel {
       throw new RunOwnershipError();
     }
   }
+  #cancelPendingAmendmentState(state) {
+    state.pendingAmendment = null;
+    if (state.approvedScope) state.candidate = state.approvedScope;
+    if (state.pendingGate?.kind === "amendment-approval") {
+      const checkpointSliceDone = Boolean(
+        state.midCheckpointAfterSliceId && !state.midCheckpointCompleted && state.plan?.slices.some((s) => s.id === state.midCheckpointAfterSliceId && s.status === "done") && state.plan.slices.some((s) => s.status !== "done")
+      );
+      if (checkpointSliceDone && state.approvedScope) {
+        state.pendingGate = {
+          kind: "checkpoint-review",
+          candidateDigest: state.approvedScope.digest,
+          afterSliceId: state.midCheckpointAfterSliceId,
+          summary: `Mid-implementation checkpoint after slice ${state.midCheckpointAfterSliceId}`
+        };
+        state.gateToken = {
+          id: `gate-checkpoint-${state.revision + 1}-${state.midCheckpointAfterSliceId}`,
+          kind: "checkpoint-review",
+          ownerEpoch: state.ownerEpoch,
+          contextEpoch: state.owner?.contextEpoch ?? 0,
+          gateRevision: state.revision + 1,
+          candidateDigest: state.approvedScope.digest
+        };
+      } else {
+        state.pendingGate = null;
+        state.gateToken = null;
+      }
+    }
+  }
   async #propose(state, content, scope, kind = "plan-approval") {
     const body = proposalBody(state.scopePolicyDigest, state.inputRevision, content, scope);
     let material;
@@ -6022,6 +6032,19 @@ var RunKernel = class _RunKernel {
           }
           if (intent.kind === "task") {
             state.currentTask = intent.task;
+          } else if (intent.kind === "issue.bind") {
+            if (state.phase !== "alignment" || state.approvedScope) {
+              throw new Error("Issue binding via feat_flow_request is only permitted during alignment before Gate 1 approval.");
+            }
+            if (state.issue && state.issue !== intent.issue) {
+              throw new Error(`This run is already bound to ${state.issue}; cannot rebind to ${intent.issue}.`);
+            }
+            state.issue = intent.issue;
+          } else if (intent.kind === "amendment.cancel") {
+            if (state.phase !== "implementation" || !state.pendingAmendment) {
+              throw new Error("No pending plan amendment to cancel.");
+            }
+            this.#cancelPendingAmendmentState(state);
           } else if (intent.kind === "knowledge") {
             if (state.pendingGate) throw new Error(`Cannot request knowledge approval while gate "${state.pendingGate.kind}" is pending.`);
             state.knowledgeCandidate = { path: intent.path, reason: intent.reason, proposed: intent.proposed };
@@ -6573,32 +6596,7 @@ var RunKernel = class _RunKernel {
           break;
         }
         case "amendment.cancel": {
-          state.pendingAmendment = null;
-          if (state.approvedScope) state.candidate = state.approvedScope;
-          if (state.pendingGate?.kind === "amendment-approval") {
-            const checkpointSliceDone = Boolean(
-              state.midCheckpointAfterSliceId && !state.midCheckpointCompleted && state.plan?.slices.some((s) => s.id === state.midCheckpointAfterSliceId && s.status === "done") && state.plan.slices.some((s) => s.status !== "done")
-            );
-            if (checkpointSliceDone && state.approvedScope) {
-              state.pendingGate = {
-                kind: "checkpoint-review",
-                candidateDigest: state.approvedScope.digest,
-                afterSliceId: state.midCheckpointAfterSliceId,
-                summary: `Mid-implementation checkpoint after slice ${state.midCheckpointAfterSliceId}`
-              };
-              state.gateToken = {
-                id: `gate-checkpoint-${state.revision + 1}-${state.midCheckpointAfterSliceId}`,
-                kind: "checkpoint-review",
-                ownerEpoch: state.ownerEpoch,
-                contextEpoch: state.owner?.contextEpoch ?? 0,
-                gateRevision: state.revision + 1,
-                candidateDigest: state.approvedScope.digest
-              };
-            } else {
-              state.pendingGate = null;
-              state.gateToken = null;
-            }
-          }
+          this.#cancelPendingAmendmentState(state);
           break;
         }
         case "cadence.set": {
@@ -6729,14 +6727,14 @@ function buildWorkflowSteps(profile, meta) {
     });
   }
   if (profile.reviews.security.enabled) {
-    steps.push({ id: "sec-review", label: "Security Review: ON", kind: "review", detail: profile.reviews.security.reason });
+    steps.push({ id: "sec-review", label: "Security Review: ON", kind: "review", detail: profile.reviews.security.reason, reviewOn: true });
   } else {
-    steps.push({ id: "sec-review", label: "Security Review: OFF", kind: "review", detail: profile.reviews.security.reason });
+    steps.push({ id: "sec-review", label: "Security Review: OFF", kind: "review", detail: profile.reviews.security.reason, reviewOn: false });
   }
   if (profile.reviews.performance.enabled) {
-    steps.push({ id: "perf-review", label: "Performance Review: ON", kind: "review", detail: profile.reviews.performance.reason });
+    steps.push({ id: "perf-review", label: "Performance Review: ON", kind: "review", detail: profile.reviews.performance.reason, reviewOn: true });
   } else {
-    steps.push({ id: "perf-review", label: "Performance Review: OFF", kind: "review", detail: profile.reviews.performance.reason });
+    steps.push({ id: "perf-review", label: "Performance Review: OFF", kind: "review", detail: profile.reviews.performance.reason, reviewOn: false });
   }
   steps.push({
     id: "delivery-gate",
@@ -6886,7 +6884,70 @@ function wrapSvgLabel(text, maxUnits) {
   if (!rest) return [line1, null];
   return [line1, clipSvgLabel(rest, maxUnits)];
 }
-function renderWorkflowSvg(steps) {
+function isChineseAlignmentDoc(doc) {
+  const sample = [doc.tldr, doc.problem, doc.goals[0] ?? "", doc.mechanism.overview].join(" ");
+  const hanCount = (sample.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  return hanCount >= 4;
+}
+function localizeWorkflowStep(step, profile, meta, isZh) {
+  if (!isZh) {
+    const badge2 = step.kind === "gate" ? "HUMAN GATE" : step.kind === "review" ? "INDEPENDENT" : step.kind === "optional" ? "OPTIONAL" : "AUTO";
+    return { label: step.label, detail: step.detail, badge: badge2 };
+  }
+  const badge = step.kind === "gate" ? "\u4EBA\u5DE5\u5361\u70B9" : step.kind === "review" ? "\u72EC\u7ACB\u5BA1\u8BA1" : step.kind === "optional" ? "\u53EF\u9009" : "\u81EA\u52A8";
+  const tierZh = profile.tier === "small" ? "\u5C0F\u578B" : profile.tier === "medium" ? "\u4E2D\u578B" : "\u5927\u578B";
+  switch (step.id) {
+    case "align":
+      return {
+        label: meta.isAmendment ? "\u8C03\u6574\u540E\u7EED\u65B9\u6848" : "\u9700\u6C42\u8FB9\u754C\u5BF9\u9F50",
+        detail: `${tierZh}\u5206\u7EA7 \xB7 \u5171 ${meta.slices.length} \u4E2A\u4E32\u884C\u5207\u7247`,
+        badge
+      };
+    case "plan-gate":
+      return {
+        label: meta.isAmendment ? "\u5BA1\u6279\uFF1A\u8C03\u6574\u8BA1\u5212" : "Gate 1\uFF1A\u5BA1\u6279\u65B9\u6848",
+        detail: meta.issue ? `\u5DF2\u7ED1\u5355 ${meta.issue}` : meta.linearMode === "required" ? "\u5F85\u7ED1\u5B9A/\u65B0\u5EFA Linear \u5355" : "Linear \u53EF\u9009/\u672A\u7ED1\u5355",
+        badge
+      };
+    case "implement":
+      return {
+        label: `\u4E32\u884C\u5F00\u53D1\uFF08${meta.slices.length} \u6B65\uFF09`,
+        detail: "\u6309 TDD \u7EA2\u7EFF\u5FAA\u73AF\u63A8\u8FDB\uFF0C\u6BCF\u6B65\u7ECF\u5BBF\u4E3B\u6821\u9A8C\u540E\u63D0\u4EA4",
+        badge
+      };
+    case "mid-checkpoint":
+      return {
+        label: `\u4E2D\u6BB5\u68C0\u67E5\uFF08${meta.midCheckpointAfterSliceId ?? ""} \u540E\uFF09`,
+        detail: "\u5B8C\u6210\u524D\u534A\u7A0B\u540E\u4EBA\u5DE5\u6838\u67E5\uFF0C\u786E\u8BA4\u65E0\u504F\u5DEE\u518D\u7EE7\u7EED\u540E\u7EED\u5207\u7247",
+        badge
+      };
+    case "sec-review":
+      return {
+        label: step.reviewOn ? "\u5B89\u5168\u5BA1\u8BA1\uFF1A\u5F00\u542F" : "\u5B89\u5168\u5BA1\u8BA1\uFF1A\u5173\u95ED",
+        detail: profile.reviews.security.reason,
+        badge
+      };
+    case "perf-review":
+      return {
+        label: step.reviewOn ? "\u6027\u80FD\u5BA1\u8BA1\uFF1A\u5F00\u542F" : "\u6027\u80FD\u5BA1\u8BA1\uFF1A\u5173\u95ED",
+        detail: profile.reviews.performance.reason,
+        badge
+      };
+    case "delivery-gate":
+      return {
+        label: "Gate 2\uFF1A\u786E\u8BA4\u4EA4\u4ED8",
+        detail: "\u540C\u6B65\u57FA\u7EBF -> \u72EC\u7ACB CR -> \u63A8\u9001\u5206\u652F -> \u521B\u5EFA\u5355\u4E2A PR",
+        badge
+      };
+    default:
+      return {
+        label: "\u53EF\u9009\u590D\u76D8\u4E0E\u5173\u95ED\u5DE5\u4F5C\u533A",
+        detail: "PR \u4EA4\u4ED8\u5B8C\u6210\u540E\u6309\u9700\u6C89\u6DC0\u7ECF\u9A8C\u89C4\u5219",
+        badge
+      };
+  }
+}
+function renderWorkflowSvg(steps, profile, meta, isZh) {
   const boxW = 212;
   const boxH = 72;
   const gap = 22;
@@ -6894,17 +6955,17 @@ function renderWorkflowSvg(steps) {
   const width = steps.length * boxW + Math.max(0, steps.length - 1) * gap + pad * 2;
   const height = boxH + pad * 2 + 12;
   const parts = [
-    `<svg viewBox="0 0 ${width} ${height}" width="100%" style="min-width:${Math.min(width, 720)}px" role="img" aria-label="Requirement Workflow Map">`
+    `<svg viewBox="0 0 ${width} ${height}" width="100%" style="min-width:${Math.min(width, 720)}px" role="img" aria-label="${isZh ? "\u9700\u6C42\u4EA4\u4ED8\u6D41\u7A0B\u56FE" : "Requirement Workflow Map"}">`
   ];
   steps.forEach((step, idx) => {
     const x = pad + idx * (boxW + gap);
     const y = pad;
-    const badge = step.kind === "gate" ? "HUMAN GATE" : step.kind === "review" ? "INDEPENDENT" : step.kind === "optional" ? "OPTIONAL" : "AUTO";
-    const stroke = step.kind === "gate" ? "#d97706" : step.kind === "review" && step.label.includes(": ON") ? "#2563eb" : "#64748b";
-    const fill = step.kind === "gate" ? "rgba(217,119,6,0.12)" : step.kind === "review" && step.label.includes(": ON") ? "rgba(37,99,235,0.10)" : "rgba(100,116,139,0.08)";
-    const [line1, line2] = wrapSvgLabel(step.label, 24);
+    const display = localizeWorkflowStep(step, profile, meta, isZh);
+    const stroke = step.kind === "gate" ? "#d97706" : step.kind === "review" && step.reviewOn ? "#2563eb" : "#64748b";
+    const fill = step.kind === "gate" ? "rgba(217,119,6,0.12)" : step.kind === "review" && step.reviewOn ? "rgba(37,99,235,0.10)" : "rgba(100,116,139,0.08)";
+    const [line1, line2] = wrapSvgLabel(display.label, 24);
     parts.push(`<rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="1.5"/>`);
-    parts.push(`<text x="${x + 10}" y="${y + 18}" font-size="10" font-weight="700" fill="${stroke}">${escapeHtml(badge)}</text>`);
+    parts.push(`<text x="${x + 10}" y="${y + 18}" font-size="10" font-weight="700" fill="${stroke}">${escapeHtml(display.badge)}</text>`);
     parts.push(`<text x="${x + 10}" y="${y + 38}" font-size="12" font-weight="600" fill="currentColor">${escapeHtml(line1)}</text>`);
     if (line2) {
       parts.push(`<text x="${x + 10}" y="${y + 54}" font-size="12" font-weight="600" fill="currentColor">${escapeHtml(line2)}</text>`);
@@ -6983,17 +7044,23 @@ function renderPlacementSvg(doc) {
   return parts.join("");
 }
 function renderTechDesignHtml(doc, profile, meta) {
+  const isZh = isChineseAlignmentDoc(doc);
   const readModel = buildAlignmentReadModel(doc, profile, meta);
-  const workflowSvg = renderWorkflowSvg(readModel.workflowSteps);
+  const workflowSvg = renderWorkflowSvg(readModel.workflowSteps, profile, meta, isZh);
   const placementSvg = renderPlacementSvg(doc);
   const actionsPresent = new Set(doc.changeSurface.map((r) => r.action));
   const missingActions = ["add", "modify", "delete"].filter((a) => !actionsPresent.has(a));
+  const tierLabel = isZh ? profile.tier === "small" ? "\u5C0F\u578B" : profile.tier === "medium" ? "\u4E2D\u578B" : "\u5927\u578B" : `${profile.tier.toUpperCase()} (${profile.tierSource})`;
+  const actionLabel = (action) => {
+    if (!isZh) return action;
+    return action === "add" ? "\u65B0\u589E" : action === "modify" ? "\u4FEE\u6539" : "\u5220\u9664";
+  };
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="${isZh ? "zh-CN" : "en"}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(meta.runId)} \xB7 Technical Alignment (r${meta.candidateRevision})</title>
+<title>${escapeHtml(meta.runId)} \xB7 ${isZh ? "\u6280\u672F\u65B9\u6848\u5BF9\u9F50" : "Technical Alignment"} (r${meta.candidateRevision})</title>
 <style>
 :root { --bg: #f8fafc; --card: #ffffff; --fg: #0f172a; --muted: #475569; --border: #e2e8f0; --accent: #2563eb; --warn: #d97706; }
 @media (prefers-color-scheme: dark) { :root { --bg: #0b1120; --card: #111827; --fg: #e2e8f0; --muted: #94a3b8; --border: #1e293b; --accent: #60a5fa; --warn: #fbbf24; } }
@@ -7016,73 +7083,76 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 <body>
 <main>
   <section>
-    <h1>${escapeHtml(meta.runId)} \xB7 Technical Design Alignment (r${meta.candidateRevision})</h1>
+    <h1>${escapeHtml(meta.runId)} \xB7 ${isZh ? "\u6280\u672F\u65B9\u6848\u5BF9\u9F50\u89C6\u56FE" : "Technical Design Alignment"} (r${meta.candidateRevision})</h1>
     <div class="badges">
-      <span class="badge">Tier: ${escapeHtml(profile.tier.toUpperCase())} (${escapeHtml(profile.tierSource)})</span>
-      <span class="badge ${profile.reviews.security.enabled ? "on" : ""}">Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}</span>
-      <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}">Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}</span>
-      <span class="badge ${profile.autoDeliver ? "gate" : ""}">Auto-Deliver: ${profile.autoDeliver ? "ON (bounded small)" : "OFF (Gate 2 required)"}</span>
-      <span class="badge">Linear: ${escapeHtml(meta.linearMode)}${meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}</span>
-      <span class="badge">Base: <code>${escapeHtml(meta.baseSha.slice(0, 12))}</code></span>
+      <span class="badge">${isZh ? `\u5206\u7EA7\uFF1A${escapeHtml(tierLabel)}` : `Tier: ${escapeHtml(tierLabel)}`}</span>
+      <span class="badge ${profile.reviews.security.enabled ? "on" : ""}">${isZh ? `\u5B89\u5168\u5BA1\u8BA1\uFF1A${profile.reviews.security.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}`}</span>
+      <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}">${isZh ? `\u6027\u80FD\u5BA1\u8BA1\uFF1A${profile.reviews.performance.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}`}</span>
+      ${!isZh ? `<span class="badge ${profile.autoDeliver ? "gate" : ""}">Auto-Deliver: ${profile.autoDeliver ? "ON (bounded small)" : "OFF (Gate 2 required)"}</span>` : ""}
+      <span class="badge">${isZh ? `Linear\uFF1A${meta.issue ? escapeHtml(meta.issue) : meta.linearMode}` : `Linear: ${escapeHtml(meta.linearMode)}${meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}`}</span>
+      <span class="badge">${isZh ? "\u57FA\u7EBF" : "Base"}: <code>${escapeHtml(meta.baseSha.slice(0, 12))}</code></span>
     </div>
-    <p><b>TL;DR:</b> ${escapeHtml(doc.tldr)}</p>
-    <p class="muted"><b>Problem:</b> ${escapeHtml(doc.problem)}</p>
+    <p><b>${isZh ? "\u4E00\u53E5\u8BDD\u6982\u89C8\uFF1A" : "TL;DR:"}</b> ${escapeHtml(doc.tldr)}</p>
+    <p class="muted"><b>${isZh ? "\u95EE\u9898\u80CC\u666F\uFF1A" : "Problem:"}</b> ${escapeHtml(doc.problem)}</p>
   </section>
 
   <section>
-    <h2>1. Workflow Map For This Requirement</h2>
+    <h2>${isZh ? "1. \u672C\u9700\u6C42\u4EA4\u4ED8\u6D41\u7A0B\u56FE" : "1. Workflow Map For This Requirement"}</h2>
     <div class="diagram-scroll">${workflowSvg}</div>
     <ul>
-      ${readModel.workflowSteps.map((s) => `<li><b>${escapeHtml(s.label)}</b> <span class="muted">[${escapeHtml(s.kind)}]</span> \u2014 ${escapeHtml(s.detail)}</li>`).join("\n      ")}
+      ${readModel.workflowSteps.map((s) => {
+    const display = localizeWorkflowStep(s, profile, meta, isZh);
+    return `<li><b>${escapeHtml(display.label)}</b> <span class="muted">[${escapeHtml(display.badge)}]</span> \u2014 ${escapeHtml(display.detail)}</li>`;
+  }).join("\n      ")}
     </ul>
   </section>
 
   <section>
-    <h2>2. Goals &amp; Non-Goals</h2>
-    <p><b>Goals</b></p>
+    <h2>${isZh ? "2. \u76EE\u6807\u4E0E\u975E\u76EE\u6807" : "2. Goals &amp; Non-Goals"}</h2>
+    <p><b>${isZh ? "\u76EE\u6807" : "Goals"}</b></p>
     <ul>${doc.goals.map((g) => `<li>${escapeHtml(g)}</li>`).join("")}</ul>
-    <p><b>Non-Goals</b></p>
+    <p><b>${isZh ? "\u975E\u76EE\u6807\uFF08\u4E0D\u505A\uFF09" : "Non-Goals"}</b></p>
     <ul>${doc.nonGoals.map((n) => `<li>${escapeHtml(n)}</li>`).join("")}</ul>
   </section>
 
   <section>
-    <h2>3. Current Architecture Placement &amp; Constraints</h2>
+    <h2>${isZh ? "3. \u67B6\u6784\u843D\u70B9\u4E0E\u7EA6\u675F" : "3. Current Architecture Placement &amp; Constraints"}</h2>
     <p>${escapeHtml(doc.placement.summary)}</p>
     ${placementSvg ? `<div class="diagram-scroll">${placementSvg}</div>` : ""}
     ${doc.placement.constraints.length > 0 ? `<ul>${doc.placement.constraints.map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul>` : ""}
   </section>
 
   <section>
-    <h2>4. Mechanism &amp; Failure Contracts</h2>
+    <h2>${isZh ? "4. \u6838\u5FC3\u673A\u5236\u4E0E\u5F02\u5E38\u5951\u7EA6" : "4. Mechanism &amp; Failure Contracts"}</h2>
     <p>${escapeHtml(doc.mechanism.overview)}</p>
-    ${doc.mechanism.contracts.length > 0 ? `<p><b>Contracts</b></p><ul>${doc.mechanism.contracts.map((c) => `<li><code>${escapeHtml(c)}</code></li>`).join("")}</ul>` : ""}
-    ${doc.mechanism.failureModes.length > 0 ? `<p><b>Failure Modes</b></p><ul>${doc.mechanism.failureModes.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul>` : ""}
-    <p class="muted"><b>Persistence / Migration:</b> ${escapeHtml(doc.mechanism.persistenceOrMigration)}</p>
+    ${doc.mechanism.contracts.length > 0 ? `<p><b>${isZh ? "\u6838\u5FC3\u5951\u7EA6" : "Contracts"}</b></p><ul>${doc.mechanism.contracts.map((c) => `<li><code>${escapeHtml(c)}</code></li>`).join("")}</ul>` : ""}
+    ${doc.mechanism.failureModes.length > 0 ? `<p><b>${isZh ? "\u5F02\u5E38\u4E0E\u964D\u7EA7" : "Failure Modes"}</b></p><ul>${doc.mechanism.failureModes.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul>` : ""}
+    <p class="muted"><b>${isZh ? "\u6301\u4E45\u5316\u4E0E\u8FC1\u79FB\uFF1A" : "Persistence / Migration:"}</b> ${escapeHtml(doc.mechanism.persistenceOrMigration)}</p>
   </section>
 
   <section>
-    <h2>5. Codebase Change Surface</h2>
+    <h2>${isZh ? "5. \u4EE3\u7801\u6539\u52A8\u8303\u56F4\u6E05\u5355" : "5. Codebase Change Surface"}</h2>
     <table>
-      <tr><th>Action</th><th>Path</th><th>Change</th></tr>
-      ${doc.changeSurface.map((r) => `<tr><td><code>${escapeHtml(r.action)}</code></td><td><code>${escapeHtml(r.path)}</code></td><td>${escapeHtml(r.summary)}</td></tr>`).join("\n      ")}
-      ${missingActions.map((a) => `<tr><td><code>${a}</code></td><td class="muted">(none)</td><td class="muted">No ${a} changes planned</td></tr>`).join("\n      ")}
+      <tr><th>${isZh ? "\u64CD\u4F5C" : "Action"}</th><th>${isZh ? "\u8DEF\u5F84" : "Path"}</th><th>${isZh ? "\u6539\u52A8\u8BF4\u660E" : "Change"}</th></tr>
+      ${doc.changeSurface.map((r) => `<tr><td><code>${escapeHtml(actionLabel(r.action))}</code></td><td><code>${escapeHtml(r.path)}</code></td><td>${escapeHtml(r.summary)}</td></tr>`).join("\n      ")}
+      ${missingActions.map((a) => `<tr><td><code>${escapeHtml(actionLabel(a))}</code></td><td class="muted">${isZh ? "\uFF08\u65E0\uFF09" : "(none)"}</td><td class="muted">${isZh ? `\u672C\u9700\u6C42\u4E0D\u6D89\u53CA${actionLabel(a)}\u6587\u4EF6` : `No ${a} changes planned`}</td></tr>`).join("\n      ")}
     </table>
   </section>
 
   <section>
-    <h2>6. Verification &amp; Serial Slices (${meta.slices.length})</h2>
-    <p><b>Verification:</b> <code>${escapeHtml(doc.verification)}</code></p>
+    <h2>${isZh ? `6. \u9A8C\u8BC1\u65B9\u5F0F\u4E0E\u4E32\u884C\u5207\u7247\uFF08${meta.slices.length} \u6B65\uFF09` : `6. Verification &amp; Serial Slices (${meta.slices.length})`}</h2>
+    <p><b>${isZh ? "\u6574\u4F53\u9A8C\u8BC1\uFF1A" : "Verification:"}</b> <code>${escapeHtml(doc.verification)}</code></p>
     <table>
-      <tr><th>#</th><th>Slice</th><th>Behavior</th><th>Test</th></tr>
-      ${meta.slices.map((s, i) => `<tr><td>${i + 1}</td><td><code>${escapeHtml(s.id)}</code>${s.status === "done" ? ` <span class="badge on">DONE</span>` : ""}</td><td>${escapeHtml(s.behavior)}</td><td><code>${escapeHtml(s.test)}</code></td></tr>`).join("\n      ")}
+      <tr><th>#</th><th>${isZh ? "\u5207\u7247" : "Slice"}</th><th>${isZh ? "\u76EE\u6807\u884C\u4E3A" : "Behavior"}</th><th>${isZh ? "\u9A8C\u8BC1\u65B9\u5F0F" : "Test"}</th></tr>
+      ${meta.slices.map((s, i) => `<tr><td>${i + 1}</td><td><code>${escapeHtml(s.id)}</code>${s.status === "done" ? ` <span class="badge on">${isZh ? "\u5DF2\u5B8C\u6210" : "DONE"}</span>` : ""}</td><td>${escapeHtml(s.behavior)}</td><td><code>${escapeHtml(s.test)}</code></td></tr>`).join("\n      ")}
     </table>
   </section>
 
   <section>
-    <h2>7. Decision Ledger &amp; Risks (Appendix)</h2>
+    <h2>${isZh ? "7. \u5173\u952E\u51B3\u7B56\u4E0E\u98CE\u9669\u5047\u8BBE\uFF08\u9644\u5F55\uFF09" : "7. Decision Ledger &amp; Risks (Appendix)"}</h2>
     <details>
-      <summary>Consequential Decisions (${doc.decisions.length}) &amp; Risks (${doc.risksAndAssumptions.length})</summary>
-      ${doc.decisions.length > 0 ? `<table><tr><th>Decision</th><th>Choice</th><th>Rejected</th><th>Rationale</th><th>Impact</th></tr>${doc.decisions.map((d) => `<tr><td>${escapeHtml(d.decision)}</td><td>${escapeHtml(d.choice)}</td><td>${escapeHtml(d.rejected)}</td><td>${escapeHtml(d.rationale)}</td><td><code>${escapeHtml(d.impact)}</code></td></tr>`).join("")}</table>` : `<p class="muted">No separate decision ledger rows.</p>`}
+      <summary>${isZh ? `\u5173\u952E\u51B3\u7B56\uFF08${doc.decisions.length} \u9879\uFF09\u4E0E\u98CE\u9669\u5047\u8BBE\uFF08${doc.risksAndAssumptions.length} \u9879\uFF09` : `Consequential Decisions (${doc.decisions.length}) &amp; Risks (${doc.risksAndAssumptions.length})`}</summary>
+      ${doc.decisions.length > 0 ? `<table><tr><th>${isZh ? "\u51B3\u7B56\u70B9" : "Decision"}</th><th>${isZh ? "\u91C7\u7528\u65B9\u6848" : "Choice"}</th><th>${isZh ? "\u653E\u5F03\u65B9\u6848" : "Rejected"}</th><th>${isZh ? "\u7406\u7531" : "Rationale"}</th><th>${isZh ? "\u5F71\u54CD" : "Impact"}</th></tr>${doc.decisions.map((d) => `<tr><td>${escapeHtml(d.decision)}</td><td>${escapeHtml(d.choice)}</td><td>${escapeHtml(d.rejected)}</td><td>${escapeHtml(d.rationale)}</td><td><code>${escapeHtml(d.impact)}</code></td></tr>`).join("")}</table>` : `<p class="muted">${isZh ? "\u65E0\u5355\u72EC\u51B3\u7B56\u53F0\u8D26\u8BB0\u5F55\u3002" : "No separate decision ledger entries."}</p>`}
       ${doc.risksAndAssumptions.length > 0 ? `<ul>${doc.risksAndAssumptions.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>` : ""}
     </details>
   </section>
@@ -8856,19 +8926,18 @@ async function ensureLinearIssueForApproval(rt, view, proj) {
     }, rt.live.binding);
   }
   if (linearMode === "disabled" || view.issue) return;
-  if (!ui.hasUI) {
-    if (linearMode === "required") {
-      throw new Error("Linear issue required before implementation; bind one with /feat-flow-start <LINEAR-ID> before approving.");
-    }
+  if (linearMode === "optional") {
+    rt.host.notify("\u5F53\u524D\u672A\u7ED1\u5B9A Linear \u5355\uFF08optional \u6A21\u5F0F\u5DF2\u8DF3\u8FC7\uFF0C\u540E\u7EED\u4ECD\u53EF\u968F\u65F6\u901A\u8FC7 /feat-flow-start <\u5355\u53F7> \u8865\u7ED1\uFF09\u3002");
     return;
+  }
+  if (!ui.hasUI) {
+    throw new Error("Linear issue required before implementation; bind one with /feat-flow-start <LINEAR-ID> before approving.");
   }
   const action = await ui.select("\u6B64\u9700\u6C42\u5C1A\u672A\u7ED1\u5B9A Linear \u5355", [
     `\u7ACB\u5373\u5728 ${proj?.linear?.teamKey ?? "\u56E2\u961F"} \u521B\u5EFA\u65B0 Linear \u5355`,
-    "\u7ED1\u5B9A\u5DF2\u6709 Linear \u5355\u53F7",
-    ...linearMode === "optional" ? ["\u6682\u8DF3\u8FC7\uFF08\u53EF\u9009\u6A21\u5F0F\uFF09"] : []
+    "\u7ED1\u5B9A\u5DF2\u6709 Linear \u5355\u53F7"
   ]);
   if (!action) throw new Error("Linear issue required: cancelled issue creation/binding.");
-  if (action.startsWith("\u6682\u8DF3\u8FC7")) return;
   if (action.startsWith("\u7ED1\u5B9A\u5DF2\u6709")) {
     const rawId = await ui.input("\u8F93\u5165 Linear \u5355\u53F7 (\u4F8B\u5982 DESK-1234):");
     const id = rawId?.trim().toUpperCase();
@@ -9020,19 +9089,6 @@ ${view.plan.slices.map((s) => `- ${s.id}: ${s.behavior}`).join("\n")}` : "",
   }, rt.live.binding);
   rt.host.notify(`\u5DF2\u521B\u5EFA\u5E76\u7ED1\u5B9A ${created.identifier} (${created.url})`);
 }
-function summarizeCandidateForHuman(view, coldSummary) {
-  const cand = view.candidate;
-  try {
-    const material = JSON.parse(readFileSync6(cand.contentPath, "utf8"));
-    const parsed = JSON.parse(String(material.content ?? ""));
-    const summaryText = parsed.summary?.trim() || cand.scope;
-    return { summaryText, scopeText: `${cand.scope}
-Cold-read: ${coldSummary}` };
-  } catch {
-    return { summaryText: cand.scope, scopeText: `${cand.scope}
-Cold-read: ${coldSummary}` };
-  }
-}
 async function executeKnowledgeApprove(rt, before) {
   const knowledge = before.knowledgeCandidate;
   if (!knowledge) throw new Error("No knowledge candidate is pending approval.");
@@ -9058,13 +9114,6 @@ ${change.diff.join("\n")}`).join("\n\n");
   if (verdict.verdict !== "PASS") {
     throw new Error(`Knowledge cold-read failed (${verdict.verdict}): ${verdict.summary ?? verdict.rationale ?? "missing/bloat"}`);
   }
-  const confirmed = await rt.host.confirm(
-    `Knowledge correction for ${rt.live.runId}`,
-    `${diffText}
-
-Approving writes exactly ${knowledge.path} and nothing else.`
-  );
-  if (!confirmed) throw new Error("Cancelled: the knowledge file is untouched.");
   const after = rt.live.kernel.inspect();
   if (after.knowledgeCandidate?.path !== knowledge.path) {
     throw new Error("The knowledge candidate changed while you were deciding; approve it again.");
@@ -9083,46 +9132,8 @@ Approving writes exactly ${knowledge.path} and nothing else.`
   rt.host.notify(`applied the knowledge correction to ${knowledge.path}; nothing else was granted.`);
 }
 async function executeCheckpointReview(rt, before) {
-  const afterSliceId = before.pendingGate?.afterSliceId ?? before.midCheckpointAfterSliceId ?? "?";
   const slices = before.plan?.slices ?? [];
-  const done = slices.filter((s) => s.status === "done");
   const remaining = slices.filter((s) => s.status !== "done");
-  const diffStat = await rt.gitText(before.worktree, ["diff", "--stat", `${before.currentIntegrationSha}..HEAD`]).catch(() => "(diff unavailable)");
-  const ui = defaultUiFromHost(rt.host);
-  let action = "continue";
-  if (ui.formDialog) {
-    const doneHtml = done.map((s) => `<li><code>${escapeHtml2(s.id)}</code>${s.commitSha ? ` (${escapeHtml2(s.commitSha.slice(0, 7))})` : ""}: ${escapeHtml2(s.behavior)}</li>`).join("");
-    const remHtml = remaining.map((s) => `<li><code>${escapeHtml2(s.id)}</code>: ${escapeHtml2(s.behavior)}</li>`).join("");
-    const discHtml = (before.handoff?.discoveries ?? []).map((d) => `<li>${escapeHtml2(d)}</li>`).join("");
-    const html = [
-      "<form>",
-      `<p><strong>Mid-Implementation Checkpoint \u2014 \u5DF2\u5B8C\u6210\u81F3\u5207\u7247 <code>${escapeHtml2(afterSliceId)}</code></strong></p>`,
-      `<p>\u5DF2\u5B8C\u6210 (${done.length}/${slices.length})\uFF1A</p><ul>${doneHtml}</ul>`,
-      `<p>\u5269\u4F59\u5207\u7247 (${remaining.length})\uFF1A</p><ul>${remHtml}</ul>`,
-      ...discHtml ? [`<p>\u9014\u4E2D\u65B0\u53D1\u73B0\uFF1A</p><ul>${discHtml}</ul>`] : [],
-      `<pre>${escapeHtml2(diffStat.slice(0, 2e3))}</pre>`,
-      "<fieldset><legend>\u4E0B\u4E00\u6B65\u51B3\u7B56</legend>",
-      `<label>\u64CD\u4F5C <select name="decision"><option value="continue" selected>\u786E\u8BA4\u65E0\u504F\u5DEE\uFF0C\u7EE7\u7EED\u63A8\u8FDB\u5269\u4F59 ${remaining.length} \u4E2A\u5207\u7247</option><option value="amend">\u6682\u505C\u5E76\u8C03\u6574\u5269\u4F59\u5207\u7247\u65B9\u6848 (\u7B49\u5F85 AI \u63D0\u4EA4 plan.amend)</option></select></label>`,
-      "</fieldset>",
-      "</form>"
-    ].join("");
-    const res = await ui.formDialog(html);
-    if (!res) action = "cancel";
-    else action = res.decision === "amend" ? "amend" : "continue";
-  } else {
-    const ok = await rt.host.confirm(
-      `Mid-Checkpoint after ${afterSliceId} (${done.length}/${slices.length} done)`,
-      `${diffStat.slice(0, 600)}
-
-Continue remaining ${remaining.length} slice(s)?`
-    );
-    action = ok ? "continue" : "amend";
-  }
-  if (action === "cancel") throw new Error("Cancelled mid-checkpoint review; writes remain paused.");
-  if (action === "amend") {
-    rt.host.notify(`Mid-Checkpoint \u4FDD\u6301\u6682\u505C\uFF1A\u8BF7\u6307\u793A AI \u57FA\u4E8E\u65B0\u53D1\u73B0\u8C03\u7528 feat_flow_request({ amendPlan: true, plan, ... }) \u4FEE\u6539\u5269\u4F59\u65B9\u6848\u3002`);
-    return;
-  }
   await rt.live.kernel.apply({ kind: "checkpoint.continue" }, rt.live.binding);
   rt.host.notify(`Mid-Checkpoint \u5DF2\u901A\u8FC7\uFF0C\u7EE7\u7EED\u6267\u884C\u5269\u4F59 ${remaining.length} \u4E2A\u5207\u7247\u3002`);
 }
@@ -9144,63 +9155,9 @@ async function executeAmendmentApprove(rt, before) {
       coldError = err instanceof Error ? err.message : String(err);
     }
   }
-  const ui = defaultUiFromHost(rt.host);
-  const prevProfile = before.profile;
-  const nextProfileBase = amend.profile ?? prevProfile;
-  const tierDelta = prevProfile && nextProfileBase && prevProfile.tier !== nextProfileBase.tier ? `\u26A0\uFE0F Tier \u53D8\u66F4: ${prevProfile.tier.toUpperCase()} -> ${nextProfileBase.tier.toUpperCase()}` : `Tier: ${(nextProfileBase?.tier ?? "medium").toUpperCase()}`;
-  const secDelta = prevProfile?.reviews.security.enabled && nextProfileBase && !nextProfileBase.reviews.security.enabled ? "\u26A0\uFE0F \u539F Security Review ON \u8BD5\u56FE\u5173\u95ED" : `Security: ${nextProfileBase?.reviews.security.enabled ? "ON" : "OFF"}`;
-  const perfDelta = prevProfile?.reviews.performance.enabled && nextProfileBase && !nextProfileBase.reviews.performance.enabled ? "\u26A0\uFE0F \u539F Performance Review ON \u8BD5\u56FE\u5173\u95ED" : `Performance: ${nextProfileBase?.reviews.performance.enabled ? "ON" : "OFF"}`;
-  let secOverride;
-  let perfOverride;
-  if (ui.formDialog) {
-    const sliceList = amend.plan.slices.map(
-      (s) => `<li><code>${escapeHtml2(s.id)}</code>${s.status === "done" ? " [DONE]" : " [NEW/PENDING]"}: ${escapeHtml2(s.behavior)}</li>`
-    ).join("");
-    const html = [
-      "<form>",
-      `<p><strong>\u5BA1\u6279\u4E2D\u671F\u65B9\u6848\u8C03\u6574 (${escapeHtml2(rt.live.runId)} r${cand.revision})</strong></p>`,
-      `<p><strong>\u6458\u8981\uFF1A</strong>${escapeHtml2(amend.summary ?? cand.scope)}</p>`,
-      `<p>${escapeHtml2(tierDelta)} \xB7 ${escapeHtml2(secDelta)} \xB7 ${escapeHtml2(perfDelta)}</p>`,
-      ...coldError ? [`<p><strong>\u26A0\uFE0F \u51B7\u8BFB\u6821\u9A8C\u672A\u901A\u8FC7\uFF1A</strong>${escapeHtml2(coldError)}\uFF08\u4ECD\u53EF\u9009\u62E9\u9000\u56DE\u672C\u6B21\u8C03\u6574\uFF09</p>`] : [],
-      ...amend.techDesignHtmlPath ? [`<p><strong>\u8BBE\u8BA1\u89C6\u56FE\uFF1A</strong><code>${escapeHtml2(amend.techDesignHtmlPath)}</code></p>`] : [],
-      `<ul>${sliceList}</ul>`,
-      "<fieldset><legend>\u8C03\u6574\u5BA1\u6279</legend>",
-      `<label>\u64CD\u4F5C <select name="decision"><option value="approve"${coldError ? "" : " selected"}>\u6279\u51C6\u65B9\u6848\u8C03\u6574\u5E76\u7EE7\u7EED\u5269\u4F59\u5B9E\u73B0</option><option value="reject"${coldError ? " selected" : ""}>\u9000\u56DE\u672C\u6B21\u8C03\u6574\uFF08\u4FDD\u7559\u539F\u5DF2\u6279\u51C6\u65B9\u6848\uFF09</option></select></label>`,
-      `<label>Security \u5BA1\u8BA1 <select name="securityReview"><option value="keep" selected>\u4FDD\u6301</option><option value="force_on">\u5F3A\u5236\u5F00\u542F</option><option value="waive_off">\u8C41\u514D\u5173\u95ED</option></select></label>`,
-      `<label>Performance \u5BA1\u8BA1 <select name="performanceReview"><option value="keep" selected>\u4FDD\u6301</option><option value="force_on">\u5F3A\u5236\u5F00\u542F</option><option value="waive_off">\u8C41\u514D\u5173\u95ED</option></select></label>`,
-      "</fieldset>",
-      "</form>"
-    ].join("");
-    const res = await ui.formDialog(html);
-    if (!res) throw new Error("Cancelled amendment decision.");
-    if (res.decision === "reject") {
-      await rt.live.kernel.apply({ kind: "amendment.cancel" }, rt.live.binding);
-      rt.host.notify("\u5DF2\u9000\u56DE\u65B9\u6848\u8C03\u6574\uFF0C\u539F\u6279\u51C6\u65B9\u6848\u4E0E\u5DF2\u5B8C\u6210\u5207\u7247\u4FDD\u6301\u4E0D\u53D8\u3002");
-      return;
-    }
-    if (coldError) throw new Error(coldError);
-    if (res.securityReview === "force_on") secOverride = true;
-    else if (res.securityReview === "waive_off") secOverride = false;
-    if (res.performanceReview === "force_on") perfOverride = true;
-    else if (res.performanceReview === "waive_off") perfOverride = false;
-  } else {
-    const ok = !coldError && await rt.host.confirm(
-      `Approve plan amendment for ${rt.live.runId} (r${cand.revision})?`,
-      `${amend.summary ?? cand.scope}
-${tierDelta} | ${secDelta} | ${perfDelta}`
-    );
-    if (!ok) {
-      await rt.live.kernel.apply({ kind: "amendment.cancel" }, rt.live.binding);
-      if (coldError) throw new Error(coldError);
-      return;
-    }
-  }
-  if (nextProfileBase && (secOverride !== void 0 || perfOverride !== void 0)) {
-    const updatedProfile = applyGate1Overrides(nextProfileBase, {
-      ...secOverride !== void 0 ? { securityEnabled: secOverride } : {},
-      ...perfOverride !== void 0 ? { performanceEnabled: perfOverride } : {}
-    });
-    await rt.live.kernel.apply({ kind: "profile.override", profile: updatedProfile, autoDeliverGrant: null }, rt.live.binding);
+  if (coldError) {
+    await rt.live.kernel.apply({ kind: "amendment.cancel" }, rt.live.binding);
+    throw new Error(coldError);
   }
   const after = rt.live.kernel.inspect();
   await rt.live.kernel.apply({
@@ -9260,93 +9217,28 @@ async function executeApprove(rt) {
     }
     await rt.live.kernel.apply({ kind: "coldRead.record", proof: coldProof }, rt.live.binding);
   }
-  const ui = defaultUiFromHost(rt.host);
   const profile = readyBefore.profile;
   const slices = readyBefore.plan?.slices ?? [];
   const activities = readyBefore.plan?.activities ?? [];
   const offerCadence = (profile?.tier === "large" || slices.length >= 4 || activities.length > 0) && slices.length >= 2;
   const defaultMidSlice = activities.some((a) => a.kind === "prototype" || a.kind === "research") ? slices[0].id : slices[Math.max(0, Math.ceil(slices.length / 2) - 1)]?.id ?? null;
-  const { summaryText } = summarizeCandidateForHuman(readyBefore, coldProof.summary);
-  const canAutoDeliver = profile?.tier === "small" && profile.declaredFiles.length > 0;
-  let humanAutoDeliver = false;
-  let secOverride;
-  let perfOverride;
-  let chosenMidSliceId = null;
-  if (ui.formDialog) {
-    const tierText = profile ? `${profile.tier.toUpperCase()} (${profile.tierSource})` : "MEDIUM";
-    const secStatus = profile?.reviews.security.enabled ? `ON (${profile.reviews.security.reason})` : `OFF (${profile?.reviews.security.reason ?? "none"})`;
-    const perfStatus = profile?.reviews.performance.enabled ? `ON (${profile.reviews.performance.reason})` : `OFF (${profile?.reviews.performance.reason ?? "none"})`;
-    const sliceList = slices.map((s) => `<li><code>${escapeHtml2(s.id)}</code>: ${escapeHtml2(s.behavior)}</li>`).join("");
-    const actList = activities.map((a) => `<li><b>${escapeHtml2(a.kind)}</b> (<code>${escapeHtml2(a.seam)}</code>): ${escapeHtml2(a.reason)}</li>`).join("");
-    const html = [
-      "<form>",
-      `<p><strong>Gate 1 \u2014 \u5BA1\u6279\u8BBE\u8BA1\u65B9\u6848 (${escapeHtml2(rt.live.runId)} r${candidate.revision})</strong></p>`,
-      `<p><strong>\u6458\u8981\uFF1A</strong>${escapeHtml2(summaryText)}</p>`,
-      `<p><strong>\u8303\u56F4\uFF1A</strong><code>${escapeHtml2(candidate.scope)}</code> \xB7 <strong>\u5206\u7EA7\uFF1A</strong>${escapeHtml2(tierText)} \xB7 <strong>Linear\uFF1A</strong>${escapeHtml2(effectiveLinearMode(proj))}${readyBefore.issue ? ` (${escapeHtml2(readyBefore.issue)})` : ""}</p>`,
-      `<p><strong>Security Review\uFF1A</strong>${escapeHtml2(secStatus)}<br><strong>Performance Review\uFF1A</strong>${escapeHtml2(perfStatus)}</p>`,
-      ...readyBefore.techDesignHtmlPath ? [`<p><strong>\u8BBE\u8BA1\u89C6\u56FE\uFF1A</strong><code>${escapeHtml2(readyBefore.techDesignHtmlPath)}</code></p>`] : [],
-      ...actList ? [`<p><strong>\u524D\u7F6E\u4E0D\u786E\u5B9A\u6027\u6D3B\u52A8\uFF1A</strong></p><ul>${actList}</ul>`] : [],
-      ...sliceList ? [`<ul>${sliceList}</ul>`] : [],
-      "<fieldset><legend>\u5BA1\u6279\u51B3\u7B56</legend>",
-      `<label>\u64CD\u4F5C <select name="decision"><option value="approve" selected>\u6279\u51C6\u8FDB\u5165\u5B9E\u73B0\uFF08\u4FDD\u6301 Gate 2 \u4EBA\u5DE5\u4EA4\u4ED8\u786E\u8BA4\uFF09</option>` + (canAutoDeliver ? `<option value="approve_auto">\u6279\u51C6\u5E76\u5728\u4E0D\u8D85\u58F0\u660E\u6587\u4EF6\u65F6\u81EA\u52A8\u4EA4\u4ED8 (${profile.declaredFiles.length} \u6587\u4EF6)</option>` : "") + `<option value="cancel">\u6682\u7F13\uFF1A\u5148\u5728\u5BF9\u8BDD\u91CC\u7EE7\u7EED\u8BA8\u8BBA / \u4FEE\u6539\u65B9\u6848</option></select></label>`,
-      ...offerCadence ? [
-        `<label>\u5927\u578B/\u591A\u5207\u7247\u6267\u884C\u8282\u594F <select name="cadence"><option value="full"${activities.length === 0 ? " selected" : ""}>\u5168\u7A0B\u81EA\u52A8\u63A8\u8FDB\u81F3 Gate 2 \u4EA4\u4ED8\u524D\u786E\u8BA4\uFF082 \u4E2A Gate\uFF09</option><option value="mid"${activities.length > 0 ? " selected" : ""}>\u542F\u7528\u4E2D\u6BB5\u590D\u6838\uFF08\u5728\u5207\u7247${defaultMidSlice ? ` ${escapeHtml2(defaultMidSlice)}` : ""}\u5B8C\u6210\u540E\u6682\u505C\u68C0\u67E5\uFF09</option></select></label>`
-      ] : [],
-      `<label>Security \u72EC\u7ACB\u5BA1\u8BA1\u8986\u5199 <select name="securityReview"><option value="keep" selected>\u4FDD\u6301\u5F53\u524D (${profile?.reviews.security.enabled ? "ON" : "OFF"})</option><option value="force_on">\u5F3A\u5236\u5F00\u542F Security Review</option><option value="waive_off">\u4EBA\u5DE5\u8C41\u514D\u5173\u95ED</option></select></label>`,
-      `<label>Performance \u72EC\u7ACB\u5BA1\u8BA1\u8986\u5199 <select name="performanceReview"><option value="keep" selected>\u4FDD\u6301\u5F53\u524D (${profile?.reviews.performance.enabled ? "ON" : "OFF"})</option><option value="force_on">\u5F3A\u5236\u5F00\u542F Performance Review</option><option value="waive_off">\u4EBA\u5DE5\u8C41\u514D\u5173\u95ED</option></select></label>`,
-      "</fieldset>",
-      "</form>"
-    ].join("");
-    const res = await ui.formDialog(html);
-    if (!res || res.decision === "cancel") {
-      throw new Error("Cancelled: implementation stays closed.");
-    }
-    humanAutoDeliver = canAutoDeliver && res.decision === "approve_auto";
-    if (offerCadence && res.cadence === "mid" && defaultMidSlice) {
-      chosenMidSliceId = defaultMidSlice;
-    }
-    if (res.securityReview === "force_on") secOverride = true;
-    else if (res.securityReview === "waive_off") secOverride = false;
-    if (res.performanceReview === "force_on") perfOverride = true;
-    else if (res.performanceReview === "waive_off") perfOverride = false;
-  } else {
-    const lines2 = [
-      `Summary: ${summaryText}`,
-      `Scope: ${candidate.scope}`,
-      `Tier: ${profile ? `${profile.tier.toUpperCase()} (${profile.tierSource})` : "medium"} | Slices: ${slices.length}`,
-      `Security review: ${profile?.reviews.security.enabled ? "ON" : "OFF"} | Performance review: ${profile?.reviews.performance.enabled ? "ON" : "OFF"}`,
-      ...readyBefore.techDesignHtmlPath ? [`Design HTML: ${readyBefore.techDesignHtmlPath}`] : [],
-      `Cold-read: ${coldProof.summary.slice(0, 240)}`,
-      "Permits implementation writes inside the stated scope only (never merge/publish/deliver)."
-    ];
-    const confirmed = await rt.host.confirm(`Approve ${rt.live.runId} (r${candidate.revision})?`, lines2.join("\n"));
-    if (!confirmed) throw new Error("Cancelled: implementation stays closed.");
-  }
+  const chosenMidSliceId = offerCadence && activities.length > 0 ? defaultMidSlice : null;
   if (chosenMidSliceId !== null || readyBefore.midCheckpointAfterSliceId !== null) {
     await rt.live.kernel.apply({ kind: "cadence.set", midCheckpointAfterSliceId: chosenMidSliceId }, rt.live.binding);
   }
-  const hadStaleGrant = Boolean(readyBefore.autoDeliverGrant) || Boolean(profile?.autoDeliver);
-  if (profile && (secOverride !== void 0 || perfOverride !== void 0 || humanAutoDeliver || hadStaleGrant || chosenMidSliceId)) {
-    const nextProfile = applyGate1Overrides(profile, {
-      ...secOverride !== void 0 ? { securityEnabled: secOverride } : {},
-      ...perfOverride !== void 0 ? { performanceEnabled: perfOverride } : {},
-      autoDeliver: humanAutoDeliver
-    });
-    const grant = humanAutoDeliver && nextProfile.autoDeliver ? { candidateDigest: candidate.digest, declaredFiles: [...nextProfile.declaredFiles], grantedByHuman: true, revoked: false } : null;
-    if (secOverride !== void 0 || perfOverride !== void 0 || humanAutoDeliver || hadStaleGrant) {
-      await rt.live.kernel.apply({ kind: "profile.override", profile: nextProfile, autoDeliverGrant: grant }, rt.live.binding);
-    }
-    if (readyBefore.alignmentDocPath && readyBefore.techDesignHtmlPath && existsSync6(readyBefore.alignmentDocPath)) {
-      try {
-        const rawDoc = JSON.parse(readFileSync6(readyBefore.alignmentDocPath, "utf8"));
-        if (rawDoc.doc && rawDoc.meta) {
-          await Bun.write(readyBefore.techDesignHtmlPath, renderTechDesignHtml(rawDoc.doc, nextProfile, {
-            ...rawDoc.meta,
-            midCheckpointAfterSliceId: chosenMidSliceId
-          }));
-        }
-      } catch {
+  if (profile && (Boolean(readyBefore.autoDeliverGrant) || Boolean(profile.autoDeliver))) {
+    await rt.live.kernel.apply({ kind: "profile.override", profile: { ...profile, autoDeliver: false }, autoDeliverGrant: null }, rt.live.binding);
+  }
+  if (chosenMidSliceId && profile && readyBefore.alignmentDocPath && readyBefore.techDesignHtmlPath && existsSync6(readyBefore.alignmentDocPath)) {
+    try {
+      const rawDoc = JSON.parse(readFileSync6(readyBefore.alignmentDocPath, "utf8"));
+      if (rawDoc.doc && rawDoc.meta) {
+        await Bun.write(readyBefore.techDesignHtmlPath, renderTechDesignHtml(rawDoc.doc, profile, {
+          ...rawDoc.meta,
+          midCheckpointAfterSliceId: chosenMidSliceId
+        }));
       }
+    } catch {
     }
   }
   await ensureLinearIssueForApproval(rt, rt.live.kernel.inspect(), proj);
@@ -9362,16 +9254,17 @@ async function executeApprove(rt) {
     digest: candidate.digest,
     candidateRevision: candidate.revision,
     ownerEpoch: after.ownerEpoch,
-    ...!humanAutoDeliver ? { clearAutoDeliverGrant: true } : {},
+    clearAutoDeliverGrant: true,
     ...after.gateToken ? { gateTokenId: after.gateToken.id } : {}
   }, rt.live.binding);
   const approvedView = rt.live.kernel.inspect();
   const usage = rt.host.contextUsage?.();
   const stageClearPct = proj?.context?.stageClearPct ?? 25;
+  const scopeNotice = "\u5199\u5165\u4EC5\u9650\u5DF2\u6279\u51C6\u8303\u56F4\uFF0C\u7981\u6B62 merge/push/deliver\u3002";
   if (usage && usage.percent >= stageClearPct || (approvedView.plan?.slices.length ?? 0) >= 3) {
-    rt.host.notify(`approved ${rt.live.runId} r${candidate.revision}. \u5EFA\u8BAE\uFF1A\u5F53\u524D\u4E0A\u4E0B\u6587 ${Math.round(usage?.percent ?? 0)}%\uFF08\u6216 \u22653 \u5207\u7247\uFF09\uFF0C\u53EF\u5148\u6572 /clear \u540E\u8BF4\u300C\u7EE7\u7EED\u300D\u8F7B\u88C5\u5F00\u59CB\u7B2C 1 \u5207\u7247\u3002`);
+    rt.host.notify(`approved ${rt.live.runId} r${candidate.revision}\uFF08${scopeNotice}\uFF09\u5EFA\u8BAE\uFF1A\u5F53\u524D\u4E0A\u4E0B\u6587 ${Math.round(usage?.percent ?? 0)}%\uFF08\u6216 \u22653 \u5207\u7247\uFF09\uFF0C\u53EF\u5148\u6572 /clear \u540E\u8BF4\u300C\u7EE7\u7EED\u300D\u8F7B\u88C5\u5F00\u59CB\u7B2C 1 \u5207\u7247\u3002`);
   } else {
-    rt.host.notify(`approved ${rt.live.runId} revision ${candidate.revision}.`);
+    rt.host.notify(`approved ${rt.live.runId} revision ${candidate.revision}\uFF08${scopeNotice}\uFF09`);
   }
 }
 async function decideGate(rt, options) {
@@ -9389,32 +9282,31 @@ async function decideGate(rt, options) {
     if (!token) return false;
     if (options?.tokenId && token.id !== options.tokenId) return false;
     if (token.kind === "plan-approval" || token.kind === "knowledge-approval" || token.kind === "checkpoint-review" || token.kind === "amendment-approval") {
+      if (options?.silentAuto) return false;
       await executeApprove(rt);
       return true;
     }
     if (token.kind === "delivery") {
       const grant = view.autoDeliverGrant;
-      if (options?.silentAuto && grant?.grantedByHuman === true && !grant.revoked && grant.candidateDigest === view.approvedScope?.digest) {
-        const head = rt.gitHead(view.worktree);
-        const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
-        const slicesDone = !view.plan || view.plan.slices.every((s) => s.status === "done");
-        const checkOk = view.lastVerifiedCheckHead === head || Boolean(view.plan?.slices.some((s) => s.status === "done" && s.commitSha === head));
-        const scopeCheck = await rt.checkChangedFilesWithinDeclared(view, head, grant.declaredFiles);
-        if (!dirty && slicesDone && checkOk && scopeCheck.ok) {
-          await executeFinish(rt, { skipAutoDeliverConfirm: true });
-          return true;
+      if (options?.silentAuto) {
+        if (grant?.grantedByHuman === true && !grant.revoked && grant.candidateDigest === view.approvedScope?.digest) {
+          const head = rt.gitHead(view.worktree);
+          const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
+          const slicesDone = !view.plan || view.plan.slices.every((s) => s.status === "done");
+          const checkOk = view.lastVerifiedCheckHead === head || Boolean(view.plan?.slices.some((s) => s.status === "done" && s.commitSha === head));
+          const scopeCheck = await rt.checkChangedFilesWithinDeclared(view, head, grant.declaredFiles);
+          if (!dirty && slicesDone && checkOk && scopeCheck.ok) {
+            await executeFinish(rt, { skipAutoDeliverConfirm: true });
+            return true;
+          }
+          await rt.live.kernel.apply({ kind: "autoDeliver.revoke" }, rt.live.binding);
+          rt.host.notify(
+            `Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "unverified HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); run /feat-flow-finish to deliver.`,
+            "warning"
+          );
         }
-        await rt.live.kernel.apply({ kind: "autoDeliver.revoke" }, rt.live.binding);
-        rt.host.notify(
-          `Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "unverified HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); human confirmation required.`,
-          "warning"
-        );
+        return false;
       }
-      const confirmed = await rt.host.confirm(
-        `Deliver ${view.runId}?`,
-        "Run base sync, independent review (+ sec/perf if enabled), git push, single PR, and Linear backwrite?"
-      );
-      if (!confirmed) return false;
       await executeFinish(rt);
       return true;
     }
@@ -9641,7 +9533,9 @@ function nonCmux(request, marker, continuation) {
     launchNonce: request.launchNonce ?? null,
     ownershipMarker: marker,
     handoff: "not-switched",
-    verified: false
+    verified: false,
+    adoptedCurrent: false,
+    replacedSurfaceId: null
   };
 }
 async function findWorkspace(input, run = defaultRun) {
@@ -9679,6 +9573,72 @@ async function closeWorkspace(workspaceId, run = defaultRun) {
   }
   return false;
 }
+var FEATURE_GROUP_NAME = "Feature";
+var FEATURE_GROUP_KEY = "feature";
+async function ensureFeatureGroup(run, fromWorkspaceId) {
+  const listed = await run("cmux", ["--id-format", "uuids", "workspace-group", "list", "--json"]).catch(() => null);
+  if (listed && listed.code === 0) {
+    try {
+      const parsed = JSON.parse(listed.stdout);
+      const found = parsed.groups?.find(
+        (g) => g.idempotency_key === FEATURE_GROUP_KEY || g.external_id === FEATURE_GROUP_KEY || g.name?.trim().toLowerCase() === FEATURE_GROUP_KEY
+      );
+      const existingRef = found?.id ?? found?.ref;
+      if (existingRef) {
+        if (fromWorkspaceId) {
+          await run("cmux", ["workspace-group", "add", "--group", existingRef, "--workspace", fromWorkspaceId]).catch(() => {
+          });
+        }
+        return existingRef;
+      }
+    } catch {
+    }
+  }
+  const createArgs = [
+    "--id-format",
+    "uuids",
+    "workspace-group",
+    "create",
+    "--name",
+    FEATURE_GROUP_NAME,
+    "--idempotency-key",
+    FEATURE_GROUP_KEY,
+    ...fromWorkspaceId ? ["--from", fromWorkspaceId] : [],
+    "--json"
+  ];
+  const created = await run("cmux", createArgs).catch(() => null);
+  if (!created || created.code !== 0) return null;
+  return jsonString(created.stdout, "group_id") ?? jsonString(created.stdout, "id") ?? jsonString(created.stdout, "group_ref") ?? jsonString(created.stdout, "ref");
+}
+async function inspectWorkspaceLayout(workspaceId, run) {
+  const treeRes = await run("cmux", ["--id-format", "uuids", "tree", "--workspace", workspaceId, "--json"]).catch(() => null);
+  if (!treeRes || treeRes.code !== 0) return null;
+  try {
+    const parsed = JSON.parse(treeRes.stdout);
+    for (const win of parsed.windows ?? []) {
+      const ws = win.workspaces?.find((w) => w.id === workspaceId);
+      if (!ws) continue;
+      const panes = ws.panes ?? [];
+      const totalSurfaces = panes.reduce((sum, p) => sum + (typeof p.surface_count === "number" ? p.surface_count : p.surfaces?.length ?? 0), 0);
+      return { totalSurfaces, description: typeof ws.description === "string" ? ws.description : null };
+    }
+  } catch {
+  }
+  return null;
+}
+async function verifyWorkspaceMarker(workspaceId, marker, run) {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (attempt > 0) await new Promise((resolve7) => setTimeout(resolve7, 150));
+    const listing = await run("cmux", ["--id-format", "uuids", "workspace", "list", "--json"]);
+    if (listing.code !== 0) continue;
+    const records = parseWorkspaceRecords(listing.stdout);
+    const matched = records.find((record) => record.id === workspaceId);
+    if (matched && recordMatchesMarker(matched, marker)) {
+      return true;
+    }
+  }
+  return false;
+}
 async function ensureWorkspace(request, run = defaultRun) {
   const marker = ownershipMarker(request.runId, request.repoIdentity, request.launchNonce);
   const continuation = continuationCommand(request.worktree, request.runId);
@@ -9686,6 +9646,54 @@ async function ensureWorkspace(request, run = defaultRun) {
   const titleSuffix = request.displayTitle?.trim();
   const safeTitle = titleSuffix ? Array.from(titleSuffix).slice(0, 48).join("") : "";
   const name = safeTitle ? `${safeTitle} (${request.runId})` : `${ownershipMarker(request.runId, request.repoIdentity)} ${basename2(request.worktree)}`;
+  if (request.currentWorkspaceId) {
+    const layout = await inspectWorkspaceLayout(request.currentWorkspaceId, run);
+    if (layout && layout.totalSurfaces <= 1 && !(layout.description ?? "").startsWith("feat-flow:")) {
+      const surf = await run("cmux", [
+        "--id-format",
+        "uuids",
+        "new-surface",
+        "--workspace",
+        request.currentWorkspaceId,
+        "--working-directory",
+        request.worktree,
+        "--command",
+        request.startCommand,
+        "--focus",
+        "true",
+        "--json"
+      ]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+      const newSurfaceId = surf.code === 0 ? jsonString(surf.stdout, "surface_id") ?? jsonString(surf.stdout, "id") : null;
+      if (newSurfaceId) {
+        await ensureFeatureGroup(run, request.currentWorkspaceId);
+        const renamed = await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "rename", "--title", name]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+        const tagged = await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "set-description", "--description", marker]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+        if (renamed.code === 0 && tagged.code === 0) {
+          const verified2 = await verifyWorkspaceMarker(request.currentWorkspaceId, marker, run);
+          if (verified2) {
+            return {
+              mode: "cmux",
+              continuation,
+              workspaceId: request.currentWorkspaceId,
+              surfaceId: newSurfaceId,
+              ownedByRun: true,
+              launchNonce: request.launchNonce ?? null,
+              ownershipMarker: marker,
+              handoff: "switched",
+              verified: true,
+              adoptedCurrent: true,
+              replacedSurfaceId: request.currentSurfaceId && request.currentSurfaceId !== newSurfaceId ? request.currentSurfaceId : null
+            };
+          }
+        }
+        await run("cmux", ["close-surface", "--surface", newSurfaceId, "--force"]).catch(() => {
+        });
+        await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "set-description", "--description", layout.description ?? ""]).catch(() => {
+        });
+      }
+    }
+  }
+  const groupRef = await ensureFeatureGroup(run);
   const created = await run("cmux", [
     "--id-format",
     "uuids",
@@ -9701,23 +9709,14 @@ async function ensureWorkspace(request, run = defaultRun) {
     request.startCommand,
     "--focus",
     "true",
+    ...groupRef ? ["--group", groupRef] : [],
     "--json"
   ]);
   if (created.code !== 0) return nonCmux(request, marker, continuation);
   const createdId = jsonString(created.stdout, "workspace_id") ?? jsonString(created.stdout, "id");
   const surfaceId = jsonString(created.stdout, "surface_id");
   if (!createdId) return nonCmux(request, marker, continuation);
-  let verified = false;
-  for (let attempt = 0; attempt < 20 && !verified; attempt += 1) {
-    if (attempt > 0) await new Promise((resolve7) => setTimeout(resolve7, 150));
-    const listing = await run("cmux", ["--id-format", "uuids", "workspace", "list", "--json"]);
-    if (listing.code !== 0) continue;
-    const records = parseWorkspaceRecords(listing.stdout);
-    const matched = records.find((record) => record.id === createdId);
-    if (matched && recordMatchesMarker(matched, marker)) {
-      verified = true;
-    }
-  }
+  const verified = await verifyWorkspaceMarker(createdId, marker, run);
   return {
     mode: "cmux",
     continuation,
@@ -9727,7 +9726,9 @@ async function ensureWorkspace(request, run = defaultRun) {
     launchNonce: request.launchNonce ?? null,
     ownershipMarker: marker,
     handoff: verified ? "switched" : "not-switched",
-    verified
+    verified,
+    adoptedCurrent: false,
+    replacedSurfaceId: null
   };
 }
 
@@ -10791,6 +10792,21 @@ async function ensureProjectOnboarding(input) {
 }
 
 // src/start.ts
+function scheduleSurfaceClose(surfaceId, runCmd, isInjectedRun) {
+  if (isInjectedRun) {
+    void runCmd("cmux", ["close-surface", "--surface", surfaceId, "--force"]).catch(() => {
+    });
+    return;
+  }
+  try {
+    const child = Bun.spawn(
+      ["sh", "-c", 'sleep 0.4 && cmux close-surface --surface "$1" --force >/dev/null 2>&1 || true', "_", surfaceId],
+      { stdout: "ignore", stderr: "ignore" }
+    );
+    child.unref();
+  } catch {
+  }
+}
 function escapeRegExp(raw) {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -11196,7 +11212,9 @@ async function executeStart(rt, arguments_) {
         worktree: launchCwd,
         startCommand: "omp",
         ...foundRun.initialTask ? { displayTitle: foundRun.initialTask } : {},
-        launchNonce
+        launchNonce,
+        currentWorkspaceId: process.env.CMUX_WORKSPACE_ID ?? null,
+        currentSurfaceId: process.env.CMUX_SURFACE_ID ?? null
       }, runCmd);
       if (recreated.handoff === "switched") {
         await recordProvisionedWorkspace(location.commonDir, foundRun.runId, {
@@ -11207,7 +11225,10 @@ async function executeStart(rt, arguments_) {
           continuation: recreated.continuation,
           handoff: recreated.handoff
         });
-        rt.host.notify(`\u9700\u6C42 ${foundRun.runId} \u5DF2\u5B58\u5728\u4E8E ${launchCwd}\uFF08\u539F\u5DE5\u4F5C\u533A\u5DF2\u5173\u95ED\uFF09\uFF0C\u5DF2\u65B0\u5EFA cmux \u5DE5\u4F5C\u533A\u5E76\u5207\u6362\u8FC7\u53BB\u3002`);
+        if (recreated.replacedSurfaceId) {
+          scheduleSurfaceClose(recreated.replacedSurfaceId, runCmd, Boolean(rt.host.workspace.run));
+        }
+        rt.host.notify(recreated.adoptedCurrent ? `\u5DF2\u5C06\u5F53\u524D\u5DE5\u4F5C\u533A\u79FB\u5165 Feature \u5206\u7EC4\u5E76\u5207\u5165 ${foundRun.runId} worktree (${launchCwd})\u3002` : `\u9700\u6C42 ${foundRun.runId} \u5DF2\u5B58\u5728\u4E8E ${launchCwd}\uFF08\u539F\u5DE5\u4F5C\u533A\u5DF2\u5173\u95ED\uFF09\uFF0C\u5DF2\u5728 Feature \u5206\u7EC4\u65B0\u5EFA\u5DE5\u4F5C\u533A\u5E76\u5207\u6362\u8FC7\u53BB\u3002`);
         return true;
       }
       return false;
@@ -11235,7 +11256,9 @@ async function executeStart(rt, arguments_) {
       worktree: launchDir,
       startCommand: initialTask ? `omp ${shellQuote("\u8BF7\u67E5\u770B feat-flow \u6062\u590D\u6458\u8981\u5E76\u5F00\u59CB\u5BF9\u9F50\u5F53\u524D\u9700\u6C42\u3002")}` : "omp",
       ...initialTask ? { displayTitle: initialTask } : {},
-      launchNonce
+      launchNonce,
+      currentWorkspaceId: process.env.CMUX_WORKSPACE_ID ?? null,
+      currentSurfaceId: process.env.CMUX_SURFACE_ID ?? null
     }, runCmd);
     const wsState = {
       workspaceId: receipt.workspaceId,
@@ -11246,14 +11269,22 @@ async function executeStart(rt, arguments_) {
       handoff: receipt.handoff
     };
     await recordProvisionedWorkspace(location.commonDir, activeSlug, wsState).catch(async (error) => {
-      if (receipt.workspaceId && receipt.ownedByRun) await closeWorkspace(receipt.workspaceId, runCmd).catch(() => {
-      });
+      if (receipt.workspaceId && receipt.ownedByRun && !receipt.adoptedCurrent) {
+        await closeWorkspace(receipt.workspaceId, runCmd).catch(() => {
+        });
+      } else if (receipt.adoptedCurrent && receipt.surfaceId) {
+        await runCmd("cmux", ["close-surface", "--surface", receipt.surfaceId, "--force"]).catch(() => {
+        });
+      }
       throw error;
     });
     return receipt;
   }, { retries: 30, retryDelayMs: 10 });
   if (wsReceipt.handoff === "switched") {
-    rt.host.notify(`\u5DF2\u4E3A ${activeSlug} \u5EFA\u7ACB worktree (${repo.worktree}) \u5E76\u5207\u5165 cmux \u5DE5\u4F5C\u533A ${wsReceipt.workspaceId}\u3002`);
+    if (wsReceipt.replacedSurfaceId) {
+      scheduleSurfaceClose(wsReceipt.replacedSurfaceId, runCmd, Boolean(rt.host.workspace.run));
+    }
+    rt.host.notify(wsReceipt.adoptedCurrent ? `\u5DF2\u5C06\u5F53\u524D\u5DE5\u4F5C\u533A\u79FB\u5165 Feature \u5206\u7EC4\u5E76\u5207\u5165 ${activeSlug} worktree (${repo.worktree})\u3002` : `\u5DF2\u4E3A ${activeSlug} \u5EFA\u7ACB worktree (${repo.worktree}) \u5E76\u5207\u5165 Feature \u5206\u7EC4\u5DE5\u4F5C\u533A ${wsReceipt.workspaceId}\u3002`);
   } else {
     rt.host.notify(`run ${activeSlug} provisioned at ${repo.worktree}; continue with: ${wsReceipt.continuation}`);
   }
@@ -11270,7 +11301,9 @@ var REQUEST_INTENT_KEYS = [
   "knowledge",
   "sliceUpdate",
   "checkpoint",
-  "readyForDelivery"
+  "readyForDelivery",
+  "issue",
+  "cancelAmendment"
 ];
 var REQUEST_PLAN_FIELDS = {
   proposalScope: "proposalScope",
@@ -11293,7 +11326,9 @@ var STEERING_INTENT_HINTS = {
   amendPlan: `\`feat_flow_request({ amendPlan: true, ${REQUEST_INTENT_KEYS[1]}, ${REQUEST_PLAN_FIELDS.proposalScope}, ${REQUEST_PLAN_FIELDS.summary}, ${REQUEST_PLAN_FIELDS.signals}, ${REQUEST_PLAN_FIELDS.declaredFiles}, ${REQUEST_PLAN_FIELDS.alignmentDoc} })\``,
   sliceUpdate: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[3]} })\``,
   checkpoint: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[4]} })\``,
-  readyForDelivery: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[5]}: true })\``
+  readyForDelivery: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[5]}: true })\``,
+  issue: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[6]}: "KEY-123" })\``,
+  cancelAmendment: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[7]}: true })\``
 };
 
 // src/steering.ts
@@ -11470,13 +11505,17 @@ function buildStagePrompt(view, usage, packDir) {
         `[feat-flow \xB7 Plan Gate Pending \xB7 ${view.runId}]`,
         "Plan candidate is submitted and awaiting human review. Writes stay CLOSED.",
         "Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, share the HTML alignment doc path if present, then STOP and invite the user to review/discuss and run /feat-flow-approve when ready.",
+        `If the user asks to revise or translate the design/HTML, re-submit ${STEERING_INTENT_HINTS.alignFastOrFull} with updated plan + signals + alignmentDoc (do NOT re-submit boundaries or edit .html via write/eval).`,
         ...view.techDesignHtmlPath ? [`HTML alignment doc generated at: ${view.techDesignHtmlPath}`] : []
       ].join("\n");
     }
     const open2 = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
+    const linearMode = effectiveLinearMode(view.project?.config);
+    const issueHint = view.issue ? `Linear issue: ${view.issue}.` : linearMode === "disabled" ? "Linear issue: disabled." : `Linear issue: unbound (mode: ${linearMode}). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue, create one now via your \`linear\` MCP tools${linearMode === "optional" ? ", or skip" : ""}, then record it with ${STEERING_INTENT_HINTS.issue}.`;
     return [
       `[feat-flow \xB7 Align Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
       ...view.initialTask ? [`Requirement goal: ${view.initialTask}`] : [],
+      issueHint,
       "Writes are CLOSED (`bash` and `eval` are blocked \u2014 do NOT run `--help` via `bash`). Use read-only tools (`read`/`grep`/`glob`/read-only MCP tools) and read-only `scout` subagents + `wait` for discovery.",
       `Method reference (read on demand, private pack): ${methodFile("grilling")} and ${methodFile("domain-modeling")}.`,
       `Open boundaries (${open2.length}): ${open2.join(", ") || "none"}.`,
@@ -11495,7 +11534,7 @@ function buildStagePrompt(view, usage, packDir) {
     if (gateKind === "amendment-approval") {
       return [
         `[feat-flow \xB7 Plan Amendment Pending \xB7 ${view.runId}]`,
-        "Amended plan is awaiting human approval (/feat-flow-approve). Summarize the delta and STOP."
+        `Amended plan is awaiting human approval (/feat-flow-approve). Summarize the delta and STOP. If the user rejects this amendment and asks to keep the original plan, call ${STEERING_INTENT_HINTS.cancelAmendment}.`
       ].join("\n");
     }
     if (gateKind === "delivery") {
@@ -12037,7 +12076,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "a99824f5184a5aa8ba12f89b700e08ffec588634e9226b741f7f9097a13866e8";
+var BUILD_ID = "1bde07ff96c88e42529c747c851fe803f51f3f2ac1a7d0975d0a326246941796";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -12618,6 +12657,8 @@ function featFlow(pi) {
         pi.zod.literal(true),
         pi.zod.object({ summary: pi.zod.string().optional() }).strict()
       ]).optional(),
+      issue: pi.zod.string().min(1).optional().describe("Bind an existing or newly created Linear issue ID/URL (e.g. DESK-1234) during alignment."),
+      cancelAmendment: pi.zod.literal(true).optional().describe("Set true during amendment-approval when the user rejects the amendment and wants to restore the original plan."),
       knowledgePath: pi.zod.string().min(1).optional(),
       knowledgeReason: pi.zod.string().min(1).optional(),
       knowledgeProposed: pi.zod.string().optional()
@@ -12634,15 +12675,17 @@ function featFlow(pi) {
         knowledge: params.knowledgePath !== void 0 ? true : void 0,
         sliceUpdate: params.sliceUpdate,
         checkpoint: params.checkpoint,
-        readyForDelivery: hasReadyForDelivery ? params.readyForDelivery : void 0
+        readyForDelivery: hasReadyForDelivery ? params.readyForDelivery : void 0,
+        issue: params.issue,
+        cancelAmendment: params.cancelAmendment
       });
       const extraIntents = [params.task !== void 0, hasPropose].filter(Boolean).length;
       if (extraIntents > 0) {
         if (extraIntents !== 1 || providedIntents.length > 0) {
-          throw new Error("Provide a single intent: task, proposalContent+proposalScope, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, readyForDelivery, or knowledgePath.");
+          throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, cancelAmendment, readyForDelivery, or knowledgePath.");
         }
       } else if (!isAllowedIntentCombination(providedIntents)) {
-        throw new Error("Provide exactly one intent (or boundaries+plan together): task, boundaries/prdPath, plan, sliceUpdate, checkpoint, readyForDelivery, or knowledgePath.");
+        throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, sliceUpdate, checkpoint, cancelAmendment, readyForDelivery, or knowledgePath.");
       }
       if (params.readyForDelivery === false) {
         throw new Error("readyForDelivery cannot be false; pass true or { summary } when ready.");
@@ -12685,6 +12728,16 @@ function featFlow(pi) {
       let intent;
       if (params.task !== void 0) {
         intent = { kind: "task", task: params.task };
+      } else if (params.issue !== void 0) {
+        const rawIssue = params.issue.trim();
+        const urlHit = /https?:\/\/linear\.app\/[^/\s]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:[/?#\s]|$)/i.exec(rawIssue);
+        const normalizedIssue = urlHit ? `${urlHit[1].toUpperCase()}-${urlHit[2]}` : rawIssue.toUpperCase();
+        if (!/^[A-Z][A-Z0-9]+-\d+$/.test(normalizedIssue)) {
+          throw new Error("issue must be a valid Linear issue key (e.g. DESK-1234) or Linear issue URL.");
+        }
+        intent = { kind: "issue.bind", issue: normalizedIssue };
+      } else if (params.cancelAmendment === true) {
+        intent = { kind: "amendment.cancel" };
       } else if (params.knowledgePath !== void 0) {
         if (!params.knowledgeReason || params.knowledgeProposed === void 0) {
           throw new Error("A knowledge correction needs knowledgePath, knowledgeReason and knowledgeProposed together.");

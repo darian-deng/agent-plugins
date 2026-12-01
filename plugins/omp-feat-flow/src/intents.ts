@@ -10,8 +10,9 @@ export const REQUEST_INTENT_KEYS = [
 	"sliceUpdate",
 	"checkpoint",
 	"readyForDelivery",
+	"issue",
+	"cancelAmendment",
 ] as const;
-
 export type RequestIntentKey = typeof REQUEST_INTENT_KEYS[number];
 
 export const REQUEST_PLAN_FIELDS = {
@@ -42,4 +43,6 @@ export const STEERING_INTENT_HINTS = {
 	sliceUpdate: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[3]} })\``,
 	checkpoint: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[4]} })\``,
 	readyForDelivery: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[5]}: true })\``,
+	issue: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[6]}: "KEY-123" })\``,
+	cancelAmendment: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[7]}: true })\``,
 } as const;
