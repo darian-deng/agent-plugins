@@ -629,10 +629,15 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 	await wtFlow.command("approve", "");
 	expect(wtFlow.context().phase).toBe("implementation");
 
-	// /feat-flow-start reopen returns clean 0-done-slice run back to alignment!
-	await wtFlow.command("start", "reopen");
+	// Dirty worktree on reopen guides user to /feat-flow-start reopen stash; typo does NOT create a new run; reopen stash cleanly stashes & reopens!
+	await writeFile(join(wt, "scratch-dirty.txt"), "wip\n");
+	await expect(wtFlow.command("start", "reopen")).rejects.toThrow(/reopen stash/);
+	await expect(wtFlow.command("start", "reopen-stash")).rejects.toThrow(/用法：.*reopen stash/);
+	await wtFlow.command("start", "reopen stash");
 	expect(wtFlow.context().phase).toBe("alignment");
 	expect(wtFlow.context().approvedScopeDigest).toBeNull();
+	expect((await git(wt, ["status", "--porcelain"])).trim()).toBe("");
+	expect((await git(wt, ["stash", "list"]))).toContain("feat-flow-reopen: v0211-ux");
 	expect(wtFlow.beforeTool({ toolCallId: "repo-after-reopen", toolName: "write", input: { path: "a.txt" } }))
 		.toMatchObject({ allow: false, reason: "scope-not-approved" });
 

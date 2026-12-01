@@ -129,6 +129,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 	let warnedCorruptConfig = false;
 	let awaitingManualContinue = false;
 	let autoResuming = false;
+	let runningCommand: "approve" | "finish" | "sync" | "reopen" | null = null;
+	let wakingStage: string | null = null;
+	let inFlightCommand: string | null = null;
+	let lastApprovedAt = 0;
 	let wakeScheduledKey: string | null = null;
 	let disposed = false;
 	const deniedToolCallIds = new Set<string>();
@@ -166,7 +170,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 	const refreshUI = (ctx: ExtensionContext | null): void => {
 		if (!ctx || agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
 		ctx.ui.setStatus("feat-flow", undefined);
-		const widget = controller().stageWidget({ awaitingManualContinue, autoResuming });
+		const widget = controller().stageWidget({ awaitingManualContinue, autoResuming, runningCommand, wakingStage });
 		if (!widget) {
 			ctx.ui.setWidget("feat-flow-stage", undefined);
 			return;
@@ -387,6 +391,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 		promptedGateId = null;
 		awaitingManualContinue = false;
 		autoResuming = false;
+		runningCommand = null;
+		wakingStage = null;
+		inFlightCommand = null;
+		lastApprovedAt = 0;
 		wakeScheduledKey = null;
 		await flow?.lifecycle({ type: "session_switch", reason: event.reason }).catch(err => {
 			pi.logger.info(`session_switch error: ${err instanceof Error ? err.message : String(err)}`);
@@ -414,6 +422,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 		clearPendingTimers();
 		awaitingManualContinue = false;
 		autoResuming = false;
+		runningCommand = null;
+		wakingStage = null;
+		inFlightCommand = null;
+		lastApprovedAt = 0;
 		wakeScheduledKey = null;
 		await flow?.dispose({ clean: true });
 		flow = null;
@@ -511,6 +523,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 	});
 
 	pi.on("turn_end", (_event, ctx) => {
+		wakingStage = null;
 		refreshUI(ctx);
 	});
 
@@ -590,19 +603,57 @@ export default function featFlow(pi: ExtensionAPI): void {
 		pi.registerCommand(`feat-flow-${name}`, {
 			description: flowCommandDescription(name),
 			handler: async (args, ctx) => {
+				if (inFlightCommand) {
+					ctx.ui.notify(`⏳ 上一条 /${inFlightCommand} 正在执行中，请稍候（无需重复提交）。`, "info");
+					return;
+				}
 				await start(ctx);
 				const activeCtrl = controller();
 				const beforeSnap = activeCtrl.context();
 				const beforeGateKind = beforeSnap.view?.pendingGate?.kind
 					?? beforeSnap.gateToken?.kind
 					?? (beforeSnap.view?.knowledgeCandidate ? "knowledge-approval" : undefined);
+				if (
+					name === "approve"
+					&& !beforeSnap.view?.pendingGate
+					&& !beforeSnap.gateToken
+					&& !beforeSnap.view?.knowledgeCandidate
+					&& beforeSnap.phase === "implementation"
+					&& (wakeScheduledKey?.startsWith("approve:") || (lastApprovedAt > 0 && Date.now() - lastApprovedAt < 15_000))
+				) {
+					ctx.ui.notify("✓ 方案刚刚已批准，AI 正在启动第 1 切片（无需重复输入 /feat-flow-approve）。", "info");
+					return;
+				}
+				const cmdTag: "approve" | "finish" | "sync" | "reopen" | null = name === "approve"
+					? "approve"
+					: name === "finish" && args.trim().toLowerCase() !== "close"
+						? "finish"
+						: name === "sync"
+							? "sync"
+							: name === "start" && /^reopen(?:\s+stash)?$/i.test(args.trim())
+								? "reopen"
+								: null;
+				inFlightCommand = `feat-flow-${name}`;
+				runningCommand = cmdTag;
+				if (cmdTag) {
+					refreshUI(ctx);
+					const ackMap = {
+						approve: "⏳ 已收到 /feat-flow-approve，正在核验并解锁…",
+						finish: "⏳ 已收到 /feat-flow-finish，正在准备同步与交付检查…",
+						sync: "⏳ 已收到 /feat-flow-sync，正在同步最新基线…",
+						reopen: "⏳ 已收到 /feat-flow-start reopen，正在清理并退回对齐…",
+					} as const;
+					ctx.ui.notify(ackMap[cmdTag], "info");
+				}
 				try {
 					await activeCtrl.command(name, args);
-					refreshUI(ctx);
+					runningCommand = null;
 					const afterSnap = activeCtrl.context();
 					const afterView = afterSnap.view;
 					if (name === "approve" && afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate) {
+						lastApprovedAt = Date.now();
 						if (beforeSnap.phase !== "delivered" && afterView?.phase === "delivered") {
+							wakingStage = "✓ 已确认交付，正在启动 AI 执行 Linear 与架构收尾…";
 							scheduleWakeTurn(
 								ctx,
 								activeCtrl,
@@ -612,6 +663,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 								{ allowDelivered: true },
 							);
 						} else if (beforeGateKind === "knowledge-approval" && afterView?.phase === "delivered") {
+							wakingStage = "✓ 文档更新已合入，正在启动 AI 完成交付汇总…";
 							scheduleWakeTurn(
 								ctx,
 								activeCtrl,
@@ -631,6 +683,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 											? "知识库更新审批已处理。请继续完成当前阶段任务。"
 											: null;
 							if (wakeMsg) {
+								wakingStage = "✓ 已批准，正在自动启动 AI 开始下一步…";
 								scheduleWakeTurn(ctx, activeCtrl, `approve:${afterSnap.runId}:${afterView?.revision ?? 0}`, "feat-flow-approve-wake", wakeMsg);
 							}
 						}
@@ -642,6 +695,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 						&& afterSnap.readiness === "ready"
 						&& afterView?.phase === "delivered"
 					) {
+						wakingStage = "✓ PR 已创建，正在启动 AI 执行 Linear 与架构收尾…";
 						scheduleWakeTurn(
 							ctx,
 							activeCtrl,
@@ -652,12 +706,13 @@ export default function featFlow(pi: ExtensionAPI): void {
 						);
 					} else if (
 						name === "start"
-						&& /^reopen$/i.test(args.trim())
+						&& /^reopen(?:\s+stash)?$/i.test(args.trim())
 						&& beforeSnap.phase !== "alignment"
 						&& afterSnap.located
 						&& afterSnap.readiness === "ready"
 						&& afterView?.phase === "alignment"
 					) {
+						wakingStage = "✓ 已退回对齐阶段，正在唤醒 AI 继续调研…";
 						scheduleWakeTurn(
 							ctx,
 							activeCtrl,
@@ -673,6 +728,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 						&& !afterView?.pendingGate
 						&& afterView?.phase !== "delivered"
 					) {
+						wakingStage = "✓ 已恢复权限，正在唤醒 AI 继续当前任务…";
 						scheduleWakeTurn(
 							ctx,
 							activeCtrl,
@@ -681,6 +737,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 							"当前运行已恢复并授权，请查看恢复摘要并继续推进当前阶段任务。",
 						);
 					}
+					refreshUI(ctx);
 				} catch (error) {
 					const msg = error instanceof Error ? error.message : String(error);
 					pi.logger.info(`feat-flow-${name} error: ${msg}`);
@@ -689,8 +746,11 @@ export default function featFlow(pi: ExtensionAPI): void {
 					} else {
 						ctx.ui.notify(msg, "error");
 					}
-					refreshUI(ctx);
 					throw error;
+				} finally {
+					inFlightCommand = null;
+					runningCommand = null;
+					refreshUI(ctx);
 				}
 			},
 		});

@@ -233,7 +233,10 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 		expectedRemoteTip = /^([0-9a-f]{40,64})\s/m.exec(remoteLs)?.[1] ?? null;
 	}
 
-	if (!pendingDeliveryOp) await syncRun(rt);
+	if (!pendingDeliveryOp) {
+		rt.host.notify("⏳ [1/3] 正在同步并变基到目标基线…", "info");
+		await syncRun(rt);
+	}
 	const synced = rt.live.kernel.inspect();
 	const scope = synced.approvedScope;
 	if (!scope) throw new Error("finish needs an approved scope before it can deliver.");
@@ -273,6 +276,7 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 	let patch = "";
 	let changedFilesList = "";
 	if (needsIndependent || needsSecPerf) {
+		rt.host.notify("⏳ [2/3] 正在运行独立 CR / 安全与性能审计…", "info");
 		diff = await rt.gitText(synced.worktree, ["diff", "--stat", `${identity.base}..${identity.head}`]);
 		changedFilesList = await rt.gitText(synced.worktree, ["diff", "--name-only", `${identity.base}..${identity.head}`]);
 		patch = await rt.gitText(synced.worktree, ["diff", `${identity.base}..${identity.head}`]);
@@ -435,6 +439,7 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 
 	let delivered: Awaited<ReturnType<typeof deliver>>;
 	try {
+		rt.host.notify("⏳ [3/3] 正在推送分支并创建 PR…", "info");
 		delivered = await deliver({
 			runId: delivering.runId,
 			worktree: delivering.worktree,

@@ -186,7 +186,11 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		await runReconfigureMenu(rt, subMode);
 		return;
 	}
-	if (/^reopen$/i.test(trimmedArg)) {
+	if (/^reopen\b/i.test(trimmedArg)) {
+		if (!/^reopen(?:\s+stash)?$/i.test(trimmedArg)) {
+			throw new Error("用法：/feat-flow-start reopen（工作区干净时直接退回对齐）或 /feat-flow-start reopen stash（自动暂存未提交改动并退回对齐）。");
+		}
+		const reopenStash = /^reopen\s+stash$/i.test(trimmedArg);
 		if (!rt.live) await rt.ensureLoaded();
 		if (!rt.live) throw new Error(`No run is available to reopen: ${rt.unavailable ?? "run-loading"}.`);
 		const view = rt.live.kernel.inspect();
@@ -197,27 +201,59 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 			throw new Error("Cannot reopen while external operations remain unsettled; run /feat-flow-sync or /feat-flow-approve first.");
 		}
 		if (view.plan?.slices.some(s => s.status === "done")) {
-			throw new Error("已有已提交的完成切片，不能退回清零；请用 amendPlan 调整后续切片，或新开需求。");
-		}
-		const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
-		if (dirty) {
-			throw new Error("Worktree has uncommitted changes; commit or discard them before running /feat-flow-start reopen.");
+			throw new Error("已有已提交的完成切片，不能退回清零；请让 AI 用 amendPlan 调整后续切片，或新开需求。");
 		}
 		const head = rt.gitHead(view.worktree);
 		if (head !== view.currentIntegrationSha) {
-			throw new Error(`Worktree HEAD (${head.slice(0, 12)}) has unmerged commits beyond base ${view.currentIntegrationSha.slice(0, 12)}; reset or start a new run before reopening.`);
+			throw new Error(`Worktree HEAD (${head.slice(0, 12)}) has local commits beyond base ${view.currentIntegrationSha.slice(0, 12)}; use amendPlan or start a new run.`);
 		}
-		const confirmed = await rt.host.confirm(
-			`将 ${view.runId} 退回对齐阶段？`,
-			"将撤销当前已批准范围与待审方案，保留已绑 Linear 单号、需求背景与历史边界草稿，退回对齐阶段重新调研。",
-		);
-		if (!confirmed) throw new Error("Cancelled: run remains in current phase.");
+		const dirtyLines = (await rt.gitText(view.worktree, ["status", "--porcelain"]))
+			.split(/\r?\n/)
+			.map(l => l.trimEnd())
+			.filter(Boolean);
+		let stashedCount = 0;
+		if (dirtyLines.length > 0) {
+			if (!reopenStash) {
+				const preview = dirtyLines.slice(0, 5).join(", ");
+				const more = dirtyLines.length > 5 ? ` 等共 ${dirtyLines.length} 处` : "";
+				throw new Error(
+					`工作区尚有 ${dirtyLines.length} 个未提交改动（${preview}${more}）。如需先了解影响请直接问 AI；确认自动 git stash 暂存这些改动并退回对齐，请运行 /feat-flow-start reopen stash。`,
+				);
+			}
+			const stashProc = Bun.spawn(
+				[
+					"git", "-C", view.worktree,
+					"-c", "user.name=feat-flow",
+					"-c", "user.email=feat-flow@invalid",
+					"stash", "push", "-u", "-m", `feat-flow-reopen: ${view.runId}`,
+				],
+				{ stdout: "pipe", stderr: "pipe" },
+			);
+			const [stashExit, stashOut, stashErr] = await Promise.all([
+				stashProc.exited,
+				new Response(stashProc.stdout).text(),
+				new Response(stashProc.stderr).text(),
+			]);
+			if (stashExit !== 0) {
+				const detail = (stashErr || stashOut).trim() || `exit ${stashExit}`;
+				throw new Error(`自动暂存（git stash）失败，未做任何阶段变更：${detail}`);
+			}
+			const postDirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
+			if (postDirty) {
+				throw new Error(`git stash 后工作区仍有未清理文件，已中止退回：\n${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
+			}
+			stashedCount = dirtyLines.length;
+		}
 		await rt.live.kernel.apply({ kind: "reopenAlignment" }, rt.live.binding);
 		rt.backgroundColdRead = null;
 		rt.pendingWrapUpMode = null;
 		rt.sawPassingCheck = false;
 		rt.needsRecoveryBrief = true;
-		rt.host.notify(`已将 ${view.runId} 退回对齐阶段（alignment）；可继续调研并重提方案。`);
+		rt.host.notify(
+			stashedCount > 0
+				? `已将 ${stashedCount} 个未提交改动暂存至 git stash（可用 git stash list / git stash pop 找回），并将 ${view.runId} 退回对齐阶段。`
+				: `已将 ${view.runId} 退回对齐阶段（alignment）；可继续调研并重提方案。`,
+		);
 		return;
 	}
 	if (rt.host.onboarding?.enabled) {

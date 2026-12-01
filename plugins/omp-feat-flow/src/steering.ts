@@ -14,6 +14,8 @@ export interface GitRecoverySnapshot {
 export interface StageWidgetStatus {
 	awaitingManualContinue?: boolean;
 	autoResuming?: boolean;
+	runningCommand?: "approve" | "finish" | "sync" | "reopen" | null;
+	wakingStage?: string | null;
 }
 
 export interface StageWidgetView {
@@ -77,13 +79,27 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 	const line1 = `${chain}${issueSuffix}${tierSuffix}`;
 
 	let line2 = "";
-	if (view.readiness === "blocked") {
-		line2 = `⛔ 已暂停（${waitingReasonLabel(view.waitingReason)}），运行 /feat-flow-start 恢复`;
+	if (status?.runningCommand) {
+		line2 = status.runningCommand === "approve"
+			? "⏳ 正在执行 /feat-flow-approve：校验方案冷读与状态，请勿重复输入…"
+			: status.runningCommand === "finish"
+				? "⏳ 正在执行 /feat-flow-finish：同步基线 → 独立CR → 建PR…"
+				: status.runningCommand === "sync"
+					? "⏳ 正在执行 /feat-flow-sync：拉取并变基到最新基线…"
+					: "⏳ 正在执行 /feat-flow-start reopen：整理工作区并退回对齐…";
+	} else if (status?.wakingStage) {
+		line2 = status.wakingStage;
+	} else if (view.readiness === "blocked") {
+		if (view.waitingReason === "operation-result-unknown" || view.waitingReason === "operation-in-flight") {
+			line2 = "⛔ 操作未对账：输入 /feat-flow-sync（或 /feat-flow-approve 对账单号）";
+		} else {
+			line2 = `⛔ 已暂停（${waitingReasonLabel(view.waitingReason)}）：恢复请输入 /feat-flow-start`;
+		}
 	} else if (view.contextWrapUp) {
 		if (view.contextWrapUp.checkpointed) {
-			line2 = `⏸ 接续断点已保存（${Math.round(view.contextWrapUp.atPct)}%）：输入 /clear 清空对话后将自动继续`;
+			line2 = `⏸ 接续断点已保存（${Math.round(view.contextWrapUp.atPct)}%）：输入 /clear 清空后将自动继续`;
 		} else {
-			line2 = `⏳ 上下文已达 ${Math.round(view.contextWrapUp.atPct)}%（≥55%）：AI 正在收尾并保存断点，请先勿 /clear`;
+			line2 = `⏳ 上下文已达 ${Math.round(view.contextWrapUp.atPct)}%（≥55%）：AI 正在收尾并保存断点，先勿 /clear`;
 		}
 	} else if (status?.autoResuming) {
 		line2 = totalSlices > 0
@@ -91,31 +107,32 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 			: "⏳ 上下文已清空，正在从断点自动接续刚才的任务…";
 	} else if (status?.awaitingManualContinue) {
 		line2 = totalSlices > 0
-			? `✓ 上下文已清空，断点已就绪：发送「继续」或新要求即可续跑第 ${curStep}/${totalSlices} 步`
-			: "✓ 上下文已清空，运行状态已就绪：发送「继续」或新要求即可续跑";
+			? `✓ 上下文已清空，断点已就绪：发送「继续」续跑第 ${curStep}/${totalSlices} 步`
+			: "✓ 上下文已清空，运行状态已就绪：发送「继续」即可续跑";
 	} else if (view.knowledgeCandidate) {
-		line2 = `⏸ 提议更新文档 ${view.knowledgeCandidate.path}：可先讨论，觉得 OK 后输入 /feat-flow-approve 写入并继续`;
+		const shortPath = view.knowledgeCandidate.path.slice(-24);
+		line2 = `⏸ 待审文档(${shortPath})：讨论后输入 /feat-flow-approve 写入并继续`;
 	} else if (gateKind === "plan-approval") {
-		line2 = "⏸ 方案已就绪：可先看设计图或在对话讨论，觉得 OK 后输入 /feat-flow-approve 进入开发";
+		line2 = "⏸ 方案已就绪：可审图或调整，认可输入 /feat-flow-approve 开始开发";
 	} else if (gateKind === "checkpoint-review") {
-		line2 = `⏸ 已完成前 ${doneSlices} 步：可先核查或讨论调整，觉得 OK 后输入 /feat-flow-approve 继续开发`;
+		line2 = `⏸ 中段检查(完成${doneSlices}步)：核查后输入 /feat-flow-approve 继续开发`;
 	} else if (gateKind === "amendment-approval") {
-		line2 = "⏸ 已调整后续计划：可先确认变更细节，觉得 OK 后输入 /feat-flow-approve 按新方案继续";
+		line2 = "⏸ 方案修订待批：提问或覆盖后输入 /feat-flow-approve 按新方案继续";
 	} else if (gateKind === "delivery") {
-		line2 = "⏸ 代码与测试已就绪：可先审阅改动，觉得 OK 后输入 /feat-flow-approve 完成提 PR（或 /feat-flow-finish）";
+		line2 = "⏸ 切片已全部完成：可审阅或提问，输入 /feat-flow-finish 同步并提 PR";
 	} else if (view.phase === "alignment") {
-		line2 = "正在与你核对需求目标与边界（确认清后会先出方案给你把关）";
+		line2 = "正在核对需求目标与边界（支持只读调研与冷读，确认后出方案）";
 	} else if (view.phase === "implementation") {
 		if (nextSlice) {
-			const behavior = nextSlice.behavior.replace(/\s+/g, " ").slice(0, 60);
-			line2 = `正在推进第 ${curStep}/${totalSlices} 步：${behavior}（无需操作，随时可发消息纠偏）`;
+			const behavior = nextSlice.behavior.replace(/\s+/g, " ").slice(0, 50);
+			line2 = `正在推进第 ${curStep}/${totalSlices} 步：${behavior}（随时可纠偏）`;
 		} else {
-			line2 = `全部 ${totalSlices} 步已完成，准备进入交付前检查`;
+			line2 = `全部 ${totalSlices} 步已完成，准备提 PR 请输入 /feat-flow-finish`;
 		}
 	} else if (view.phase === "delivery") {
 		line2 = "⏳ 正在同步主分支、独立代码审查（CR）并创建 GitHub PR…";
 	} else {
-		line2 = "✅ PR 已创建，本需求交付完成（收尾后可运行 /feat-flow-finish close 关闭工作区）";
+		line2 = "✅ PR 已创建：收尾后输入 /feat-flow-finish close 关闭工作区";
 	}
 
 	return { lines: [line1, line2] };
@@ -191,10 +208,26 @@ export function buildRecoveryBrief(view: RunView, gitSnap: GitRecoverySnapshot, 
 	return lines.join("\n");
 }
 
+function jitCommandGuidance(view: RunView): string {
+	const prBase = view.git.prBase;
+	const hasNonDeliveryGate = Boolean(view.pendingGate && view.pendingGate.kind !== "delivery");
+	const syncHint = hasNonDeliveryGate
+		? `Sync branch base to latest \`origin/${prBase}\`: \`/feat-flow-sync\` refuses while a gate is pending; explain that the pending gate must be resolved/cancelled first before running \`/feat-flow-sync\`.`
+		: `Sync branch base to latest \`origin/${prBase}\`: explain that \`/feat-flow-sync\` fetches & rebases onto latest \`origin/${prBase}\` (stopping safely on conflicts) and tell the user to run \`/feat-flow-sync\`.`;
+	return [
+		"Just-in-time user guidance (no modal hijacking — explain impact/answers first, then give the exact command):",
+		`- ${syncHint}`,
+		"- Pivot / re-align from scratch: explain (a) keeping current base and letting you overwrite via `amendPlan`, vs (b) resetting to `alignment` via `/feat-flow-start reopen` (or `/feat-flow-start reopen stash` to auto-stash uncommitted changes; requires 0 `done` slices and no local commits).",
+		"- Deliver PR: `/feat-flow-finish` (requires all slices `done` & clean tree -> sync -> CR -> push -> open PR); close cmux workspace after wrap-up: `/feat-flow-finish close`.",
+		"- Bind Linear issue / reconfigure settings / inspect status or build: `/feat-flow-start <DESK-123>`, `/feat-flow-start config`, `/feat-flow-status`, `/feat-flow-update`.",
+	].join("\n");
+}
+
 export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined, packDir: string | null): string {
 	const pct = usage ? `${Math.round(usage.percent)}%` : "unknown";
 	const methodFile = (name: string, file = "SKILL.md") => (packDir ? join(packDir, name, file) : `resources/skills/${name}/${file}`);
 	const gateKind = view.pendingGate?.kind ?? view.gateToken?.kind;
+	const jit = jitCommandGuidance(view);
 
 	if (view.contextWrapUp) {
 		if (view.contextWrapUp.checkpointed) {
@@ -214,22 +247,27 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 	if (gateKind === "knowledge-approval") {
 		return [
 			`[feat-flow · Knowledge Gate Pending · ${view.runId}]`,
-			`Knowledge update (${view.knowledgeCandidate?.path ?? "unknown"}) awaits human approval; code writes remain paused until resolved (/feat-flow-approve).`,
+			`Knowledge update (${view.knowledgeCandidate?.path ?? "unknown"}) awaits human approval; code writes remain paused. Invite the user to review/ask questions in chat, or type \`/feat-flow-approve\` to apply it and continue.`,
+			jit,
 		].join("\n");
 	}
 
 	if (view.phase === "alignment") {
+		const linearMode = effectiveLinearMode(view.project?.config);
 		if (gateKind === "plan-approval") {
+			const missingLinearNote = linearMode === "required" && !view.issue
+				? " Note: this repo requires a Linear issue and none is bound yet, so tell the user `/feat-flow-approve` will prompt for an issue ID unless bound first."
+				: "";
 			return [
 				`[feat-flow · Plan Gate Pending · ${view.runId}]`,
 				"Plan candidate is submitted and awaiting human review. Repo code writes stay CLOSED, while read-only tools, allowed review/vision subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`), and `write` to `local://<name>.md` scratch docs remain OPEN.",
-				"Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, share the HTML alignment doc path if present, then invite the user to review/discuss and run /feat-flow-approve when ready.",
+				`Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, share the HTML alignment doc path if present, then clearly tell the user: ask/discuss any impacts or changes directly in chat, or type \`/feat-flow-approve\` to enter the implementation stage.${missingLinearNote}`,
 				`If the user asks to revise or translate the design/HTML or requests deeper exploration, keep researching directly and re-submit ${STEERING_INTENT_HINTS.alignFastOrFull} with updated plan + signals + alignmentDoc (do NOT re-submit boundaries or edit .html via write/eval).`,
+				jit,
 				...(view.techDesignHtmlPath ? [`HTML alignment doc generated at: ${view.techDesignHtmlPath}`] : []),
 			].join("\n");
 		}
 		const open = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
-		const linearMode = effectiveLinearMode(view.project?.config);
 		const issueHint = view.issue
 			? `Linear issue: ${view.issue}.`
 			: linearMode === "disabled"
@@ -244,6 +282,7 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 			`Open boundaries (${open.length}): ${open.join(", ") || "none"}.`,
 			`Ask focused \`ask\` rounds with recommendations without re-asking decided items. Record settled GLOSSARY/ADR updates via ${STEERING_INTENT_HINTS.knowledge}.`,
 			`Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} with unused fields set to null (do NOT pass \`task\` or \`prdPath\` alongside \`boundaries\`/\`plan\`, write alignmentDoc prose and diagram node/edge labels in the user's conversation language, and never write temp JSON files).`,
+			jit,
 		].join("\n");
 	}
 
@@ -251,21 +290,24 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 		if (gateKind === "checkpoint-review") {
 			return [
 				`[feat-flow · Mid-Checkpoint Pending · ${view.runId}]`,
-				`Paused after slice ${view.pendingGate?.afterSliceId ?? ""}. Repo code writes stay CLOSED until the user approves continuing (/feat-flow-approve) or requests amending remaining slices; read-only research, allowed review subagents, and \`local://<name>.md\` scratch docs remain OPEN.`,
+				`Paused after slice ${view.pendingGate?.afterSliceId ?? ""}. Repo code writes stay CLOSED while read-only research, allowed review subagents, and \`local://<name>.md\` scratch docs remain OPEN. Tell the user they can discuss/ask questions in chat or type \`/feat-flow-approve\` to resume remaining slices.`,
 				`If amending remaining slices, preserve all completed slices verbatim and submit ${STEERING_INTENT_HINTS.amendPlan}.`,
+				jit,
 			].join("\n");
 		}
 		if (gateKind === "amendment-approval") {
 			return [
 				`[feat-flow · Plan Amendment Pending · ${view.runId}]`,
-				`Amended plan is awaiting human approval (/feat-flow-approve). Repo code writes stay CLOSED, while read-only research, allowed review/vision subagents, and \`write\` to \`local://<name>.md\` standalone decision docs remain OPEN.`,
-				`If the user pivots direction or asks for broader exploration, start researching immediately and overwrite with updated ${STEERING_INTENT_HINTS.amendPlan} (or tell the user they can run \`/feat-flow-start reopen\` when 0 slices are done to reset to alignment); if they reject this amendment and want the original plan, call ${STEERING_INTENT_HINTS.cancelAmendment}.`,
+				`Amended plan is awaiting human review. Repo code writes stay CLOSED, while read-only research, allowed review/vision subagents, and \`write\` to \`local://<name>.md\` standalone decision docs remain OPEN. Tell the user they can inspect/discuss in chat or type \`/feat-flow-approve\` to apply this amendment and continue implementation.`,
+				`If the user pivots direction or asks for broader exploration, start researching immediately and overwrite with updated ${STEERING_INTENT_HINTS.amendPlan} (or guide them to \`/feat-flow-start reopen\` / \`/feat-flow-start reopen stash\` when 0 slices are done); if they reject this amendment and want the original plan, call ${STEERING_INTENT_HINTS.cancelAmendment}.`,
+				jit,
 			].join("\n");
 		}
 		if (gateKind === "delivery") {
 			return [
 				`[feat-flow · Delivery Gate Pending · ${view.runId}]`,
-				"All slices are complete. Summarize changes + verified test output and STOP so the user can review/discuss and run /feat-flow-approve (or /feat-flow-finish) when ready.",
+				"All slices are complete. Summarize changes + verified test output, invite questions in chat, and tell the user to type `/feat-flow-finish` (or `/feat-flow-approve`) when ready to sync, run independent CR, push, and open the PR.",
+				jit,
 			].join("\n");
 		}
 		const nextSlice = activeSlice(view);
@@ -277,7 +319,8 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 				: `All slices appear done — verify clean tree + run final checks, then call ${STEERING_INTENT_HINTS.readyForDelivery}.`,
 			`After each slice passes tests and is committed cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate} and immediately advance to the next slice without stopping to ask.`,
 			`If a mid-flight discovery forces re-slicing remaining work, submit ${STEERING_INTENT_HINTS.amendPlan} (preserving completed slices verbatim).`,
-			"Workflow guard: do NOT run `git push` or `gh pr` in bash — delivery runs exclusively via Delivery Gate (/feat-flow-finish).",
+			"Workflow guard: do NOT run `git push` or `gh pr` in bash — delivery runs exclusively via Delivery Gate (`/feat-flow-finish`).",
+			jit,
 		].join("\n");
 	}
 
@@ -296,7 +339,7 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 			entryPaths.length > 0
 				? `2. Architecture maintenance: check configured knowledge paths (${entryPaths.join(", ")}) and touched module docs/ADRs/skills for genuinely stale contracts or reusable pitfalls. If none, skip cleanly without doc noise; if warranted, propose a minimal diff via ${STEERING_INTENT_HINTS.knowledge} for human approval (/feat-flow-approve).`
 				: `2. Architecture maintenance: check touched module docs/ADRs/CLAUDE.md for genuinely stale contracts or reusable pitfalls; if none, skip cleanly without doc noise, else propose via ${STEERING_INTENT_HINTS.knowledge}.`,
-			"3. Finish by summarizing the PR, Linear status, and architecture check in <=5 lines, and remind the user they can run `/feat-flow-finish close` when ready to close the cmux workspace.",
+			"3. Finish by summarizing the PR, Linear status, and architecture check in <=5 lines, and clearly tell the user they can type `/feat-flow-finish close` whenever ready to close the cmux workspace.",
 		].join("\n");
 	}
 

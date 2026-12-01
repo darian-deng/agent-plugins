@@ -247,16 +247,18 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		expect(statusUpdates.every(s => s === undefined)).toBe(true);
 
 		const approveCmd = commands.get("feat-flow-approve")!.handler;
-		// /feat-flow-approve itself is zero-popup confirmation and immediately enters implementation!
+		// /feat-flow-approve itself is zero-popup confirmation, shows immediate ack, and double-tapping approve returns friendly info instead of throwing!
 		await approveCmd("", dynCtx());
 		expect(confirmCalls).toBe(0);
+		expect(notifyEntries.some(e => e.msg.includes("已收到 /feat-flow-approve"))).toBe(true);
 		expect(notifyEntries.some(e => e.msg.includes("approved") && e.msg.includes("写入仅限已批准范围"))).toBe(true);
+		await approveCmd("", dynCtx());
+		expect(notifyEntries.some(e => e.msg.includes("无需重复输入 /feat-flow-approve"))).toBe(true);
 		await new Promise(r => setTimeout(r, 70));
-		// /feat-flow-approve immediately triggers a user-attributed wake turn so AI starts Slice 1 without stalling.
+		// /feat-flow-approve immediately triggers a single user-attributed wake turn so AI starts Slice 1 without stalling.
 		expect(sentMessages.length).toBe(1);
 		expect(sentMessages[0]?.msg).toMatchObject({ attribution: "user", display: true });
 		expect(sentMessages[0]?.options).toMatchObject({ triggerTurn: true });
-
 		// Manual /clear without an active wrap-up does NOT auto-fire a turn, even if a prior checkpoint/handoff exists.
 		await toolDef.execute("req-chk-manual", {
 			checkpoint: { reason: "between-slices", activeSliceId: "s1", currentState: "manual save" },
@@ -275,6 +277,15 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		expect(sentMessages[1]?.msg).toMatchObject({ customType: "feat-flow-clear-resume", attribution: "user", display: true });
 		expect(sentMessages[1]?.options).toMatchObject({ triggerTurn: true });
 
+		// /feat-flow-start reopen stash is zero-popup and triggers a user-attributed wake turn back in alignment!
+		const { writeFile } = await import("node:fs/promises");
+		await writeFile(join(wt, "dirty-reopen.txt"), "wip\n");
+		await commands.get("feat-flow-start")!.handler("reopen stash", dynCtx());
+		expect(confirmCalls).toBe(0);
+		await new Promise(r => setTimeout(r, 70));
+		expect(sentMessages.length).toBe(3);
+		expect(sentMessages[2]?.msg).toMatchObject({ customType: "feat-flow-start-reopen", attribution: "user", display: true });
+
 		await (handlers.get("session_shutdown") as (e: unknown, c: unknown) => Promise<void>)({ type: "session_shutdown" }, dynCtx());
 		const locRepo = await inspectRepository(wt);
 		const runLoc = (await import("../../src/run")).locateRun(locRepo)!;
@@ -282,7 +293,7 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 			repo: runLoc.repo, runId: runLoc.runId, buildId: "v", mode: "inspect",
 			binding: { processInstanceId: "p", sessionId: "s", contextEpoch: 0 },
 		});
-		expect(k.inspect().phase).toBe("implementation");
+		expect(k.inspect().phase).toBe("alignment");
 		expect(k.inspect().owner?.sessionId).toBe("sess-B");
 	} finally {
 		process.chdir(origCwd);

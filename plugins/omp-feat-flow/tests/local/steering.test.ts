@@ -146,10 +146,16 @@ test("buildStageWidget renders 2-line above-editor guidance across all stages wi
 	const deliveryGateWidget = buildStageWidget(baseView({
 		pendingGate: { kind: "delivery", candidateDigest: "c".repeat(64), afterSliceId: null, summary: null },
 	}), undefined);
-	expect(deliveryGateWidget.lines[1]).toContain("/feat-flow-approve 完成提 PR");
+	expect(deliveryGateWidget.lines[1]).toContain("/feat-flow-finish");
 
 	const blockedWidget = buildStageWidget(baseView({ readiness: "blocked", waitingReason: "owner-recovery" }), undefined);
 	expect(blockedWidget.lines[1]).toContain("需重新接管权限");
+	expect(blockedWidget.lines[1]).toContain("/feat-flow-start");
+
+	const syncBlockedWidget = buildStageWidget(baseView({ readiness: "blocked", waitingReason: "operation-result-unknown" }), undefined);
+	expect(syncBlockedWidget.lines[1]).toContain("/feat-flow-sync");
+
+	expect(gateWidget.lines[1].length).toBeLessThanOrEqual(52);
 
 	const wrapSaving = buildStageWidget(baseView({
 		contextWrapUp: { mode: "finalizing_slice", atPct: 56, thresholdPct: 55, latchedAtRevision: 3, checkpointed: false },
@@ -167,6 +173,12 @@ test("buildStageWidget renders 2-line above-editor guidance across all stages wi
 
 	const manualClearWidget = buildStageWidget(baseView(), undefined, { awaitingManualContinue: true });
 	expect(manualClearWidget.lines[1]).toContain("发送「继续」");
+
+	const runningApproveWidget = buildStageWidget(baseView(), undefined, { runningCommand: "approve" });
+	expect(runningApproveWidget.lines[1]).toContain("正在执行 /feat-flow-approve");
+
+	const wakingWidget = buildStageWidget(baseView(), undefined, { wakingStage: "✓ 已批准，正在自动启动 AI 开始下一步…" });
+	expect(wakingWidget.lines[1]).toContain("正在自动启动 AI");
 });
 test("buildRecoveryBrief includes decided boundaries, approved scope, slice progress, git state, and discoveries", () => {
 	const brief = buildRecoveryBrief(baseView(), { head: "1111111", logOneline: ["1111111 feat(s1): queue"], dirtyFiles: [] }, "/packs/m");
@@ -187,6 +199,8 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	}), undefined, "/packs/m");
 	expect(alignPrompt).toContain("/packs/m/grilling/SKILL.md");
 	expect(alignPrompt).toContain("goals, acceptance");
+	expect(alignPrompt).toContain("/feat-flow-sync");
+	expect(alignPrompt).toContain("/feat-flow-start reopen stash");
 	expect(alignPrompt).not.toContain("/skill:");
 
 	const wrapUpPrompt = buildStagePrompt(baseView({

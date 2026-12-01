@@ -7252,7 +7252,7 @@ function recoveryReceipt(projection) {
 }
 var COMMAND_DESCRIPTIONS = {
   status: "Report the current run: phase, readiness, wait reason, owner, tier and approved scope.",
-  start: "Start or resume a requirement from natural language or Linear ID/URL (pass `config` or `reopen` for sub-actions).",
+  start: "Start or resume a requirement from natural language or Linear ID/URL (pass `config` or `reopen [stash]`).",
   update: "Report bundled private MethodPack ref, local overrides, and running vs installed build.",
   sync: "Fetch the configured PR base into the run's private ref, rebase owned work and record the new review base.",
   finish: "Delivery Gate: sync, independent review (+ optional sec/perf audit), push, open 1 PR, and wrap up (`close` to close cmux workspace).",
@@ -10079,7 +10079,10 @@ async function executeFinish(rt, options) {
     const remoteLs = await rt.gitText(view.worktree, ["ls-remote", "--heads", view.git.remote, view.branch]).catch(() => "");
     expectedRemoteTip = /^([0-9a-f]{40,64})\s/m.exec(remoteLs)?.[1] ?? null;
   }
-  if (!pendingDeliveryOp) await syncRun(rt);
+  if (!pendingDeliveryOp) {
+    rt.host.notify("\u23F3 [1/3] \u6B63\u5728\u540C\u6B65\u5E76\u53D8\u57FA\u5230\u76EE\u6807\u57FA\u7EBF\u2026", "info");
+    await syncRun(rt);
+  }
   const synced = rt.live.kernel.inspect();
   const scope = synced.approvedScope;
   if (!scope) throw new Error("finish needs an approved scope before it can deliver.");
@@ -10115,6 +10118,7 @@ async function executeFinish(rt, options) {
   let patch = "";
   let changedFilesList = "";
   if (needsIndependent || needsSecPerf) {
+    rt.host.notify("\u23F3 [2/3] \u6B63\u5728\u8FD0\u884C\u72EC\u7ACB CR / \u5B89\u5168\u4E0E\u6027\u80FD\u5BA1\u8BA1\u2026", "info");
     diff = await rt.gitText(synced.worktree, ["diff", "--stat", `${identity.base}..${identity.head}`]);
     changedFilesList = await rt.gitText(synced.worktree, ["diff", "--name-only", `${identity.base}..${identity.head}`]);
     patch = await rt.gitText(synced.worktree, ["diff", `${identity.base}..${identity.head}`]);
@@ -10277,6 +10281,7 @@ Use your read/grep tools. Return strict JSON: {"verdict":"ACCEPT|REJECT","findin
   };
   let delivered;
   try {
+    rt.host.notify("\u23F3 [3/3] \u6B63\u5728\u63A8\u9001\u5206\u652F\u5E76\u521B\u5EFA PR\u2026", "info");
     delivered = await deliver({
       runId: delivering.runId,
       worktree: delivering.worktree,
@@ -11089,7 +11094,11 @@ async function executeStart(rt, arguments_) {
     await runReconfigureMenu(rt, subMode);
     return;
   }
-  if (/^reopen$/i.test(trimmedArg)) {
+  if (/^reopen\b/i.test(trimmedArg)) {
+    if (!/^reopen(?:\s+stash)?$/i.test(trimmedArg)) {
+      throw new Error("\u7528\u6CD5\uFF1A/feat-flow-start reopen\uFF08\u5DE5\u4F5C\u533A\u5E72\u51C0\u65F6\u76F4\u63A5\u9000\u56DE\u5BF9\u9F50\uFF09\u6216 /feat-flow-start reopen stash\uFF08\u81EA\u52A8\u6682\u5B58\u672A\u63D0\u4EA4\u6539\u52A8\u5E76\u9000\u56DE\u5BF9\u9F50\uFF09\u3002");
+    }
+    const reopenStash = /^reopen\s+stash$/i.test(trimmedArg);
     if (!rt.live) await rt.ensureLoaded();
     if (!rt.live) throw new Error(`No run is available to reopen: ${rt.unavailable ?? "run-loading"}.`);
     const view = rt.live.kernel.inspect();
@@ -11100,27 +11109,63 @@ async function executeStart(rt, arguments_) {
       throw new Error("Cannot reopen while external operations remain unsettled; run /feat-flow-sync or /feat-flow-approve first.");
     }
     if (view.plan?.slices.some((s) => s.status === "done")) {
-      throw new Error("\u5DF2\u6709\u5DF2\u63D0\u4EA4\u7684\u5B8C\u6210\u5207\u7247\uFF0C\u4E0D\u80FD\u9000\u56DE\u6E05\u96F6\uFF1B\u8BF7\u7528 amendPlan \u8C03\u6574\u540E\u7EED\u5207\u7247\uFF0C\u6216\u65B0\u5F00\u9700\u6C42\u3002");
-    }
-    const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
-    if (dirty) {
-      throw new Error("Worktree has uncommitted changes; commit or discard them before running /feat-flow-start reopen.");
+      throw new Error("\u5DF2\u6709\u5DF2\u63D0\u4EA4\u7684\u5B8C\u6210\u5207\u7247\uFF0C\u4E0D\u80FD\u9000\u56DE\u6E05\u96F6\uFF1B\u8BF7\u8BA9 AI \u7528 amendPlan \u8C03\u6574\u540E\u7EED\u5207\u7247\uFF0C\u6216\u65B0\u5F00\u9700\u6C42\u3002");
     }
     const head = rt.gitHead(view.worktree);
     if (head !== view.currentIntegrationSha) {
-      throw new Error(`Worktree HEAD (${head.slice(0, 12)}) has unmerged commits beyond base ${view.currentIntegrationSha.slice(0, 12)}; reset or start a new run before reopening.`);
+      throw new Error(`Worktree HEAD (${head.slice(0, 12)}) has local commits beyond base ${view.currentIntegrationSha.slice(0, 12)}; use amendPlan or start a new run.`);
     }
-    const confirmed = await rt.host.confirm(
-      `\u5C06 ${view.runId} \u9000\u56DE\u5BF9\u9F50\u9636\u6BB5\uFF1F`,
-      "\u5C06\u64A4\u9500\u5F53\u524D\u5DF2\u6279\u51C6\u8303\u56F4\u4E0E\u5F85\u5BA1\u65B9\u6848\uFF0C\u4FDD\u7559\u5DF2\u7ED1 Linear \u5355\u53F7\u3001\u9700\u6C42\u80CC\u666F\u4E0E\u5386\u53F2\u8FB9\u754C\u8349\u7A3F\uFF0C\u9000\u56DE\u5BF9\u9F50\u9636\u6BB5\u91CD\u65B0\u8C03\u7814\u3002"
-    );
-    if (!confirmed) throw new Error("Cancelled: run remains in current phase.");
+    const dirtyLines = (await rt.gitText(view.worktree, ["status", "--porcelain"])).split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
+    let stashedCount = 0;
+    if (dirtyLines.length > 0) {
+      if (!reopenStash) {
+        const preview = dirtyLines.slice(0, 5).join(", ");
+        const more = dirtyLines.length > 5 ? ` \u7B49\u5171 ${dirtyLines.length} \u5904` : "";
+        throw new Error(
+          `\u5DE5\u4F5C\u533A\u5C1A\u6709 ${dirtyLines.length} \u4E2A\u672A\u63D0\u4EA4\u6539\u52A8\uFF08${preview}${more}\uFF09\u3002\u5982\u9700\u5148\u4E86\u89E3\u5F71\u54CD\u8BF7\u76F4\u63A5\u95EE AI\uFF1B\u786E\u8BA4\u81EA\u52A8 git stash \u6682\u5B58\u8FD9\u4E9B\u6539\u52A8\u5E76\u9000\u56DE\u5BF9\u9F50\uFF0C\u8BF7\u8FD0\u884C /feat-flow-start reopen stash\u3002`
+        );
+      }
+      const stashProc = Bun.spawn(
+        [
+          "git",
+          "-C",
+          view.worktree,
+          "-c",
+          "user.name=feat-flow",
+          "-c",
+          "user.email=feat-flow@invalid",
+          "stash",
+          "push",
+          "-u",
+          "-m",
+          `feat-flow-reopen: ${view.runId}`
+        ],
+        { stdout: "pipe", stderr: "pipe" }
+      );
+      const [stashExit, stashOut, stashErr] = await Promise.all([
+        stashProc.exited,
+        new Response(stashProc.stdout).text(),
+        new Response(stashProc.stderr).text()
+      ]);
+      if (stashExit !== 0) {
+        const detail = (stashErr || stashOut).trim() || `exit ${stashExit}`;
+        throw new Error(`\u81EA\u52A8\u6682\u5B58\uFF08git stash\uFF09\u5931\u8D25\uFF0C\u672A\u505A\u4EFB\u4F55\u9636\u6BB5\u53D8\u66F4\uFF1A${detail}`);
+      }
+      const postDirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
+      if (postDirty) {
+        throw new Error(`git stash \u540E\u5DE5\u4F5C\u533A\u4ECD\u6709\u672A\u6E05\u7406\u6587\u4EF6\uFF0C\u5DF2\u4E2D\u6B62\u9000\u56DE\uFF1A
+${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
+      }
+      stashedCount = dirtyLines.length;
+    }
     await rt.live.kernel.apply({ kind: "reopenAlignment" }, rt.live.binding);
     rt.backgroundColdRead = null;
     rt.pendingWrapUpMode = null;
     rt.sawPassingCheck = false;
     rt.needsRecoveryBrief = true;
-    rt.host.notify(`\u5DF2\u5C06 ${view.runId} \u9000\u56DE\u5BF9\u9F50\u9636\u6BB5\uFF08alignment\uFF09\uFF1B\u53EF\u7EE7\u7EED\u8C03\u7814\u5E76\u91CD\u63D0\u65B9\u6848\u3002`);
+    rt.host.notify(
+      stashedCount > 0 ? `\u5DF2\u5C06 ${stashedCount} \u4E2A\u672A\u63D0\u4EA4\u6539\u52A8\u6682\u5B58\u81F3 git stash\uFF08\u53EF\u7528 git stash list / git stash pop \u627E\u56DE\uFF09\uFF0C\u5E76\u5C06 ${view.runId} \u9000\u56DE\u5BF9\u9F50\u9636\u6BB5\u3002` : `\u5DF2\u5C06 ${view.runId} \u9000\u56DE\u5BF9\u9F50\u9636\u6BB5\uFF08alignment\uFF09\uFF1B\u53EF\u7EE7\u7EED\u8C03\u7814\u5E76\u91CD\u63D0\u65B9\u6848\u3002`
+    );
     return;
   }
   if (rt.host.onboarding?.enabled) {
@@ -11554,41 +11599,50 @@ function buildStageWidget(view, _usage, status) {
   const tierSuffix = tierText ? ` \xB7 ${tierText}` : "";
   const line1 = `${chain}${issueSuffix}${tierSuffix}`;
   let line2 = "";
-  if (view.readiness === "blocked") {
-    line2 = `\u26D4 \u5DF2\u6682\u505C\uFF08${waitingReasonLabel(view.waitingReason)}\uFF09\uFF0C\u8FD0\u884C /feat-flow-start \u6062\u590D`;
+  if (status?.runningCommand) {
+    line2 = status.runningCommand === "approve" ? "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-approve\uFF1A\u6821\u9A8C\u65B9\u6848\u51B7\u8BFB\u4E0E\u72B6\u6001\uFF0C\u8BF7\u52FF\u91CD\u590D\u8F93\u5165\u2026" : status.runningCommand === "finish" ? "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-finish\uFF1A\u540C\u6B65\u57FA\u7EBF \u2192 \u72EC\u7ACBCR \u2192 \u5EFAPR\u2026" : status.runningCommand === "sync" ? "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-sync\uFF1A\u62C9\u53D6\u5E76\u53D8\u57FA\u5230\u6700\u65B0\u57FA\u7EBF\u2026" : "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-start reopen\uFF1A\u6574\u7406\u5DE5\u4F5C\u533A\u5E76\u9000\u56DE\u5BF9\u9F50\u2026";
+  } else if (status?.wakingStage) {
+    line2 = status.wakingStage;
+  } else if (view.readiness === "blocked") {
+    if (view.waitingReason === "operation-result-unknown" || view.waitingReason === "operation-in-flight") {
+      line2 = "\u26D4 \u64CD\u4F5C\u672A\u5BF9\u8D26\uFF1A\u8F93\u5165 /feat-flow-sync\uFF08\u6216 /feat-flow-approve \u5BF9\u8D26\u5355\u53F7\uFF09";
+    } else {
+      line2 = `\u26D4 \u5DF2\u6682\u505C\uFF08${waitingReasonLabel(view.waitingReason)}\uFF09\uFF1A\u6062\u590D\u8BF7\u8F93\u5165 /feat-flow-start`;
+    }
   } else if (view.contextWrapUp) {
     if (view.contextWrapUp.checkpointed) {
-      line2 = `\u23F8 \u63A5\u7EED\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF08${Math.round(view.contextWrapUp.atPct)}%\uFF09\uFF1A\u8F93\u5165 /clear \u6E05\u7A7A\u5BF9\u8BDD\u540E\u5C06\u81EA\u52A8\u7EE7\u7EED`;
+      line2 = `\u23F8 \u63A5\u7EED\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF08${Math.round(view.contextWrapUp.atPct)}%\uFF09\uFF1A\u8F93\u5165 /clear \u6E05\u7A7A\u540E\u5C06\u81EA\u52A8\u7EE7\u7EED`;
     } else {
-      line2 = `\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u8FBE ${Math.round(view.contextWrapUp.atPct)}%\uFF08\u226555%\uFF09\uFF1AAI \u6B63\u5728\u6536\u5C3E\u5E76\u4FDD\u5B58\u65AD\u70B9\uFF0C\u8BF7\u5148\u52FF /clear`;
+      line2 = `\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u8FBE ${Math.round(view.contextWrapUp.atPct)}%\uFF08\u226555%\uFF09\uFF1AAI \u6B63\u5728\u6536\u5C3E\u5E76\u4FDD\u5B58\u65AD\u70B9\uFF0C\u5148\u52FF /clear`;
     }
   } else if (status?.autoResuming) {
     line2 = totalSlices > 0 ? `\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u6B63\u5728\u4ECE\u65AD\u70B9\u81EA\u52A8\u63A5\u7EED\u7B2C ${curStep}/${totalSlices} \u6B65\u2026` : "\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u6B63\u5728\u4ECE\u65AD\u70B9\u81EA\u52A8\u63A5\u7EED\u521A\u624D\u7684\u4EFB\u52A1\u2026";
   } else if (status?.awaitingManualContinue) {
-    line2 = totalSlices > 0 ? `\u2713 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u65AD\u70B9\u5DF2\u5C31\u7EEA\uFF1A\u53D1\u9001\u300C\u7EE7\u7EED\u300D\u6216\u65B0\u8981\u6C42\u5373\u53EF\u7EED\u8DD1\u7B2C ${curStep}/${totalSlices} \u6B65` : "\u2713 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u8FD0\u884C\u72B6\u6001\u5DF2\u5C31\u7EEA\uFF1A\u53D1\u9001\u300C\u7EE7\u7EED\u300D\u6216\u65B0\u8981\u6C42\u5373\u53EF\u7EED\u8DD1";
+    line2 = totalSlices > 0 ? `\u2713 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u65AD\u70B9\u5DF2\u5C31\u7EEA\uFF1A\u53D1\u9001\u300C\u7EE7\u7EED\u300D\u7EED\u8DD1\u7B2C ${curStep}/${totalSlices} \u6B65` : "\u2713 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u8FD0\u884C\u72B6\u6001\u5DF2\u5C31\u7EEA\uFF1A\u53D1\u9001\u300C\u7EE7\u7EED\u300D\u5373\u53EF\u7EED\u8DD1";
   } else if (view.knowledgeCandidate) {
-    line2 = `\u23F8 \u63D0\u8BAE\u66F4\u65B0\u6587\u6863 ${view.knowledgeCandidate.path}\uFF1A\u53EF\u5148\u8BA8\u8BBA\uFF0C\u89C9\u5F97 OK \u540E\u8F93\u5165 /feat-flow-approve \u5199\u5165\u5E76\u7EE7\u7EED`;
+    const shortPath = view.knowledgeCandidate.path.slice(-24);
+    line2 = `\u23F8 \u5F85\u5BA1\u6587\u6863(${shortPath})\uFF1A\u8BA8\u8BBA\u540E\u8F93\u5165 /feat-flow-approve \u5199\u5165\u5E76\u7EE7\u7EED`;
   } else if (gateKind === "plan-approval") {
-    line2 = "\u23F8 \u65B9\u6848\u5DF2\u5C31\u7EEA\uFF1A\u53EF\u5148\u770B\u8BBE\u8BA1\u56FE\u6216\u5728\u5BF9\u8BDD\u8BA8\u8BBA\uFF0C\u89C9\u5F97 OK \u540E\u8F93\u5165 /feat-flow-approve \u8FDB\u5165\u5F00\u53D1";
+    line2 = "\u23F8 \u65B9\u6848\u5DF2\u5C31\u7EEA\uFF1A\u53EF\u5BA1\u56FE\u6216\u8C03\u6574\uFF0C\u8BA4\u53EF\u8F93\u5165 /feat-flow-approve \u5F00\u59CB\u5F00\u53D1";
   } else if (gateKind === "checkpoint-review") {
-    line2 = `\u23F8 \u5DF2\u5B8C\u6210\u524D ${doneSlices} \u6B65\uFF1A\u53EF\u5148\u6838\u67E5\u6216\u8BA8\u8BBA\u8C03\u6574\uFF0C\u89C9\u5F97 OK \u540E\u8F93\u5165 /feat-flow-approve \u7EE7\u7EED\u5F00\u53D1`;
+    line2 = `\u23F8 \u4E2D\u6BB5\u68C0\u67E5(\u5B8C\u6210${doneSlices}\u6B65)\uFF1A\u6838\u67E5\u540E\u8F93\u5165 /feat-flow-approve \u7EE7\u7EED\u5F00\u53D1`;
   } else if (gateKind === "amendment-approval") {
-    line2 = "\u23F8 \u5DF2\u8C03\u6574\u540E\u7EED\u8BA1\u5212\uFF1A\u53EF\u5148\u786E\u8BA4\u53D8\u66F4\u7EC6\u8282\uFF0C\u89C9\u5F97 OK \u540E\u8F93\u5165 /feat-flow-approve \u6309\u65B0\u65B9\u6848\u7EE7\u7EED";
+    line2 = "\u23F8 \u65B9\u6848\u4FEE\u8BA2\u5F85\u6279\uFF1A\u63D0\u95EE\u6216\u8986\u76D6\u540E\u8F93\u5165 /feat-flow-approve \u6309\u65B0\u65B9\u6848\u7EE7\u7EED";
   } else if (gateKind === "delivery") {
-    line2 = "\u23F8 \u4EE3\u7801\u4E0E\u6D4B\u8BD5\u5DF2\u5C31\u7EEA\uFF1A\u53EF\u5148\u5BA1\u9605\u6539\u52A8\uFF0C\u89C9\u5F97 OK \u540E\u8F93\u5165 /feat-flow-approve \u5B8C\u6210\u63D0 PR\uFF08\u6216 /feat-flow-finish\uFF09";
+    line2 = "\u23F8 \u5207\u7247\u5DF2\u5168\u90E8\u5B8C\u6210\uFF1A\u53EF\u5BA1\u9605\u6216\u63D0\u95EE\uFF0C\u8F93\u5165 /feat-flow-finish \u540C\u6B65\u5E76\u63D0 PR";
   } else if (view.phase === "alignment") {
-    line2 = "\u6B63\u5728\u4E0E\u4F60\u6838\u5BF9\u9700\u6C42\u76EE\u6807\u4E0E\u8FB9\u754C\uFF08\u786E\u8BA4\u6E05\u540E\u4F1A\u5148\u51FA\u65B9\u6848\u7ED9\u4F60\u628A\u5173\uFF09";
+    line2 = "\u6B63\u5728\u6838\u5BF9\u9700\u6C42\u76EE\u6807\u4E0E\u8FB9\u754C\uFF08\u652F\u6301\u53EA\u8BFB\u8C03\u7814\u4E0E\u51B7\u8BFB\uFF0C\u786E\u8BA4\u540E\u51FA\u65B9\u6848\uFF09";
   } else if (view.phase === "implementation") {
     if (nextSlice) {
-      const behavior = nextSlice.behavior.replace(/\s+/g, " ").slice(0, 60);
-      line2 = `\u6B63\u5728\u63A8\u8FDB\u7B2C ${curStep}/${totalSlices} \u6B65\uFF1A${behavior}\uFF08\u65E0\u9700\u64CD\u4F5C\uFF0C\u968F\u65F6\u53EF\u53D1\u6D88\u606F\u7EA0\u504F\uFF09`;
+      const behavior = nextSlice.behavior.replace(/\s+/g, " ").slice(0, 50);
+      line2 = `\u6B63\u5728\u63A8\u8FDB\u7B2C ${curStep}/${totalSlices} \u6B65\uFF1A${behavior}\uFF08\u968F\u65F6\u53EF\u7EA0\u504F\uFF09`;
     } else {
-      line2 = `\u5168\u90E8 ${totalSlices} \u6B65\u5DF2\u5B8C\u6210\uFF0C\u51C6\u5907\u8FDB\u5165\u4EA4\u4ED8\u524D\u68C0\u67E5`;
+      line2 = `\u5168\u90E8 ${totalSlices} \u6B65\u5DF2\u5B8C\u6210\uFF0C\u51C6\u5907\u63D0 PR \u8BF7\u8F93\u5165 /feat-flow-finish`;
     }
   } else if (view.phase === "delivery") {
     line2 = "\u23F3 \u6B63\u5728\u540C\u6B65\u4E3B\u5206\u652F\u3001\u72EC\u7ACB\u4EE3\u7801\u5BA1\u67E5\uFF08CR\uFF09\u5E76\u521B\u5EFA GitHub PR\u2026";
   } else {
-    line2 = "\u2705 PR \u5DF2\u521B\u5EFA\uFF0C\u672C\u9700\u6C42\u4EA4\u4ED8\u5B8C\u6210\uFF08\u6536\u5C3E\u540E\u53EF\u8FD0\u884C /feat-flow-finish close \u5173\u95ED\u5DE5\u4F5C\u533A\uFF09";
+    line2 = "\u2705 PR \u5DF2\u521B\u5EFA\uFF1A\u6536\u5C3E\u540E\u8F93\u5165 /feat-flow-finish close \u5173\u95ED\u5DE5\u4F5C\u533A";
   }
   return { lines: [line1, line2] };
 }
@@ -11659,10 +11713,23 @@ function buildRecoveryBrief(view, gitSnap, packDir) {
   }
   return lines2.join("\n");
 }
+function jitCommandGuidance(view) {
+  const prBase = view.git.prBase;
+  const hasNonDeliveryGate = Boolean(view.pendingGate && view.pendingGate.kind !== "delivery");
+  const syncHint = hasNonDeliveryGate ? `Sync branch base to latest \`origin/${prBase}\`: \`/feat-flow-sync\` refuses while a gate is pending; explain that the pending gate must be resolved/cancelled first before running \`/feat-flow-sync\`.` : `Sync branch base to latest \`origin/${prBase}\`: explain that \`/feat-flow-sync\` fetches & rebases onto latest \`origin/${prBase}\` (stopping safely on conflicts) and tell the user to run \`/feat-flow-sync\`.`;
+  return [
+    "Just-in-time user guidance (no modal hijacking \u2014 explain impact/answers first, then give the exact command):",
+    `- ${syncHint}`,
+    "- Pivot / re-align from scratch: explain (a) keeping current base and letting you overwrite via `amendPlan`, vs (b) resetting to `alignment` via `/feat-flow-start reopen` (or `/feat-flow-start reopen stash` to auto-stash uncommitted changes; requires 0 `done` slices and no local commits).",
+    "- Deliver PR: `/feat-flow-finish` (requires all slices `done` & clean tree -> sync -> CR -> push -> open PR); close cmux workspace after wrap-up: `/feat-flow-finish close`.",
+    "- Bind Linear issue / reconfigure settings / inspect status or build: `/feat-flow-start <DESK-123>`, `/feat-flow-start config`, `/feat-flow-status`, `/feat-flow-update`."
+  ].join("\n");
+}
 function buildStagePrompt(view, usage, packDir) {
   const pct = usage ? `${Math.round(usage.percent)}%` : "unknown";
   const methodFile = (name, file = "SKILL.md") => packDir ? join11(packDir, name, file) : `resources/skills/${name}/${file}`;
   const gateKind = view.pendingGate?.kind ?? view.gateToken?.kind;
+  const jit = jitCommandGuidance(view);
   if (view.contextWrapUp) {
     if (view.contextWrapUp.checkpointed) {
       return [
@@ -11680,21 +11747,24 @@ function buildStagePrompt(view, usage, packDir) {
   if (gateKind === "knowledge-approval") {
     return [
       `[feat-flow \xB7 Knowledge Gate Pending \xB7 ${view.runId}]`,
-      `Knowledge update (${view.knowledgeCandidate?.path ?? "unknown"}) awaits human approval; code writes remain paused until resolved (/feat-flow-approve).`
+      `Knowledge update (${view.knowledgeCandidate?.path ?? "unknown"}) awaits human approval; code writes remain paused. Invite the user to review/ask questions in chat, or type \`/feat-flow-approve\` to apply it and continue.`,
+      jit
     ].join("\n");
   }
   if (view.phase === "alignment") {
+    const linearMode = effectiveLinearMode(view.project?.config);
     if (gateKind === "plan-approval") {
+      const missingLinearNote = linearMode === "required" && !view.issue ? " Note: this repo requires a Linear issue and none is bound yet, so tell the user `/feat-flow-approve` will prompt for an issue ID unless bound first." : "";
       return [
         `[feat-flow \xB7 Plan Gate Pending \xB7 ${view.runId}]`,
         "Plan candidate is submitted and awaiting human review. Repo code writes stay CLOSED, while read-only tools, allowed review/vision subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`), and `write` to `local://<name>.md` scratch docs remain OPEN.",
-        "Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, share the HTML alignment doc path if present, then invite the user to review/discuss and run /feat-flow-approve when ready.",
+        `Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, share the HTML alignment doc path if present, then clearly tell the user: ask/discuss any impacts or changes directly in chat, or type \`/feat-flow-approve\` to enter the implementation stage.${missingLinearNote}`,
         `If the user asks to revise or translate the design/HTML or requests deeper exploration, keep researching directly and re-submit ${STEERING_INTENT_HINTS.alignFastOrFull} with updated plan + signals + alignmentDoc (do NOT re-submit boundaries or edit .html via write/eval).`,
+        jit,
         ...view.techDesignHtmlPath ? [`HTML alignment doc generated at: ${view.techDesignHtmlPath}`] : []
       ].join("\n");
     }
     const open2 = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
-    const linearMode = effectiveLinearMode(view.project?.config);
     const issueHint = view.issue ? `Linear issue: ${view.issue}.` : linearMode === "disabled" ? "Linear issue: disabled." : `Linear issue: unbound (mode: ${linearMode}). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue, create one now via your \`linear\` MCP tools${linearMode === "optional" ? ", or skip" : ""}, then record it with ${STEERING_INTENT_HINTS.issue}.`;
     return [
       `[feat-flow \xB7 Align Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
@@ -11704,28 +11774,32 @@ function buildStagePrompt(view, usage, packDir) {
       `Method reference (read on demand, private pack): ${methodFile("grilling")} and ${methodFile("domain-modeling")}.`,
       `Open boundaries (${open2.length}): ${open2.join(", ") || "none"}.`,
       `Ask focused \`ask\` rounds with recommendations without re-asking decided items. Record settled GLOSSARY/ADR updates via ${STEERING_INTENT_HINTS.knowledge}.`,
-      `Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} with unused fields set to null (do NOT pass \`task\` or \`prdPath\` alongside \`boundaries\`/\`plan\`, write alignmentDoc prose and diagram node/edge labels in the user's conversation language, and never write temp JSON files).`
+      `Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} with unused fields set to null (do NOT pass \`task\` or \`prdPath\` alongside \`boundaries\`/\`plan\`, write alignmentDoc prose and diagram node/edge labels in the user's conversation language, and never write temp JSON files).`,
+      jit
     ].join("\n");
   }
   if (view.phase === "implementation") {
     if (gateKind === "checkpoint-review") {
       return [
         `[feat-flow \xB7 Mid-Checkpoint Pending \xB7 ${view.runId}]`,
-        `Paused after slice ${view.pendingGate?.afterSliceId ?? ""}. Repo code writes stay CLOSED until the user approves continuing (/feat-flow-approve) or requests amending remaining slices; read-only research, allowed review subagents, and \`local://<name>.md\` scratch docs remain OPEN.`,
-        `If amending remaining slices, preserve all completed slices verbatim and submit ${STEERING_INTENT_HINTS.amendPlan}.`
+        `Paused after slice ${view.pendingGate?.afterSliceId ?? ""}. Repo code writes stay CLOSED while read-only research, allowed review subagents, and \`local://<name>.md\` scratch docs remain OPEN. Tell the user they can discuss/ask questions in chat or type \`/feat-flow-approve\` to resume remaining slices.`,
+        `If amending remaining slices, preserve all completed slices verbatim and submit ${STEERING_INTENT_HINTS.amendPlan}.`,
+        jit
       ].join("\n");
     }
     if (gateKind === "amendment-approval") {
       return [
         `[feat-flow \xB7 Plan Amendment Pending \xB7 ${view.runId}]`,
-        `Amended plan is awaiting human approval (/feat-flow-approve). Repo code writes stay CLOSED, while read-only research, allowed review/vision subagents, and \`write\` to \`local://<name>.md\` standalone decision docs remain OPEN.`,
-        `If the user pivots direction or asks for broader exploration, start researching immediately and overwrite with updated ${STEERING_INTENT_HINTS.amendPlan} (or tell the user they can run \`/feat-flow-start reopen\` when 0 slices are done to reset to alignment); if they reject this amendment and want the original plan, call ${STEERING_INTENT_HINTS.cancelAmendment}.`
+        `Amended plan is awaiting human review. Repo code writes stay CLOSED, while read-only research, allowed review/vision subagents, and \`write\` to \`local://<name>.md\` standalone decision docs remain OPEN. Tell the user they can inspect/discuss in chat or type \`/feat-flow-approve\` to apply this amendment and continue implementation.`,
+        `If the user pivots direction or asks for broader exploration, start researching immediately and overwrite with updated ${STEERING_INTENT_HINTS.amendPlan} (or guide them to \`/feat-flow-start reopen\` / \`/feat-flow-start reopen stash\` when 0 slices are done); if they reject this amendment and want the original plan, call ${STEERING_INTENT_HINTS.cancelAmendment}.`,
+        jit
       ].join("\n");
     }
     if (gateKind === "delivery") {
       return [
         `[feat-flow \xB7 Delivery Gate Pending \xB7 ${view.runId}]`,
-        "All slices are complete. Summarize changes + verified test output and STOP so the user can review/discuss and run /feat-flow-approve (or /feat-flow-finish) when ready."
+        "All slices are complete. Summarize changes + verified test output, invite questions in chat, and tell the user to type `/feat-flow-finish` (or `/feat-flow-approve`) when ready to sync, run independent CR, push, and open the PR.",
+        jit
       ].join("\n");
     }
     const nextSlice = activeSlice(view);
@@ -11735,7 +11809,8 @@ function buildStagePrompt(view, usage, packDir) {
       nextSlice ? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}` : `All slices appear done \u2014 verify clean tree + run final checks, then call ${STEERING_INTENT_HINTS.readyForDelivery}.`,
       `After each slice passes tests and is committed cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate} and immediately advance to the next slice without stopping to ask.`,
       `If a mid-flight discovery forces re-slicing remaining work, submit ${STEERING_INTENT_HINTS.amendPlan} (preserving completed slices verbatim).`,
-      "Workflow guard: do NOT run `git push` or `gh pr` in bash \u2014 delivery runs exclusively via Delivery Gate (/feat-flow-finish)."
+      "Workflow guard: do NOT run `git push` or `gh pr` in bash \u2014 delivery runs exclusively via Delivery Gate (`/feat-flow-finish`).",
+      jit
     ].join("\n");
   }
   if (view.phase === "delivered") {
@@ -11747,7 +11822,7 @@ function buildStagePrompt(view, usage, packDir) {
       `Delivery finished (${prHint}). Run this concise post-delivery wrap-up once:`,
       view.issue ? linearDone ? `1. Linear (${view.issue}): already updated by host during delivery \u2014 do not duplicate.` : `1. Linear (${view.issue}): host skipped API backwrite. Call \`mcp__linear_save_comment\` (with \`issueId: "${view.issue}"\` + PR link & brief change/verification summary) and \`mcp__linear_save_issue\` (with \`id: "${view.issue}"\` + \`state\` e.g. "In Review" and/or \`links\` attaching the PR URL).` : "1. Linear: unbound \u2014 skip Linear closeout.",
       entryPaths.length > 0 ? `2. Architecture maintenance: check configured knowledge paths (${entryPaths.join(", ")}) and touched module docs/ADRs/skills for genuinely stale contracts or reusable pitfalls. If none, skip cleanly without doc noise; if warranted, propose a minimal diff via ${STEERING_INTENT_HINTS.knowledge} for human approval (/feat-flow-approve).` : `2. Architecture maintenance: check touched module docs/ADRs/CLAUDE.md for genuinely stale contracts or reusable pitfalls; if none, skip cleanly without doc noise, else propose via ${STEERING_INTENT_HINTS.knowledge}.`,
-      "3. Finish by summarizing the PR, Linear status, and architecture check in <=5 lines, and remind the user they can run `/feat-flow-finish close` when ready to close the cmux workspace."
+      "3. Finish by summarizing the PR, Linear status, and architecture check in <=5 lines, and clearly tell the user they can type `/feat-flow-finish close` whenever ready to close the cmux workspace."
     ].join("\n");
   }
   return `[feat-flow \xB7 ${view.phase} \xB7 ${view.runId} \xB7 ctx ${pct}] Follow host workflow prompts.`;
@@ -12277,7 +12352,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "561e3cf3927e1ff51a68699c5d15b03c6376e528d17bebfcc26a9c39a4bc7e4a";
+var BUILD_ID = "8402ad469bcc04d21985bfaacc43ed128f428809fe77c570d72ba4494d63fa08";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -12370,6 +12445,10 @@ function featFlow(pi) {
   let warnedCorruptConfig = false;
   let awaitingManualContinue = false;
   let autoResuming = false;
+  let runningCommand = null;
+  let wakingStage = null;
+  let inFlightCommand = null;
+  let lastApprovedAt = 0;
   let wakeScheduledKey = null;
   let disposed = false;
   const deniedToolCallIds = /* @__PURE__ */ new Set();
@@ -12402,7 +12481,7 @@ function featFlow(pi) {
   const refreshUI = (ctx) => {
     if (!ctx || agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
     ctx.ui.setStatus("feat-flow", void 0);
-    const widget = controller().stageWidget({ awaitingManualContinue, autoResuming });
+    const widget = controller().stageWidget({ awaitingManualContinue, autoResuming, runningCommand, wakingStage });
     if (!widget) {
       ctx.ui.setWidget("feat-flow-stage", void 0);
       return;
@@ -12613,6 +12692,10 @@ function featFlow(pi) {
     promptedGateId = null;
     awaitingManualContinue = false;
     autoResuming = false;
+    runningCommand = null;
+    wakingStage = null;
+    inFlightCommand = null;
+    lastApprovedAt = 0;
     wakeScheduledKey = null;
     await flow?.lifecycle({ type: "session_switch", reason: event.reason }).catch((err) => {
       pi.logger.info(`session_switch error: ${err instanceof Error ? err.message : String(err)}`);
@@ -12638,6 +12721,10 @@ function featFlow(pi) {
     clearPendingTimers();
     awaitingManualContinue = false;
     autoResuming = false;
+    runningCommand = null;
+    wakingStage = null;
+    inFlightCommand = null;
+    lastApprovedAt = 0;
     wakeScheduledKey = null;
     await flow?.dispose({ clean: true });
     flow = null;
@@ -12730,6 +12817,7 @@ function featFlow(pi) {
     return;
   });
   pi.on("turn_end", (_event, ctx) => {
+    wakingStage = null;
     refreshUI(ctx);
   });
   pi.on("session_stop", (event, ctx) => {
@@ -12799,17 +12887,40 @@ function featFlow(pi) {
     pi.registerCommand(`feat-flow-${name}`, {
       description: flowCommandDescription(name),
       handler: async (args, ctx) => {
+        if (inFlightCommand) {
+          ctx.ui.notify(`\u23F3 \u4E0A\u4E00\u6761 /${inFlightCommand} \u6B63\u5728\u6267\u884C\u4E2D\uFF0C\u8BF7\u7A0D\u5019\uFF08\u65E0\u9700\u91CD\u590D\u63D0\u4EA4\uFF09\u3002`, "info");
+          return;
+        }
         await start(ctx);
         const activeCtrl = controller();
         const beforeSnap = activeCtrl.context();
         const beforeGateKind = beforeSnap.view?.pendingGate?.kind ?? beforeSnap.gateToken?.kind ?? (beforeSnap.view?.knowledgeCandidate ? "knowledge-approval" : void 0);
+        if (name === "approve" && !beforeSnap.view?.pendingGate && !beforeSnap.gateToken && !beforeSnap.view?.knowledgeCandidate && beforeSnap.phase === "implementation" && (wakeScheduledKey?.startsWith("approve:") || lastApprovedAt > 0 && Date.now() - lastApprovedAt < 15e3)) {
+          ctx.ui.notify("\u2713 \u65B9\u6848\u521A\u521A\u5DF2\u6279\u51C6\uFF0CAI \u6B63\u5728\u542F\u52A8\u7B2C 1 \u5207\u7247\uFF08\u65E0\u9700\u91CD\u590D\u8F93\u5165 /feat-flow-approve\uFF09\u3002", "info");
+          return;
+        }
+        const cmdTag = name === "approve" ? "approve" : name === "finish" && args.trim().toLowerCase() !== "close" ? "finish" : name === "sync" ? "sync" : name === "start" && /^reopen(?:\s+stash)?$/i.test(args.trim()) ? "reopen" : null;
+        inFlightCommand = `feat-flow-${name}`;
+        runningCommand = cmdTag;
+        if (cmdTag) {
+          refreshUI(ctx);
+          const ackMap = {
+            approve: "\u23F3 \u5DF2\u6536\u5230 /feat-flow-approve\uFF0C\u6B63\u5728\u6838\u9A8C\u5E76\u89E3\u9501\u2026",
+            finish: "\u23F3 \u5DF2\u6536\u5230 /feat-flow-finish\uFF0C\u6B63\u5728\u51C6\u5907\u540C\u6B65\u4E0E\u4EA4\u4ED8\u68C0\u67E5\u2026",
+            sync: "\u23F3 \u5DF2\u6536\u5230 /feat-flow-sync\uFF0C\u6B63\u5728\u540C\u6B65\u6700\u65B0\u57FA\u7EBF\u2026",
+            reopen: "\u23F3 \u5DF2\u6536\u5230 /feat-flow-start reopen\uFF0C\u6B63\u5728\u6E05\u7406\u5E76\u9000\u56DE\u5BF9\u9F50\u2026"
+          };
+          ctx.ui.notify(ackMap[cmdTag], "info");
+        }
         try {
           await activeCtrl.command(name, args);
-          refreshUI(ctx);
+          runningCommand = null;
           const afterSnap = activeCtrl.context();
           const afterView = afterSnap.view;
           if (name === "approve" && afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate) {
+            lastApprovedAt = Date.now();
             if (beforeSnap.phase !== "delivered" && afterView?.phase === "delivered") {
+              wakingStage = "\u2713 \u5DF2\u786E\u8BA4\u4EA4\u4ED8\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6267\u884C Linear \u4E0E\u67B6\u6784\u6536\u5C3E\u2026";
               scheduleWakeTurn(
                 ctx,
                 activeCtrl,
@@ -12819,6 +12930,7 @@ function featFlow(pi) {
                 { allowDelivered: true }
               );
             } else if (beforeGateKind === "knowledge-approval" && afterView?.phase === "delivered") {
+              wakingStage = "\u2713 \u6587\u6863\u66F4\u65B0\u5DF2\u5408\u5165\uFF0C\u6B63\u5728\u542F\u52A8 AI \u5B8C\u6210\u4EA4\u4ED8\u6C47\u603B\u2026";
               scheduleWakeTurn(
                 ctx,
                 activeCtrl,
@@ -12830,10 +12942,12 @@ function featFlow(pi) {
             } else if (afterView?.phase !== "delivered") {
               const wakeMsg = beforeGateKind === "plan-approval" ? "Gate 1 \u65B9\u6848\u5DF2\u6279\u51C6\u3002\u8BF7\u7ACB\u5373\u6309\u5DF2\u6279\u51C6\u65B9\u6848\u5F00\u59CB\u7B2C 1 \u5207\u7247\u7684\u5B9E\u73B0\u4E0E\u9A8C\u8BC1\u3002" : beforeGateKind === "checkpoint-review" ? "Mid-Checkpoint \u5DF2\u901A\u8FC7\u3002\u8BF7\u7EE7\u7EED\u6309\u8BA1\u5212\u63A8\u8FDB\u5269\u4F59\u5207\u7247\u7684\u5B9E\u73B0\u4E0E\u9A8C\u8BC1\u3002" : beforeGateKind === "amendment-approval" ? "\u65B9\u6848\u8C03\u6574\u5DF2\u6279\u51C6\u3002\u8BF7\u6309\u66F4\u65B0\u540E\u7684\u5207\u7247\u8BA1\u5212\u7EE7\u7EED\u6267\u884C\u3002" : beforeGateKind === "knowledge-approval" ? "\u77E5\u8BC6\u5E93\u66F4\u65B0\u5BA1\u6279\u5DF2\u5904\u7406\u3002\u8BF7\u7EE7\u7EED\u5B8C\u6210\u5F53\u524D\u9636\u6BB5\u4EFB\u52A1\u3002" : null;
               if (wakeMsg) {
+                wakingStage = "\u2713 \u5DF2\u6279\u51C6\uFF0C\u6B63\u5728\u81EA\u52A8\u542F\u52A8 AI \u5F00\u59CB\u4E0B\u4E00\u6B65\u2026";
                 scheduleWakeTurn(ctx, activeCtrl, `approve:${afterSnap.runId}:${afterView?.revision ?? 0}`, "feat-flow-approve-wake", wakeMsg);
               }
             }
           } else if (name === "finish" && args.trim().toLowerCase() !== "close" && beforeSnap.phase !== "delivered" && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "delivered") {
+            wakingStage = "\u2713 PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6267\u884C Linear \u4E0E\u67B6\u6784\u6536\u5C3E\u2026";
             scheduleWakeTurn(
               ctx,
               activeCtrl,
@@ -12842,7 +12956,8 @@ function featFlow(pi) {
               "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\u4E0E\u67B6\u6784\u4FDD\u517B\u81EA\u68C0\uFF0C\u5E76\u5728\u7ED3\u675F\u540E\u63D0\u9192\u7528\u6237\u53EF\u8FD0\u884C /feat-flow-finish close \u5173\u95ED\u5DE5\u4F5C\u533A\u3002",
               { allowDelivered: true }
             );
-          } else if (name === "start" && /^reopen$/i.test(args.trim()) && beforeSnap.phase !== "alignment" && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "alignment") {
+          } else if (name === "start" && /^reopen(?:\s+stash)?$/i.test(args.trim()) && beforeSnap.phase !== "alignment" && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "alignment") {
+            wakingStage = "\u2713 \u5DF2\u9000\u56DE\u5BF9\u9F50\u9636\u6BB5\uFF0C\u6B63\u5728\u5524\u9192 AI \u7EE7\u7EED\u8C03\u7814\u2026";
             scheduleWakeTurn(
               ctx,
               activeCtrl,
@@ -12851,6 +12966,7 @@ function featFlow(pi) {
               "\u5F53\u524D run \u5DF2\u9000\u56DE\u5BF9\u9F50\u9636\u6BB5\uFF08alignment\uFF09\u3002\u8BF7\u7ED3\u5408\u73B0\u6709\u9700\u6C42\u80CC\u666F\u4E0E\u7528\u6237\u53CD\u9988\u7EE7\u7EED\u8C03\u7814\u5E76\u91CD\u65B0\u5BF9\u9F50\u65B9\u6848\u3002"
             );
           } else if (name === "start" && beforeSnap.readiness === "blocked" && afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate && afterView?.phase !== "delivered") {
+            wakingStage = "\u2713 \u5DF2\u6062\u590D\u6743\u9650\uFF0C\u6B63\u5728\u5524\u9192 AI \u7EE7\u7EED\u5F53\u524D\u4EFB\u52A1\u2026";
             scheduleWakeTurn(
               ctx,
               activeCtrl,
@@ -12859,6 +12975,7 @@ function featFlow(pi) {
               "\u5F53\u524D\u8FD0\u884C\u5DF2\u6062\u590D\u5E76\u6388\u6743\uFF0C\u8BF7\u67E5\u770B\u6062\u590D\u6458\u8981\u5E76\u7EE7\u7EED\u63A8\u8FDB\u5F53\u524D\u9636\u6BB5\u4EFB\u52A1\u3002"
             );
           }
+          refreshUI(ctx);
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           pi.logger.info(`feat-flow-${name} error: ${msg}`);
@@ -12867,8 +12984,11 @@ function featFlow(pi) {
           } else {
             ctx.ui.notify(msg, "error");
           }
-          refreshUI(ctx);
           throw error;
+        } finally {
+          inFlightCommand = null;
+          runningCommand = null;
+          refreshUI(ctx);
         }
       }
     });
