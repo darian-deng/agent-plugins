@@ -203,10 +203,12 @@ export function defaultUiFromHost(host: NativeHost): OnboardingUI {
 }
 
 /** Canonical realpath containment check blocking `../` traversal and symlink escapes. */
-export function resolveContainedWorktreePath(worktree: string, candidatePath: string): string | null {
+export function resolveContainedWorktreePath(worktree: string, candidatePath: string, baseDir?: string): string | null {
 	try {
 		const root = realpathSync(resolve(worktree));
-		const target = resolve(worktree, candidatePath);
+		const base = baseDir ? realpathSync(resolve(worktree, baseDir)) : root;
+		if (base !== root && !base.startsWith(root + sep)) return null;
+		const target = resolve(base, candidatePath);
 		if (target !== root && !target.startsWith(root + sep)) return null;
 		let probe = target;
 		while (probe !== root && probe !== dirname(probe)) {
@@ -244,6 +246,7 @@ export interface FlowRuntime {
 	disposed: boolean;
 	needsRecoveryBrief: boolean;
 	sawPassingCheck: boolean;
+	pendingAsyncVerifiers: Map<string, string>;
 	pendingCheckPersist: Promise<void> | null;
 	pendingWrapUpMode: "finalizing_slice" | "wrap_up" | null;
 	wrapUpPersist: Promise<void> | null;
@@ -279,6 +282,7 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 		disposed: false,
 		needsRecoveryBrief: false,
 		sawPassingCheck: false,
+		pendingAsyncVerifiers: new Map<string, string>(),
 		pendingCheckPersist: null,
 		pendingWrapUpMode: null,
 		wrapUpPersist: null,

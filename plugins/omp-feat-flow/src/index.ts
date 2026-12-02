@@ -239,7 +239,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 
 	const controller = (): FlowController => {
 		flow ??= createFlow({
-			cwd: () => process.cwd(),
+			cwd: () => (context?.sessionManager as { getCwd?: () => string } | undefined)?.getCwd?.() || context?.cwd || process.cwd(),
 			sessionId: () => sessionId,
 			processInstanceId,
 			buildId: BUILD_ID,
@@ -372,7 +372,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 				activeCtrl,
 				`clear:${sessionId}:${afterView?.revision ?? 0}`,
 				"feat-flow-clear-resume",
-				"上下文已清空。请读取 feat-flow-recovery 恢复摘要与断点，无缝继续刚才未完成的任务。",
+				"上下文已清空，系统已自动注入 feat-flow-recovery 恢复摘要与断点（无需再 read skill://feat-flow-recovery）。请直接依据恢复摘要继续刚才未完成的任务。",
 			);
 			return;
 		}

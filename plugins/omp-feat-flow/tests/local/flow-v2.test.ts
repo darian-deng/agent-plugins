@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createFlow, type FlowController } from "../../src/flow";
 import { inspectRepository } from "../../src/git";
@@ -605,7 +605,7 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 	})).toMatchObject({ allow: false, reason: "scope-not-approved" });
 	expect(wtFlow.beforeTool({ toolCallId: "loc-ok", toolName: "write", input: { path: "local://upgrade-decision.md" } }).allow).toBe(true);
 	expect(wtFlow.beforeTool({ toolCallId: "loc-edit", toolName: "edit", input: { path: "local://upgrade-decision.md" } }))
-		.toMatchObject({ allow: false, reason: "invalid-local-doc-path" });
+		.toMatchObject({ allow: true, reason: "allowed-local-scratch-doc" });
 	expect(wtFlow.beforeTool({ toolCallId: "loc-trav", toolName: "write", input: { path: "local://../escape.md" } }))
 		.toMatchObject({ allow: false, reason: "invalid-local-doc-path" });
 	expect(wtFlow.beforeTool({ toolCallId: "repo-w", toolName: "write", input: { path: "a.txt" } }))
@@ -713,4 +713,140 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 
 	await wtFlow.command("finish", "close");
 	expect(closedWorkspaces).toEqual(["ws-close-1"]);
+});
+
+test("v0.2.14: monorepo cwd containment, multi-file edit & local:// edit checks, and async bash + wait verifier tracking", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	await mkdir(join(fixture.seed, "apps", "desktop", "src"), { recursive: true });
+	await mkdir(join(fixture.seed, "packages", "shared"), { recursive: true });
+	await writeFile(join(fixture.seed, "apps", "desktop", "src", "main.ts"), "export const a = 1;\n");
+	await writeFile(join(fixture.seed, "packages", "shared", "tz.ts"), "export const tz = 1;\n");
+	await git(fixture.seed, ["add", "apps", "packages"]);
+	await git(fixture.seed, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "chore: monorepo layout"]);
+	await git(fixture.seed, ["push", "origin", "main:staging"]);
+	await git(fixture.source, ["fetch", "origin"]);
+	await git(fixture.source, ["checkout", "-B", "staging", "origin/staging"]);
+	const loc = await inspectRepository(fixture.source);
+	await saveProject(loc.commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "staging", remote: "origin", startRef: "origin/staging", worktreeRoot: "../wts" },
+		github: { repository: "acme/app" },
+		linear: { mode: "disabled" },
+	}, 0);
+
+	const launcher = createFlow(makeHost(join(fixture.source, "apps", "desktop")));
+	flows.push(launcher);
+	await launcher.lifecycle({ type: "session_start" });
+	await launcher.command("start", "v0214-mono");
+	const wt = join(fixture.source, "..", "wts", "v0214-mono");
+	const subCwd = join(wt, "apps", "desktop");
+
+	const wtFlow = createFlow(makeHost(subCwd));
+	flows.push(wtFlow);
+	await wtFlow.lifecycle({ type: "session_start" });
+
+	// Alignment: valid edit to local://*.md is allowed, while mixed local:// + repo patch is blocked!
+	expect(wtFlow.beforeTool({
+		toolCallId: "loc-edit-align",
+		toolName: "edit",
+		input: { path: "local://notes.md", input: "[local://notes.md#1A2B]\nPUT >1:\n+note\n" },
+	}).allow).toBe(true);
+	expect(wtFlow.beforeTool({
+		toolCallId: "loc-edit-mix",
+		toolName: "edit",
+		input: {
+			path: "local://notes.md",
+			input: "[local://notes.md#1A2B]\nPUT >1:\n+x\n[../../packages/shared/tz.ts#3C4D]\nPUT >1:\n+y\n",
+		},
+	})).toMatchObject({ allow: false, reason: "scope-not-approved" });
+
+	await wtFlow.request({
+		kind: "plan",
+		scope: "apps/desktop/src/main.ts, packages/shared/tz.ts",
+		summary: "Small monorepo fix",
+		profile: deriveRequirementProfile({
+			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["apps/desktop/src/main.ts", "packages/shared/tz.ts"],
+		}),
+		plan: {
+			activities: [],
+			slices: [{ id: "s1", behavior: "update tz & main", test: "bun test", dependsOn: [] }],
+			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
+		},
+	}, "p-mono");
+	await wtFlow.command("approve", "");
+
+	// Subdir relative edit to ../../packages/shared/tz.ts is INSIDE worktree -> allowed; ../../../outside.ts -> blocked!
+	expect(wtFlow.beforeTool({
+		toolCallId: "mono-rel-ok",
+		toolName: "edit",
+		input: {
+			path: "../../packages/shared/tz.ts",
+			input: "[../../packages/shared/tz.ts#1A2B]\nPUT >1:\n+// ok\n",
+		},
+	}).allow).toBe(true);
+	expect(wtFlow.beforeTool({
+		toolCallId: "mono-rel-escape",
+		toolName: "edit",
+		input: {
+			path: "../../../outside.ts",
+			input: "[../../../outside.ts#1A2B]\nPUT >1:\n+// escape\n",
+		},
+	})).toMatchObject({ allow: false, reason: "path-outside-worktree" });
+	// Multi-file edit (no input.path, only input.paths/headers) checks EVERY header!
+	expect(wtFlow.beforeTool({
+		toolCallId: "mono-multi-escape",
+		toolName: "edit",
+		input: {
+			paths: ["src/main.ts", "../../../outside.ts"],
+			input: "[src/main.ts#1A2B]\nPUT >1:\n+// ok\n[../../../outside.ts#3C4D]\nPUT >1:\n+// escape\n",
+		},
+	})).toMatchObject({ allow: false, reason: "path-outside-worktree" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "mono-multi-ok",
+		toolName: "edit",
+		input: {
+			paths: ["src/main.ts", "../../packages/shared/tz.ts"],
+			input: "[src/main.ts#1A2B]\nPUT >1:\n+// ok\n[../../packages/shared/tz.ts#3C4D]\nPUT >1:\n+// ok2\n",
+		},
+	}).allow).toBe(true);
+
+	await writeFile(join(wt, "packages", "shared", "tz.ts"), "export const tz = 2;\n");
+	await git(wt, ["add", "packages/shared/tz.ts"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: update tz"]);
+
+	// Async bash verifier + wait lifecycle:
+	// 1) Pre-edit async verifier is invalidated by subsequent repo edit before wait settles!
+	wtFlow.recordToolOutcome("b-async-1", "bash", { command: "bun test" }, false, { async: { state: "running", jobId: "bg_1", type: "bash" } });
+	wtFlow.recordToolOutcome("e-after", "edit", { path: "src/main.ts", input: "[src/main.ts#1A2B]\nPUT >1:\n+// edit\n" }, false);
+	wtFlow.recordToolOutcome("w-stale", "wait", {}, false, {
+		op: "wait",
+		jobs: [{ id: "bg_1", type: "bash", status: "completed", exitCode: 0 }],
+	});
+	await expect(wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-stale-async")).rejects.toThrow(/verification/i);
+
+	// 2) Failed async job does not certify; still-running wait keeps pending; local:// edit preserves check; completed exitCode 0 certifies!
+	wtFlow.recordToolOutcome("b-async-2", "bash", { command: "bun test" }, false, { async: { state: "running", jobId: "bg_2", type: "bash" } });
+	wtFlow.recordToolOutcome("w-fail", "wait", {}, true, {
+		op: "wait",
+		jobs: [{ id: "bg_2", type: "bash", status: "failed", exitCode: 1 }],
+	});
+	await expect(wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-fail-async")).rejects.toThrow(/verification/i);
+
+	wtFlow.recordToolOutcome("b-async-3", "bash", { command: "bun test" }, false, { async: { state: "running", jobId: "bg_3", type: "bash" } });
+	wtFlow.recordToolOutcome("w-running", "wait", {}, false, {
+		op: "wait",
+		jobs: [{ id: "bg_3", type: "bash", status: "running" }],
+	});
+	await expect(wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-running-async")).rejects.toThrow(/verification/i);
+
+	wtFlow.recordToolOutcome("w-pass", "wait", {}, false, {
+		op: "wait",
+		jobs: [{ id: "bg_3", type: "bash", status: "completed", exitCode: 0 }],
+	});
+	// Pure local:// edit does NOT clear sawPassingCheck!
+	wtFlow.recordToolOutcome("loc-edit-impl", "edit", { path: "local://notes.md", input: "[local://notes.md#1A2B]\nPUT >1:\n+done\n" }, false);
+	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-pass-async");
+	expect(wtFlow.context().view?.plan?.slices[0]?.status).toBe("done");
 });

@@ -275,6 +275,7 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		await new Promise(r => setTimeout(r, 70));
 		expect(sentMessages.length).toBe(2);
 		expect(sentMessages[1]?.msg).toMatchObject({ customType: "feat-flow-clear-resume", attribution: "user", display: true });
+		expect(String(sentMessages[1]?.msg.content)).toContain("无需再 read skill://feat-flow-recovery");
 		expect(sentMessages[1]?.options).toMatchObject({ triggerTurn: true });
 
 		// /feat-flow-start reopen stash is zero-popup and triggers a user-attributed wake turn back in alignment!

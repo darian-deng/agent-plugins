@@ -101,6 +101,8 @@ export function createFlow(host: NativeHost): FlowController {
 					await rt.live.kernel.apply({ kind: "context.handoff", contextEpoch: rt.live.binding.contextEpoch + 1 }, rt.live.binding);
 					rt.live.binding = { ...rt.live.binding, contextEpoch: rt.live.binding.contextEpoch + 1 };
 					rt.pendingWrapUpMode = null;
+					rt.sawPassingCheck = false;
+					rt.pendingAsyncVerifiers.clear();
 					rt.needsRecoveryBrief = true;
 					host.notify(`${rt.live.runId}: 上下文已清空，运行断点已就绪。`);
 				}
@@ -120,6 +122,8 @@ export function createFlow(host: NativeHost): FlowController {
 							await rt.live.kernel.apply({ kind: "context.handoff", contextEpoch: nextEpoch, sessionId: nextSessionId }, rt.live.binding);
 							rt.live.binding = { ...rt.live.binding, sessionId: nextSessionId, contextEpoch: nextEpoch };
 							rt.pendingWrapUpMode = null;
+							rt.sawPassingCheck = false;
+							rt.pendingAsyncVerifiers.clear();
 							rt.needsRecoveryBrief = true;
 							return;
 						} catch {

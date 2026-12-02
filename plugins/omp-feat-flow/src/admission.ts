@@ -29,10 +29,77 @@ const FORBIDDEN_POST_DELIVERY_COMMENT_KEYS = new Set([
 const ALLOWED_POST_DELIVERY_ISSUE_KEYS = new Set(["id", "state", "links"]);
 const LOCAL_SCRATCH_DOC_RE = /^local:\/\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md$/;
 
-function targetPathOf(input?: Record<string, unknown>): string | undefined {
-	if (typeof input?.path === "string") return input.path;
-	if (typeof input?.file_path === "string") return input.file_path;
-	return undefined;
+const HASHLINE_TAG_RE = /#[0-9a-fA-F]{4}$/u;
+
+function normalizeHashlineHeaderPath(raw: string): string | undefined {
+	const trimmed = raw.trim();
+	if (trimmed.length === 0) return undefined;
+	const tagMatch = HASHLINE_TAG_RE.exec(trimmed);
+	const withoutTag = tagMatch ? trimmed.slice(0, tagMatch.index) : trimmed;
+	if (withoutTag.length >= 2) {
+		const first = withoutTag[0];
+		const last = withoutTag[withoutTag.length - 1];
+		if ((first === '"' || first === "'") && first === last) {
+			const inner = withoutTag.slice(1, -1).trim();
+			return inner.length > 0 ? inner : undefined;
+		}
+	}
+	return withoutTag.length > 0 ? withoutTag : undefined;
+}
+
+function extractEditPatchPaths(patchText: string): string[] {
+	const out: string[] = [];
+	const content = patchText.startsWith("\uFEFF") ? patchText.slice(1) : patchText;
+	for (const rawLine of content.split("\n")) {
+		const line = rawLine.replace(/\r$/, "");
+		let headerInner: string;
+		if (line.startsWith("[") && line.endsWith("]")) {
+			headerInner = line.slice(1, -1);
+		} else {
+			const trimmedStart = line.trimStart();
+			if (!trimmedStart.startsWith("¶")) continue;
+			let idx = 0;
+			while (idx < trimmedStart.length && trimmedStart[idx] === "¶") idx += 1;
+			headerInner = trimmedStart.slice(idx);
+		}
+		const parsed = normalizeHashlineHeaderPath(headerInner);
+		if (parsed) out.push(parsed);
+	}
+	return out;
+}
+
+function targetPathsOf(toolName: string, input?: Record<string, unknown>): string[] {
+	if (!input) return [];
+	const paths: string[] = [];
+	const pushNonEmpty = (val: unknown) => {
+		if (typeof val === "string") {
+			const trimmed = val.trim();
+			if (trimmed.length > 0) paths.push(trimmed);
+		}
+	};
+	pushNonEmpty(input.path);
+	pushNonEmpty(input.file_path);
+	if (Array.isArray(input.paths)) {
+		for (const item of input.paths) pushNonEmpty(item);
+	}
+	if (toolName === "edit") {
+		if (typeof input.input === "string") paths.push(...extractEditPatchPaths(input.input));
+		if (typeof input._input === "string") paths.push(...extractEditPatchPaths(input._input));
+	}
+	return [...new Set(paths)];
+}
+
+function effectiveWriteBaseDir(rt: FlowRuntime, worktree: string, workSubdir?: string | null): string {
+	const rawCwd = rt.host.cwd?.();
+	if (rawCwd) {
+		const contained = resolveContainedWorktreePath(worktree, rawCwd);
+		if (contained) return contained;
+	}
+	if (workSubdir) {
+		const subContained = resolveContainedWorktreePath(worktree, workSubdir);
+		if (subContained) return subContained;
+	}
+	return worktree;
 }
 
 function isLocalScheme(rawPath: string): boolean {
@@ -475,19 +542,23 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		if (cmd && isRemoteGitOrGhCommand(cmd)) return rt.deny("workflow-guard");
 	}
 
-	// Inspect local:// scratch doc scheme BEFORE worktree filesystem containment so valid local://*.md writes skip worktree resolution safely.
-	const targetPath = (call.toolName === "write" || call.toolName === "edit") ? targetPathOf(call.input) : undefined;
-	const localSchemeTarget = targetPath !== undefined && isLocalScheme(targetPath);
-	let allowedLocalScratchWrite = false;
-	if (localSchemeTarget) {
-		if (call.toolName !== "write" || !isValidLocalScratchDoc(targetPath!)) {
-			return rt.deny("invalid-local-doc-path");
+	// Validate EVERY target path across path/file_path/paths[]/edit patch headers; resolve relative paths from session cwd (monorepo workSubdir) within worktree containment.
+	const writeTargets = (call.toolName === "write" || call.toolName === "edit") ? targetPathsOf(call.toolName, call.input) : [];
+	const writeBaseDir = writeTargets.length > 0 ? effectiveWriteBaseDir(rt, view.worktree, view.workSubdir) : view.worktree;
+	let hasLocalScratch = false;
+	let hasRepoWrite = false;
+	for (const target of writeTargets) {
+		if (isLocalScheme(target)) {
+			if (!isValidLocalScratchDoc(target)) return rt.deny("invalid-local-doc-path");
+			hasLocalScratch = true;
+		} else {
+			if (!resolveContainedWorktreePath(view.worktree, target, writeBaseDir)) {
+				return rt.deny("path-outside-worktree");
+			}
+			hasRepoWrite = true;
 		}
-		allowedLocalScratchWrite = true;
-	} else if ((call.toolName === "write" || call.toolName === "edit") && targetPath && !resolveContainedWorktreePath(view.worktree, targetPath)) {
-		return rt.deny("path-outside-worktree");
 	}
-
+	const allowedLocalScratchWrite = hasLocalScratch && !hasRepoWrite;
 	const wrapMode = view.contextWrapUp?.mode ?? rt.pendingWrapUpMode;
 	if (wrapMode) {
 		const usage = rt.host.contextUsage?.();
@@ -532,6 +603,22 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
 }
 
+function recordVerifiedHead(rt: FlowRuntime): void {
+	if (!rt.live) return;
+	rt.sawPassingCheck = true;
+	const view = rt.live.kernel.inspect();
+	try {
+		const head = rt.gitHead(view.worktree);
+		const p = rt.live.kernel.apply({ kind: "check.record", head }, rt.live.binding)
+			.then(() => {})
+			.catch(() => {})
+			.finally(() => {
+				if (rt.pendingCheckPersist === p) rt.pendingCheckPersist = null;
+			});
+		rt.pendingCheckPersist = p;
+	} catch { /* ignore */ }
+}
+
 function isNonTerminalAsyncResult(details: unknown): boolean {
 	if (!details || typeof details !== "object") return false;
 	const d = details as { async?: { state?: unknown }; exitCode?: unknown };
@@ -551,36 +638,81 @@ export function recordToolOutcome(
 	if (!rt.isMainAgent() || !rt.live) return;
 	const effect = effectOf(toolName, input);
 	if (toolName === "bash") {
+		const cmd = typeof input?.command === "string" ? input.command : "";
+		const cls = classifyVerificationCommand(cmd);
+		const asyncObj = details && typeof details === "object"
+			? (details as { async?: { state?: unknown; jobId?: unknown } }).async
+			: undefined;
+		if (asyncObj && typeof asyncObj === "object" && asyncObj.state === "running") {
+			if (cls === "mutator") {
+				rt.sawPassingCheck = false;
+				rt.pendingAsyncVerifiers.clear();
+			} else if (cls === "verifier" && typeof asyncObj.jobId === "string" && asyncObj.jobId.length > 0) {
+				rt.pendingAsyncVerifiers.set(asyncObj.jobId, cmd);
+			}
+			return;
+		}
 		if (isNonTerminalAsyncResult(details)) return;
 		if (isError) {
 			rt.sawPassingCheck = false;
+			rt.pendingAsyncVerifiers.clear();
 			return;
 		}
-		const cmd = typeof input?.command === "string" ? input.command : "";
-		const cls = classifyVerificationCommand(cmd);
 		if (cls === "mutator") {
 			rt.sawPassingCheck = false;
+			rt.pendingAsyncVerifiers.clear();
 			return;
 		}
 		if (cls === "verifier") {
-			rt.sawPassingCheck = true;
-			const view = rt.live.kernel.inspect();
-			try {
-				const head = rt.gitHead(view.worktree);
-				const p = rt.live.kernel.apply({ kind: "check.record", head }, rt.live.binding)
-					.then(() => {})
-					.catch(() => {})
-					.finally(() => {
-						if (rt.pendingCheckPersist === p) rt.pendingCheckPersist = null;
-					});
-				rt.pendingCheckPersist = p;
-			} catch { /* ignore */ }
+			recordVerifiedHead(rt);
 		}
 		return;
 	}
-	const writtenPath = targetPathOf(input);
-	if (effect === "write" && !(toolName === "write" && writtenPath && isLocalScheme(writtenPath))) {
+	if (toolName === "wait") {
+		const waitDetails = details && typeof details === "object"
+			? details as { op?: unknown; jobs?: unknown }
+			: undefined;
+		if (waitDetails?.op === "wait" && Array.isArray(waitDetails.jobs) && waitDetails.jobs.length > 0) {
+			let anyFailed = isError;
+			let settledPassing = false;
+			for (const entry of waitDetails.jobs) {
+				if (!entry || typeof entry !== "object") continue;
+				const job = entry as { id?: unknown; type?: unknown; status?: unknown; exitCode?: unknown };
+				if (typeof job.id !== "string" || job.id.length === 0) continue;
+				if (job.status === "running") continue;
+				if (
+					job.status === "failed"
+					|| job.status === "error"
+					|| job.status === "cancelled"
+					|| (typeof job.exitCode === "number" && job.exitCode !== 0)
+				) {
+					rt.pendingAsyncVerifiers.delete(job.id);
+					anyFailed = true;
+				} else if (
+					job.status === "completed"
+					&& (job.exitCode === undefined || job.exitCode === 0)
+				) {
+					if (job.type === "bash" && rt.pendingAsyncVerifiers.has(job.id)) {
+						rt.pendingAsyncVerifiers.delete(job.id);
+						settledPassing = true;
+					}
+				}
+			}
+			if (anyFailed) {
+				rt.sawPassingCheck = false;
+			} else if (settledPassing) {
+				recordVerifiedHead(rt);
+			}
+		}
+		return;
+	}
+	const writtenTargets = (toolName === "write" || toolName === "edit") ? targetPathsOf(toolName, input) : [];
+	const isPureValidLocalScratch = (toolName === "write" || toolName === "edit")
+		&& writtenTargets.length > 0
+		&& writtenTargets.every(p => isLocalScheme(p) && isValidLocalScratchDoc(p));
+	if (effect === "write" && !isPureValidLocalScratch) {
 		rt.sawPassingCheck = false;
+		rt.pendingAsyncVerifiers.clear();
 	}
 }
 
@@ -629,4 +761,5 @@ export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIn
 		}
 	}
 	rt.sawPassingCheck = false;
+	rt.pendingAsyncVerifiers.clear();
 }
