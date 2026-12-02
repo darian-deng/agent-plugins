@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { RunView } from "../../src/run";
 import { buildRecoveryBrief, buildStagePrompt, buildStageWidget } from "../../src/steering";
+import { displayWidth } from "../../src/tech-design";
 
 function baseView(overrides: Partial<RunView> = {}): RunView {
 	return {
@@ -109,7 +110,31 @@ test("buildStageWidget renders 2-line above-editor guidance across all stages wi
 	expect(implWidget.lines).toHaveLength(2);
 	expect(implWidget.lines[0]).toContain("DESK-805");
 	expect(implWidget.lines[0]).toContain("中型");
-	expect(implWidget.lines[1]).toContain("第 2/2 步");
+	expect(implWidget.lines[1]).toContain("当前：");
+	expect(implWidget.lines[1]).not.toContain("第 2/2 步");
+	expect(displayWidth(implWidget.lines[1])).toBeLessThanOrEqual(78);
+
+	const partialWidget = buildStageWidget(baseView({
+		plan: {
+			activities: [],
+			slices: [
+				{ id: "s1", behavior: "step 1", test: "bun test", dependsOn: [], status: "done", commitSha: "aaa" },
+				{
+					id: "s2",
+					behavior: "精确 Builder 26.18.1＋Updater 6.8.12，保留 NSIS、更新协议及发布边界与验证门禁 🚀",
+					test: "bun test",
+					dependsOn: ["s1"],
+					status: "partial",
+					commitSha: null,
+				},
+			],
+			invariant: "one slice at a time",
+		},
+	}), undefined);
+	expect(partialWidget.lines[0]).toContain("[2/2]");
+	expect(partialWidget.lines[1]).toContain("待收尾：");
+	expect(partialWidget.lines[1]).not.toContain("2/2");
+	expect(displayWidth(partialWidget.lines[1])).toBeLessThanOrEqual(78);
 	expect("statusText" in implWidget).toBe(false);
 
 	const alignUnbound = buildStageWidget(baseView({

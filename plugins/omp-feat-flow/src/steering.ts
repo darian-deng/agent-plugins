@@ -5,6 +5,7 @@ import { effectiveLinearMode } from "./flow-context";
 import { STEERING_INTENT_HINTS } from "./intents";
 import type { AlignmentDocument } from "./profile";
 import type { RunView } from "./run";
+import { clipSvgLabel } from "./tech-design";
 export interface GitRecoverySnapshot {
 	head: string;
 	logOneline: string[];
@@ -102,13 +103,9 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 			line2 = `⏳ 上下文已达 ${Math.round(view.contextWrapUp.atPct)}%（≥55%）：AI 正在收尾并保存断点，先勿 /clear`;
 		}
 	} else if (status?.autoResuming) {
-		line2 = totalSlices > 0
-			? `⏳ 上下文已清空，正在从断点自动接续第 ${curStep}/${totalSlices} 步…`
-			: "⏳ 上下文已清空，正在从断点自动接续刚才的任务…";
+		line2 = "⏳ 上下文已清空，正在从断点自动接续当前任务…";
 	} else if (status?.awaitingManualContinue) {
-		line2 = totalSlices > 0
-			? `✓ 上下文已清空，断点已就绪：发送「继续」续跑第 ${curStep}/${totalSlices} 步`
-			: "✓ 上下文已清空，运行状态已就绪：发送「继续」即可续跑";
+		line2 = "✓ 上下文已清空，断点已就绪：发送「继续」即可续跑";
 	} else if (view.knowledgeCandidate) {
 		const shortPath = view.knowledgeCandidate.path.slice(-24);
 		line2 = `⏸ 待审文档(${shortPath})：讨论后输入 /feat-flow-approve 写入并继续`;
@@ -124,8 +121,11 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 		line2 = "正在核对需求目标与边界（支持只读调研与冷读，确认后出方案）";
 	} else if (view.phase === "implementation") {
 		if (nextSlice) {
-			const behavior = nextSlice.behavior.replace(/\s+/g, " ").slice(0, 50);
-			line2 = `正在推进第 ${curStep}/${totalSlices} 步：${behavior}（随时可纠偏）`;
+			const prefix = nextSlice.status === "partial" ? "待收尾：" : "当前：";
+			const suffix = "（随时可纠偏）";
+			const behaviorBudget = nextSlice.status === "partial" ? 56 : 58;
+			const behavior = clipSvgLabel(nextSlice.behavior.replace(/\s+/g, " ").trim(), behaviorBudget);
+			line2 = `${prefix}${behavior}${suffix}`;
 		} else {
 			line2 = `全部 ${totalSlices} 步已完成，准备提 PR 请输入 /feat-flow-finish`;
 		}
@@ -319,7 +319,7 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 				: `All slices appear done — verify clean tree + run final checks, then call ${STEERING_INTENT_HINTS.readyForDelivery}.`,
 			`After each slice passes tests and is committed cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate} and immediately advance to the next slice without stopping to ask.`,
 			`Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command — edit directly and use normal chat/\`ask\` if user tradeoffs arise. Only call ${STEERING_INTENT_HINTS.amendPlan} if updating remaining slices/roadmap (applied immediately without locking writes; Gate 1 boundaries, completed slices, and review flags stay locked).`,
-			"Workflow guard: do NOT run `git push` or `gh pr` in bash — delivery runs exclusively via Delivery Gate (`/feat-flow-finish`).",
+			"Workflow guard: do NOT run `git push` on your own unless the user explicitly asks to push this feature branch for intermediate CI/preview; `gh pr` and pushing to `prBase`/`main`/`--force` stay blocked (delivery runs via `/feat-flow-finish`).",
 			jit,
 		].join("\n");
 	}

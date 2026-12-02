@@ -190,6 +190,12 @@ function displayWidthUnit(ch: string): number {
 	) ? 2 : 1;
 }
 
+export function displayWidth(text: string): number {
+	let total = 0;
+	for (const ch of text) total += displayWidthUnit(ch);
+	return total;
+}
+
 export function clipSvgLabel(text: string, maxUnits: number): string {
 	const chars = [...text];
 	let width = 0;

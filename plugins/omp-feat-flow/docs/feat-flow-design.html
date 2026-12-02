@@ -258,7 +258,7 @@
     <li><b>worktree 文件防火墙 + 命令行/MCP 护栏：</b>
       <ul class="steps">
         <li>所有 <code>write</code> / <code>edit</code> 以及 <code>knowledge</code> 写入都会先解析 <code>realpath</code>，哪怕通过 <code>../</code> 或符号链接指向 worktree 外部也会被立刻拦下（<code>path-outside-worktree</code>）；</li>
-        <li><code>bash</code> 放开用于本地测试、构建和 <code>git commit</code>，但命令解析器会自动跳过 <code>git -C .</code> / <code>-c</code> 等全局参数，精确拦截任何远端交付行为（<code>git push</code>、<code>gh pr create/merge/edit/close</code>、Linear GraphQL）；</li>
+        <li><code>bash</code> 放开用于本地测试、构建和 <code>git commit</code>，精确拦截 <code>prBase</code>/<code>main</code> 推送、强推、<code>gh pr/api</code> 写入、remote URL 改写与 Linear GraphQL（仅在用户明确授权推中间分支跑 CI 时允许非强推到当前 Run 自身特性分支）；</li>
         <li>只读查询类 MCP（<code>mcpReadOnlyHint === true</code>，如读 Linear 单、查 PostHog/Notion）正常放行，但会拦截交付类远端写 MCP（如 <code>mcp__linear_save_issue</code> / <code>mcp__linear_save_comment</code> / <code>mcp__linear_merge_diff</code>），确保所有对外交付收敛到 Gate 2。</li>
       </ul>
     </li>

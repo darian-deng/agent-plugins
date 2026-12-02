@@ -4366,8 +4366,8 @@ import { mkdir as mkdir6 } from "node:fs/promises";
 import { join as join12 } from "node:path";
 
 // src/admission.ts
-import { existsSync as existsSync5, readFileSync as readFileSync5 } from "node:fs";
-import { join as join6 } from "node:path";
+import { existsSync as existsSync5, readFileSync as readFileSync5, realpathSync as realpathSync4 } from "node:fs";
+import { dirname as dirname5, join as join6, resolve as resolve5 } from "node:path";
 
 // src/flow-context.ts
 import { existsSync as existsSync4, lstatSync as lstatSync2, readFileSync as readFileSync4, readdirSync, realpathSync as realpathSync3 } from "node:fs";
@@ -7664,35 +7664,176 @@ function isAllowedPostDeliveryLinearCall(toolName, input, boundIdentifier, bound
   }
   return false;
 }
-function isRemoteGitOrGhCommand(cmd) {
+var ALLOWED_FEATURE_PUSH_FLAGS = { "-u": true, "--set-upstream": true, "-v": true, "--verbose": true, "-q": true, "--quiet": true, "--porcelain": true };
+var GH_PR_READ_ONLY_SUBCOMMANDS = { list: true, ls: true, view: true, diff: true, status: true, checks: true };
+var MUTATING_HTTP_METHODS = { POST: true, PUT: true, PATCH: true, DELETE: true };
+var BLOCKED_GIT_REMOTE_SUBCOMMANDS = { add: true, "set-url": true, rename: true, remove: true, rm: true };
+var SHELL_WRAPPERS = { sh: true, bash: true, zsh: true, dash: true, ksh: true, env: true, command: true, nohup: true, eval: true, exec: true, xargs: true, sudo: true };
+var REMOTE_MUTATION_HINT_RE = /\b(?:git\b[^;&|\n]*\bpush|send-pack|gh\s+(?:pr|api))\b/i;
+function commandBase(raw) {
+  const lower = raw.toLowerCase();
+  return lower.includes("/") ? lower.slice(lower.lastIndexOf("/") + 1) : lower;
+}
+function hasNestedGitRepo(worktree, targetDir) {
+  try {
+    const root = realpathSync4(resolve5(worktree));
+    let probe = realpathSync4(resolve5(targetDir));
+    while (probe !== root && probe !== dirname5(probe)) {
+      if (existsSync5(join6(probe, ".git"))) return true;
+      probe = dirname5(probe);
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+function isAllowedSingleFeaturePushSegment(tokens, allowed) {
+  if (!allowed || !allowed.branch || !allowed.remote) return false;
+  if (allowed.branch === allowed.prBase || allowed.branch === "main" || allowed.branch === "master" || allowed.branch === "HEAD") {
+    return false;
+  }
+  if (tokens.length === 0 || commandBase(tokens[0]) !== "git") return false;
+  let i = 1;
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (t === "-C") {
+      const dir = tokens[i + 1];
+      if (!dir) return false;
+      const contained = resolveContainedWorktreePath(allowed.worktree, dir, allowed.writeBaseDir);
+      if (!contained || hasNestedGitRepo(allowed.worktree, contained)) return false;
+      i += 2;
+      continue;
+    }
+    if (t.startsWith("-")) return false;
+    break;
+  }
+  const sub = tokens[i]?.toLowerCase();
+  if (sub !== "push") return false;
+  const positionals = [];
+  for (let j = i + 1; j < tokens.length; j += 1) {
+    const arg = tokens[j];
+    if (arg === "--" || arg.startsWith("-")) {
+      if (ALLOWED_FEATURE_PUSH_FLAGS[arg] !== true) return false;
+      continue;
+    }
+    positionals.push(arg);
+  }
+  if (positionals.length !== 2) return false;
+  const [remote, refspec] = positionals;
+  if (remote !== allowed.remote) return false;
+  const branch = allowed.branch;
+  const allowedRefspecs = /* @__PURE__ */ new Set([
+    branch,
+    `refs/heads/${branch}`,
+    `HEAD:${branch}`,
+    `HEAD:refs/heads/${branch}`,
+    `${branch}:${branch}`,
+    `${branch}:refs/heads/${branch}`
+  ]);
+  return allowedRefspecs.has(refspec);
+}
+function segmentHasDisallowedGitOrGhMutation(tokens) {
+  if (tokens.length === 0) return false;
+  let idx = 0;
+  while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx])) idx += 1;
+  while (idx < tokens.length && SHELL_WRAPPERS[commandBase(tokens[idx])] === true) {
+    const wrapper = commandBase(tokens[idx]);
+    if (wrapper === "sh" || wrapper === "bash" || wrapper === "zsh" || wrapper === "dash" || wrapper === "ksh" || wrapper === "eval") {
+      const restText = tokens.slice(idx + 1).join(" ").replace(/["'`\\]/g, "");
+      if (REMOTE_MUTATION_HINT_RE.test(restText)) return true;
+    }
+    idx += 1;
+    while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx])) idx += 1;
+    while (idx < tokens.length && (wrapper === "env" || wrapper === "command" || wrapper === "nohup" || wrapper === "xargs" || wrapper === "sudo") && tokens[idx].startsWith("-")) {
+      idx += 1;
+    }
+  }
+  if (idx >= tokens.length) return false;
+  const head = commandBase(tokens[idx]);
+  if (head === "git") {
+    let j = idx + 1;
+    while (j < tokens.length) {
+      const t = tokens[j];
+      if (t === "-C" || t === "-c" || t === "--git-dir" || t === "--work-tree" || t === "--namespace" || t === "--super-prefix" || t === "--config-env") {
+        j += 2;
+        continue;
+      }
+      if (t.startsWith("-")) {
+        j += 1;
+        continue;
+      }
+      const sub = t.toLowerCase();
+      if (sub === "push" || sub === "send-pack") return true;
+      if (sub === "remote") {
+        const remoteSub = tokens.slice(j + 1).find((a) => !a.startsWith("-"))?.toLowerCase() ?? "";
+        if (BLOCKED_GIT_REMOTE_SUBCOMMANDS[remoteSub] === true) return true;
+      }
+      if (sub === "config") {
+        const cfgArgs = tokens.slice(j + 1).join(" ").toLowerCase();
+        if (/\bremote\.|\burl\.|pushurl|sshcommand|\balias\./.test(cfgArgs)) return true;
+      }
+      break;
+    }
+    return false;
+  }
+  if (head === "gh") {
+    const args = tokens.slice(idx + 1);
+    const pos = args.filter((t) => !t.startsWith("-"));
+    if (pos[0] === "pr") {
+      const rest = pos.slice(1);
+      if (rest.length > 0 && !rest.some((p) => GH_PR_READ_ONLY_SUBCOMMANDS[p] === true)) return true;
+    }
+    if (pos[0] === "api") {
+      let sawGetMethod = false;
+      for (let k = 1; k < tokens.length; k += 1) {
+        const t = tokens[k];
+        const upper = t.toUpperCase();
+        if (t === "-X" || t === "--method") {
+          const m = (tokens[k + 1] ?? "").toUpperCase();
+          if (MUTATING_HTTP_METHODS[m] === true) return true;
+          if (m === "GET") sawGetMethod = true;
+          k += 1;
+          continue;
+        }
+        if (t.startsWith("-X") && MUTATING_HTTP_METHODS[upper.slice(2)] === true) return true;
+        if (t.startsWith("--method=")) {
+          const m = t.slice("--method=".length).toUpperCase();
+          if (MUTATING_HTTP_METHODS[m] === true) return true;
+          if (m === "GET") sawGetMethod = true;
+          continue;
+        }
+      }
+      if (!sawGetMethod) {
+        for (let k = 1; k < tokens.length; k += 1) {
+          const t = tokens[k];
+          if (t === "-f" || t === "-F" || t === "--field" || t === "--raw-field" || t === "--input" || t.startsWith("--field=") || t.startsWith("--raw-field=") || t.startsWith("--input=")) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  return false;
+}
+function isRemoteGitOrGhCommand(cmd, allowedFeaturePush) {
   if (/api\.linear\.app\/graphql/i.test(cmd)) return true;
-  const segments = cmd.split(/&&|\|\||;|\n|\|/);
-  for (const seg of segments) {
+  const parsed = tokenizeAndSplitAndSegments(cmd);
+  if (parsed.ok) {
+    if (parsed.segments.length === 1 && isAllowedSingleFeaturePushSegment(parsed.segments[0], allowedFeaturePush)) {
+      return false;
+    }
+    return parsed.segments.some((seg) => segmentHasDisallowedGitOrGhMutation(seg));
+  }
+  for (const pipePart of cmd.split("|").slice(1)) {
+    const head = (pipePart.trim().split(/\s+/)[0] ?? "").replace(/^["']|["']$/g, "");
+    if (SHELL_WRAPPERS[commandBase(head)] === true && REMOTE_MUTATION_HINT_RE.test(cmd)) return true;
+  }
+  const fallbackSegments = cmd.split(/&&|\|\||;|\n|\|/);
+  for (const seg of fallbackSegments) {
+    if ((seg.includes("(") || seg.includes("`")) && REMOTE_MUTATION_HINT_RE.test(seg)) return true;
     const tokens = seg.trim().split(/\s+/).map((t) => t.replace(/^["']|["']$/g, "")).filter(Boolean);
-    if (tokens.length === 0) continue;
-    const head = tokens[0];
-    if (head === "git" || head.endsWith("/git")) {
-      let i = 1;
-      while (i < tokens.length) {
-        const t = tokens[i];
-        if (t === "-C" || t === "-c" || t === "--git-dir" || t === "--work-tree" || t === "--namespace" || t === "--super-prefix") {
-          i += 2;
-          continue;
-        }
-        if (t.startsWith("-")) {
-          i += 1;
-          continue;
-        }
-        if (t.toLowerCase() === "push") return true;
-        break;
-      }
-    }
-    if (head === "gh" || head.endsWith("/gh")) {
-      const sub = tokens.slice(1).filter((t) => !t.startsWith("-"));
-      if (sub[0] === "pr" && ["create", "merge", "edit", "close"].includes(sub[1] ?? "")) {
-        return true;
-      }
-    }
+    if (segmentHasDisallowedGitOrGhMutation(tokens)) return true;
   }
   return false;
 }
@@ -8061,7 +8202,17 @@ function admitToolCall(rt, call) {
   const view = rt.live.kernel.inspect();
   if (view.phase === "implementation" && call.toolName === "bash") {
     const cmd = typeof call.input?.command === "string" ? call.input.command : "";
-    if (cmd && isRemoteGitOrGhCommand(cmd)) return rt.deny("workflow-guard");
+    if (cmd) {
+      const writeBaseDir2 = effectiveWriteBaseDir(rt, view.worktree, view.workSubdir);
+      const allowedPush = {
+        remote: view.git.remote,
+        branch: view.branch,
+        prBase: view.git.prBase,
+        worktree: view.worktree,
+        writeBaseDir: writeBaseDir2
+      };
+      if (isRemoteGitOrGhCommand(cmd, allowedPush)) return rt.deny("workflow-guard");
+    }
   }
   const writeTargets = call.toolName === "write" || call.toolName === "edit" ? targetPathsOf(call.toolName, call.input) : [];
   const writeBaseDir = writeTargets.length > 0 ? effectiveWriteBaseDir(rt, view.worktree, view.workSubdir) : view.worktree;
@@ -8460,7 +8611,7 @@ async function deliver(request, ports) {
 
 // src/gates.ts
 import { existsSync as existsSync6, readFileSync as readFileSync6 } from "node:fs";
-import { resolve as resolve6 } from "node:path";
+import { resolve as resolve7 } from "node:path";
 
 // src/helpers.ts
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -8540,7 +8691,7 @@ async function runHelper(sdk, job) {
 
 // src/knowledge.ts
 import { lstat as lstat2, readFile as readFile2, realpath as realpath3 } from "node:fs/promises";
-import { dirname as dirname5, join as join7, relative as relative2, resolve as resolve5, sep as sep4 } from "node:path";
+import { dirname as dirname6, join as join7, relative as relative2, resolve as resolve6, sep as sep4 } from "node:path";
 function lines(text) {
   const parts = text.split("\n");
   if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
@@ -8562,14 +8713,14 @@ async function proposeKnowledge(request) {
   if (request.candidates.length === 0) {
     return { change: false, reason: "Nothing in the current project knowledge is contradicted by observed evidence.", changes: [] };
   }
-  const root = await realpath3(resolve5(request.root));
+  const root = await realpath3(resolve6(request.root));
   const changes = [];
   for (const candidate of request.candidates) {
     if (!candidate.reason.trim()) throw new Error(`${candidate.path}: a knowledge correction needs its concrete reason.`);
-    const target = resolve5(join7(root, candidate.path));
+    const target = resolve6(join7(root, candidate.path));
     if (!target.startsWith(root + sep4)) throw new Error(`${candidate.path} escapes the project root.`);
     let probe = target;
-    while (probe !== root && probe !== dirname5(probe)) {
+    while (probe !== root && probe !== dirname6(probe)) {
       const stat = await lstat2(probe).catch(() => null);
       if (stat) {
         const realTarget = await realpath3(probe);
@@ -8578,7 +8729,7 @@ async function proposeKnowledge(request) {
         }
         break;
       }
-      probe = dirname5(probe);
+      probe = dirname6(probe);
     }
     const existing = await readFile2(target, "utf8").catch(() => null);
     if (existing === candidate.proposed) continue;
@@ -9351,8 +9502,8 @@ ${view.plan.slices.map((s) => `- ${s.id}: ${s.behavior}`).join("\n")}` : "",
 async function executeKnowledgeApprove(rt, before) {
   const knowledge = before.knowledgeCandidate;
   if (!knowledge) throw new Error("No knowledge candidate is pending approval.");
-  const root = resolve6(before.worktree);
-  const targetAbs = resolve6(root, knowledge.path);
+  const root = resolve7(before.worktree);
+  const targetAbs = resolve7(root, knowledge.path);
   const expectedKnowledgeHash = existsSync6(targetAbs) ? sha256Hex(readFileSync6(targetAbs, "utf8")) : null;
   const proposal = await proposeKnowledge({ root, candidates: [knowledge] });
   if (!proposal.change) {
@@ -9659,7 +9810,7 @@ function reconcileInterruptedSync(input) {
 
 // src/workspace.ts
 import { createHash as createHash4 } from "node:crypto";
-import { realpathSync as realpathSync4 } from "node:fs";
+import { realpathSync as realpathSync5 } from "node:fs";
 import { basename as basename2 } from "node:path";
 function repoHash8(repoIdentity) {
   if (!repoIdentity) return "default0";
@@ -9755,7 +9906,7 @@ function recordMatchesMarker(record, markerPrefix) {
 }
 function safeRealpath(path) {
   try {
-    return realpathSync4(path);
+    return realpathSync5(path);
   } catch {
     return path;
   }
@@ -9803,7 +9954,7 @@ async function selectWorkspace(workspaceId, run = defaultRun) {
 }
 async function closeWorkspace(workspaceId, run = defaultRun) {
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    if (attempt > 0) await new Promise((resolve7) => setTimeout(resolve7, 150));
+    if (attempt > 0) await new Promise((resolve8) => setTimeout(resolve8, 150));
     const result = await run("cmux", ["workspace", "close", workspaceId]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
     if (result.code === 0) return true;
     if (/not found|no such|does not exist|unknown/i.test(result.stderr)) return true;
@@ -9865,7 +10016,7 @@ async function inspectWorkspaceLayout(workspaceId, run) {
 }
 async function verifyWorkspaceMarker(workspaceId, marker, run) {
   for (let attempt = 0; attempt < 20; attempt += 1) {
-    if (attempt > 0) await new Promise((resolve7) => setTimeout(resolve7, 150));
+    if (attempt > 0) await new Promise((resolve8) => setTimeout(resolve8, 150));
     const listing = await run("cmux", ["--id-format", "uuids", "workspace", "list", "--json"]);
     if (listing.code !== 0) continue;
     const records = parseWorkspaceRecords(listing.stdout);
@@ -10491,9 +10642,9 @@ async function executeFinishClose(rt) {
 
 // src/start.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync as existsSync9, realpathSync as realpathSync5 } from "node:fs";
+import { existsSync as existsSync9, realpathSync as realpathSync6 } from "node:fs";
 import { mkdir as mkdir5, rm as rm4 } from "node:fs/promises";
-import { dirname as dirname6, join as join10, relative as relative3 } from "node:path";
+import { dirname as dirname7, join as join10, relative as relative3 } from "node:path";
 import { withFileLock as withFileLock4 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/onboarding.ts
@@ -11436,7 +11587,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
   }
   const worktreeRoot = await resolveWorktreeRoot(location.repo, proj);
   const lockPath = join10(location.commonDir, "omp-feat-flow", "provisioning.lock");
-  await mkdir5(dirname6(lockPath), { recursive: true, mode: 448 });
+  await mkdir5(dirname7(lockPath), { recursive: true, mode: 448 });
   const launchResult = await withFileLock4(lockPath, async () => {
     const catalog = await discoverRuns(location.commonDir, location.repo);
     let candidateSlug = slug;
@@ -11477,7 +11628,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     }
     const cwdReal = (() => {
       try {
-        return realpathSync5(rt.host.cwd());
+        return realpathSync6(rt.host.cwd());
       } catch {
         return rt.host.cwd();
       }
@@ -11570,7 +11721,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
   const { repo } = launchResult;
   const launchCwdReal = (() => {
     try {
-      return realpathSync5(rt.host.cwd());
+      return realpathSync6(rt.host.cwd());
     } catch {
       return rt.host.cwd();
     }
@@ -11720,9 +11871,9 @@ function buildStageWidget(view, _usage, status) {
       line2 = `\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u8FBE ${Math.round(view.contextWrapUp.atPct)}%\uFF08\u226555%\uFF09\uFF1AAI \u6B63\u5728\u6536\u5C3E\u5E76\u4FDD\u5B58\u65AD\u70B9\uFF0C\u5148\u52FF /clear`;
     }
   } else if (status?.autoResuming) {
-    line2 = totalSlices > 0 ? `\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u6B63\u5728\u4ECE\u65AD\u70B9\u81EA\u52A8\u63A5\u7EED\u7B2C ${curStep}/${totalSlices} \u6B65\u2026` : "\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u6B63\u5728\u4ECE\u65AD\u70B9\u81EA\u52A8\u63A5\u7EED\u521A\u624D\u7684\u4EFB\u52A1\u2026";
+    line2 = "\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u6B63\u5728\u4ECE\u65AD\u70B9\u81EA\u52A8\u63A5\u7EED\u5F53\u524D\u4EFB\u52A1\u2026";
   } else if (status?.awaitingManualContinue) {
-    line2 = totalSlices > 0 ? `\u2713 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u65AD\u70B9\u5DF2\u5C31\u7EEA\uFF1A\u53D1\u9001\u300C\u7EE7\u7EED\u300D\u7EED\u8DD1\u7B2C ${curStep}/${totalSlices} \u6B65` : "\u2713 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u8FD0\u884C\u72B6\u6001\u5DF2\u5C31\u7EEA\uFF1A\u53D1\u9001\u300C\u7EE7\u7EED\u300D\u5373\u53EF\u7EED\u8DD1";
+    line2 = "\u2713 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u65AD\u70B9\u5DF2\u5C31\u7EEA\uFF1A\u53D1\u9001\u300C\u7EE7\u7EED\u300D\u5373\u53EF\u7EED\u8DD1";
   } else if (view.knowledgeCandidate) {
     const shortPath = view.knowledgeCandidate.path.slice(-24);
     line2 = `\u23F8 \u5F85\u5BA1\u6587\u6863(${shortPath})\uFF1A\u8BA8\u8BBA\u540E\u8F93\u5165 /feat-flow-approve \u5199\u5165\u5E76\u7EE7\u7EED`;
@@ -11738,8 +11889,11 @@ function buildStageWidget(view, _usage, status) {
     line2 = "\u6B63\u5728\u6838\u5BF9\u9700\u6C42\u76EE\u6807\u4E0E\u8FB9\u754C\uFF08\u652F\u6301\u53EA\u8BFB\u8C03\u7814\u4E0E\u51B7\u8BFB\uFF0C\u786E\u8BA4\u540E\u51FA\u65B9\u6848\uFF09";
   } else if (view.phase === "implementation") {
     if (nextSlice) {
-      const behavior = nextSlice.behavior.replace(/\s+/g, " ").slice(0, 50);
-      line2 = `\u6B63\u5728\u63A8\u8FDB\u7B2C ${curStep}/${totalSlices} \u6B65\uFF1A${behavior}\uFF08\u968F\u65F6\u53EF\u7EA0\u504F\uFF09`;
+      const prefix = nextSlice.status === "partial" ? "\u5F85\u6536\u5C3E\uFF1A" : "\u5F53\u524D\uFF1A";
+      const suffix = "\uFF08\u968F\u65F6\u53EF\u7EA0\u504F\uFF09";
+      const behaviorBudget = nextSlice.status === "partial" ? 56 : 58;
+      const behavior = clipSvgLabel(nextSlice.behavior.replace(/\s+/g, " ").trim(), behaviorBudget);
+      line2 = `${prefix}${behavior}${suffix}`;
     } else {
       line2 = `\u5168\u90E8 ${totalSlices} \u6B65\u5DF2\u5B8C\u6210\uFF0C\u51C6\u5907\u63D0 PR \u8BF7\u8F93\u5165 /feat-flow-finish`;
     }
@@ -11913,7 +12067,7 @@ function buildStagePrompt(view, usage, packDir) {
       nextSlice ? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}` : `All slices appear done \u2014 verify clean tree + run final checks, then call ${STEERING_INTENT_HINTS.readyForDelivery}.`,
       `After each slice passes tests and is committed cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate} and immediately advance to the next slice without stopping to ask.`,
       `Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command \u2014 edit directly and use normal chat/\`ask\` if user tradeoffs arise. Only call ${STEERING_INTENT_HINTS.amendPlan} if updating remaining slices/roadmap (applied immediately without locking writes; Gate 1 boundaries, completed slices, and review flags stay locked).`,
-      "Workflow guard: do NOT run `git push` or `gh pr` in bash \u2014 delivery runs exclusively via Delivery Gate (`/feat-flow-finish`).",
+      "Workflow guard: do NOT run `git push` on your own unless the user explicitly asks to push this feature branch for intermediate CI/preview; `gh pr` and pushing to `prBase`/`main`/`--force` stay blocked (delivery runs via `/feat-flow-finish`).",
       jit
     ].join("\n");
   }
@@ -12468,7 +12622,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "c128125022ab2ab5539114a32b01286ce1abfa10a28ee96a4e9ea6232d6ff169";
+var BUILD_ID = "118d3454cd55eec1c27c3879790329e8f520200721c44853958005f7f9ea1ede";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
