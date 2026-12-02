@@ -18,10 +18,27 @@ import { closeWorkspace, defaultRun } from "./workspace";
 
 function buildSpecContextForReview(view: RunView): string {
 	const lines: string[] = [];
+	const revisions = view.boundaryRevisions ?? [];
+	const hasBoundaryRevision = revisions.length > 0;
 	if (view.initialTask) lines.push(`Initial requirement: ${view.initialTask.slice(0, 400)}`);
-	if (view.approvedScope?.scope) lines.push(`Gate 1 Approved Scope (immutable): ${view.approvedScope.scope}`);
+	if (view.approvedScope?.scope) {
+		lines.push(
+			hasBoundaryRevision
+				? `Current Approved Scope (human-amended mid-implementation; Gate 1 original: ${revisions[0]!.scopeBefore}): ${view.approvedScope.scope}`
+				: `Gate 1 Approved Scope (immutable): ${view.approvedScope.scope}`,
+		);
+	}
+	if (hasBoundaryRevision) {
+		const revLines = revisions.slice(-4).map(r => {
+			const parts = r.changes.map(c => `[${c.category}] "${c.before}" -> "${c.after}"`);
+			if (r.scopeBefore !== r.scopeAfter) parts.push(`[scope] "${r.scopeBefore}" -> "${r.scopeAfter}"`);
+			return `- r${r.revision} (cand r${r.candidateRevision}): ${parts.join("; ") || "plan updated"}`;
+		});
+		lines.push(`Mid-Implementation Human-Confirmed Revisions:\n${revLines.join("\n")}`.slice(0, 1200));
+	}
 	if (view.grilling?.decided?.length) {
-		lines.push(`Gate 1 Approved Boundaries (immutable):\n${view.grilling.decided.map(b => `- [${b.category}] ${b.answer}`).join("\n")}`);
+		const label = hasBoundaryRevision ? "Current Approved Boundaries (after human revisions)" : "Gate 1 Approved Boundaries (immutable)";
+		lines.push(`${label}:\n${view.grilling.decided.map(b => `- [${b.category}] ${b.answer}`).join("\n")}`);
 	}
 	if (view.plan?.slices.length) {
 		lines.push(`Planned slices:\n${view.plan.slices.map(s => `- ${s.id}: ${s.behavior} (test: ${s.test})`).join("\n")}`);

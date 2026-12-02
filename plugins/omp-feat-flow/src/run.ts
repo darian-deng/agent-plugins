@@ -145,6 +145,13 @@ export interface SyncContextState {
 	preSyncHead: string;
 	targetBase: string;
 }
+export interface BoundaryRevision {
+	revision: number;
+	candidateRevision: number;
+	changes: Array<{ category: BoundaryCategory; before: string; after: string }>;
+	scopeBefore: string;
+	scopeAfter: string;
+}
 export type RequestIntent =
 	| { kind: "task"; task: string }
 	| { kind: "propose"; content: string; scope: string }
@@ -165,6 +172,17 @@ export type RequestIntent =
 		summary?: string;
 		profile?: RequirementProfile;
 		alignmentDoc?: AlignmentDocument;
+	}
+	| {
+		kind: "boundaries.amend";
+		decided: BoundaryDecision[];
+		open: BoundaryCategory[];
+		scope?: string;
+		summary?: string;
+		plan?: ImplementationPlan;
+		profile?: RequirementProfile;
+		alignmentDoc?: AlignmentDocument;
+		humanConfirmed: true;
 	}
 	| {
 		kind: "slice.update";
@@ -189,6 +207,9 @@ export type RequestIntent =
 	| { kind: "ready_for_delivery"; summary?: string }
 	| { kind: "issue.bind"; issue: string }
 	| { kind: "amendment.cancel" };
+export type FlowRequestIntent =
+	| Exclude<RequestIntent, { kind: "boundaries.amend" }>
+	| Omit<Extract<RequestIntent, { kind: "boundaries.amend" }>, "humanConfirmed">;
 export interface OutboxRecord {
 	runId: string;
 	requestId: string;
@@ -245,6 +266,7 @@ export interface RunView {
 	consumedIntents: string[];
 	outbox: OutboxRecord | null;
 	grilling: GrillingRecord | null;
+	boundaryRevisions: BoundaryRevision[];
 	plan: ImplementationPlan | null;
 	profile: RequirementProfile | null;
 	alignmentDocPath: string | null;
@@ -321,6 +343,17 @@ const grillingSchema = z.object({
 	decided: z.array(z.object({ category: boundaryCategorySchema, answer: z.string().min(1) }).strict()).max(8),
 	open: z.array(boundaryCategorySchema).max(8),
 }).strict();
+const boundaryRevisionSchema: z.ZodType<BoundaryRevision> = z.object({
+	revision: z.number().int().positive(),
+	candidateRevision: z.number().int().positive(),
+	changes: z.array(z.object({
+		category: boundaryCategorySchema,
+		before: z.string(),
+		after: z.string(),
+	}).strict()),
+	scopeBefore: z.string(),
+	scopeAfter: z.string(),
+}).strict();
 const proofSchema = z.object({
 	kind: z.enum(["check", "review"]),
 	name: z.string().min(1).max(200),
@@ -369,6 +402,17 @@ const requestIntentSchema = z.discriminatedUnion("kind", [
 		summary: z.string().min(1).optional(),
 		profile: requirementProfileSchema.optional(),
 		alignmentDoc: alignmentDocumentSchema.optional(),
+	}).strict(),
+	z.object({
+		kind: z.literal("boundaries.amend"),
+		decided: grillingSchema.shape.decided,
+		open: grillingSchema.shape.open,
+		scope: z.string().min(1).optional(),
+		summary: z.string().min(1).optional(),
+		plan: planSchema.optional(),
+		profile: requirementProfileSchema.optional(),
+		alignmentDoc: alignmentDocumentSchema.optional(),
+		humanConfirmed: z.literal(true),
 	}).strict(),
 	z.object({
 		kind: z.literal("slice.update"),
@@ -544,6 +588,7 @@ const stateSchemaV2: z.ZodType<RunState, z.ZodTypeDef, unknown> = z.object({
 	consumedIntents: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(64),
 	outbox: outboxSchema.nullable(),
 	grilling: grillingSchema.nullable(),
+	boundaryRevisions: z.array(boundaryRevisionSchema).max(32).default([]),
 	plan: planSchema.nullable(),
 	profile: requirementProfileSchema.nullable(),
 	alignmentDocPath: z.string().nullable(),
@@ -736,6 +781,7 @@ function migrateV1ToV2(raw: Record<string, unknown>): RunState {
 		consumedIntents: raw.consumedIntents ?? [],
 		outbox: raw.outbox ?? null,
 		grilling: raw.grilling ?? null,
+		boundaryRevisions: [],
 		plan: migratedPlan,
 		profile: null,
 		alignmentDocPath: null,
@@ -1087,6 +1133,7 @@ export class RunKernel {
 			knowledgeCandidate: null,
 			outbox: null,
 			grilling: null,
+			boundaryRevisions: [],
 			plan: null,
 			profile: null,
 			alignmentDocPath: null,
@@ -1321,6 +1368,119 @@ export class RunKernel {
 						if (state.pendingGate) throw new Error(`Cannot change boundaries while gate "${state.pendingGate.kind}" is pending.`);
 						state.grilling = { decided: intent.decided, open: intent.open };
 						state.plan = null;
+					} else if (intent.kind === "boundaries.amend") {
+						if (state.phase !== "implementation" || !state.approvedScope || !state.plan) {
+							throw new Error("Mid-implementation boundary updates are only permitted during approved implementation.");
+						}
+						if (state.pendingGate) {
+							throw new Error(`Cannot update boundaries while gate "${state.pendingGate.kind}" is pending.`);
+						}
+						if (intent.open.length > 0) {
+							throw new Error(`Mid-implementation boundary updates cannot leave boundaries open (${intent.open.join(", ")}).`);
+						}
+						const uniqueCats = new Set(intent.decided.map(d => d.category));
+						if (intent.decided.length !== 5 || uniqueCats.size !== 5) {
+							throw new Error("Mid-implementation boundary updates require all 5 unique boundary categories.");
+						}
+						const prevMap = new Map((state.grilling?.decided ?? []).map(d => [d.category, d.answer]));
+						const changes: Array<{ category: BoundaryCategory; before: string; after: string }> = [];
+						for (const item of intent.decided) {
+							const prev = prevMap.get(item.category) ?? "(unset)";
+							if (prev !== item.answer) {
+								changes.push({ category: item.category, before: prev, after: item.answer });
+							}
+						}
+						const scopeBefore = state.approvedScope.scope;
+						const scopeAfter = intent.scope ?? scopeBefore;
+						if (changes.length === 0 && scopeAfter === scopeBefore && !intent.plan) {
+							throw new Error("No boundary, scope, or plan changes detected.");
+						}
+						let stagedPlan: ImplementationPlan = state.plan;
+						if (intent.plan) {
+							validatePlan(intent.plan);
+							const doneSlices = state.plan.slices.filter(s => s.status === "done");
+							if (intent.plan.slices.length < doneSlices.length) {
+								throw new Error(`Amended plan must preserve all ${doneSlices.length} completed slice(s) verbatim at its prefix.`);
+							}
+							for (let i = 0; i < doneSlices.length; i += 1) {
+								const prev = doneSlices[i]!;
+								const next = intent.plan.slices[i]!;
+								const depsMatch = prev.dependsOn.length === next.dependsOn.length
+									&& prev.dependsOn.every((dep, idx) => dep === next.dependsOn[idx]);
+								if (prev.id !== next.id || prev.behavior !== next.behavior || prev.test !== next.test || !depsMatch) {
+									throw new Error(`Cannot rewrite completed slice "${prev.id}" in boundary/plan update; preserve completed slices verbatim.`);
+								}
+							}
+							const stagedSlices = intent.plan.slices.map((s, idx) => {
+								const donePrev = idx < doneSlices.length ? doneSlices[idx]! : null;
+								return donePrev
+									? {
+										...s,
+										status: "done" as const,
+										commitSha: donePrev.commitSha ?? null,
+										testProof: donePrev.testProof ?? null,
+										remaining: donePrev.remaining ?? null,
+									}
+									: {
+										...s,
+										status: "pending" as const,
+										commitSha: null,
+										testProof: null,
+										remaining: null,
+									};
+							});
+							stagedPlan = { ...intent.plan, slices: stagedSlices };
+						}
+						const stagedProfile = intent.profile
+							? preserveAmendedReviewOverrides(state.profile, intent.profile)
+							: state.profile;
+						const summaryStr = intent.summary ?? intent.alignmentDoc?.tldr ?? scopeAfter;
+						const payloadContent = JSON.stringify({
+							amendment: true,
+							boundaryAmendment: true,
+							summary: summaryStr,
+							decisions: intent.decided,
+							plan: stagedPlan,
+							profile: stagedProfile,
+							alignmentDoc: intent.alignmentDoc ?? null,
+						}, null, 2);
+						const body = proposalBody(state.scopePolicyDigest, state.inputRevision, payloadContent, scopeAfter);
+						let material: { digest: string; path: string };
+						try { material = await sealMaterial(join(dirname(this.#statePath), "materials"), body); }
+						catch (error) { this.#storageFailed = true; throw error; }
+						state.candidateRevision += 1;
+						const cand: RunCandidate = {
+							digest: material.digest,
+							contentPath: material.path,
+							revision: state.candidateRevision,
+							scope: scopeAfter,
+							configDigest: state.scopePolicyDigest,
+							inputRevision: state.inputRevision,
+						};
+						state.grilling = { decided: intent.decided, open: [] };
+						state.plan = stagedPlan;
+						if (stagedProfile) state.profile = stagedProfile;
+						state.candidate = cand;
+						state.approvedScope = cand;
+						state.coldReadProof = null;
+						if (state.autoDeliverGrant && state.autoDeliverGrant.candidateDigest !== cand.digest) {
+							state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
+						}
+						if (state.currentTask && !stagedPlan.slices.some(s => s.id === state.currentTask && s.status !== "done")) {
+							state.currentTask = null;
+						}
+						state.alignmentDocPath = null;
+						state.techDesignHtmlPath = null;
+						state.boundaryRevisions = [
+							...state.boundaryRevisions,
+							{
+								revision: state.revision + 1,
+								candidateRevision: cand.revision,
+								changes,
+								scopeBefore,
+								scopeAfter,
+							},
+						].slice(-32);
 					} else if (intent.kind === "plan") {
 						if (state.phase !== "alignment" || state.approvedScope) throw new Error("Plan can only change while the design is unapproved.");
 						if (state.pendingGate && state.pendingGate.kind !== "plan-approval") {
@@ -1699,6 +1859,7 @@ export class RunKernel {
 					state.approvedScope = null;
 					state.plan = null;
 					state.candidate = null;
+					state.boundaryRevisions = [];
 					state.pendingAmendment = null;
 					state.pendingGate = null;
 					state.gateToken = null;
@@ -1931,7 +2092,7 @@ export class RunKernel {
 			if (
 				request.kind === "approve"
 				|| request.kind === "owner.authorize"
-				|| (request.kind === "request.submit" && request.intent.kind === "plan.amend")
+				|| (request.kind === "request.submit" && (request.intent.kind === "plan.amend" || request.intent.kind === "boundaries.amend"))
 			) certificate = state.approvedScope?.digest ?? null;
 			else if (request.kind === "propose" || request.kind === "reopenAlignment") certificate = null;
 			if (rebound) { this.#binding = rebound; this.#ownerEpoch = state.ownerEpoch; }

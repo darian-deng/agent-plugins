@@ -54,6 +54,7 @@ function baseView(overrides: Partial<RunView> = {}): RunView {
 			],
 			open: [],
 		},
+		boundaryRevisions: [],
 		plan: {
 			activities: [],
 			slices: [

@@ -266,7 +266,7 @@
       <ul class="steps">
         <li><b>实现期按正常方式交互：</b>只有 Gate 1（方案批准）、Gate 2（远端交付）与共享团队规范修改（<code>knowledge</code>）是硬门禁；实现期内遇到预期外 bug、增删辅助/测试文件或需要与用户确认实现细节，直接改代码并用正常对话 / <code>ask</code> 沟通，不再强加中段硬锁或中断要求敲 <code>/feat-flow-approve</code>；</li>
         <li><b>实现期继续使用只读子代理：</b>主会话仍可派发 <code>scout</code>、<code>adversarial-review-*</code> 等只读子代理探路与局部复核，避免上下文膨胀；</li>
-        <li><b>无阻塞路线图更新（<code>plan.amend</code>）：</b>若确实需要重排剩余切片，AI 可调用 <code>plan.amend</code> 立即生效，<b>不锁写入、不弹窗</b>：宿主强制保留 Gate 1 批准的范围/边界、已完成切片前缀及安全/性能审计开关，只同步刷新后续切片与设计稿。</li>
+        <li><b>无阻塞路线图与人类确认边界更新（<code>plan.amend</code> / <code>boundaries.amend</code>）：</b>若只需重排剩余切片，<code>plan.amend</code> 立即生效，<b>不锁写入、不弹窗</b>并保留原边界与已完成切片；若开发者明确决定调整先前拍板的边界或决策点，AI 可带 <code>boundaries</code>（+ <code>signals</code>）提交一次原子单步对比确认，在不丢弃已完成切片的前提下同步更新核准边界、设计稿与 Gate 2 CR 溯源记录。</li>
       </ul>
     </li>
   </ul>

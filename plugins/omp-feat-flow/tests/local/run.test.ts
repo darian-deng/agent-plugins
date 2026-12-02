@@ -646,3 +646,48 @@ test("plan validation rejects short invariant, parallel writers, and post-approv
 	await expect(submit({ kind: "plan", plan: { activities: [], slices: [{ id: "s2", behavior: "b", test: "tb", dependsOn: [] }],
 		invariant: "one failing behavioral slice, then minimal green" } }, "p-late")).rejects.toThrow(/unapproved/);
 });
+
+test("boundaries.amend rejects unconfirmed/duplicate-category kernel calls and reads legacy V2 state without boundaryRevisions", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "b-amend-guard", branch: "feat/b-amend-guard", worktree: join(fixture.root, "b-amend-guard") });
+	const ctx = context(repo, "b-amend-guard", "owner");
+	const kernel = await openRun(ctx); kernels.push(kernel);
+	const { readRunState } = await import("../../src/run");
+	const { readFileSync, writeFileSync } = await import("node:fs");
+	const { join: pathJoin } = await import("node:path");
+	await kernel.apply({ kind: "request.submit", requestId: "b1", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "boundaries", decided: [
+			{ category: "goals", answer: "g" }, { category: "non-goals", answer: "n" },
+			{ category: "business-boundary", answer: "b" }, { category: "error-path", answer: "e" }, { category: "acceptance", answer: "a" },
+		], open: [] } }, ctx.binding);
+	await kernel.apply({ kind: "request.submit", requestId: "p1", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "plan", scope: "a.txt", summary: "s", plan: {
+			activities: [], slices: [{ id: "s1", behavior: "a", test: "ta", dependsOn: [] }],
+			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
+		} } }, ctx.binding);
+	const cand = kernel.inspect().candidate!;
+	await kernel.apply({ kind: "approve", source: "native-ui", approved: true, runId: "b-amend-guard",
+		digest: cand.digest, candidateRevision: cand.revision, ownerEpoch: kernel.inspect().ownerEpoch }, ctx.binding);
+
+	// Missing humanConfirmed fails Zod validation; duplicate category fails unique-5 check!
+	await expect(kernel.apply({ kind: "request.submit", requestId: "ba-no-flag", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "boundaries.amend", decided: [
+			{ category: "goals", answer: "g2" }, { category: "non-goals", answer: "n" },
+			{ category: "business-boundary", answer: "b" }, { category: "error-path", answer: "e" }, { category: "acceptance", answer: "a" },
+		], open: [] } as never }, ctx.binding)).rejects.toThrow();
+	await expect(kernel.apply({ kind: "request.submit", requestId: "ba-dup", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "boundaries.amend", decided: [
+			{ category: "goals", answer: "g2" }, { category: "goals", answer: "g3" },
+			{ category: "business-boundary", answer: "b" }, { category: "error-path", answer: "e" }, { category: "acceptance", answer: "a" },
+		], open: [], humanConfirmed: true } }, ctx.binding)).rejects.toThrow(/5 unique/);
+
+	// Pre-v0.2.16 V2 state.json missing `boundaryRevisions` parses cleanly via schema default!
+	await kernel.dispose({ clean: true });
+	const statePath = pathJoin(repo.commonDir, "omp-feat-flow", "runs", "b-amend-guard", "state.json");
+	const raw = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
+	delete raw.boundaryRevisions;
+	writeFileSync(statePath, JSON.stringify(raw, null, 2));
+	const parsed = readRunState(statePath);
+	expect(parsed?.boundaryRevisions).toEqual([]);
+});

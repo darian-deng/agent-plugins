@@ -27,7 +27,7 @@ import {
 	type ColdReadProof,
 	type GateToken,
 	type HostBinding,
-	type RequestIntent,
+	type FlowRequestIntent,
 	type RunKernel,
 	type RunOutcome,
 	type RunView,
@@ -120,7 +120,7 @@ export interface FlowController {
 	beforeTool(call: NativeToolAttempt): Admission;
 	recordToolOutcome(toolCallId: string, toolName: string, input: Record<string, unknown> | undefined, isError: boolean, details?: unknown): void;
 	onContextSample(): Promise<{ latched: boolean; mode?: "finalizing_slice" | "wrap_up"; advisory?: string }>;
-	request(intent: RequestIntent, requestId: string): Promise<RunOutcome & { advisory?: string | null }>;
+	request(intent: FlowRequestIntent, requestId: string): Promise<RunOutcome & { advisory?: string | null }>;
 	decideGate(options?: { tokenId?: string; silentAuto?: boolean }): Promise<boolean>;
 	stagePrompt(): string | null;
 	recoveryBrief(consumeTurnFlag?: boolean): Promise<string | null>;

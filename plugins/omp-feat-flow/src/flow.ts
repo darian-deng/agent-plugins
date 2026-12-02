@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { admitToolCall, recordToolOutcome as recordOutcome, verifySliceDone } from "./admission";
+import { sha256Hex } from "./config";
 import { executeFinish, executeFinishClose, syncRun } from "./delivery-saga";
 import { deliveryBlockers } from "./evidence";
 import {
@@ -24,8 +25,8 @@ import {
 } from "./flow-context";
 import { decideGate, executeApprove, runColdReadForCandidate } from "./gates";
 import { verifyBundledMethods } from "./methods";
-import { deriveRequirementProfile, preserveAmendedReviewOverrides, type AlignmentDocument } from "./profile";
-import type { RunOutcome } from "./run";
+import { alignmentDocumentSchema, deriveRequirementProfile, preserveAmendedReviewOverrides, type AlignmentDocument } from "./profile";
+import type { RequestIntent, RunOutcome } from "./run";
 import { executeStart } from "./start";
 import { buildRecoveryBrief, buildStagePrompt, buildStageWidget, type GitRecoverySnapshot } from "./steering";
 import { buildAlignmentReadModel, renderTechDesignHtml } from "./tech-design";
@@ -75,6 +76,70 @@ function fallbackAlignmentDoc(
 		decisions: [],
 		risksAndAssumptions: [],
 		verification: slices.map(s => s.test).join("; ") || findAns("acceptance", "Unit tests pass."),
+	};
+}
+
+function syncAlignmentDocWithDecisions(
+	rawDoc: AlignmentDocument,
+	decided: ReadonlyArray<{ category: string; answer: string }>,
+	changedCategories: Set<string>,
+	previousAnswers: Map<string, string>,
+	scopeBefore: string | null,
+	scopeAfter: string,
+	summaryFallback: string,
+): AlignmentDocument {
+	const answerOf = (cat: string): string | undefined => decided.find(d => d.category === cat)?.answer;
+	const goalsAns = answerOf("goals");
+	const nonGoalsAns = answerOf("non-goals");
+	const bizAns = answerOf("business-boundary");
+	const errAns = answerOf("error-path");
+	const accAns = answerOf("acceptance");
+
+	const replaceOrPrepend = (items: string[], prev: string | undefined, next: string | undefined, forceSync: boolean): string[] => {
+		if (!next) return items;
+		if (!forceSync && items.length > 0) return items;
+		const filtered = items.filter(x => x !== prev && x !== next);
+		return [next, ...filtered];
+	};
+
+	const goals = replaceOrPrepend(rawDoc.goals, previousAnswers.get("goals"), goalsAns, changedCategories.has("goals"));
+	const nonGoals = replaceOrPrepend(rawDoc.nonGoals, previousAnswers.get("non-goals"), nonGoalsAns, changedCategories.has("non-goals"));
+	const constraints = replaceOrPrepend(rawDoc.placement.constraints, previousAnswers.get("business-boundary"), bizAns, changedCategories.has("business-boundary"));
+	const failureModes = replaceOrPrepend(rawDoc.mechanism.failureModes, previousAnswers.get("error-path"), errAns, changedCategories.has("error-path"));
+	const verification = (changedCategories.has("acceptance") && accAns) ? accAns : rawDoc.verification;
+	const placementSummary = (scopeBefore && scopeAfter !== scopeBefore && rawDoc.placement.summary.includes(scopeBefore))
+		? `Target scope: ${scopeAfter}`
+		: rawDoc.placement.summary;
+
+	const changeNotes = [...changedCategories].map(cat => `${cat}: ${previousAnswers.get(cat) ?? "(unset)"} -> ${answerOf(cat) ?? ""}`);
+	const decisions = changeNotes.length > 0 || (scopeBefore && scopeAfter !== scopeBefore)
+		? [
+			...rawDoc.decisions,
+			{
+				decision: "Mid-implementation human-confirmed boundary update",
+				choice: [...changeNotes, ...(scopeBefore && scopeAfter !== scopeBefore ? [`scope: ${scopeAfter}`] : [])].join("; ") || summaryFallback,
+				rejected: "Keep stale Gate 1 boundary wording",
+				rationale: "Developer explicitly confirmed updating decision/scope during implementation.",
+				impact: "Updated approved scope/boundaries and preserved completed slices.",
+			},
+		]
+		: rawDoc.decisions;
+
+	return {
+		...rawDoc,
+		goals,
+		nonGoals,
+		placement: {
+			...rawDoc.placement,
+			summary: placementSummary,
+			constraints,
+		},
+		mechanism: {
+			...rawDoc.mechanism,
+			failureModes,
+		},
+		decisions,
+		verification,
 	};
 }
 
@@ -283,46 +348,149 @@ export function createFlow(host: NativeHost): FlowController {
 				normalizedIntent = { ...intent, gitHead: head, gitDirty: dirty };
 			}
 			let gate1FixedBoundaries: { goals: string[]; nonGoals: string[] } | null = null;
+			let boundaryPrevAnswers = new Map<string, string>();
+			let boundaryPrevScope: string | null = null;
+			let boundaryChangedCats = new Set<string>();
+			let existingValidDoc: AlignmentDocument | null = null;
+			let kernelIntent: RequestIntent | undefined;
+			let expectedRevision = rt.live.kernel.inspect().revision;
+			let skipKernelBecauseArtifactRetry = false;
+			let snapshotViewForRetry: ReturnType<typeof rt.live.kernel.inspect> | null = null;
+
 			if (intent.kind === "plan.amend") {
 				const currentView = rt.live.kernel.inspect();
+				expectedRevision = currentView.revision;
 				if (intent.profile) {
 					const adjusted = preserveAmendedReviewOverrides(currentView.profile, intent.profile);
 					normalizedIntent = { ...intent, profile: adjusted };
 				}
 				if (currentView.alignmentDocPath && existsSync(currentView.alignmentDocPath)) {
 					try {
-						const parsed = JSON.parse(readFileSync(currentView.alignmentDocPath, "utf8")) as { doc?: AlignmentDocument };
-						if (parsed.doc?.goals?.length && parsed.doc?.nonGoals?.length) {
-							gate1FixedBoundaries = { goals: parsed.doc.goals, nonGoals: parsed.doc.nonGoals };
+						const parsed = JSON.parse(readFileSync(currentView.alignmentDocPath, "utf8")) as { doc?: unknown };
+						const checked = alignmentDocumentSchema.safeParse(parsed.doc);
+						if (checked.success) {
+							gate1FixedBoundaries = { goals: checked.data.goals, nonGoals: checked.data.nonGoals };
 						}
 					} catch { /* fallback to grilling boundaries in delivery review */ }
+				}
+			} else if (intent.kind === "boundaries.amend") {
+				const snapView = rt.live.kernel.inspect();
+				expectedRevision = snapView.revision;
+				if (snapView.phase !== "implementation" || !snapView.approvedScope || !snapView.plan) {
+					throw new Error("Mid-implementation boundary updates are only permitted during approved implementation.");
+				}
+				if (snapView.readiness !== "ready") {
+					throw new Error(`Recovery is blocked (${snapView.waitingReason ?? snapView.readiness}); restore readiness before updating boundaries.`);
+				}
+				if (snapView.pendingGate) {
+					throw new Error(`Cannot update boundaries while gate "${snapView.pendingGate.kind}" is pending.`);
+				}
+				if (intent.open.length > 0) {
+					throw new Error(`Mid-implementation boundary updates cannot leave boundaries open (${intent.open.join(", ")}).`);
+				}
+				const uniqueCats = new Set(intent.decided.map(d => d.category));
+				if (intent.decided.length !== 5 || uniqueCats.size !== 5) {
+					throw new Error("Mid-implementation boundary updates require all 5 unique boundary categories.");
+				}
+				if (snapView.alignmentDocPath && existsSync(snapView.alignmentDocPath)) {
+					try {
+						const parsed = JSON.parse(readFileSync(snapView.alignmentDocPath, "utf8")) as { doc?: unknown };
+						const checked = alignmentDocumentSchema.safeParse(parsed.doc);
+						if (checked.success) existingValidDoc = checked.data;
+					} catch { /* fall back cleanly */ }
+				}
+				const adjustedProfile = intent.profile
+					? preserveAmendedReviewOverrides(snapView.profile, intent.profile)
+					: undefined;
+				const confirmedIntent: Extract<RequestIntent, { kind: "boundaries.amend" }> = {
+					...intent,
+					...(adjustedProfile ? { profile: adjustedProfile } : {}),
+					humanConfirmed: true,
+				};
+				kernelIntent = confirmedIntent;
+				boundaryPrevAnswers = new Map((snapView.grilling?.decided ?? []).map(d => [d.category, d.answer]));
+				boundaryPrevScope = snapView.approvedScope.scope;
+				for (const item of intent.decided) {
+					if (boundaryPrevAnswers.get(item.category) !== item.answer) {
+						boundaryChangedCats.add(item.category);
+					}
+				}
+
+				const expectedDigest = sha256Hex(JSON.stringify(confirmedIntent));
+				const missingDesign = Boolean(snapView.candidate)
+					&& (!snapView.alignmentDocPath
+						|| !snapView.techDesignHtmlPath
+						|| !existsSync(snapView.alignmentDocPath)
+						|| !existsSync(snapView.techDesignHtmlPath));
+				const alreadyConsumed = snapView.outbox?.requestId === requestId || snapView.consumedIntents.includes(expectedDigest);
+
+				if (missingDesign && alreadyConsumed) {
+					skipKernelBecauseArtifactRetry = true;
+					snapshotViewForRetry = snapView;
+				} else {
+					const ui = defaultUiFromHost(host);
+					if (!ui.hasUI) {
+						throw new Error("Mid-implementation boundary updates require interactive confirmation.");
+					}
+					const scopeAfter = intent.scope ?? boundaryPrevScope;
+					if (boundaryChangedCats.size === 0 && scopeAfter === boundaryPrevScope && !intent.plan) {
+						throw new Error("No boundary, scope, or plan changes detected.");
+					}
+					const diffLines: string[] = [];
+					for (const cat of boundaryChangedCats) {
+						const nextVal = intent.decided.find(d => d.category === cat)?.answer ?? "";
+						diffLines.push(`• [${cat}] ${boundaryPrevAnswers.get(cat) ?? "(unset)"}  →  ${nextVal}`);
+					}
+					if (scopeAfter !== boundaryPrevScope) {
+						diffLines.push(`• [scope] ${boundaryPrevScope}  →  ${scopeAfter}`);
+					}
+					if (intent.plan) {
+						diffLines.push(`• [plan] 更新后续切片（共 ${intent.plan.slices.length} 步，已完成切片原样保留）`);
+					}
+					if (adjustedProfile) {
+						diffLines.push(
+							`• [reviews] Tier=${adjustedProfile.tier}, Security=${adjustedProfile.reviews.security.enabled ? "ON" : "OFF"}, Performance=${adjustedProfile.reviews.performance.enabled ? "ON" : "OFF"}, Files=${adjustedProfile.declaredFiles.length}`,
+						);
+					}
+					const confirmed = await ui.confirm(
+						"确认更新需求边界 / 范围？（将保留已完成切片，不重置工作区）",
+						diffLines.join("\n"),
+					);
+					if (!confirmed) {
+						throw new Error("Boundary update was cancelled by the user.");
+					}
 				}
 			}
 
 			let outcome: RunOutcome;
-			try {
-				outcome = await rt.live.kernel.apply({
-					kind: "request.submit",
-					requestId,
-					expectedRevision: rt.live.kernel.inspect().revision,
-					intent: normalizedIntent,
-				}, rt.live.binding);
-			} catch (err) {
-				const msg = err instanceof Error ? err.message : String(err);
-				const existingView = rt.live.kernel.inspect();
-				const missingDesign = (intent.kind === "plan" || intent.kind === "plan.amend")
-					&& Boolean(existingView.candidate)
-					&& (!existingView.alignmentDocPath
-						|| !existingView.techDesignHtmlPath
-						|| !existsSync(existingView.alignmentDocPath)
-						|| !existsSync(existingView.techDesignHtmlPath));
-				if (!missingDesign || !/already consumed/i.test(msg)) throw err;
-				outcome = { view: existingView };
+			if (skipKernelBecauseArtifactRetry && snapshotViewForRetry) {
+				outcome = { view: snapshotViewForRetry };
+			} else {
+				try {
+					outcome = await rt.live.kernel.apply({
+						kind: "request.submit",
+						requestId,
+						expectedRevision,
+						intent: kernelIntent ?? (normalizedIntent as RequestIntent),
+					}, rt.live.binding);
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					const existingView = rt.live.kernel.inspect();
+					const missingDesign = (intent.kind === "plan" || intent.kind === "plan.amend" || intent.kind === "boundaries.amend")
+						&& Boolean(existingView.candidate)
+						&& (!existingView.alignmentDocPath
+							|| !existingView.techDesignHtmlPath
+							|| !existsSync(existingView.alignmentDocPath)
+							|| !existsSync(existingView.techDesignHtmlPath));
+					if (!missingDesign || !/already consumed/i.test(msg)) throw err;
+					outcome = { view: existingView };
+				}
 			}
 
-			if ((intent.kind === "plan" || intent.kind === "plan.amend") && outcome.view.candidate) {
+			if ((intent.kind === "plan" || intent.kind === "plan.amend" || intent.kind === "boundaries.amend") && outcome.view.candidate) {
 				const v = outcome.view;
-				const isAmend = intent.kind === "plan.amend";
+				const isAmend = intent.kind === "plan.amend" || intent.kind === "boundaries.amend";
+				const isBoundaryAmend = intent.kind === "boundaries.amend";
 				const cand = v.candidate!;
 				const activePlan = v.plan;
 				const activeProfile = v.profile;
@@ -336,15 +504,27 @@ export function createFlow(host: NativeHost): FlowController {
 					},
 					actualSlices: activePlan?.slices.length ?? 1,
 				});
-				const rawDoc = intent.alignmentDoc ?? fallbackAlignmentDoc(
-					cand.scope,
-					intent.summary ?? cand.scope,
-					v.grilling?.decided ?? [],
-					activePlan?.slices ?? [],
-				);
-				const doc = isAmend && gate1FixedBoundaries
-					? { ...rawDoc, goals: gate1FixedBoundaries.goals, nonGoals: gate1FixedBoundaries.nonGoals }
-					: rawDoc;
+				const rawDoc = intent.alignmentDoc
+					?? (isBoundaryAmend ? existingValidDoc : null)
+					?? fallbackAlignmentDoc(
+						cand.scope,
+						intent.summary ?? cand.scope,
+						v.grilling?.decided ?? [],
+						activePlan?.slices ?? [],
+					);
+				const doc = isBoundaryAmend
+					? syncAlignmentDocWithDecisions(
+						rawDoc,
+						v.grilling?.decided ?? [],
+						boundaryChangedCats,
+						boundaryPrevAnswers,
+						boundaryPrevScope,
+						cand.scope,
+						intent.summary ?? cand.scope,
+					)
+					: (isAmend && gate1FixedBoundaries
+						? { ...rawDoc, goals: gate1FixedBoundaries.goals, nonGoals: gate1FixedBoundaries.nonGoals }
+						: rawDoc);
 				const meta = {
 					runId: v.runId,
 					candidateRevision: cand.revision,

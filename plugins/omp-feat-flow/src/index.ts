@@ -17,7 +17,7 @@ import { grillFromConversation, grillFromPrd, type BoundaryDecision } from "./gr
 import { countProvidedIntents, isAllowedIntentCombination } from "./intents";
 import type { ImplementationPlan } from "./plan";
 import { alignmentDocumentSchema, deriveRequirementProfile, type RiskFlag } from "./profile";
-import type { RequestIntent } from "./run";
+import type { FlowRequestIntent } from "./run";
 import { stripStrictNulls } from "./strict-params";
 import { isCmuxEnabled } from "./workspace";
 
@@ -936,88 +936,118 @@ export default function featFlow(pi: ExtensionAPI): void {
 				return grillFromConversation(recordedAnswers(parseJson(await readFile(params.boundariesPath!, "utf8"), "boundariesPath")), []);
 			};
 
-			// Atomic boundaries + plan submission when both are passed in one call.
-			if (hasBoundaries && hasPlan) {
+			const currentPhase = controller().context().phase;
+			const inImplementation = currentPhase === "implementation";
+			const parsedPlanObj = hasPlan
+				? ((params.plan ?? parseJson(await readFile(params.planPath!, "utf8"), "planPath")) as ImplementationPlan)
+				: undefined;
+			if (hasPlan && !params.signals && params.plan) {
+				throw new Error("Submitting an inline plan requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices).");
+			}
+			if (params.amendPlan && !inImplementation) {
+				throw new Error("amendPlan is only valid during implementation.");
+			}
+			if (hasBoundaries && hasPlan && inImplementation && !params.amendPlan) {
+				throw new Error("Updating boundaries together with a plan during implementation requires `amendPlan: true`.");
+			}
+			const parsedAlignmentDoc = params.alignmentDoc ? alignmentDocumentSchema.parse(params.alignmentDoc) : undefined;
+			const derivedProfile = params.signals
+				? deriveRequirementProfile({
+					signals: { ...params.signals, riskFlags: params.signals.riskFlags as RiskFlag[] },
+					actualSlices: parsedPlanObj?.slices.length ?? controller().context().view?.plan?.slices.length ?? 1,
+					...(params.declaredFiles ? { declaredFiles: params.declaredFiles } : {}),
+				})
+				: undefined;
+
+			let intent: FlowRequestIntent;
+			if (inImplementation && hasBoundaries) {
+				if (!params.signals) {
+					throw new Error("Updating boundaries or scope during implementation requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices) so security/performance review requirements stay up to date.");
+				}
 				const grilled = await resolveBoundaries();
-				await controller().request({
-					kind: "boundaries",
+				intent = {
+					kind: "boundaries.amend",
 					decided: grilled.decided,
 					open: grilled.open.map(b => b.category),
-				}, `${toolCallId}:b`);
-			}
-
-			let intent: RequestIntent;
-			if (params.task !== undefined) {
-				intent = { kind: "task", task: params.task };
-			} else if (params.issue !== undefined) {
-				const rawIssue = params.issue.trim();
-				const urlHit = /https?:\/\/linear\.app\/[^/\s]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:[/?#\s]|$)/i.exec(rawIssue);
-				const normalizedIssue = urlHit ? `${urlHit[1]!.toUpperCase()}-${urlHit[2]}` : rawIssue.toUpperCase();
-				if (!/^[A-Z][A-Z0-9]+-\d+$/.test(normalizedIssue)) {
-					throw new Error("issue must be a valid Linear issue key (e.g. DESK-1234) or Linear issue URL.");
-				}
-				intent = { kind: "issue.bind", issue: normalizedIssue };
-			} else if (params.cancelAmendment === true) {
-				intent = { kind: "amendment.cancel" };
-			} else if (params.knowledgePath !== undefined) {
-				if (!params.knowledgeReason || params.knowledgeProposed === undefined) {
-					throw new Error("A knowledge correction needs knowledgePath, knowledgeReason and knowledgeProposed together.");
-				}
-				intent = { kind: "knowledge", path: params.knowledgePath, reason: params.knowledgeReason, proposed: params.knowledgeProposed };
-			} else if (hasBoundaries && !hasPlan) {
-				const grilled = await resolveBoundaries();
-				intent = { kind: "boundaries", decided: grilled.decided, open: grilled.open.map(b => b.category) };
-			} else if (hasPlan) {
-				if (!params.signals && params.plan) {
-					throw new Error("Submitting an inline plan requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices).");
-				}
-				const planObj = (params.plan ?? parseJson(await readFile(params.planPath!, "utf8"), "planPath")) as ImplementationPlan;
-				const profile = params.signals
-					? deriveRequirementProfile({
-						signals: { ...params.signals, riskFlags: params.signals.riskFlags as RiskFlag[] },
-						actualSlices: planObj.slices.length,
-						...(params.declaredFiles ? { declaredFiles: params.declaredFiles } : {}),
-					})
-					: undefined;
-				const scope = params.proposalScope ?? (params.declaredFiles?.join(", ") || planObj.slices.map(s => s.id).join(", "));
-				const summary = params.summary ?? params.alignmentDoc?.tldr ?? planObj.slices.map(s => `${s.id}: ${s.behavior}`).join("; ");
-				intent = {
-					kind: params.amendPlan ? "plan.amend" : "plan",
-					plan: planObj,
-					scope,
-					summary,
-					...(profile ? { profile } : {}),
-					...(params.alignmentDoc ? { alignmentDoc: alignmentDocumentSchema.parse(params.alignmentDoc) } : {}),
-				};
-			} else if (params.sliceUpdate !== undefined) {
-				intent = {
-					kind: "slice.update",
-					sliceId: params.sliceUpdate.sliceId,
-					status: params.sliceUpdate.status,
-					...(params.sliceUpdate.commitSha !== undefined ? { commitSha: params.sliceUpdate.commitSha } : {}),
-					...(params.sliceUpdate.testProof !== undefined ? { testProof: params.sliceUpdate.testProof } : {}),
-					...(params.sliceUpdate.remaining !== undefined ? { remaining: params.sliceUpdate.remaining } : {}),
-				};
-			} else if (params.checkpoint !== undefined) {
-				intent = {
-					kind: "checkpoint",
-					reason: params.checkpoint.reason,
-					activeSliceId: params.checkpoint.activeSliceId,
-					currentState: params.checkpoint.currentState,
-					...(params.checkpoint.remainingInSlice !== undefined ? { remainingInSlice: params.checkpoint.remainingInSlice } : {}),
-					...(params.checkpoint.discoveries !== undefined ? { discoveries: params.checkpoint.discoveries } : {}),
-					...(params.checkpoint.pendingQuestions !== undefined ? { pendingQuestions: params.checkpoint.pendingQuestions } : {}),
-					...(params.checkpoint.lastVerification !== undefined ? { lastVerification: params.checkpoint.lastVerification } : {}),
-				};
-			} else if (params.readyForDelivery !== undefined) {
-				const summary = typeof params.readyForDelivery === "object" ? params.readyForDelivery.summary : undefined;
-				intent = {
-					kind: "ready_for_delivery",
-					...(summary !== undefined ? { summary } : {}),
+					...(params.proposalScope ? { scope: params.proposalScope } : {}),
+					...(params.summary ? { summary: params.summary } : {}),
+					...(parsedPlanObj ? { plan: parsedPlanObj } : {}),
+					...(derivedProfile ? { profile: derivedProfile } : {}),
+					...(parsedAlignmentDoc ? { alignmentDoc: parsedAlignmentDoc } : {}),
 				};
 			} else {
-				if (!params.proposalContent || !params.proposalScope) throw new Error("A proposal needs both proposalContent and proposalScope.");
-				intent = { kind: "propose", content: params.proposalContent, scope: params.proposalScope };
+				// Atomic boundaries + plan submission during alignment when both are passed in one call.
+				if (hasBoundaries && hasPlan) {
+					const grilled = await resolveBoundaries();
+					await controller().request({
+						kind: "boundaries",
+						decided: grilled.decided,
+						open: grilled.open.map(b => b.category),
+					}, `${toolCallId}:b`);
+				}
+
+				if (params.task !== undefined) {
+					intent = { kind: "task", task: params.task };
+				} else if (params.issue !== undefined) {
+					const rawIssue = params.issue.trim();
+					const urlHit = /https?:\/\/linear\.app\/[^/\s]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:[/?#\s]|$)/i.exec(rawIssue);
+					const normalizedIssue = urlHit ? `${urlHit[1]!.toUpperCase()}-${urlHit[2]}` : rawIssue.toUpperCase();
+					if (!/^[A-Z][A-Z0-9]+-\d+$/.test(normalizedIssue)) {
+						throw new Error("issue must be a valid Linear issue key (e.g. DESK-1234) or Linear issue URL.");
+					}
+					intent = { kind: "issue.bind", issue: normalizedIssue };
+				} else if (params.cancelAmendment === true) {
+					intent = { kind: "amendment.cancel" };
+				} else if (params.knowledgePath !== undefined) {
+					if (!params.knowledgeReason || params.knowledgeProposed === undefined) {
+						throw new Error("A knowledge correction needs knowledgePath, knowledgeReason and knowledgeProposed together.");
+					}
+					intent = { kind: "knowledge", path: params.knowledgePath, reason: params.knowledgeReason, proposed: params.knowledgeProposed };
+				} else if (hasBoundaries && !hasPlan) {
+					const grilled = await resolveBoundaries();
+					intent = { kind: "boundaries", decided: grilled.decided, open: grilled.open.map(b => b.category) };
+				} else if (hasPlan) {
+					const planObj = parsedPlanObj!;
+					const scope = params.proposalScope ?? (params.declaredFiles?.join(", ") || planObj.slices.map(s => s.id).join(", "));
+					const summary = params.summary ?? parsedAlignmentDoc?.tldr ?? planObj.slices.map(s => `${s.id}: ${s.behavior}`).join("; ");
+					intent = {
+						kind: params.amendPlan ? "plan.amend" : "plan",
+						plan: planObj,
+						scope,
+						summary,
+						...(derivedProfile ? { profile: derivedProfile } : {}),
+						...(parsedAlignmentDoc ? { alignmentDoc: parsedAlignmentDoc } : {}),
+					};
+				} else if (params.sliceUpdate !== undefined) {
+					intent = {
+						kind: "slice.update",
+						sliceId: params.sliceUpdate.sliceId,
+						status: params.sliceUpdate.status,
+						...(params.sliceUpdate.commitSha !== undefined ? { commitSha: params.sliceUpdate.commitSha } : {}),
+						...(params.sliceUpdate.testProof !== undefined ? { testProof: params.sliceUpdate.testProof } : {}),
+						...(params.sliceUpdate.remaining !== undefined ? { remaining: params.sliceUpdate.remaining } : {}),
+					};
+				} else if (params.checkpoint !== undefined) {
+					intent = {
+						kind: "checkpoint",
+						reason: params.checkpoint.reason,
+						activeSliceId: params.checkpoint.activeSliceId,
+						currentState: params.checkpoint.currentState,
+						...(params.checkpoint.remainingInSlice !== undefined ? { remainingInSlice: params.checkpoint.remainingInSlice } : {}),
+						...(params.checkpoint.discoveries !== undefined ? { discoveries: params.checkpoint.discoveries } : {}),
+						...(params.checkpoint.pendingQuestions !== undefined ? { pendingQuestions: params.checkpoint.pendingQuestions } : {}),
+						...(params.checkpoint.lastVerification !== undefined ? { lastVerification: params.checkpoint.lastVerification } : {}),
+					};
+				} else if (params.readyForDelivery !== undefined) {
+					const summary = typeof params.readyForDelivery === "object" ? params.readyForDelivery.summary : undefined;
+					intent = {
+						kind: "ready_for_delivery",
+						...(summary !== undefined ? { summary } : {}),
+					};
+				} else {
+					if (!params.proposalContent || !params.proposalScope) throw new Error("A proposal needs both proposalContent and proposalScope.");
+					intent = { kind: "propose", content: params.proposalContent, scope: params.proposalScope };
+				}
 			}
 
 			const outcome = await controller().request(intent, toolCallId);

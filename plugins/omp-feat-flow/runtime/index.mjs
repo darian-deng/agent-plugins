@@ -5126,6 +5126,17 @@ var grillingSchema = external_exports.object({
   decided: external_exports.array(external_exports.object({ category: boundaryCategorySchema, answer: external_exports.string().min(1) }).strict()).max(8),
   open: external_exports.array(boundaryCategorySchema).max(8)
 }).strict();
+var boundaryRevisionSchema = external_exports.object({
+  revision: external_exports.number().int().positive(),
+  candidateRevision: external_exports.number().int().positive(),
+  changes: external_exports.array(external_exports.object({
+    category: boundaryCategorySchema,
+    before: external_exports.string(),
+    after: external_exports.string()
+  }).strict()),
+  scopeBefore: external_exports.string(),
+  scopeAfter: external_exports.string()
+}).strict();
 var proofSchema = external_exports.object({
   kind: external_exports.enum(["check", "review"]),
   name: external_exports.string().min(1).max(200),
@@ -5173,6 +5184,17 @@ var requestIntentSchema = external_exports.discriminatedUnion("kind", [
     summary: external_exports.string().min(1).optional(),
     profile: requirementProfileSchema.optional(),
     alignmentDoc: alignmentDocumentSchema.optional()
+  }).strict(),
+  external_exports.object({
+    kind: external_exports.literal("boundaries.amend"),
+    decided: grillingSchema.shape.decided,
+    open: grillingSchema.shape.open,
+    scope: external_exports.string().min(1).optional(),
+    summary: external_exports.string().min(1).optional(),
+    plan: planSchema.optional(),
+    profile: requirementProfileSchema.optional(),
+    alignmentDoc: alignmentDocumentSchema.optional(),
+    humanConfirmed: external_exports.literal(true)
   }).strict(),
   external_exports.object({
     kind: external_exports.literal("slice.update"),
@@ -5348,6 +5370,7 @@ var stateSchemaV2 = external_exports.object({
   consumedIntents: external_exports.array(external_exports.string().regex(/^[a-f0-9]{64}$/)).max(64),
   outbox: outboxSchema.nullable(),
   grilling: grillingSchema.nullable(),
+  boundaryRevisions: external_exports.array(boundaryRevisionSchema).max(32).default([]),
   plan: planSchema.nullable(),
   profile: requirementProfileSchema.nullable(),
   alignmentDocPath: external_exports.string().nullable(),
@@ -5534,6 +5557,7 @@ function migrateV1ToV2(raw) {
     consumedIntents: raw.consumedIntents ?? [],
     outbox: raw.outbox ?? null,
     grilling: raw.grilling ?? null,
+    boundaryRevisions: [],
     plan: migratedPlan,
     profile: null,
     alignmentDocPath: null,
@@ -5864,6 +5888,7 @@ var RunKernel = class _RunKernel {
       knowledgeCandidate: null,
       outbox: null,
       grilling: null,
+      boundaryRevisions: [],
       plan: null,
       profile: null,
       alignmentDocPath: null,
@@ -6087,6 +6112,118 @@ var RunKernel = class _RunKernel {
             if (state.pendingGate) throw new Error(`Cannot change boundaries while gate "${state.pendingGate.kind}" is pending.`);
             state.grilling = { decided: intent.decided, open: intent.open };
             state.plan = null;
+          } else if (intent.kind === "boundaries.amend") {
+            if (state.phase !== "implementation" || !state.approvedScope || !state.plan) {
+              throw new Error("Mid-implementation boundary updates are only permitted during approved implementation.");
+            }
+            if (state.pendingGate) {
+              throw new Error(`Cannot update boundaries while gate "${state.pendingGate.kind}" is pending.`);
+            }
+            if (intent.open.length > 0) {
+              throw new Error(`Mid-implementation boundary updates cannot leave boundaries open (${intent.open.join(", ")}).`);
+            }
+            const uniqueCats = new Set(intent.decided.map((d) => d.category));
+            if (intent.decided.length !== 5 || uniqueCats.size !== 5) {
+              throw new Error("Mid-implementation boundary updates require all 5 unique boundary categories.");
+            }
+            const prevMap = new Map((state.grilling?.decided ?? []).map((d) => [d.category, d.answer]));
+            const changes = [];
+            for (const item of intent.decided) {
+              const prev = prevMap.get(item.category) ?? "(unset)";
+              if (prev !== item.answer) {
+                changes.push({ category: item.category, before: prev, after: item.answer });
+              }
+            }
+            const scopeBefore = state.approvedScope.scope;
+            const scopeAfter = intent.scope ?? scopeBefore;
+            if (changes.length === 0 && scopeAfter === scopeBefore && !intent.plan) {
+              throw new Error("No boundary, scope, or plan changes detected.");
+            }
+            let stagedPlan = state.plan;
+            if (intent.plan) {
+              validatePlan(intent.plan);
+              const doneSlices = state.plan.slices.filter((s) => s.status === "done");
+              if (intent.plan.slices.length < doneSlices.length) {
+                throw new Error(`Amended plan must preserve all ${doneSlices.length} completed slice(s) verbatim at its prefix.`);
+              }
+              for (let i = 0; i < doneSlices.length; i += 1) {
+                const prev = doneSlices[i];
+                const next = intent.plan.slices[i];
+                const depsMatch = prev.dependsOn.length === next.dependsOn.length && prev.dependsOn.every((dep, idx) => dep === next.dependsOn[idx]);
+                if (prev.id !== next.id || prev.behavior !== next.behavior || prev.test !== next.test || !depsMatch) {
+                  throw new Error(`Cannot rewrite completed slice "${prev.id}" in boundary/plan update; preserve completed slices verbatim.`);
+                }
+              }
+              const stagedSlices = intent.plan.slices.map((s, idx) => {
+                const donePrev = idx < doneSlices.length ? doneSlices[idx] : null;
+                return donePrev ? {
+                  ...s,
+                  status: "done",
+                  commitSha: donePrev.commitSha ?? null,
+                  testProof: donePrev.testProof ?? null,
+                  remaining: donePrev.remaining ?? null
+                } : {
+                  ...s,
+                  status: "pending",
+                  commitSha: null,
+                  testProof: null,
+                  remaining: null
+                };
+              });
+              stagedPlan = { ...intent.plan, slices: stagedSlices };
+            }
+            const stagedProfile = intent.profile ? preserveAmendedReviewOverrides(state.profile, intent.profile) : state.profile;
+            const summaryStr = intent.summary ?? intent.alignmentDoc?.tldr ?? scopeAfter;
+            const payloadContent = JSON.stringify({
+              amendment: true,
+              boundaryAmendment: true,
+              summary: summaryStr,
+              decisions: intent.decided,
+              plan: stagedPlan,
+              profile: stagedProfile,
+              alignmentDoc: intent.alignmentDoc ?? null
+            }, null, 2);
+            const body = proposalBody(state.scopePolicyDigest, state.inputRevision, payloadContent, scopeAfter);
+            let material;
+            try {
+              material = await sealMaterial(join4(dirname3(this.#statePath), "materials"), body);
+            } catch (error) {
+              this.#storageFailed = true;
+              throw error;
+            }
+            state.candidateRevision += 1;
+            const cand = {
+              digest: material.digest,
+              contentPath: material.path,
+              revision: state.candidateRevision,
+              scope: scopeAfter,
+              configDigest: state.scopePolicyDigest,
+              inputRevision: state.inputRevision
+            };
+            state.grilling = { decided: intent.decided, open: [] };
+            state.plan = stagedPlan;
+            if (stagedProfile) state.profile = stagedProfile;
+            state.candidate = cand;
+            state.approvedScope = cand;
+            state.coldReadProof = null;
+            if (state.autoDeliverGrant && state.autoDeliverGrant.candidateDigest !== cand.digest) {
+              state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
+            }
+            if (state.currentTask && !stagedPlan.slices.some((s) => s.id === state.currentTask && s.status !== "done")) {
+              state.currentTask = null;
+            }
+            state.alignmentDocPath = null;
+            state.techDesignHtmlPath = null;
+            state.boundaryRevisions = [
+              ...state.boundaryRevisions,
+              {
+                revision: state.revision + 1,
+                candidateRevision: cand.revision,
+                changes,
+                scopeBefore,
+                scopeAfter
+              }
+            ].slice(-32);
           } else if (intent.kind === "plan") {
             if (state.phase !== "alignment" || state.approvedScope) throw new Error("Plan can only change while the design is unapproved.");
             if (state.pendingGate && state.pendingGate.kind !== "plan-approval") {
@@ -6458,6 +6595,7 @@ var RunKernel = class _RunKernel {
           state.approvedScope = null;
           state.plan = null;
           state.candidate = null;
+          state.boundaryRevisions = [];
           state.pendingAmendment = null;
           state.pendingGate = null;
           state.gateToken = null;
@@ -6697,7 +6835,7 @@ var RunKernel = class _RunKernel {
         throw error;
       }
       durableMutation = true;
-      if (request.kind === "approve" || request.kind === "owner.authorize" || request.kind === "request.submit" && request.intent.kind === "plan.amend") certificate = state.approvedScope?.digest ?? null;
+      if (request.kind === "approve" || request.kind === "owner.authorize" || request.kind === "request.submit" && (request.intent.kind === "plan.amend" || request.intent.kind === "boundaries.amend")) certificate = state.approvedScope?.digest ?? null;
       else if (request.kind === "propose" || request.kind === "reopenAlignment") certificate = null;
       if (rebound) {
         this.#binding = rebound;
@@ -10123,10 +10261,26 @@ async function ensureWorkspace(request, run = defaultRun) {
 // src/delivery-saga.ts
 function buildSpecContextForReview(view) {
   const lines2 = [];
+  const revisions = view.boundaryRevisions ?? [];
+  const hasBoundaryRevision = revisions.length > 0;
   if (view.initialTask) lines2.push(`Initial requirement: ${view.initialTask.slice(0, 400)}`);
-  if (view.approvedScope?.scope) lines2.push(`Gate 1 Approved Scope (immutable): ${view.approvedScope.scope}`);
+  if (view.approvedScope?.scope) {
+    lines2.push(
+      hasBoundaryRevision ? `Current Approved Scope (human-amended mid-implementation; Gate 1 original: ${revisions[0].scopeBefore}): ${view.approvedScope.scope}` : `Gate 1 Approved Scope (immutable): ${view.approvedScope.scope}`
+    );
+  }
+  if (hasBoundaryRevision) {
+    const revLines = revisions.slice(-4).map((r) => {
+      const parts = r.changes.map((c) => `[${c.category}] "${c.before}" -> "${c.after}"`);
+      if (r.scopeBefore !== r.scopeAfter) parts.push(`[scope] "${r.scopeBefore}" -> "${r.scopeAfter}"`);
+      return `- r${r.revision} (cand r${r.candidateRevision}): ${parts.join("; ") || "plan updated"}`;
+    });
+    lines2.push(`Mid-Implementation Human-Confirmed Revisions:
+${revLines.join("\n")}`.slice(0, 1200));
+  }
   if (view.grilling?.decided?.length) {
-    lines2.push(`Gate 1 Approved Boundaries (immutable):
+    const label = hasBoundaryRevision ? "Current Approved Boundaries (after human revisions)" : "Gate 1 Approved Boundaries (immutable)";
+    lines2.push(`${label}:
 ${view.grilling.decided.map((b) => `- [${b.category}] ${b.answer}`).join("\n")}`);
   }
   if (view.plan?.slices.length) {
@@ -11978,7 +12132,7 @@ function jitCommandGuidance(view) {
   return [
     "Just-in-time user guidance (no modal hijacking \u2014 explain impact/answers first, then give the exact command):",
     `- ${syncHint}`,
-    "- Pivot / re-align from scratch: explain (a) keeping current base and updating remaining slices via non-blocking `amendPlan` (or discussing tradeoffs normally in chat/`ask`), vs (b) resetting to `alignment` via `/feat-flow-start reopen` (or `/feat-flow-start reopen stash` to auto-stash uncommitted changes; requires 0 `done` slices and no local commits).",
+    "- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`), which asks the user once via inline confirmation; (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
     "- Deliver PR: `/feat-flow-finish` (requires all slices `done` & clean tree -> sync -> CR -> push -> open PR); close cmux workspace after wrap-up: `/feat-flow-finish close`.",
     "- Bind Linear issue / reconfigure settings / inspect status or build: `/feat-flow-start <DESK-123>`, `/feat-flow-start config`, `/feat-flow-status`, `/feat-flow-update`."
   ].join("\n");
@@ -12066,7 +12220,7 @@ function buildStagePrompt(view, usage, packDir) {
       `Autonomous serial TDD loop (read ${methodFile("tdd")} and ${methodFile("tdd", "tests.md")}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
       nextSlice ? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}` : `All slices appear done \u2014 verify clean tree + run final checks, then call ${STEERING_INTENT_HINTS.readyForDelivery}.`,
       `After each slice passes tests and is committed cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate} and immediately advance to the next slice without stopping to ask.`,
-      `Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command \u2014 edit directly and use normal chat/\`ask\` if user tradeoffs arise. Only call ${STEERING_INTENT_HINTS.amendPlan} if updating remaining slices/roadmap (applied immediately without locking writes; Gate 1 boundaries, completed slices, and review flags stay locked).`,
+      `Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command \u2014 edit directly and use normal chat/\`ask\` if user tradeoffs arise. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if the user explicitly decides to revise a prior boundary/decision/scope mid-implementation, do NOT refuse \u2014 explain risks first, then submit updated \`boundaries\` (+ \`signals\`, optional \`proposalScope\`/\`amendPlan\`) in \`feat_flow_request\` for one-click inline confirmation without losing completed slices.`,
       "Workflow guard: do NOT run `git push` on your own unless the user explicitly asks to push this feature branch for intermediate CI/preview; `gh pr` and pushing to `prBase`/`main`/`--force` stay blocked (delivery runs via `/feat-flow-finish`).",
       jit
     ].join("\n");
@@ -12159,6 +12313,53 @@ function fallbackAlignmentDoc(scope, summary, decided, slices) {
     decisions: [],
     risksAndAssumptions: [],
     verification: slices.map((s) => s.test).join("; ") || findAns("acceptance", "Unit tests pass.")
+  };
+}
+function syncAlignmentDocWithDecisions(rawDoc, decided, changedCategories, previousAnswers, scopeBefore, scopeAfter, summaryFallback) {
+  const answerOf = (cat) => decided.find((d) => d.category === cat)?.answer;
+  const goalsAns = answerOf("goals");
+  const nonGoalsAns = answerOf("non-goals");
+  const bizAns = answerOf("business-boundary");
+  const errAns = answerOf("error-path");
+  const accAns = answerOf("acceptance");
+  const replaceOrPrepend = (items, prev, next, forceSync) => {
+    if (!next) return items;
+    if (!forceSync && items.length > 0) return items;
+    const filtered = items.filter((x) => x !== prev && x !== next);
+    return [next, ...filtered];
+  };
+  const goals = replaceOrPrepend(rawDoc.goals, previousAnswers.get("goals"), goalsAns, changedCategories.has("goals"));
+  const nonGoals = replaceOrPrepend(rawDoc.nonGoals, previousAnswers.get("non-goals"), nonGoalsAns, changedCategories.has("non-goals"));
+  const constraints = replaceOrPrepend(rawDoc.placement.constraints, previousAnswers.get("business-boundary"), bizAns, changedCategories.has("business-boundary"));
+  const failureModes = replaceOrPrepend(rawDoc.mechanism.failureModes, previousAnswers.get("error-path"), errAns, changedCategories.has("error-path"));
+  const verification = changedCategories.has("acceptance") && accAns ? accAns : rawDoc.verification;
+  const placementSummary = scopeBefore && scopeAfter !== scopeBefore && rawDoc.placement.summary.includes(scopeBefore) ? `Target scope: ${scopeAfter}` : rawDoc.placement.summary;
+  const changeNotes = [...changedCategories].map((cat) => `${cat}: ${previousAnswers.get(cat) ?? "(unset)"} -> ${answerOf(cat) ?? ""}`);
+  const decisions = changeNotes.length > 0 || scopeBefore && scopeAfter !== scopeBefore ? [
+    ...rawDoc.decisions,
+    {
+      decision: "Mid-implementation human-confirmed boundary update",
+      choice: [...changeNotes, ...scopeBefore && scopeAfter !== scopeBefore ? [`scope: ${scopeAfter}`] : []].join("; ") || summaryFallback,
+      rejected: "Keep stale Gate 1 boundary wording",
+      rationale: "Developer explicitly confirmed updating decision/scope during implementation.",
+      impact: "Updated approved scope/boundaries and preserved completed slices."
+    }
+  ] : rawDoc.decisions;
+  return {
+    ...rawDoc,
+    goals,
+    nonGoals,
+    placement: {
+      ...rawDoc.placement,
+      summary: placementSummary,
+      constraints
+    },
+    mechanism: {
+      ...rawDoc.mechanism,
+      failureModes
+    },
+    decisions,
+    verification
   };
 }
 function createFlow(host) {
@@ -12402,8 +12603,17 @@ function createFlow(host) {
         normalizedIntent = { ...intent, gitHead: head, gitDirty: dirty };
       }
       let gate1FixedBoundaries = null;
+      let boundaryPrevAnswers = /* @__PURE__ */ new Map();
+      let boundaryPrevScope = null;
+      let boundaryChangedCats = /* @__PURE__ */ new Set();
+      let existingValidDoc = null;
+      let kernelIntent;
+      let expectedRevision = rt.live.kernel.inspect().revision;
+      let skipKernelBecauseArtifactRetry = false;
+      let snapshotViewForRetry = null;
       if (intent.kind === "plan.amend") {
         const currentView = rt.live.kernel.inspect();
+        expectedRevision = currentView.revision;
         if (intent.profile) {
           const adjusted = preserveAmendedReviewOverrides(currentView.profile, intent.profile);
           normalizedIntent = { ...intent, profile: adjusted };
@@ -12411,31 +12621,117 @@ function createFlow(host) {
         if (currentView.alignmentDocPath && existsSync11(currentView.alignmentDocPath)) {
           try {
             const parsed = JSON.parse(readFileSync9(currentView.alignmentDocPath, "utf8"));
-            if (parsed.doc?.goals?.length && parsed.doc?.nonGoals?.length) {
-              gate1FixedBoundaries = { goals: parsed.doc.goals, nonGoals: parsed.doc.nonGoals };
+            const checked = alignmentDocumentSchema.safeParse(parsed.doc);
+            if (checked.success) {
+              gate1FixedBoundaries = { goals: checked.data.goals, nonGoals: checked.data.nonGoals };
             }
           } catch {
           }
         }
+      } else if (intent.kind === "boundaries.amend") {
+        const snapView = rt.live.kernel.inspect();
+        expectedRevision = snapView.revision;
+        if (snapView.phase !== "implementation" || !snapView.approvedScope || !snapView.plan) {
+          throw new Error("Mid-implementation boundary updates are only permitted during approved implementation.");
+        }
+        if (snapView.readiness !== "ready") {
+          throw new Error(`Recovery is blocked (${snapView.waitingReason ?? snapView.readiness}); restore readiness before updating boundaries.`);
+        }
+        if (snapView.pendingGate) {
+          throw new Error(`Cannot update boundaries while gate "${snapView.pendingGate.kind}" is pending.`);
+        }
+        if (intent.open.length > 0) {
+          throw new Error(`Mid-implementation boundary updates cannot leave boundaries open (${intent.open.join(", ")}).`);
+        }
+        const uniqueCats = new Set(intent.decided.map((d) => d.category));
+        if (intent.decided.length !== 5 || uniqueCats.size !== 5) {
+          throw new Error("Mid-implementation boundary updates require all 5 unique boundary categories.");
+        }
+        if (snapView.alignmentDocPath && existsSync11(snapView.alignmentDocPath)) {
+          try {
+            const parsed = JSON.parse(readFileSync9(snapView.alignmentDocPath, "utf8"));
+            const checked = alignmentDocumentSchema.safeParse(parsed.doc);
+            if (checked.success) existingValidDoc = checked.data;
+          } catch {
+          }
+        }
+        const adjustedProfile = intent.profile ? preserveAmendedReviewOverrides(snapView.profile, intent.profile) : void 0;
+        const confirmedIntent = {
+          ...intent,
+          ...adjustedProfile ? { profile: adjustedProfile } : {},
+          humanConfirmed: true
+        };
+        kernelIntent = confirmedIntent;
+        boundaryPrevAnswers = new Map((snapView.grilling?.decided ?? []).map((d) => [d.category, d.answer]));
+        boundaryPrevScope = snapView.approvedScope.scope;
+        for (const item of intent.decided) {
+          if (boundaryPrevAnswers.get(item.category) !== item.answer) {
+            boundaryChangedCats.add(item.category);
+          }
+        }
+        const expectedDigest = sha256Hex(JSON.stringify(confirmedIntent));
+        const missingDesign = Boolean(snapView.candidate) && (!snapView.alignmentDocPath || !snapView.techDesignHtmlPath || !existsSync11(snapView.alignmentDocPath) || !existsSync11(snapView.techDesignHtmlPath));
+        const alreadyConsumed = snapView.outbox?.requestId === requestId || snapView.consumedIntents.includes(expectedDigest);
+        if (missingDesign && alreadyConsumed) {
+          skipKernelBecauseArtifactRetry = true;
+          snapshotViewForRetry = snapView;
+        } else {
+          const ui = defaultUiFromHost(host);
+          if (!ui.hasUI) {
+            throw new Error("Mid-implementation boundary updates require interactive confirmation.");
+          }
+          const scopeAfter = intent.scope ?? boundaryPrevScope;
+          if (boundaryChangedCats.size === 0 && scopeAfter === boundaryPrevScope && !intent.plan) {
+            throw new Error("No boundary, scope, or plan changes detected.");
+          }
+          const diffLines = [];
+          for (const cat of boundaryChangedCats) {
+            const nextVal = intent.decided.find((d) => d.category === cat)?.answer ?? "";
+            diffLines.push(`\u2022 [${cat}] ${boundaryPrevAnswers.get(cat) ?? "(unset)"}  \u2192  ${nextVal}`);
+          }
+          if (scopeAfter !== boundaryPrevScope) {
+            diffLines.push(`\u2022 [scope] ${boundaryPrevScope}  \u2192  ${scopeAfter}`);
+          }
+          if (intent.plan) {
+            diffLines.push(`\u2022 [plan] \u66F4\u65B0\u540E\u7EED\u5207\u7247\uFF08\u5171 ${intent.plan.slices.length} \u6B65\uFF0C\u5DF2\u5B8C\u6210\u5207\u7247\u539F\u6837\u4FDD\u7559\uFF09`);
+          }
+          if (adjustedProfile) {
+            diffLines.push(
+              `\u2022 [reviews] Tier=${adjustedProfile.tier}, Security=${adjustedProfile.reviews.security.enabled ? "ON" : "OFF"}, Performance=${adjustedProfile.reviews.performance.enabled ? "ON" : "OFF"}, Files=${adjustedProfile.declaredFiles.length}`
+            );
+          }
+          const confirmed = await ui.confirm(
+            "\u786E\u8BA4\u66F4\u65B0\u9700\u6C42\u8FB9\u754C / \u8303\u56F4\uFF1F\uFF08\u5C06\u4FDD\u7559\u5DF2\u5B8C\u6210\u5207\u7247\uFF0C\u4E0D\u91CD\u7F6E\u5DE5\u4F5C\u533A\uFF09",
+            diffLines.join("\n")
+          );
+          if (!confirmed) {
+            throw new Error("Boundary update was cancelled by the user.");
+          }
+        }
       }
       let outcome;
-      try {
-        outcome = await rt.live.kernel.apply({
-          kind: "request.submit",
-          requestId,
-          expectedRevision: rt.live.kernel.inspect().revision,
-          intent: normalizedIntent
-        }, rt.live.binding);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const existingView = rt.live.kernel.inspect();
-        const missingDesign = (intent.kind === "plan" || intent.kind === "plan.amend") && Boolean(existingView.candidate) && (!existingView.alignmentDocPath || !existingView.techDesignHtmlPath || !existsSync11(existingView.alignmentDocPath) || !existsSync11(existingView.techDesignHtmlPath));
-        if (!missingDesign || !/already consumed/i.test(msg)) throw err;
-        outcome = { view: existingView };
+      if (skipKernelBecauseArtifactRetry && snapshotViewForRetry) {
+        outcome = { view: snapshotViewForRetry };
+      } else {
+        try {
+          outcome = await rt.live.kernel.apply({
+            kind: "request.submit",
+            requestId,
+            expectedRevision,
+            intent: kernelIntent ?? normalizedIntent
+          }, rt.live.binding);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const existingView = rt.live.kernel.inspect();
+          const missingDesign = (intent.kind === "plan" || intent.kind === "plan.amend" || intent.kind === "boundaries.amend") && Boolean(existingView.candidate) && (!existingView.alignmentDocPath || !existingView.techDesignHtmlPath || !existsSync11(existingView.alignmentDocPath) || !existsSync11(existingView.techDesignHtmlPath));
+          if (!missingDesign || !/already consumed/i.test(msg)) throw err;
+          outcome = { view: existingView };
+        }
       }
-      if ((intent.kind === "plan" || intent.kind === "plan.amend") && outcome.view.candidate) {
+      if ((intent.kind === "plan" || intent.kind === "plan.amend" || intent.kind === "boundaries.amend") && outcome.view.candidate) {
         const v = outcome.view;
-        const isAmend = intent.kind === "plan.amend";
+        const isAmend = intent.kind === "plan.amend" || intent.kind === "boundaries.amend";
+        const isBoundaryAmend = intent.kind === "boundaries.amend";
         const cand = v.candidate;
         const activePlan = v.plan;
         const activeProfile = v.profile;
@@ -12449,13 +12745,21 @@ function createFlow(host) {
           },
           actualSlices: activePlan?.slices.length ?? 1
         });
-        const rawDoc = intent.alignmentDoc ?? fallbackAlignmentDoc(
+        const rawDoc = intent.alignmentDoc ?? (isBoundaryAmend ? existingValidDoc : null) ?? fallbackAlignmentDoc(
           cand.scope,
           intent.summary ?? cand.scope,
           v.grilling?.decided ?? [],
           activePlan?.slices ?? []
         );
-        const doc = isAmend && gate1FixedBoundaries ? { ...rawDoc, goals: gate1FixedBoundaries.goals, nonGoals: gate1FixedBoundaries.nonGoals } : rawDoc;
+        const doc = isBoundaryAmend ? syncAlignmentDocWithDecisions(
+          rawDoc,
+          v.grilling?.decided ?? [],
+          boundaryChangedCats,
+          boundaryPrevAnswers,
+          boundaryPrevScope,
+          cand.scope,
+          intent.summary ?? cand.scope
+        ) : isAmend && gate1FixedBoundaries ? { ...rawDoc, goals: gate1FixedBoundaries.goals, nonGoals: gate1FixedBoundaries.nonGoals } : rawDoc;
         const meta = {
           runId: v.runId,
           candidateRevision: cand.revision,
@@ -12622,7 +12926,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "118d3454cd55eec1c27c3879790329e8f520200721c44853958005f7f9ea1ede";
+var BUILD_ID = "74f9ca6ac89c9370edb6ee399ff3de589bea2d33b51641c4ab5921bb75b79c7f";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -13449,84 +13753,111 @@ function featFlow(pi) {
         }
         return grillFromConversation(recordedAnswers(parseJson(await readFile3(params.boundariesPath, "utf8"), "boundariesPath")), []);
       };
-      if (hasBoundaries && hasPlan) {
-        const grilled = await resolveBoundaries();
-        await controller().request({
-          kind: "boundaries",
-          decided: grilled.decided,
-          open: grilled.open.map((b) => b.category)
-        }, `${toolCallId}:b`);
+      const currentPhase = controller().context().phase;
+      const inImplementation = currentPhase === "implementation";
+      const parsedPlanObj = hasPlan ? params.plan ?? parseJson(await readFile3(params.planPath, "utf8"), "planPath") : void 0;
+      if (hasPlan && !params.signals && params.plan) {
+        throw new Error("Submitting an inline plan requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices).");
       }
+      if (params.amendPlan && !inImplementation) {
+        throw new Error("amendPlan is only valid during implementation.");
+      }
+      if (hasBoundaries && hasPlan && inImplementation && !params.amendPlan) {
+        throw new Error("Updating boundaries together with a plan during implementation requires `amendPlan: true`.");
+      }
+      const parsedAlignmentDoc = params.alignmentDoc ? alignmentDocumentSchema.parse(params.alignmentDoc) : void 0;
+      const derivedProfile = params.signals ? deriveRequirementProfile({
+        signals: { ...params.signals, riskFlags: params.signals.riskFlags },
+        actualSlices: parsedPlanObj?.slices.length ?? controller().context().view?.plan?.slices.length ?? 1,
+        ...params.declaredFiles ? { declaredFiles: params.declaredFiles } : {}
+      }) : void 0;
       let intent;
-      if (params.task !== void 0) {
-        intent = { kind: "task", task: params.task };
-      } else if (params.issue !== void 0) {
-        const rawIssue = params.issue.trim();
-        const urlHit = /https?:\/\/linear\.app\/[^/\s]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:[/?#\s]|$)/i.exec(rawIssue);
-        const normalizedIssue = urlHit ? `${urlHit[1].toUpperCase()}-${urlHit[2]}` : rawIssue.toUpperCase();
-        if (!/^[A-Z][A-Z0-9]+-\d+$/.test(normalizedIssue)) {
-          throw new Error("issue must be a valid Linear issue key (e.g. DESK-1234) or Linear issue URL.");
+      if (inImplementation && hasBoundaries) {
+        if (!params.signals) {
+          throw new Error("Updating boundaries or scope during implementation requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices) so security/performance review requirements stay up to date.");
         }
-        intent = { kind: "issue.bind", issue: normalizedIssue };
-      } else if (params.cancelAmendment === true) {
-        intent = { kind: "amendment.cancel" };
-      } else if (params.knowledgePath !== void 0) {
-        if (!params.knowledgeReason || params.knowledgeProposed === void 0) {
-          throw new Error("A knowledge correction needs knowledgePath, knowledgeReason and knowledgeProposed together.");
-        }
-        intent = { kind: "knowledge", path: params.knowledgePath, reason: params.knowledgeReason, proposed: params.knowledgeProposed };
-      } else if (hasBoundaries && !hasPlan) {
         const grilled = await resolveBoundaries();
-        intent = { kind: "boundaries", decided: grilled.decided, open: grilled.open.map((b) => b.category) };
-      } else if (hasPlan) {
-        if (!params.signals && params.plan) {
-          throw new Error("Submitting an inline plan requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices).");
-        }
-        const planObj = params.plan ?? parseJson(await readFile3(params.planPath, "utf8"), "planPath");
-        const profile = params.signals ? deriveRequirementProfile({
-          signals: { ...params.signals, riskFlags: params.signals.riskFlags },
-          actualSlices: planObj.slices.length,
-          ...params.declaredFiles ? { declaredFiles: params.declaredFiles } : {}
-        }) : void 0;
-        const scope = params.proposalScope ?? (params.declaredFiles?.join(", ") || planObj.slices.map((s) => s.id).join(", "));
-        const summary = params.summary ?? params.alignmentDoc?.tldr ?? planObj.slices.map((s) => `${s.id}: ${s.behavior}`).join("; ");
         intent = {
-          kind: params.amendPlan ? "plan.amend" : "plan",
-          plan: planObj,
-          scope,
-          summary,
-          ...profile ? { profile } : {},
-          ...params.alignmentDoc ? { alignmentDoc: alignmentDocumentSchema.parse(params.alignmentDoc) } : {}
-        };
-      } else if (params.sliceUpdate !== void 0) {
-        intent = {
-          kind: "slice.update",
-          sliceId: params.sliceUpdate.sliceId,
-          status: params.sliceUpdate.status,
-          ...params.sliceUpdate.commitSha !== void 0 ? { commitSha: params.sliceUpdate.commitSha } : {},
-          ...params.sliceUpdate.testProof !== void 0 ? { testProof: params.sliceUpdate.testProof } : {},
-          ...params.sliceUpdate.remaining !== void 0 ? { remaining: params.sliceUpdate.remaining } : {}
-        };
-      } else if (params.checkpoint !== void 0) {
-        intent = {
-          kind: "checkpoint",
-          reason: params.checkpoint.reason,
-          activeSliceId: params.checkpoint.activeSliceId,
-          currentState: params.checkpoint.currentState,
-          ...params.checkpoint.remainingInSlice !== void 0 ? { remainingInSlice: params.checkpoint.remainingInSlice } : {},
-          ...params.checkpoint.discoveries !== void 0 ? { discoveries: params.checkpoint.discoveries } : {},
-          ...params.checkpoint.pendingQuestions !== void 0 ? { pendingQuestions: params.checkpoint.pendingQuestions } : {},
-          ...params.checkpoint.lastVerification !== void 0 ? { lastVerification: params.checkpoint.lastVerification } : {}
-        };
-      } else if (params.readyForDelivery !== void 0) {
-        const summary = typeof params.readyForDelivery === "object" ? params.readyForDelivery.summary : void 0;
-        intent = {
-          kind: "ready_for_delivery",
-          ...summary !== void 0 ? { summary } : {}
+          kind: "boundaries.amend",
+          decided: grilled.decided,
+          open: grilled.open.map((b) => b.category),
+          ...params.proposalScope ? { scope: params.proposalScope } : {},
+          ...params.summary ? { summary: params.summary } : {},
+          ...parsedPlanObj ? { plan: parsedPlanObj } : {},
+          ...derivedProfile ? { profile: derivedProfile } : {},
+          ...parsedAlignmentDoc ? { alignmentDoc: parsedAlignmentDoc } : {}
         };
       } else {
-        if (!params.proposalContent || !params.proposalScope) throw new Error("A proposal needs both proposalContent and proposalScope.");
-        intent = { kind: "propose", content: params.proposalContent, scope: params.proposalScope };
+        if (hasBoundaries && hasPlan) {
+          const grilled = await resolveBoundaries();
+          await controller().request({
+            kind: "boundaries",
+            decided: grilled.decided,
+            open: grilled.open.map((b) => b.category)
+          }, `${toolCallId}:b`);
+        }
+        if (params.task !== void 0) {
+          intent = { kind: "task", task: params.task };
+        } else if (params.issue !== void 0) {
+          const rawIssue = params.issue.trim();
+          const urlHit = /https?:\/\/linear\.app\/[^/\s]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:[/?#\s]|$)/i.exec(rawIssue);
+          const normalizedIssue = urlHit ? `${urlHit[1].toUpperCase()}-${urlHit[2]}` : rawIssue.toUpperCase();
+          if (!/^[A-Z][A-Z0-9]+-\d+$/.test(normalizedIssue)) {
+            throw new Error("issue must be a valid Linear issue key (e.g. DESK-1234) or Linear issue URL.");
+          }
+          intent = { kind: "issue.bind", issue: normalizedIssue };
+        } else if (params.cancelAmendment === true) {
+          intent = { kind: "amendment.cancel" };
+        } else if (params.knowledgePath !== void 0) {
+          if (!params.knowledgeReason || params.knowledgeProposed === void 0) {
+            throw new Error("A knowledge correction needs knowledgePath, knowledgeReason and knowledgeProposed together.");
+          }
+          intent = { kind: "knowledge", path: params.knowledgePath, reason: params.knowledgeReason, proposed: params.knowledgeProposed };
+        } else if (hasBoundaries && !hasPlan) {
+          const grilled = await resolveBoundaries();
+          intent = { kind: "boundaries", decided: grilled.decided, open: grilled.open.map((b) => b.category) };
+        } else if (hasPlan) {
+          const planObj = parsedPlanObj;
+          const scope = params.proposalScope ?? (params.declaredFiles?.join(", ") || planObj.slices.map((s) => s.id).join(", "));
+          const summary = params.summary ?? parsedAlignmentDoc?.tldr ?? planObj.slices.map((s) => `${s.id}: ${s.behavior}`).join("; ");
+          intent = {
+            kind: params.amendPlan ? "plan.amend" : "plan",
+            plan: planObj,
+            scope,
+            summary,
+            ...derivedProfile ? { profile: derivedProfile } : {},
+            ...parsedAlignmentDoc ? { alignmentDoc: parsedAlignmentDoc } : {}
+          };
+        } else if (params.sliceUpdate !== void 0) {
+          intent = {
+            kind: "slice.update",
+            sliceId: params.sliceUpdate.sliceId,
+            status: params.sliceUpdate.status,
+            ...params.sliceUpdate.commitSha !== void 0 ? { commitSha: params.sliceUpdate.commitSha } : {},
+            ...params.sliceUpdate.testProof !== void 0 ? { testProof: params.sliceUpdate.testProof } : {},
+            ...params.sliceUpdate.remaining !== void 0 ? { remaining: params.sliceUpdate.remaining } : {}
+          };
+        } else if (params.checkpoint !== void 0) {
+          intent = {
+            kind: "checkpoint",
+            reason: params.checkpoint.reason,
+            activeSliceId: params.checkpoint.activeSliceId,
+            currentState: params.checkpoint.currentState,
+            ...params.checkpoint.remainingInSlice !== void 0 ? { remainingInSlice: params.checkpoint.remainingInSlice } : {},
+            ...params.checkpoint.discoveries !== void 0 ? { discoveries: params.checkpoint.discoveries } : {},
+            ...params.checkpoint.pendingQuestions !== void 0 ? { pendingQuestions: params.checkpoint.pendingQuestions } : {},
+            ...params.checkpoint.lastVerification !== void 0 ? { lastVerification: params.checkpoint.lastVerification } : {}
+          };
+        } else if (params.readyForDelivery !== void 0) {
+          const summary = typeof params.readyForDelivery === "object" ? params.readyForDelivery.summary : void 0;
+          intent = {
+            kind: "ready_for_delivery",
+            ...summary !== void 0 ? { summary } : {}
+          };
+        } else {
+          if (!params.proposalContent || !params.proposalScope) throw new Error("A proposal needs both proposalContent and proposalScope.");
+          intent = { kind: "propose", content: params.proposalContent, scope: params.proposalScope };
+        }
       }
       const outcome = await controller().request(intent, toolCallId);
       refreshUI(context);

@@ -217,7 +217,7 @@ function jitCommandGuidance(view: RunView): string {
 	return [
 		"Just-in-time user guidance (no modal hijacking — explain impact/answers first, then give the exact command):",
 		`- ${syncHint}`,
-		"- Pivot / re-align from scratch: explain (a) keeping current base and updating remaining slices via non-blocking `amendPlan` (or discussing tradeoffs normally in chat/`ask`), vs (b) resetting to `alignment` via `/feat-flow-start reopen` (or `/feat-flow-start reopen stash` to auto-stash uncommitted changes; requires 0 `done` slices and no local commits).",
+		"- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`), which asks the user once via inline confirmation; (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
 		"- Deliver PR: `/feat-flow-finish` (requires all slices `done` & clean tree -> sync -> CR -> push -> open PR); close cmux workspace after wrap-up: `/feat-flow-finish close`.",
 		"- Bind Linear issue / reconfigure settings / inspect status or build: `/feat-flow-start <DESK-123>`, `/feat-flow-start config`, `/feat-flow-status`, `/feat-flow-update`.",
 	].join("\n");
@@ -318,7 +318,7 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 				? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}`
 				: `All slices appear done — verify clean tree + run final checks, then call ${STEERING_INTENT_HINTS.readyForDelivery}.`,
 			`After each slice passes tests and is committed cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate} and immediately advance to the next slice without stopping to ask.`,
-			`Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command — edit directly and use normal chat/\`ask\` if user tradeoffs arise. Only call ${STEERING_INTENT_HINTS.amendPlan} if updating remaining slices/roadmap (applied immediately without locking writes; Gate 1 boundaries, completed slices, and review flags stay locked).`,
+			`Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command — edit directly and use normal chat/\`ask\` if user tradeoffs arise. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if the user explicitly decides to revise a prior boundary/decision/scope mid-implementation, do NOT refuse — explain risks first, then submit updated \`boundaries\` (+ \`signals\`, optional \`proposalScope\`/\`amendPlan\`) in \`feat_flow_request\` for one-click inline confirmation without losing completed slices.`,
 			"Workflow guard: do NOT run `git push` on your own unless the user explicitly asks to push this feature branch for intermediate CI/preview; `gh pr` and pushing to `prBase`/`main`/`--force` stay blocked (delivery runs via `/feat-flow-finish`).",
 			jit,
 		].join("\n");

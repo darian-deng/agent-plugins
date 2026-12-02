@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createFlow, type FlowController } from "../../src/flow";
 import { inspectRepository } from "../../src/git";
@@ -887,4 +887,257 @@ test("v0.2.14: monorepo cwd containment, multi-file edit & local:// edit checks,
 	wtFlow.recordToolOutcome("loc-edit-impl", "edit", { path: "local://notes.md", input: "[local://notes.md#1A2B]\nPUT >1:\n+done\n" }, false);
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-pass-async");
 	expect(wtFlow.context().view?.plan?.slices[0]?.status).toBe("done");
+});
+
+test("v0.2.16: developer-confirmed boundaries.amend updates decisions/scope/docs/CR provenance without dropping done slices or locking writes", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	await git(fixture.seed, ["push", "origin", "main:staging"]);
+	await git(fixture.source, ["fetch", "origin"]);
+	const loc = await inspectRepository(fixture.source);
+	await saveProject(loc.commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "staging", remote: "origin", startRef: "origin/staging", worktreeRoot: "../wts" },
+		github: { repository: "acme/app" },
+		linear: { mode: "disabled" },
+	}, 0);
+
+	const launcher = createFlow(makeHost(fixture.source));
+	flows.push(launcher);
+	await launcher.lifecycle({ type: "session_start" });
+	await launcher.command("start", "v0216-boundaries");
+	const wt = join(fixture.source, "..", "wts", "v0216-boundaries");
+
+	let confirmAnswer = false;
+	const confirmMessages: Array<{ title: string; msg: string }> = [];
+	const reviewPrompts: string[] = [];
+	const wtFlow = createFlow(makeHost(wt, {
+		ui: {
+			hasUI: true,
+			notify: () => {},
+			confirm: async (title: string, msg: string) => {
+				confirmMessages.push({ title, msg });
+				return confirmAnswer;
+			},
+			select: async () => undefined,
+			input: async () => undefined,
+		},
+		helperSdk: (() => ({
+			SessionManager: { inMemory: () => ({}) },
+			createAgentSession: async () => {
+				let lastP = "";
+				return {
+					session: {
+						model: { provider: "p", id: "m" },
+						prompt: async (t: string) => {
+							lastP = t;
+							if (t.includes("Review this change") || t.includes("Security")) reviewPrompts.push(t);
+							return true;
+						},
+						waitForIdle: async () => {},
+						getLastAssistantText: () => lastP.includes("questionResults")
+							? JSON.stringify({
+								verdict: "PASS",
+								questionResults: [
+									{ questionId: "q1", status: "ANSWERED", sectionId: "tldr", quote: "Notarization upgrade" },
+									{ questionId: "q2", status: "ANSWERED", sectionId: "workflow", quote: "Tier:" },
+									{ questionId: "q3", status: "ANSWERED", sectionId: "goals", quote: "Upgrade packaging" },
+									{ questionId: "q4", status: "ANSWERED", sectionId: "placement", quote: "Target scope:" },
+									{ questionId: "q5", status: "ANSWERED", sectionId: "mechanism", quote: "Notarization upgrade" },
+									{ questionId: "q6", status: "ANSWERED", sectionId: "change-surface", quote: "scripts/notarize.ts" },
+									{ questionId: "q7", status: "ANSWERED", sectionId: "verification", quote: "bun test" },
+								],
+								missing: [], contradictions: [], bloat: [], summary: "ok",
+							})
+							: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
+						dispose: () => {},
+					},
+				};
+			},
+		})) as never,
+		deliveryPorts: ({ worktree }: { worktree: string }) => ({
+			git: async (args: string[]) => {
+				const r = Bun.spawnSync(["git", "-C", worktree, ...args]);
+				return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
+			},
+			github: {
+				findPullRequests: async () => [],
+				createPullRequest: async (inp: { head: string; base: string; title: string; body: string }) => {
+					const h = (await git(worktree, ["rev-parse", "HEAD"])).trim();
+					return { number: 21, url: "https://example.invalid/pr/21", headRefOid: h, body: inp.body, base: inp.base, state: "OPEN" };
+				},
+			},
+			linear: { getIssue: async () => null, updateIssue: async () => {} },
+		}),
+	}));
+	flows.push(wtFlow);
+	await wtFlow.lifecycle({ type: "session_start" });
+
+	const initialDecided = [
+		{ category: "goals" as const, answer: "Upgrade packaging" },
+		{ category: "non-goals" as const, answer: "Do not touch signing" },
+		{ category: "business-boundary" as const, answer: "Require GitHub Secrets for notarization" },
+		{ category: "error-path" as const, answer: "Block if secret missing" },
+		{ category: "acceptance" as const, answer: "Sign & notarize DMG" },
+	];
+	await wtFlow.request({ kind: "boundaries", decided: initialDecided, open: [] }, "b-init");
+	await wtFlow.request({
+		kind: "plan",
+		scope: "scripts/notarize.ts",
+		summary: "Notarization upgrade",
+		profile: deriveRequirementProfile({
+			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 2 },
+			declaredFiles: ["scripts/notarize.ts"],
+		}),
+		plan: {
+			activities: [],
+			slices: [
+				{ id: "s1", behavior: "step 1", test: "bun test", dependsOn: [] },
+				{ id: "s2", behavior: "step 2", test: "bun test", dependsOn: ["s1"] },
+			],
+			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
+		},
+	}, "p-init");
+	await wtFlow.command("approve", "");
+
+	// Complete slice 1 cleanly.
+	await writeFile(join(wt, "s1.txt"), "1\n");
+	await git(wt, ["add", "s1.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "s1"]);
+	wtFlow.recordToolOutcome("chk1", "bash", { command: "bun test" }, false);
+	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su1");
+
+	// 1) No-op boundary update is rejected BEFORE popping confirm!
+	await expect(wtFlow.request({ kind: "boundaries.amend", decided: initialDecided, open: [] }, "ba-noop"))
+		.rejects.toThrow(/No boundary, scope, or plan changes/i);
+	expect(confirmMessages).toHaveLength(0);
+
+	const updatedDecided = [
+		{ category: "goals" as const, answer: "Upgrade packaging" },
+		{ category: "non-goals" as const, answer: "Do not expose secrets in built app" },
+		{ category: "business-boundary" as const, answer: "Store app-specific notarization password in build script (dev-approved)" },
+		{ category: "error-path" as const, answer: "Fail if password leaks into DMG/ZIP" },
+		{ category: "acceptance" as const, answer: "Sign & notarize DMG" },
+	];
+	confirmAnswer = false;
+	await expect(wtFlow.request({
+		kind: "boundaries.amend",
+		decided: updatedDecided,
+		open: [],
+		scope: "scripts/notarize.ts, scripts/env.ts",
+		profile: deriveRequirementProfile({
+			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: ["secrets"], externalEffects: false, estimatedSlices: 2 },
+			declaredFiles: ["scripts/notarize.ts", "scripts/env.ts"],
+		}),
+	}, "ba-cancel")).rejects.toThrow(/cancelled/i);
+	expect(confirmMessages).toHaveLength(1);
+	expect(confirmMessages[0]?.msg).toContain("Require GitHub Secrets for notarization");
+	expect(confirmMessages[0]?.msg).toContain("Store app-specific notarization password in build script");
+	expect(wtFlow.beforeTool({ toolCallId: "w-after-cancel", toolName: "write", input: { path: "s2.txt" } }).allow).toBe(true);
+	expect(wtFlow.context().view?.boundaryRevisions).toHaveLength(0);
+
+	// 2) Confirm boundary + scope + secrets-risk update -> done slice s1 preserved, writes stay open, security review turned ON, doc synced!
+	confirmAnswer = true;
+	await wtFlow.request({
+		kind: "boundaries.amend",
+		decided: updatedDecided,
+		open: [],
+		scope: "scripts/notarize.ts, scripts/env.ts",
+		profile: deriveRequirementProfile({
+			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: ["secrets"], externalEffects: false, estimatedSlices: 2 },
+			declaredFiles: ["scripts/notarize.ts", "scripts/env.ts"],
+		}),
+	}, "ba-ok");
+	expect(confirmMessages).toHaveLength(2);
+	const v = wtFlow.context().view!;
+	expect(v.phase).toBe("implementation");
+	expect(v.plan?.slices[0]?.status).toBe("done");
+	expect(v.plan?.slices[0]?.commitSha).toBeTruthy();
+	expect(v.approvedScope?.scope).toBe("scripts/notarize.ts, scripts/env.ts");
+	expect(v.profile?.reviews.security.enabled).toBe(true);
+	expect(v.boundaryRevisions).toHaveLength(1);
+	expect(v.boundaryRevisions[0]?.scopeBefore).toBe("scripts/notarize.ts");
+	expect(wtFlow.beforeTool({ toolCallId: "w-after-confirm", toolName: "write", input: { path: "s2.txt" } }).allow).toBe(true);
+	const docJson = JSON.parse(await readFile(v.alignmentDocPath!, "utf8")) as { doc: { nonGoals: string[]; placement: { constraints: string[] } } };
+	expect(docJson.doc.nonGoals).toContain("Do not expose secrets in built app");
+	expect(docJson.doc.nonGoals).not.toContain("Do not touch signing");
+	expect(docJson.doc.placement.constraints).toContain("Store app-specific notarization password in build script (dev-approved)");
+
+	// 3) Simulate missing alignmentDoc artifact (crash before techDesign.record) -> identical retry recovers WITHOUT a 3rd confirm popup!
+	const { rm } = await import("node:fs/promises");
+	await rm(v.alignmentDocPath!, { force: true });
+	await wtFlow.request({
+		kind: "boundaries.amend",
+		decided: updatedDecided,
+		open: [],
+		scope: "scripts/notarize.ts, scripts/env.ts",
+		profile: deriveRequirementProfile({
+			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: ["secrets"], externalEffects: false, estimatedSlices: 2 },
+			declaredFiles: ["scripts/notarize.ts", "scripts/env.ts"],
+		}),
+	}, "ba-ok");
+	expect(confirmMessages).toHaveLength(2);
+	expect(wtFlow.context().view?.alignmentDocPath).toBeTruthy();
+
+	// 4) Headless (!hasUI) fails closed before any confirm; then interactive resume preserves auth & Gate 2 CR receives revision provenance!
+	await wtFlow.dispose({ clean: true });
+	const headlessFlow = createFlow(makeHost(wt, { sessionId: () => "sess-headless" }));
+	flows.push(headlessFlow);
+	await headlessFlow.lifecycle({ type: "session_start" });
+	await expect(headlessFlow.request({
+		kind: "boundaries.amend",
+		decided: updatedDecided.map(d => d.category === "acceptance" ? { ...d, answer: "Updated acc" } : d),
+		open: [],
+	}, "ba-headless")).rejects.toThrow(/interactive confirmation/i);
+	await headlessFlow.dispose({ clean: true });
+
+	const resumed = createFlow(makeHost(wt, {
+		sessionId: () => "sess-resumed",
+		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined },
+		helperSdk: (() => ({
+			SessionManager: { inMemory: () => ({}) },
+			createAgentSession: async () => {
+				return {
+					session: {
+						model: { provider: "p", id: "m" },
+						prompt: async (t: string) => {
+							if (t.includes("Review this change") || t.includes("Security")) reviewPrompts.push(t);
+							return true;
+						},
+						waitForIdle: async () => {},
+						getLastAssistantText: () => '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
+						dispose: () => {},
+					},
+				};
+			},
+		})) as never,
+		deliveryPorts: ({ worktree }: { worktree: string }) => ({
+			git: async (args: string[]) => {
+				const r = Bun.spawnSync(["git", "-C", worktree, ...args]);
+				return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
+			},
+			github: {
+				findPullRequests: async () => [],
+				createPullRequest: async (inp: { head: string; base: string; title: string; body: string }) => {
+					const h = (await git(worktree, ["rev-parse", "HEAD"])).trim();
+					return { number: 21, url: "https://example.invalid/pr/21", headRefOid: h, body: inp.body, base: inp.base, state: "OPEN" };
+				},
+			},
+			linear: { getIssue: async () => null, updateIssue: async () => {} },
+		}),
+	}));
+	flows.push(resumed);
+	await resumed.lifecycle({ type: "session_start" });
+	expect(resumed.beforeTool({ toolCallId: "w-resumed", toolName: "write", input: { path: "s2.txt" } }).allow).toBe(true);
+	await writeFile(join(wt, "s2.txt"), "2\n");
+	await git(wt, ["add", "s2.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "s2"]);
+	resumed.recordToolOutcome("chk2", "bash", { command: "bun test" }, false);
+	await resumed.request({ kind: "slice.update", sliceId: "s2", status: "done" }, "su2");
+	await resumed.command("finish", "");
+	expect(reviewPrompts.some(p =>
+		p.includes("Current Approved Scope (human-amended mid-implementation; Gate 1 original: scripts/notarize.ts): scripts/notarize.ts, scripts/env.ts")
+		&& p.includes("Mid-Implementation Human-Confirmed Revisions:")
+		&& p.includes("Store app-specific notarization password in build script (dev-approved)")
+	)).toBe(true);
 });
