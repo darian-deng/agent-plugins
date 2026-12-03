@@ -1411,23 +1411,33 @@ export class RunKernel {
 									throw new Error(`Cannot rewrite completed slice "${prev.id}" in boundary/plan update; preserve completed slices verbatim.`);
 								}
 							}
+							const prevNonDoneById = new Map(state.plan.slices.filter(s => s.status !== "done").map(s => [s.id, s]));
 							const stagedSlices = intent.plan.slices.map((s, idx) => {
 								const donePrev = idx < doneSlices.length ? doneSlices[idx]! : null;
-								return donePrev
-									? {
+								if (donePrev) {
+									return {
 										...s,
 										status: "done" as const,
 										commitSha: donePrev.commitSha ?? null,
 										testProof: donePrev.testProof ?? null,
 										remaining: donePrev.remaining ?? null,
-									}
-									: {
-										...s,
-										status: "pending" as const,
-										commitSha: null,
-										testProof: null,
-										remaining: null,
 									};
+								}
+								const prevNonDone = prevNonDoneById.get(s.id);
+								const sameSpec = Boolean(
+									prevNonDone
+									&& prevNonDone.behavior === s.behavior
+									&& prevNonDone.test === s.test
+									&& prevNonDone.dependsOn.length === s.dependsOn.length
+									&& prevNonDone.dependsOn.every((dep, depIdx) => dep === s.dependsOn[depIdx]),
+								);
+								return {
+									...s,
+									status: prevNonDone?.status ?? ("pending" as const),
+									commitSha: sameSpec ? (prevNonDone?.commitSha ?? null) : null,
+									testProof: sameSpec ? (prevNonDone?.testProof ?? null) : null,
+									remaining: sameSpec ? (prevNonDone?.remaining ?? null) : null,
+								};
 							});
 							stagedPlan = { ...intent.plan, slices: stagedSlices };
 						}
@@ -1546,23 +1556,33 @@ export class RunKernel {
 								throw new Error(`Cannot rewrite completed slice "${prev.id}" in plan.amend; preserve completed slices verbatim.`);
 							}
 						}
+						const prevNonDoneById = new Map(state.plan.slices.filter(s => s.status !== "done").map(s => [s.id, s]));
 						const stagedSlices = intent.plan.slices.map((s, idx) => {
 							const donePrev = idx < doneSlices.length ? doneSlices[idx]! : null;
-							return donePrev
-								? {
+							if (donePrev) {
+								return {
 									...s,
 									status: "done" as const,
 									commitSha: donePrev.commitSha ?? null,
 									testProof: donePrev.testProof ?? null,
 									remaining: donePrev.remaining ?? null,
-								}
-								: {
-									...s,
-									status: "pending" as const,
-									commitSha: null,
-									testProof: null,
-									remaining: null,
 								};
+							}
+							const prevNonDone = prevNonDoneById.get(s.id);
+							const sameSpec = Boolean(
+								prevNonDone
+								&& prevNonDone.behavior === s.behavior
+								&& prevNonDone.test === s.test
+								&& prevNonDone.dependsOn.length === s.dependsOn.length
+								&& prevNonDone.dependsOn.every((dep, depIdx) => dep === s.dependsOn[depIdx]),
+							);
+							return {
+								...s,
+								status: prevNonDone?.status ?? ("pending" as const),
+								commitSha: sameSpec ? (prevNonDone?.commitSha ?? null) : null,
+								testProof: sameSpec ? (prevNonDone?.testProof ?? null) : null,
+								remaining: sameSpec ? (prevNonDone?.remaining ?? null) : null,
+							};
 						});
 						const stagedPlan: ImplementationPlan = { ...intent.plan, slices: stagedSlices };
 						const stagedProfile = intent.profile
@@ -1617,13 +1637,21 @@ export class RunKernel {
 						if (sliceIdx < 0) throw new Error(`Unknown slice: ${intent.sliceId}`);
 						const slice = state.plan.slices[sliceIdx]!;
 						const firstIncompleteIdx = state.plan.slices.findIndex(s => s.status !== "done");
+						if (intent.commitSha !== undefined && intent.commitSha !== null && !/^[a-f0-9]{7,64}$/i.test(intent.commitSha.trim())) {
+							throw new Error(`Slice commitSha ${intent.commitSha || "(empty)"} must be a valid hex commit SHA.`);
+						}
 						if (intent.status === "done") {
 							if (firstIncompleteIdx >= 0 && sliceIdx !== firstIncompleteIdx) {
 								const expectedId = state.plan.slices[firstIncompleteIdx]!.id;
 								throw new Error(`Slices must complete sequentially; finish slice "${expectedId}" before marking "${intent.sliceId}" done.`);
 							}
 							if (intent.commitSha) {
-								const duplicateCommit = state.plan.slices.some(other => other.id !== slice.id && other.status === "done" && other.commitSha === intent.commitSha);
+								const targetSha = intent.commitSha.trim().toLowerCase();
+								const duplicateCommit = state.plan.slices.some(other => {
+									if (other.id === slice.id || other.status !== "done" || !other.commitSha) return false;
+									const oSha = other.commitSha.trim().toLowerCase();
+									return oSha === targetSha || (oSha.length >= 7 && targetSha.length >= 7 && (oSha.startsWith(targetSha) || targetSha.startsWith(oSha)));
+								});
 								if (duplicateCommit) {
 									throw new Error(`Slice ${intent.sliceId} cannot reuse commit ${intent.commitSha.slice(0, 12)} already claimed by another slice.`);
 								}

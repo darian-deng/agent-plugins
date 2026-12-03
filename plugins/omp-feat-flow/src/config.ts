@@ -85,7 +85,7 @@ export const projectConfigSchemaV2 = z.object({
 	}).strict().optional(),
 	context: z.object({
 		stageClearPct: z.number().int().min(10).max(50).default(25),
-		betweenSlicePct: z.number().int().min(25).max(70).default(45),
+		betweenSlicePct: z.number().int().min(25).max(70).optional(),
 		wrapUpPct: z.number().int().min(40).max(85).default(55),
 	}).strict().optional(),
 }).strict();

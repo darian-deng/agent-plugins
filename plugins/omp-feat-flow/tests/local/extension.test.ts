@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { saveProject } from "../../src/config";
 import { inspectRepository } from "../../src/git";
-import featFlow from "../../src/index";
+import featFlow, { blocksInteractiveInput } from "../../src/index";
 import { git, gitFixture, type GitFixture } from "../support/git-fixture";
 
 const fixtures: GitFixture[] = [];
@@ -72,6 +72,7 @@ test("extension registers expected commands (no feat-flow-continue) and isolates
 	for (const name of ["feat-flow-start", "feat-flow-status", "feat-flow-approve", "feat-flow-finish", "feat-flow-sync", "feat-flow-update"]) {
 		expect(commands.has(name)).toBe(true);
 	}
+	expect(handlers.has("input")).toBe(true);
 	const beforeAgentStart = handlers.get("before_agent_start") as (e: unknown, ctx: unknown) => Promise<unknown>;
 	const subRes = await beforeAgentStart({ type: "before_agent_start", reason: "prompt", prompt: "hi", systemPrompt: ["base"] }, makeCtx({
 		agent: { kind: "sub", id: "0-Scout", name: "scout", depth: 1 },
@@ -156,6 +157,36 @@ test("extension supports inline alignment submission, spreads systemPrompt, guar
 		expect(trRes?.additionalContext).toContain("WRAP_UP");
 		expect(sessionStop({ type: "session_stop", stop_hook_active: false }, highCtx)).toMatchObject({ continue: true });
 		expect(sessionStop({ type: "session_stop", stop_hook_active: true }, highCtx)).toBeUndefined();
+		// Save checkpoint under wrap-up, verify toast + input gate blocks ordinary prompts while allowing /clear & escape commands!
+		const notifyMsgs: Array<{ text: string; level?: unknown }> = [];
+		const wrapCtx = makeCtx({
+			hasUI: true,
+			sessionManager: { getSessionId: () => "child-ext-session" },
+			getContextUsage: () => ({ tokens: 65000, contextWindow: 100000, percent: 65 }),
+			ui: {
+				notify: (text: string, level?: unknown) => { notifyMsgs.push({ text, level }); },
+				confirm: async () => true,
+				select: async () => undefined,
+				input: async () => undefined,
+				setStatus: () => {},
+				setWidget: () => {},
+			},
+		});
+		await (childPi.handlers.get("before_agent_start") as (e: unknown, ctx: unknown) => Promise<unknown>)(
+			{ type: "before_agent_start", reason: "prompt", prompt: "save", systemPrompt: ["HOST"] },
+			wrapCtx,
+		);
+		const ckRes = await childPi.toolDef.execute("call-ck", {
+			checkpoint: { reason: "context-wrap-up", activeSliceId: null, currentState: "handed off" },
+		}) as { content: Array<{ text: string }> };
+		expect(ckRes.content[0]?.text).toContain("Context usage 超过 55% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行");
+		expect(notifyMsgs.some(n => n.level === "warning" && n.text.includes("防止 context rot"))).toBe(true);
+		const inputHandler = childPi.handlers.get("input") as (e: unknown, ctx: unknown) => Promise<{ handled?: boolean } | undefined>;
+		expect(await inputHandler({ type: "input", text: "继续帮我改点东西", source: "interactive" }, wrapCtx)).toEqual({ handled: true });
+		expect(await inputHandler({ type: "input", text: "/clear", source: "interactive" }, wrapCtx)).toBeUndefined();
+		expect(await inputHandler({ type: "input", text: "/feat-flow-status", source: "interactive" }, wrapCtx)).toBeUndefined();
+		expect(await inputHandler({ type: "input", text: "/exit", source: "interactive" }, wrapCtx)).toBeUndefined();
+		expect(await inputHandler({ type: "input", text: "auto wake", source: "extension" }, wrapCtx)).toBeUndefined();
 		await (childPi.handlers.get("session_shutdown") as (e: unknown, ctx: unknown) => Promise<void>)({ type: "session_shutdown" }, childCtx);
 	} finally {
 		process.chdir(origCwd);
@@ -306,4 +337,22 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		else process.env.OMP_FEAT_FLOW_SKIP_OPEN = prevSkipOpen;
 		await rm(join(fixture.source, "..", "wts"), { recursive: true, force: true }).catch(() => {});
 	}
+});
+
+test("blocksInteractiveInput gates ordinary prompts after a saved checkpoint while allowing escape commands and non-interactive sources", () => {
+	const saved = { contextWrapUp: { checkpointed: true } };
+	for (const text of ["继续帮我改点东西", "apply the next fix"]) {
+		expect(blocksInteractiveInput(saved, text, "interactive")).toBe(true);
+	}
+	expect(blocksInteractiveInput(saved, "/compact extra", "interactive")).toBe(false);
+	for (const text of ["/clearly keep editing", "/new-session keep editing", "/compacted keep editing", "/quit-later keep editing"]) {
+		expect(blocksInteractiveInput(saved, text, "interactive")).toBe(true);
+	}
+	for (const text of ["/clear", "/new", "/exit", "/quit", "/compact", "/btw why", "/status", "/model", "/help", "/feat-flow-status", "/feat-flow-sync now"]) {
+		expect(blocksInteractiveInput(saved, text, "interactive")).toBe(false);
+	}
+	expect(blocksInteractiveInput(saved, "继续", "extension")).toBe(false);
+	expect(blocksInteractiveInput({ contextWrapUp: { checkpointed: false } }, "继续", "interactive")).toBe(false);
+	expect(blocksInteractiveInput({ contextWrapUp: null }, "继续", "interactive")).toBe(false);
+	expect(blocksInteractiveInput(null, "继续", "interactive")).toBe(false);
 });

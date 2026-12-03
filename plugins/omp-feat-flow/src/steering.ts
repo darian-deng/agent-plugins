@@ -98,9 +98,9 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 		}
 	} else if (view.contextWrapUp) {
 		if (view.contextWrapUp.checkpointed) {
-			line2 = `⏸ 接续断点已保存（${Math.round(view.contextWrapUp.atPct)}%）：输入 /clear 清空后将自动继续`;
+			line2 = "⏸ 输入 /clear 清空后会自动续跑";
 		} else {
-			line2 = `⏳ 上下文已达 ${Math.round(view.contextWrapUp.atPct)}%（≥55%）：AI 正在收尾并保存断点，先勿 /clear`;
+			line2 = `⏳ 上下文已达 ${Math.round(view.contextWrapUp.atPct)}%（≥${Math.round(view.contextWrapUp.thresholdPct)}%）：AI 正在收尾并保存断点，先勿 /clear`;
 		}
 	} else if (status?.autoResuming) {
 		line2 = "⏳ 上下文已清空，正在从断点自动接续当前任务…";
@@ -230,17 +230,19 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 	const jit = jitCommandGuidance(view);
 
 	if (view.contextWrapUp) {
+		const threshold = Math.round(view.contextWrapUp.thresholdPct);
+		const userNotice = `Context usage 超过 ${threshold}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`;
 		if (view.contextWrapUp.checkpointed) {
 			return [
 				`[feat-flow · Checkpoint Saved · ctx ${pct}]`,
-				"Checkpoint is already saved. Do not start new edits; tell the user: 接续断点已保存，直接输入 /clear 清空对话后会自动继续当前任务。",
+				`Checkpoint is already saved. Do not start new edits; end your reply with: ${userNotice}`,
 			].join("\n");
 		}
 		return [
 			`[feat-flow · ${view.contextWrapUp.mode === "finalizing_slice" ? "FINALIZING_SLICE" : "WRAP_UP"} · ctx ${pct}]`,
-			"Context soft-wrap threshold (>=55%) reached. Do not start new unrelated slices; complete any wrap-up, tests, or git commit needed for the active step (writes remain open below 75% until checkpoint is saved),",
+			`Context soft-wrap threshold (>=${threshold}%) reached. Do not start new unrelated slices; complete any wrap-up, tests, or git commit needed for the active step (writes remain open below 75% until checkpoint is saved),`,
 			`then MUST call ${STEERING_INTENT_HINTS.checkpoint} with your exact current state and discoveries.`,
-			"End your reply by telling the user: 接续断点已保存，直接输入 /clear 清空对话后会自动继续当前任务。",
+			`End your reply with: ${userNotice}`,
 		].join("\n");
 	}
 

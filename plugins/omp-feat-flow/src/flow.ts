@@ -262,8 +262,8 @@ export function createFlow(host: NativeHost): FlowController {
 				latched: true,
 				mode,
 				advisory: mode === "finalizing_slice"
-					? `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below 75% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user /clear will auto-resume.`
-					: `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, WRAP_UP): prepare handoff cleanly. Finish any wrap-up needed, then call feat_flow_request({ checkpoint }) and tell the user /clear will auto-resume.`,
+					? `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below 75% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user: Context usage 超过 ${wrapUpPct}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`
+					: `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, WRAP_UP): prepare handoff cleanly. Finish any wrap-up needed, then call feat_flow_request({ checkpoint }) and tell the user: Context usage 超过 ${wrapUpPct}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`,
 			};
 		},
 
@@ -335,11 +335,8 @@ export function createFlow(host: NativeHost): FlowController {
 
 			let normalizedIntent = intent;
 			if (intent.kind === "slice.update" && intent.status === "done") {
-				await verifySliceDone(rt, intent);
-				if (!intent.commitSha) {
-					const head = rt.gitHead(rt.live.kernel.inspect().worktree);
-					normalizedIntent = { ...intent, commitSha: head };
-				}
+				const resolvedSha = await verifySliceDone(rt, intent);
+				normalizedIntent = { ...intent, commitSha: resolvedSha };
 			}
 			if (intent.kind === "checkpoint") {
 				const currentView = rt.live.kernel.inspect();
@@ -427,6 +424,12 @@ export function createFlow(host: NativeHost): FlowController {
 				if (missingDesign && alreadyConsumed) {
 					skipKernelBecauseArtifactRetry = true;
 					snapshotViewForRetry = snapView;
+					const latestRev = snapView.boundaryRevisions.at(-1);
+					if (latestRev) {
+						boundaryChangedCats = new Set(latestRev.changes.map(c => c.category));
+						boundaryPrevAnswers = new Map(latestRev.changes.map(c => [c.category, c.before]));
+						boundaryPrevScope = latestRev.scopeBefore;
+					}
 				} else {
 					const ui = defaultUiFromHost(host);
 					if (!ui.hasUI) {
@@ -572,16 +575,11 @@ export function createFlow(host: NativeHost): FlowController {
 				return updated;
 			}
 
-			if (intent.kind === "slice.update" && intent.status === "done") {
-				const pendingLeft = outcome.view.plan?.slices.some(s => s.status !== "done") ?? false;
-				const usage = host.contextUsage?.();
-				const betweenPct = outcome.view.project?.config.context?.betweenSlicePct ?? 45;
-				const wrapUpPct = outcome.view.project?.config.context?.wrapUpPct ?? 55;
-				if (pendingLeft && usage && usage.percent >= betweenPct && usage.percent < wrapUpPct && !outcome.view.gateToken) {
-					const advisory = `上下文已达 ${Math.round(usage.percent)}% (>=${betweenPct}%)，且仍有未完成切片。建议立即调用 feat_flow_request({ checkpoint }) 保存断点，并提示用户敲 /clear 后说「继续」再进入下一切片。`;
-					host.notify(advisory);
-					return { ...outcome, advisory };
-				}
+			if (intent.kind === "checkpoint" && outcome.view.contextWrapUp?.checkpointed) {
+				const threshold = Math.round(outcome.view.contextWrapUp.thresholdPct);
+				const notice = `Context usage 超过 ${threshold}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`;
+				host.notify(notice, "warning");
+				return { ...outcome, advisory: notice };
 			}
 			return outcome;
 		},

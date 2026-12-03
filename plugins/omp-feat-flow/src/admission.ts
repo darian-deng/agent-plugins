@@ -145,13 +145,70 @@ function isAllowedPostDeliveryLinearCall(
 	}
 	return false;
 }
-const ALLOWED_FEATURE_PUSH_FLAGS: Record<string, true> = { "-u": true, "--set-upstream": true, "-v": true, "--verbose": true, "-q": true, "--quiet": true, "--porcelain": true };
+const ALLOWED_FEATURE_PUSH_FLAGS: Record<string, true> = { "-u": true, "--set-upstream": true, "-v": true, "--verbose": true, "-q": true, "--quiet": true, "--porcelain": true, "-n": true, "--dry-run": true, "--atomic": true };
 const GH_PR_READ_ONLY_SUBCOMMANDS: Record<string, true> = { list: true, ls: true, view: true, diff: true, status: true, checks: true };
 const MUTATING_HTTP_METHODS: Record<string, true> = { POST: true, PUT: true, PATCH: true, DELETE: true };
 const BLOCKED_GIT_REMOTE_SUBCOMMANDS: Record<string, true> = { add: true, "set-url": true, rename: true, remove: true, rm: true };
-const SHELL_WRAPPERS: Record<string, true> = { sh: true, bash: true, zsh: true, dash: true, ksh: true, env: true, command: true, nohup: true, eval: true, exec: true, xargs: true, sudo: true };
-const REMOTE_MUTATION_HINT_RE = /\b(?:git\b[^;&|\n]*\bpush|send-pack|gh\s+(?:pr|api))\b/i;
-
+const SHELL_WRAPPERS: Record<string, true> = { sh: true, bash: true, zsh: true, dash: true, ksh: true, env: true, command: true, nohup: true, eval: true, exec: true, xargs: true, sudo: true, time: true };
+const REMOTE_MUTATION_HINT_RE = /\b(?:git\b[^;&|\n]*\bpush|send-pack|gh\b)\b/i;
+const GH_GLOBAL_VALUE_FLAGS: Record<string, true> = { "-R": true, "--repo": true, "--hostname": true, "-H": true };
+const SUB_SENTINEL = "\u0000sub\u0000";
+const DYN_SENTINEL = "\u0000dyn\u0000";
+const UNQUOTED_SUB_SENTINEL = "\u0000usub\u0000";
+const UNQUOTED_DYN_SENTINEL = "\u0000udyn\u0000";
+const hasDynamicToken = (token: string): boolean => token.includes(SUB_SENTINEL)
+	|| token.includes(DYN_SENTINEL)
+	|| token.includes(UNQUOTED_SUB_SENTINEL)
+	|| token.includes(UNQUOTED_DYN_SENTINEL);
+const hasUnquotedDynamicToken = (token: string): boolean => token.includes(UNQUOTED_SUB_SENTINEL) || token.includes(UNQUOTED_DYN_SENTINEL);
+const ENV_VALUE_FLAGS: Record<string, true> = { "-u": true, "--unset": true, "-C": true, "--chdir": true, "-a": true, "--argv0": true };
+const ENV_BOOL_FLAGS: Record<string, true> = { "-i": true, "--ignore-environment": true, "-0": true, "--null": true, "-v": true, "--debug": true };
+const SUDO_VALUE_FLAGS: Record<string, true> = { "-u": true, "--user": true, "-g": true, "--group": true, "-h": true, "--host": true, "-p": true, "--prompt": true, "-r": true, "--role": true, "-t": true, "--type": true, "-C": true, "--close-from": true, "-D": true, "--chdir": true };
+const SUDO_BOOL_FLAGS: Record<string, true> = { "-n": true, "--non-interactive": true, "-E": true, "--preserve-env": true, "-H": true, "--set-home": true, "-P": true, "--preserve-groups": true, "-k": true, "--reset-timestamp": true, "-K": true, "-b": true, "--background": true, "-s": true, "--shell": true, "-i": true, "--login": true };
+const XARGS_VALUE_FLAGS: Record<string, true> = { "-I": true, "-L": true, "-n": true, "-P": true, "-s": true, "-E": true, "-d": true, "-a": true, "--arg-file": true };
+const XARGS_BOOL_FLAGS: Record<string, true> = { "-0": true, "--null": true, "-r": true, "--no-run-if-empty": true, "-t": true, "--verbose": true, "-p": true, "--interactive": true, "-x": true, "--exit": true };
+const XARGS_SAFE_TAIL_COMMANDS: Record<string, true> = {
+	grep: true, rg: true, egrep: true, fgrep: true, wc: true, head: true, tail: true, cat: true,
+	sort: true, uniq: true, cut: true, tr: true, ls: true, stat: true, file: true, basename: true,
+	dirname: true, realpath: true, readlink: true, md5: true, md5sum: true, shasum: true, sha256sum: true,
+	echo: true, printf: true, test: true, "[": true,
+};
+const EXEC_VALUE_FLAGS: Record<string, true> = { "-a": true };
+const EXEC_BOOL_FLAGS: Record<string, true> = { "-c": true, "-l": true };
+const SHELL_GROUPING_HEADS: Record<string, true> = {
+	"{": true, "}": true, "(": true, ")": true,
+	if: true, then: true, elif: true, else: true, fi: true,
+	while: true, until: true, do: true, done: true,
+	for: true, case: true, in: true, esac: true,
+};
+const DANGEROUS_ENV_ASSIGN_RE = /^(?:GIT_[A-Z0-9_]*(?:EDITOR|PAGER|DIFF|SSH_COMMAND|CONFIG)[A-Z0-9_]*|EDITOR|VISUAL|PAGER)=/i;
+const GIT_CONFIG_VALUE_FLAGS: Record<string, true> = { "-f": true, "--file": true, "--blob": true, "--type": true };
+const GIT_SAFE_CONFIG_KEYS: Record<string, true> = {
+	"user.name": true, "user.email": true, "commit.gpgsign": true, "tag.gpgsign": true,
+	"core.autocrlf": true, "core.filemode": true, "core.ignorecase": true, "core.quotepath": true,
+	"advice.detachedhead": true, "color.ui": true, "merge.ff": true, "pull.rebase": true,
+	"push.autosetupremote": true, "rerere.enabled": true,
+};
+const GH_READ_ONLY_TOP_LEVEL: Record<string, true> = {
+	api: true, pr: true, run: true, issue: true, release: true, repo: true, search: true,
+	status: true, auth: true, browse: true, config: true, gist: true, label: true,
+	workflow: true, cache: true, secret: true, variable: true, help: true, completion: true,
+	license: true, version: true,
+};
+const GH_READ_ONLY_FAMILY_SUBCOMMANDS: Record<string, Record<string, true> | undefined> = {
+	run: { list: true, view: true },
+	issue: { list: true, view: true, status: true },
+	release: { list: true, view: true },
+	repo: { list: true, view: true, browse: true },
+	gist: { list: true, view: true },
+	label: { list: true },
+	config: { get: true, list: true },
+	workflow: { list: true, view: true },
+	cache: { list: true },
+	secret: { list: true },
+	variable: { list: true },
+	auth: { status: true, token: true },
+};
 interface AllowedFeaturePushScope {
 	remote: string;
 	branch: string;
@@ -228,30 +285,115 @@ function isAllowedSingleFeaturePushSegment(tokens: string[], allowed?: AllowedFe
 	return allowedRefspecs.has(refspec);
 }
 
-function segmentHasDisallowedGitOrGhMutation(tokens: string[]): boolean {
+function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boolean {
 	if (tokens.length === 0) return false;
 	let idx = 0;
-	while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx]!)) idx += 1;
+	while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx]!)) {
+		if (DANGEROUS_ENV_ASSIGN_RE.test(tokens[idx]!) || hasUnquotedDynamicToken(tokens[idx]!)) return true;
+		idx += 1;
+	}
 	while (idx < tokens.length && SHELL_WRAPPERS[commandBase(tokens[idx]!)] === true) {
 		const wrapper = commandBase(tokens[idx]!);
-		if (wrapper === "sh" || wrapper === "bash" || wrapper === "zsh" || wrapper === "dash" || wrapper === "ksh" || wrapper === "eval") {
-			const restText = tokens.slice(idx + 1).join(" ").replace(/["'`\\]/g, "");
-			if (REMOTE_MUTATION_HINT_RE.test(restText)) return true;
+		if (wrapper === "eval") {
+			const script = tokens.slice(idx + 1).join(" ").replace(/["'`\\]/g, "");
+			if (REMOTE_MUTATION_HINT_RE.test(script) || isRemoteGitOrGhCommand(script, undefined, depth + 1)) return true;
+		} else if (wrapper === "sh" || wrapper === "bash" || wrapper === "zsh" || wrapper === "dash" || wrapper === "ksh") {
+			const args = tokens.slice(idx + 1);
+			let script: string | undefined;
+			for (let a = 0; a < args.length; a += 1) {
+				const arg = args[a]!;
+				if (arg === "-c" || arg === "--command") { script = args[a + 1] ?? ""; break; }
+				if (arg.startsWith("--command=")) { script = arg.slice("--command=".length); break; }
+				if (arg.startsWith("-c") && arg.length > 2) { script = arg[2] === "=" ? arg.slice(3) : arg.slice(2); break; }
+			}
+			if (script !== undefined) {
+				if (!script || isRemoteGitOrGhCommand(script, undefined, depth + 1)) return true;
+			} else {
+				// No -c: the wrapper runs a file, stdin, or an env assignment; keep the raw hint scan.
+				const restText = args.join(" ").replace(/["'`\\]/g, "");
+				if (REMOTE_MUTATION_HINT_RE.test(restText)) return true;
+			}
 		}
 		idx += 1;
-		while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx]!)) idx += 1;
-		while (idx < tokens.length && (wrapper === "env" || wrapper === "command" || wrapper === "nohup" || wrapper === "xargs" || wrapper === "sudo") && tokens[idx]!.startsWith("-")) {
+		while (idx < tokens.length) {
+			const cur = tokens[idx]!;
+			if (DANGEROUS_ENV_ASSIGN_RE.test(cur) || hasUnquotedDynamicToken(cur)) return true;
+			if (ENV_ASSIGN_RE.test(cur)) { idx += 1; continue; }
+			if (!cur.startsWith("-") || cur === "-") break;
+			if (cur === "--") { idx += 1; continue; }
+			if (wrapper === "env") {
+				if (ENV_VALUE_FLAGS[cur] === true) {
+					if (hasUnquotedDynamicToken(tokens[idx + 1] ?? "")) return true;
+					idx += 2;
+					continue;
+				}
+				if (ENV_BOOL_FLAGS[cur] === true || cur.startsWith("--unset=") || cur.startsWith("--chdir=") || cur.startsWith("--argv0=")) { idx += 1; continue; }
+				return true;
+			}
+			if (wrapper === "sudo") {
+				if (SUDO_VALUE_FLAGS[cur] === true) {
+					if (hasUnquotedDynamicToken(tokens[idx + 1] ?? "")) return true;
+					idx += 2;
+					continue;
+				}
+				if (SUDO_BOOL_FLAGS[cur] === true || cur.startsWith("--user=") || cur.startsWith("--group=")) { idx += 1; continue; }
+				return true;
+			}
+			if (wrapper === "exec") {
+				if (EXEC_VALUE_FLAGS[cur] === true) {
+					if (hasUnquotedDynamicToken(tokens[idx + 1] ?? "")) return true;
+					idx += 2;
+					continue;
+				}
+				if (EXEC_BOOL_FLAGS[cur] === true) { idx += 1; continue; }
+				return true;
+			}
+			if (wrapper === "xargs") {
+				if (XARGS_VALUE_FLAGS[cur] === true) {
+					if (hasUnquotedDynamicToken(tokens[idx + 1] ?? "")) return true;
+					idx += 2;
+					continue;
+				}
+				if (XARGS_BOOL_FLAGS[cur] === true || cur.startsWith("--arg-file=") || /^-[ILnPsEda].+/.test(cur)) {
+					idx += 1;
+					continue;
+				}
+				return true;
+			}
 			idx += 1;
+		}
+		if (wrapper === "xargs") {
+			const tailHead = commandBase(tokens[idx] ?? "");
+			if (!tailHead || hasDynamicToken(tailHead) || XARGS_SAFE_TAIL_COMMANDS[tailHead] !== true) return true;
 		}
 	}
 	if (idx >= tokens.length) return false;
 	const head = commandBase(tokens[idx]!);
+	if (hasDynamicToken(head)) return true;
+	if (SHELL_GROUPING_HEADS[head] === true && REMOTE_MUTATION_HINT_RE.test(tokens.join(" "))) return true;
 
 	if (head === "git") {
 		let j = idx + 1;
 		while (j < tokens.length) {
 			const t = tokens[j]!;
-			if (t === "-C" || t === "-c" || t === "--git-dir" || t === "--work-tree" || t === "--namespace" || t === "--super-prefix" || t === "--config-env") {
+			if (hasDynamicToken(t)) return true;
+			if (t === "-c" || t === "--config-env") {
+				const val = tokens[j + 1] ?? "";
+				const key = val.slice(0, Math.max(0, val.indexOf("="))).toLowerCase();
+				if (!val || hasDynamicToken(val) || GIT_SAFE_CONFIG_KEYS[key] !== true) return true;
+				j += 2;
+				continue;
+			}
+			if ((t.startsWith("-c") && t.length > 2) || t.startsWith("--config-env=")) {
+				const val = t.startsWith("-c") ? t.slice(2) : t.slice("--config-env=".length);
+				const key = val.slice(0, Math.max(0, val.indexOf("="))).toLowerCase();
+				if (!val || hasDynamicToken(val) || GIT_SAFE_CONFIG_KEYS[key] !== true) return true;
+				j += 1;
+				continue;
+			}
+			if (t === "-C" || t === "--git-dir" || t === "--work-tree" || t === "--namespace" || t === "--super-prefix") {
+				const val = tokens[j + 1] ?? "";
+				if (hasDynamicToken(val)) return true;
 				j += 2;
 				continue;
 			}
@@ -263,11 +405,33 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[]): boolean {
 			if (sub === "push" || sub === "send-pack") return true;
 			if (sub === "remote") {
 				const remoteSub = tokens.slice(j + 1).find(a => !a.startsWith("-"))?.toLowerCase() ?? "";
-				if (BLOCKED_GIT_REMOTE_SUBCOMMANDS[remoteSub] === true) return true;
+				if (remoteSub && (hasDynamicToken(remoteSub) || BLOCKED_GIT_REMOTE_SUBCOMMANDS[remoteSub] === true)) return true;
 			}
 			if (sub === "config") {
-				const cfgArgs = tokens.slice(j + 1).join(" ").toLowerCase();
-				if (/\bremote\.|\burl\.|pushurl|sshcommand|\balias\./.test(cfgArgs)) return true;
+				const cfgSlice = tokens.slice(j + 1);
+				if (cfgSlice.some(hasDynamicToken)) return true;
+				const nonFlags: string[] = [];
+				for (let k = 0; k < cfgSlice.length; k += 1) {
+					const a = cfgSlice[k]!;
+					if (GIT_CONFIG_VALUE_FLAGS[a] === true) {
+						k += 1;
+						continue;
+					}
+					if (a.startsWith("-")) continue;
+					nonFlags.push(a);
+				}
+				const hasWriteFlag = cfgSlice.some(a => a === "--add" || a === "--set" || a === "--replace-all" || a === "--unset" || a === "--unset-all" || a === "--rename-section" || a === "--remove-section" || a === "--edit" || a === "-e")
+					|| nonFlags[0] === "edit";
+				const readOnly = !hasWriteFlag && (
+					cfgSlice.some(a => a === "--get" || a === "--get-all" || a === "--get-regexp" || a === "--list" || a === "-l")
+					|| nonFlags.length <= 1
+					|| nonFlags[0] === "get"
+					|| nonFlags[0] === "list"
+				);
+				if (!readOnly) {
+					const key = (nonFlags[0] === "set" || nonFlags[0] === "unset" ? nonFlags[1] : nonFlags[0])?.toLowerCase() ?? "";
+					if (GIT_SAFE_CONFIG_KEYS[key] !== true) return true;
+				}
 			}
 			break;
 		}
@@ -276,66 +440,302 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[]): boolean {
 
 	if (head === "gh") {
 		const args = tokens.slice(idx + 1);
-		const pos = args.filter(t => !t.startsWith("-"));
-		if (pos[0] === "pr") {
-			const rest = pos.slice(1);
-			if (rest.length > 0 && !rest.some(p => GH_PR_READ_ONLY_SUBCOMMANDS[p] === true)) return true;
+		const pos: string[] = [];
+		for (let k = 0; k < args.length; k += 1) {
+			const a = args[k]!;
+			if (GH_GLOBAL_VALUE_FLAGS[a] === true) {
+				k += 1;
+				continue;
+			}
+			if (a.startsWith("-")) continue;
+			pos.push(a);
 		}
-		if (pos[0] === "api") {
+		const wantsHelp = args.some(a => a === "--help" || a === "-h");
+		const wantsVersion = pos.length === 0 && args.some(a => a === "--version" || a === "-v");
+		if ((wantsHelp || wantsVersion) && args.every(a => !hasDynamicToken(a))) return false;
+		// Unquoted expansion anywhere in a gh invocation is word-split by the shell and can inject
+		// options into any slot, including --jq/--field/--repo values. Fail closed before parsing.
+		if (args.some(hasUnquotedDynamicToken)) return true;
+		const subCmd = pos[0] ?? "";
+		if (!subCmd || hasDynamicToken(subCmd)) return true;
+		if (subCmd === "pr") {
+			const prIdx = args.indexOf("pr");
+			let prSub = "";
+			for (let k = prIdx + 1; k < args.length; k += 1) {
+				const a = args[k]!;
+				if (GH_GLOBAL_VALUE_FLAGS[a] === true) {
+					k += 1;
+					continue;
+				}
+				if (a.startsWith("-")) continue;
+				prSub = a;
+				break;
+			}
+			return !prSub || hasDynamicToken(prSub) || GH_PR_READ_ONLY_SUBCOMMANDS[prSub] !== true;
+		}
+		if (subCmd === "api") {
+			const apiIdx = args.indexOf("api");
+			const rest = args.slice(apiIdx + 1);
+			const positionals: string[] = [];
 			let sawGetMethod = false;
-			for (let k = 1; k < tokens.length; k += 1) {
-				const t = tokens[k]!;
-				const upper = t.toUpperCase();
+			let sawField = false;
+			for (let k = 0; k < rest.length; k += 1) {
+				const t = rest[k]!;
+				if (t === "--jq" || t === "-q") {
+					k += 1;
+					continue;
+				}
+				if (t.startsWith("--jq=") || t.startsWith("-q=")) continue;
 				if (t === "-X" || t === "--method") {
-					const m = (tokens[k + 1] ?? "").toUpperCase();
+					const rawMethod = rest[k + 1] ?? "";
+					if (hasDynamicToken(rawMethod)) return true;
+					const m = rawMethod.toUpperCase();
 					if (MUTATING_HTTP_METHODS[m] === true) return true;
 					if (m === "GET") sawGetMethod = true;
 					k += 1;
 					continue;
 				}
-				if (t.startsWith("-X") && MUTATING_HTTP_METHODS[upper.slice(2)] === true) return true;
-				if (t.startsWith("--method=")) {
-					const m = t.slice("--method=".length).toUpperCase();
+				if (t.startsWith("-X") && t.length > 2) {
+					const rawX = t[2] === "=" ? t.slice(3) : t.slice(2);
+					if (hasDynamicToken(rawX)) return true;
+					const m = rawX.toUpperCase();
 					if (MUTATING_HTTP_METHODS[m] === true) return true;
 					if (m === "GET") sawGetMethod = true;
 					continue;
 				}
-			}
-			if (!sawGetMethod) {
-				for (let k = 1; k < tokens.length; k += 1) {
-					const t = tokens[k]!;
-					if (t === "-f" || t === "-F" || t === "--field" || t === "--raw-field" || t === "--input" || t.startsWith("--field=") || t.startsWith("--raw-field=") || t.startsWith("--input=")) {
-						return true;
-					}
+				if (t.startsWith("--method=")) {
+					const rawMethod = t.slice("--method=".length);
+					if (hasDynamicToken(rawMethod)) return true;
+					const m = rawMethod.toUpperCase();
+					if (MUTATING_HTTP_METHODS[m] === true) return true;
+					if (m === "GET") sawGetMethod = true;
+					continue;
 				}
+				if (t === "-f" || t === "-F" || t === "--field" || t === "--raw-field" || t === "--input" || t.startsWith("--field=") || t.startsWith("--raw-field=") || t.startsWith("--input=") || ((t.startsWith("-f") || t.startsWith("-F")) && t.length > 2)) {
+					sawField = true;
+					continue;
+				}
+				if (t.startsWith("-")) {
+					if (hasDynamicToken(t)) return true;
+					continue;
+				}
+				positionals.push(t);
 			}
+			// A dynamic endpoint is only safe as the sole quoted positional: unquoted expansion is
+			// word-split by the shell and can inject -X/-f/--method as separate arguments.
+			const dynamicPos = positionals.filter(hasDynamicToken);
+			if (dynamicPos.length > 0 && (positionals.length !== 1 || dynamicPos.length !== 1)) return true;
+			if (!sawGetMethod && sawField) return true;
+			return false;
+		}
+		if (GH_READ_ONLY_TOP_LEVEL[subCmd] !== true) return true;
+		const family = GH_READ_ONLY_FAMILY_SUBCOMMANDS[subCmd];
+		if (family) {
+			const familySub = pos[1] ?? "";
+			if (!familySub || hasDynamicToken(familySub) || family[familySub] !== true) return true;
 		}
 		return false;
 	}
 	return false;
 }
 
-function isRemoteGitOrGhCommand(cmd: string, allowedFeaturePush?: AllowedFeaturePushScope): boolean {
-	if (/api\.linear\.app\/graphql/i.test(cmd)) return true;
-	const parsed = tokenizeAndSplitAndSegments(cmd);
-	if (parsed.ok) {
-		if (parsed.segments.length === 1 && isAllowedSingleFeaturePushSegment(parsed.segments[0]!, allowedFeaturePush)) {
-			return false;
+interface ParsedShellSegment {
+	tokens: string[];
+	pipedFromPrev: boolean;
+}
+
+function splitShellSegmentsAndSubstitutions(raw: string): { unextractable: boolean; unquotedBacktick: boolean; segments: ParsedShellSegment[]; substitutions: string[] } {
+	const segments: ParsedShellSegment[] = [];
+	const substitutions: string[] = [];
+	let curTokens: string[] = [];
+	let curTok = "";
+	let hasTok = false;
+	let inSingle = false;
+	let inDouble = false;
+	let unextractable = false;
+	let unquotedBacktick = false;
+	let nextSegPiped = false;
+
+	const pushTok = () => {
+		if (hasTok) {
+			curTokens.push(curTok);
+			curTok = "";
+			hasTok = false;
 		}
-		return parsed.segments.some(seg => segmentHasDisallowedGitOrGhMutation(seg));
+	};
+	const pushSeg = (nextPiped: boolean) => {
+		pushTok();
+		if (curTokens.length > 0) {
+			segments.push({ tokens: curTokens, pipedFromPrev: nextSegPiped });
+			curTokens = [];
+		}
+		nextSegPiped = nextPiped;
+	};
+
+	const readCommandSubstitution = (startIdx: number): { body: string; endIdx: number } | null => {
+		let depth = 1;
+		let subSingle = false;
+		let subDouble = false;
+		let i = startIdx + 1;
+		while (i < raw.length) {
+			const ch = raw[i]!;
+			const next = raw[i + 1] ?? "";
+			if (subSingle) {
+				if (ch === "'") subSingle = false;
+				i += 1;
+				continue;
+			}
+			if (subDouble) {
+				if (ch === "\\") { i += 2; continue; }
+				if (ch === "$" && next === "(") return null;
+				if (ch === "`") return null;
+				if (ch === '"') subDouble = false;
+				i += 1;
+				continue;
+			}
+			if (ch === "\\") { i += 2; continue; }
+			if (ch === "'") { subSingle = true; i += 1; continue; }
+			if (ch === '"') { subDouble = true; i += 1; continue; }
+			if (ch === "`") return null;
+			if (ch === "$" && next === "(") return null;
+			if (ch === "(") { depth += 1; i += 1; continue; }
+			if (ch === ")") {
+				depth -= 1;
+				if (depth === 0) return { body: raw.slice(startIdx + 1, i), endIdx: i };
+				i += 1;
+				continue;
+			}
+			i += 1;
+		}
+		return null;
+	};
+
+	for (let i = 0; i < raw.length; i += 1) {
+		const ch = raw[i]!;
+		const next = raw[i + 1] ?? "";
+		if (inSingle) {
+			if (ch === "'") inSingle = false;
+			else { curTok += ch; hasTok = true; }
+			continue;
+		}
+		if (inDouble) {
+			if (ch === "\\") {
+				if (next) { curTok += next; hasTok = true; i += 1; }
+				continue;
+			}
+			if (ch === "$" && next === "(") {
+				const sub = readCommandSubstitution(i + 1);
+				if (!sub) { unextractable = true; break; }
+				substitutions.push(sub.body);
+				curTok += SUB_SENTINEL;
+				hasTok = true;
+				i = sub.endIdx;
+				continue;
+			}
+			if (ch === "`") { unquotedBacktick = true; unextractable = true; break; }
+			if (ch === '"') inDouble = false;
+			else {
+				if (ch === "$") curTok += DYN_SENTINEL;
+				curTok += ch;
+				hasTok = true;
+			}
+			continue;
+		}
+		if (ch === "\\") {
+			if (next) { curTok += next; hasTok = true; i += 1; }
+			continue;
+		}
+		if (ch === "'") { inSingle = true; hasTok = true; continue; }
+		if (ch === '"') { inDouble = true; hasTok = true; continue; }
+		if (ch === "$" && next === "(") {
+			const sub = readCommandSubstitution(i + 1);
+			if (!sub) { unextractable = true; break; }
+			substitutions.push(sub.body);
+			curTok += UNQUOTED_SUB_SENTINEL;
+			hasTok = true;
+			i = sub.endIdx;
+			continue;
+		}
+		if (ch === "`") {
+			unquotedBacktick = true;
+			unextractable = true;
+			break;
+		}
+		if (ch === "(" || ch === ")") {
+			unextractable = true;
+			break;
+		}
+		if (ch === ";" || ch === "\n" || ch === "\r") {
+			pushSeg(false);
+			continue;
+		}
+		if (ch === "|") {
+			if (next === "|") {
+				pushSeg(false);
+				i += 1;
+			} else if (next === "&") {
+				pushSeg(true);
+				i += 1;
+			} else {
+				pushSeg(true);
+			}
+			continue;
+		}
+		if (ch === "&") {
+			pushSeg(false);
+			if (next === "&") i += 1;
+			continue;
+		}
+		if (/\s/.test(ch)) {
+			pushTok();
+			continue;
+		}
+		if (ch === "$") curTok += UNQUOTED_DYN_SENTINEL;
+		curTok += ch;
+		hasTok = true;
 	}
-	// Unparsed shell syntax (pipes, subshells, semicolons, redirects): fail-closed on any remote/push/config mutation.
-	// Piping into a shell/runner hides the command head from token checks: raw-scan when a runner receives stdin.
-	for (const pipePart of cmd.split("|").slice(1)) {
-		const head = (pipePart.trim().split(/\s+/)[0] ?? "").replace(/^["']|["']$/g, "");
-		if (SHELL_WRAPPERS[commandBase(head)] === true && REMOTE_MUTATION_HINT_RE.test(cmd)) return true;
+	if (inSingle || inDouble || unextractable) {
+		return { unextractable: true, unquotedBacktick, segments: [], substitutions: [] };
 	}
-	const fallbackSegments = cmd.split(/&&|\|\||;|\n|\|/);
-	for (const seg of fallbackSegments) {
-		// Subshells, command substitution, and process substitution hide the command head from token checks: raw-scan those segments.
-		if ((seg.includes("(") || seg.includes("`")) && REMOTE_MUTATION_HINT_RE.test(seg)) return true;
-		const tokens = seg.trim().split(/\s+/).map(t => t.replace(/^["']|["']$/g, "")).filter(Boolean);
-		if (segmentHasDisallowedGitOrGhMutation(tokens)) return true;
+	pushSeg(false);
+	return { unextractable: false, unquotedBacktick, segments, substitutions };
+}
+
+/**
+ * Workflow guardrail (not an OS sandbox): blocks autonomous implementation turns from running
+ * remote git/gh mutations (`push`, `send-pack`, `remote` writes, executable `git -c`/`config`,
+ * `gh` mutations, shell-wrapper/`xargs`/`$()`/`$var` spoofing, and piped shell sinks) while
+ * keeping read-only queries, local dev commands, and single-branch feature pushes open.
+ */
+function isRemoteGitOrGhCommand(cmd: string, allowedFeaturePush?: AllowedFeaturePushScope, depth = 0): boolean {
+	if (depth >= 3) return true;
+	if (/api\.linear\.app\/graphql/i.test(cmd)) return true;
+	const split = splitShellSegmentsAndSubstitutions(cmd);
+	if (split.unextractable) {
+		return REMOTE_MUTATION_HINT_RE.test(cmd)
+			|| split.unquotedBacktick
+			|| /\b(?:git\b[^;&|\n]*(?:push|send-pack|remote|config|\$)|gh\b)/i.test(cmd);
+	}
+	if (depth === 0 && split.segments.length === 1 && isAllowedSingleFeaturePushSegment(split.segments[0]!.tokens, allowedFeaturePush)) {
+		return false;
+	}
+	for (const seg of split.segments) {
+		if (seg.pipedFromPrev) {
+			let q = 0;
+			while (q < seg.tokens.length && ENV_ASSIGN_RE.test(seg.tokens[q]!)) {
+				if (DANGEROUS_ENV_ASSIGN_RE.test(seg.tokens[q]!) || hasUnquotedDynamicToken(seg.tokens[q]!)) return true;
+				q += 1;
+			}
+			const sinkHead = commandBase(seg.tokens[q] ?? "");
+			// Piped shell sinks read scripts from stdin; xargs enforces XARGS_SAFE_TAIL_COMMANDS below.
+			if (sinkHead !== "xargs" && SHELL_WRAPPERS[sinkHead] === true && !seg.tokens.slice(q + 1).some(t => t === "-c" || t === "--command" || t.startsWith("-c") || t.startsWith("--command="))) {
+				return true;
+			}
+		}
+		if (segmentHasDisallowedGitOrGhMutation(seg.tokens, depth)) return true;
+	}
+	for (const sub of split.substitutions) {
+		if (isRemoteGitOrGhCommand(sub, undefined, depth + 1)) return true;
 	}
 	return false;
 }
@@ -650,6 +1050,10 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		return rt.deny("subagent-read-only");
 	}
 
+	if (call.toolName === "feat_flow_request") {
+		const live = rt.live?.kernel.inspect();
+		if (live?.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
+	}
 	if (effect === "read") {
 		return { allow: true, reason: "allowed", runId: rt.live?.runId ?? "", revision: null, ownerEpoch: null };
 	}
@@ -665,6 +1069,7 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	if (call.toolName.startsWith("mcp__")) {
 		if (REMOTE_DELIVERY_MCP_MUTATORS.has(call.toolName)) {
 			const deliveredView = rt.live.kernel.inspect();
+			if (deliveredView.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
 			if (
 				deliveredView.phase === "delivered"
 				&& deliveredView.readiness === "ready"
@@ -886,27 +1291,49 @@ export function recordToolOutcome(
 	}
 }
 
-export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIntent, { kind: "slice.update" }>): Promise<void> {
-	if (!rt.live || intent.status !== "done") return;
+function shaPrefixOrEqual(a: string, b: string): boolean {
+	const la = a.trim().toLowerCase();
+	const lb = b.trim().toLowerCase();
+	if (la === lb) return true;
+	if (la.length < 7 || lb.length < 7) return false;
+	return la.startsWith(lb) || lb.startsWith(la);
+}
+
+export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIntent, { kind: "slice.update" }>): Promise<string> {
+	if (!rt.live || intent.status !== "done") return "";
 	const currentView = rt.live.kernel.inspect();
 	const dirty = (await rt.gitText(currentView.worktree, ["status", "--porcelain"])).trim();
 	if (dirty) {
 		throw new Error("Cannot mark slice done while worktree has uncommitted changes; commit cleanly first.");
 	}
-	const head = rt.gitHead(currentView.worktree);
+	const head = rt.gitHead(currentView.worktree).toLowerCase();
+	let targetSha = head;
 	if (intent.commitSha !== undefined && intent.commitSha !== null) {
 		const trimmed = intent.commitSha.trim();
-		if (!/^[a-f0-9]{7,64}$/i.test(trimmed) || !head.startsWith(trimmed)) {
-			throw new Error(`Slice commitSha ${intent.commitSha || "(empty)"} does not match worktree HEAD ${head.slice(0, 12)}.`);
+		if (!/^[a-f0-9]{7,64}$/i.test(trimmed)) {
+			throw new Error(`Slice commitSha ${intent.commitSha || "(empty)"} is not a valid commit SHA.`);
 		}
+		const rev = Bun.spawnSync(["git", "-C", currentView.worktree, "rev-parse", "--verify", "--end-of-options", `${trimmed}^{commit}`], {
+			env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+		});
+		if (rev.exitCode !== 0) {
+			throw new Error(`Slice commitSha ${trimmed} does not resolve to a commit in ${currentView.worktree}.`);
+		}
+		targetSha = rev.stdout.toString().trim().toLowerCase();
 	}
-	const descends = (await Bun.spawn(["git", "-C", currentView.worktree, "merge-base", "--is-ancestor", currentView.currentIntegrationSha, head],
+	const descendsBase = (await Bun.spawn(["git", "-C", currentView.worktree, "merge-base", "--is-ancestor", currentView.currentIntegrationSha, targetSha],
 		{ stdout: "ignore", stderr: "ignore" }).exited) === 0;
-	if (!descends || head === currentView.currentIntegrationSha) {
+	if (!descendsBase || targetSha === currentView.currentIntegrationSha.toLowerCase()) {
 		throw new Error("Slice completion requires a new commit descending from the current integration base.");
 	}
-	if (currentView.plan?.slices.some(s => s.id !== intent.sliceId && s.status === "done" && s.commitSha === head)) {
-		throw new Error(`Slice ${intent.sliceId} requires a distinct commit beyond the previous completed slice (${head.slice(0, 12)}).`);
+	const ancestorOfHead = targetSha === head
+		|| (await Bun.spawn(["git", "-C", currentView.worktree, "merge-base", "--is-ancestor", targetSha, head],
+			{ stdout: "ignore", stderr: "ignore" }).exited) === 0;
+	if (!ancestorOfHead) {
+		throw new Error(`Slice commitSha ${targetSha.slice(0, 12)} is not an ancestor of worktree HEAD ${head.slice(0, 12)}.`);
+	}
+	if (currentView.plan?.slices.some(s => s.id !== intent.sliceId && s.status === "done" && s.commitSha && shaPrefixOrEqual(s.commitSha, targetSha))) {
+		throw new Error(`Slice ${intent.sliceId} requires a distinct commit beyond the previous completed slice (${targetSha.slice(0, 12)}).`);
 	}
 	const explicitNoTests = typeof intent.testProof === "string" && /^no-tests:\s*\S+/i.test(intent.testProof.trim());
 	if (explicitNoTests && repoHasTests(currentView.worktree)) {
@@ -916,7 +1343,7 @@ export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIn
 	if (trivialScripts.length > 0 && !explicitNoTests) {
 		throw new Error(`Repository package.json has trivial verification script(s) (${trivialScripts.join(", ")}); run real tests instead.`);
 	}
-	const verifiedOnHead = rt.sawPassingCheck || currentView.lastVerifiedCheckHead === head;
+	const verifiedOnHead = rt.sawPassingCheck || currentView.lastVerifiedCheckHead?.toLowerCase() === head;
 	if (!verifiedOnHead && !explicitNoTests) {
 		throw new Error("Host did not observe a passing verification command (bash exit 0) after edits on this slice.");
 	}
@@ -932,4 +1359,5 @@ export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIn
 	}
 	rt.sawPassingCheck = false;
 	rt.pendingAsyncVerifiers.clear();
+	return targetSha;
 }

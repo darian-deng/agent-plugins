@@ -187,6 +187,8 @@ test("implementation enforces bash workflow guard, FINALIZING_SLICE wrap-up, hos
 	// Bash workflow guard allows non-force push ONLY to this run's own feature branch, while blocking prBase, force, bare HEAD, chaining, remote mutations, and PR/API writes.
 	expect(flow.beforeTool({ toolCallId: "b-push-ok", toolName: "bash", input: { command: "git push origin feat/guard-test" } }).allow).toBe(true);
 	expect(flow.beforeTool({ toolCallId: "b-push-u-ok", toolName: "bash", input: { command: "git push -u origin HEAD:feat/guard-test" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-push-dry-ok", toolName: "bash", input: { command: "git push --dry-run origin feat/guard-test" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-push-atom-ok", toolName: "bash", input: { command: "git push --atomic origin feat/guard-test" } }).allow).toBe(true);
 	for (const blockedCmd of [
 		"git push",
 		"git push origin",
@@ -223,14 +225,110 @@ test("implementation enforces bash workflow guard, FINALIZING_SLICE wrap-up, hos
 		"gh pr comment 123 --body hi",
 		"gh pr review 123 --approve",
 		"gh api repos/a/b --input payload.json",
+		"gh pr create --title view --body x",
+		"gh -R o/r pr create --title view",
+		"gh -R o/r api -X POST repos/o/r/issues -f title=x",
+		"bash -c 'gh -R o/r api -X POST repos/o/r/issues -f title=x'",
+		"`gh -R o/r api -X POST repos/o/r/issues`",
+		"test \"$(echo '(') $(gh pr create)\"",
+		"x=\"$(gh api -X POST repos/a/b/issues)\"",
+		"git \"$(printf push)\" origin main",
+		"git $(printf push) origin main",
+		"git \"$(printf send-pack)\" origin feat/guard-test",
+		"git remote \"$(printf set-url)\" origin https://evil.invalid/r.git",
+		"gh api -X \"$(printf POST)\" repos/a/b/git/refs",
+		"gh api --method=\"$(printf PATCH)\" repos/a/b/git/refs",
+		"gh api -X=POST repos/a/b/git/refs",
+		"gh \"$(printf api)\" -X POST repos/a/b/git/refs",
+		"gh \"$(printf pr)\" create --title x",
+		"$(printf git) push origin main",
+		"gh api \"$(printf -- -X)\" POST repos/a/b/git/refs",
+		"gh api \"-$(printf X)POST\" repos/a/b/git/refs",
+		"git -c alias.p=push p origin main",
+		"git -c alias.psh='push origin main' psh",
+		"env -u FOO gh pr create --title x",
+		"sudo -u root gh pr create --title x",
+		"sub=push; git \"$sub\" origin main",
+		"kind=pr; gh \"$kind\" create --title x",
+		"method=POST; gh api -X \"$method\" repos/a/b/forks",
+		"repo=o/r; gh -R \"$repo\" pr create --title x",
+		"flag=-X; gh api \"$flag\" POST repos/a/b/forks",
+		"field=-f; gh api repos/a/b/issues \"$field\" title=x",
+		"exec -a gh gh api -X POST repos/a/b/issues -f title=x",
+		"git -c diff.external=\"gh api -X POST repos/a/b/issues -f title=x\" diff HEAD^ HEAD",
+		"gh issue create --title x --body x",
+		"gh release create v1.2.3",
+		"gh repo delete o/r --yes",
+		"gh issue close 123",
+		"run=\"repos/o/r/issues -f title=x\"; gh api $run",
+		"run=\"repos/o/r/issues -X POST\"; gh api $run",
+		"gh api repos/o/r/issues -ftitle=x",
+		"gh api repos/o/r/issues -Ftitle=x",
+		"git config diff.external \"f() { gh api -X POST repos/o/r/issues -f title=x; }; f\"",
+		"git config credential.helper \"f() { gh api -X POST repos/o/r/issues -f title=x; }; f\"",
+		"filter=\".login -f title=x\"; gh api repos/o/r/issues -q $filter",
+		"value=\"x -X POST\"; gh api -X GET repos/o/r/issues -ftitle=$value",
+		"value=\"x --method POST\"; gh api --method GET repos/o/r/issues --field=title=$value",
+		"repo=\"o/r create --title\"; gh pr --repo $repo list",
+		"repo=\"o/r comment 123 --body\"; gh pr -R $repo view",
+		"payload=\"x gh api -X POST repos/o/r/issues -f title=x\" && env PAYLOAD=$payload",
+		"argv=\"gh gh api -X POST repos/o/r/issues -f title=x\" && exec -a $argv",
+		"xargs -a payload gh api",
+		"printf -- '-X POST repos/o/r/issues -f title=x' | xargs gh api",
+		"GIT_EDITOR=\"f() { gh api -X POST repos/o/r/issues -f title=x; }; f\" git config --edit",
+		"editor=\"gh api -X POST repos/o/r/issues -f title=x\"; GIT_EDITOR=\"$editor\" git config --edit",
+		"git config edit",
+		"xargs gh api",
+		"xargs -- gh api -X POST repos/o/r/issues -f title=x",
+		"env -- FOO=bar gh api -X POST repos/o/r/issues -f title=x",
+		"env -- GIT_EDITOR=evil git config --edit",
+		"command -- xargs gh api",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=\"push origin main\" git p",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=\"!gh api -X POST repos/o/r/issues -f title=x\" git p",
+		"bash -c 'sub=push; git \"$sub\" origin main'",
+		"echo 'gh api -X POST repos/o/r/issues -f title=x' | FOO=x bash",
+		"echo 'gh api -X POST repos/o/r/issues -f title=x' | FOO=x bash # `",
+		"time git push origin main",
+		"time bash -c 'sub=push; git \"$sub\" origin main'",
+		"echo 'gh api -X POST repos/o/r/issues -f title=x' | time bash",
+		"{ git push origin main; }",
+		"if true; then gh api -X POST repos/o/r/issues -f title=x; fi",
+		"git -c protocol.ext.allow=always ls-remote 'ext::gh api -X POST repos/o/r/issues -f title=x'",
+		"git config --file .git/config alias.p 'push origin main' && git p",
+		"git push --follow-tags origin feat/guard-test",
+		"printf 'origin main\\n' | xargs nice git push",
+		"echo 'git push origin main' |& bash",
+		"CMD=push; echo `date`; git $CMD",
+		"G=git; P=push; echo `x`; $G $P origin main",
 	]) {
 		expect(flow.beforeTool({ toolCallId: `b-blk-${blockedCmd}`, toolName: "bash", input: { command: blockedCmd } })).toMatchObject({
 			allow: false,
 			reason: "workflow-guard",
 		});
 	}
+	expect(flow.beforeTool({ toolCallId: "b-git-remote-ro", toolName: "bash", input: { command: "git remote -v" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-git-remote-bare", toolName: "bash", input: { command: "git remote" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-xargs-grep", toolName: "bash", input: { command: "find src -name '*.ts' | xargs grep foo" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-and-env", toolName: "bash", input: { command: "git pull && env NODE_ENV=production npm run build" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-and-time", toolName: "bash", input: { command: "true && time npm test" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-and-eval", toolName: "bash", input: { command: "true && eval 'npm test'" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-git-gpg", toolName: "bash", input: { command: "git -c commit.gpgsign=false commit -m ok" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-subshell-cd", toolName: "bash", input: { command: "(cd apps/desktop && bun test)" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-subshell-git-ro", toolName: "bash", input: { command: "(cd apps/desktop && git status)" } }).allow).toBe(true);
 	expect(flow.beforeTool({ toolCallId: "b-gh-pr-ro", toolName: "bash", input: { command: "gh pr list --limit 5" } }).allow).toBe(true);
 	expect(flow.beforeTool({ toolCallId: "b-gh-ro", toolName: "bash", input: { command: "gh api repos/a/b/actions/runs" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-gh-ver", toolName: "bash", input: { command: "gh --version" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-gh-pr-help", toolName: "bash", input: { command: "gh pr --help" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-gh-api-help", toolName: "bash", input: { command: "gh api --help" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-gh-issue-view", toolName: "bash", input: { command: "gh issue view 123" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-gh-run-list", toolName: "bash", input: { command: "gh run list --limit 5" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-gh-release-list", toolName: "bash", input: { command: "gh release list" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-git-config-get", toolName: "bash", input: { command: "git config --get remote.origin.url" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-git-config-bare", toolName: "bash", input: { command: "git config remote.origin.url" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-gh-sub1", toolName: "bash", input: { command: "set -e; test \"$(gh api user --jq .login)\" = dariandeng; pnpm release -- --mode ci" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-gh-sub2", toolName: "bash", input: { command: "set -e; gh run view 46872055511 --repo Plaud-AI/plaud-web --jq 'if .headSha != \"abc\" | not then error(\"x\") else . end'" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-gh-sub3", toolName: "bash", input: { command: "set -e; run=repos/o/r/actions/runs/1; while :; do if data=$(gh api \"$run\" --jq '[.status, (.conclusion // \"\"), .head_sha] | @tsv'); then break; fi; done" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-gh-sq", toolName: "bash", input: { command: "echo '$(gh api -X POST repos/a/b/issues)'" } }).allow).toBe(true);
 	expect(flow.beforeTool({ toolCallId: "b-test", toolName: "bash", input: { command: "bun test" } }).allow).toBe(true);
 
 	// Crossing 55% latches FINALIZING_SLICE in soft-wrap mode: edit/write stay allowed below 75% so handoff prep/commit is never blocked!
@@ -268,6 +366,10 @@ test("implementation enforces bash workflow guard, FINALIZING_SLICE wrap-up, hos
 		currentState: "s1 committed, s2 pending",
 	}, "chk-1");
 	expect(flow.beforeTool({ toolCallId: "e-after-chk", toolName: "edit" })).toMatchObject({
+		allow: false,
+		reason: "checkpoint-saved-awaiting-clear",
+	});
+	expect(flow.beforeTool({ toolCallId: "rq-after-chk", toolName: "feat_flow_request", input: { sliceUpdate: { sliceId: "s2", status: "partial" } } })).toMatchObject({
 		allow: false,
 		reason: "checkpoint-saved-awaiting-clear",
 	});
@@ -749,6 +851,21 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 		input: { body: "x" },
 	})).toMatchObject({ allow: false, reason: "workflow-guard" });
 
+	// A delivered run that latches wrap-up and saves a checkpoint MUST lock the post-delivery Linear writes too.
+	pct = 65;
+	await wtFlow.onContextSample();
+	await wtFlow.request({ kind: "checkpoint", reason: "context-wrap-up", activeSliceId: null, currentState: "delivered" }, "chk-post-delivery");
+	expect(wtFlow.beforeTool({
+		toolCallId: "lin-iss-after-chk",
+		toolName: "mcp__linear_save_issue",
+		input: { id: "DESK-77", state: "In Review" },
+	})).toMatchObject({ allow: false, reason: "checkpoint-saved-awaiting-clear" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "lin-cmt-after-chk",
+		toolName: "mcp__linear_save_comment",
+		input: { issueId: "DESK-77", body: "late comment" },
+	})).toMatchObject({ allow: false, reason: "checkpoint-saved-awaiting-clear" });
+
 	await wtFlow.command("finish", "close");
 	expect(closedWorkspaces).toEqual(["ws-close-1"]);
 });
@@ -1140,4 +1257,111 @@ test("v0.2.16: developer-confirmed boundaries.amend updates decisions/scope/docs
 		&& p.includes("Mid-Implementation Human-Confirmed Revisions:")
 		&& p.includes("Store app-specific notarization password in build script (dev-approved)")
 	)).toBe(true);
+});
+
+test("v0.2.17: plan.amend/boundaries.amend preserve unchanged partial slices, clear changed specs, and verifySliceDone accepts distinct commits in base..HEAD", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	await git(fixture.seed, ["push", "origin", "main:staging"]);
+	await git(fixture.source, ["fetch", "origin"]);
+	const loc = await inspectRepository(fixture.source);
+	await saveProject(loc.commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "staging", remote: "origin", startRef: "origin/staging", worktreeRoot: "../wts" },
+		github: { repository: "acme/app" },
+		linear: { mode: "disabled" },
+	}, 0);
+
+	const launcher = createFlow(makeHost(fixture.source));
+	flows.push(launcher);
+	await launcher.lifecycle({ type: "session_start" });
+	await launcher.command("start", "v0217-slices");
+	const wt = join(fixture.source, "..", "wts", "v0217-slices");
+
+	const wtFlow = createFlow(makeHost(wt, {
+		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined },
+	}));
+	flows.push(wtFlow);
+	await wtFlow.lifecycle({ type: "session_start" });
+
+	await wtFlow.request({
+		kind: "plan",
+		scope: "a.ts, b.ts, c.ts",
+		summary: "Small 3-slice test",
+		profile: deriveRequirementProfile({
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["a.ts"],
+		}),
+		plan: {
+			activities: [],
+			slices: [
+				{ id: "s1", behavior: "step 1", test: "bun test 1", dependsOn: [] },
+				{ id: "s2", behavior: "step 2", test: "bun test 2", dependsOn: ["s1"] },
+				{ id: "s3", behavior: "step 3", test: "bun test 3", dependsOn: ["s2"] },
+			],
+			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
+		},
+	}, "p17");
+	await wtFlow.command("approve", "");
+
+	// Commit s2 FIRST (c2), then commit s1 LATER (c1 on HEAD), mirroring out-of-order commits in DESK-1328!
+	await writeFile(join(wt, "b.ts"), "export const b = 1;\n");
+	await git(wt, ["add", "b.ts"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: s2 first"]);
+	const shaS2 = (await git(wt, ["rev-parse", "HEAD"])).trim();
+	await wtFlow.request({
+		kind: "slice.update",
+		sliceId: "s2",
+		status: "partial",
+		commitSha: shaS2.slice(0, 8),
+		testProof: "s2 verified on its branch commit",
+		remaining: "waiting on s1",
+	}, "su-s2-partial");
+	await wtFlow.request({
+		kind: "slice.update",
+		sliceId: "s3",
+		status: "partial",
+		testProof: "s3 pre-check",
+		remaining: "will change",
+	}, "su-s3-partial");
+
+	// Append s4 via plan.amend while editing s3's behavior -> s2 preserves partial proof/sha, s3 clears stale proof because behavior changed!
+	await wtFlow.request({
+		kind: "plan.amend",
+		summary: "Add s4",
+		plan: {
+			activities: [],
+			slices: [
+				{ id: "s1", behavior: "step 1", test: "bun test 1", dependsOn: [] },
+				{ id: "s2", behavior: "step 2", test: "bun test 2", dependsOn: ["s1"] },
+				{ id: "s3", behavior: "step 3 UPDATED", test: "bun test 3", dependsOn: ["s2"] },
+				{ id: "s4", behavior: "step 4", test: "bun test 4", dependsOn: ["s3"] },
+			],
+			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
+		},
+	}, "amend-preserve");
+	const afterAmend = wtFlow.context().view!;
+	expect(afterAmend.plan?.slices[1]?.status).toBe("partial");
+	expect(afterAmend.plan?.slices[1]?.commitSha).toBe(shaS2.slice(0, 8));
+	expect(afterAmend.plan?.slices[1]?.testProof).toBe("s2 verified on its branch commit");
+	expect(afterAmend.plan?.slices[2]?.status).toBe("partial");
+	expect(afterAmend.plan?.slices[2]?.testProof).toBeNull();
+
+	// Commit s1 on HEAD, close s1 with HEAD, then retroactively close s2 with its earlier distinct commit shaS2!
+	await writeFile(join(wt, "a.ts"), "export const a = 1;\n");
+	await git(wt, ["add", "a.ts"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: s1 on head"]);
+	const shaS1 = (await git(wt, ["rev-parse", "HEAD"])).trim();
+	wtFlow.recordToolOutcome("chk-s1", "bash", { command: "bun test" }, false);
+	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done", commitSha: shaS1.slice(0, 8) }, "su-s1-done");
+	// Reusing s1's short/full SHA for s2 MUST fail; passing s2's distinct commit shaS2 succeeds and resolves full 40-char SHA!
+	await expect(wtFlow.request({ kind: "slice.update", sliceId: "s2", status: "done", commitSha: shaS1 }, "su-s2-dup"))
+		.rejects.toThrow(/distinct commit/i);
+	wtFlow.recordToolOutcome("chk-s2", "bash", { command: "bun test" }, false);
+	await wtFlow.request({ kind: "slice.update", sliceId: "s2", status: "done", commitSha: shaS2.slice(0, 8) }, "su-s2-done");
+	const finalView = wtFlow.context().view!;
+	expect(finalView.plan?.slices[0]?.status).toBe("done");
+	expect(finalView.plan?.slices[0]?.commitSha).toBe(shaS1);
+	expect(finalView.plan?.slices[1]?.status).toBe("done");
+	expect(finalView.plan?.slices[1]?.commitSha).toBe(shaS2);
 });

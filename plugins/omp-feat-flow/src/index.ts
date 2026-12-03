@@ -118,6 +118,17 @@ async function readInstalledReleaseForCwd(cwd: string): Promise<{ buildId: strin
 	}
 }
 
+export const INPUT_ESCAPE_RE = /^\/(?:clear|new|exit|quit|compact|btw|status|model|help|feat-flow-(?:status|sync|update|start|approve|finish))(?:\s|$)/i;
+
+export function blocksInteractiveInput(
+	view: { contextWrapUp?: { checkpointed: boolean } | null } | null | undefined,
+	text: string,
+	source: string,
+): boolean {
+	if (source !== "interactive" || !view?.contextWrapUp?.checkpointed) return false;
+	return !INPUT_ESCAPE_RE.test(text.trim());
+}
+
 export default function featFlow(pi: ExtensionAPI): void {
 	const processInstanceId = randomUUID();
 	let sessionId = "";
@@ -489,6 +500,23 @@ export default function featFlow(pi: ExtensionAPI): void {
 			}
 		}
 		return;
+	});
+
+	pi.on("input", async (event, ctx) => {
+		if (agentKindOf(ctx) !== "main") return;
+		context = ctx;
+		await start(ctx);
+		const view = controller().context().view;
+		// Never trap a session whose readiness is not ready: an unsettled external operation must stay reachable.
+		if (view?.readiness !== "ready") return;
+		if (!blocksInteractiveInput(view, event.text, event.source)) return;
+		const threshold = Math.round(view.contextWrapUp!.thresholdPct);
+		ctx.ui.notify(
+			`Context usage 超过 ${threshold}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`,
+			"warning",
+		);
+		refreshUI(ctx);
+		return { handled: true };
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
@@ -964,7 +992,17 @@ export default function featFlow(pi: ExtensionAPI): void {
 				if (!params.signals) {
 					throw new Error("Updating boundaries or scope during implementation requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices) so security/performance review requirements stay up to date.");
 				}
-				const grilled = await resolveBoundaries();
+				let grilled;
+				if (params.boundaries !== undefined) {
+					const submitted = params.boundaries.decided as BoundaryDecision[];
+					const existing = controller().context().view?.grilling?.decided ?? [];
+					const merged = existing.length > 0 && submitted.length > 0 && submitted.length < 5
+						? [...submitted, ...existing.filter(e => !submitted.some(s => s.category === e.category))]
+						: submitted;
+					grilled = grillFromConversation(merged, []);
+				} else {
+					grilled = await resolveBoundaries();
+				}
 				intent = {
 					kind: "boundaries.amend",
 					decided: grilled.decided,

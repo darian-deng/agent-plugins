@@ -477,13 +477,13 @@ test("plan.amend preserves approvedScope on rejection/restart, enforces immutabl
 	expect(brief).toContain("invalid_grant");
 	expect(buildStagePrompt(wtFlow.context().view!, undefined, null)).toContain("scout");
 
-	// Complete s1 and verify 45% advisory is visible on outcome/flow
+	// Complete s1 below wrapUpPct (55%) without legacy betweenSlicePct noise; checkpoint wrap-up activates only >=55%
 	await writeFile(join(wt, "s1.txt"), "s1\n");
 	await git(wt, ["add", "s1.txt"]);
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "s1"]);
 	wtFlow.recordToolOutcome("chk1", "bash", { command: "bun test" }, false);
 	const s1Outcome = await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su1");
-	expect(s1Outcome.advisory).toContain("48%");
+	expect(s1Outcome.advisory).toBeUndefined();
 
 	// Reject mutating a completed slice in plan.amend
 	await expect(wtFlow.request({

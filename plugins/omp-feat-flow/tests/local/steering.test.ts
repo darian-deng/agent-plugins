@@ -192,7 +192,7 @@ test("buildStageWidget renders 2-line above-editor guidance across all stages wi
 	const wrapSaved = buildStageWidget(baseView({
 		contextWrapUp: { mode: "finalizing_slice", atPct: 58, thresholdPct: 55, latchedAtRevision: 3, checkpointed: true },
 	}), undefined);
-	expect(wrapSaved.lines[1]).toContain("将自动继续");
+	expect(wrapSaved.lines[1]).toContain("输入 /clear 清空后会自动续跑");
 
 	const autoResumeWidget = buildStageWidget(baseView(), undefined, { autoResuming: true });
 	expect(autoResumeWidget.lines[1]).toContain("正在从断点自动接续");
@@ -249,7 +249,7 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	}), { tokens: 61000, contextWindow: 100000, percent: 61 }, "/packs/m");
 	expect(wrapUpPrompt).toContain("FINALIZING_SLICE");
 	expect(wrapUpPrompt).toContain("checkpoint");
-	expect(wrapUpPrompt).toContain(">=55%");
+	expect(wrapUpPrompt).toContain(">=60%");
 	expect(wrapUpPrompt).toContain("75%");
 
 	const deliveredPrompt = buildStagePrompt(baseView({

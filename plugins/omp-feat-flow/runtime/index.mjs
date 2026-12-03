@@ -4135,7 +4135,7 @@ var projectConfigSchemaV2 = external_exports.object({
   }).strict().optional(),
   context: external_exports.object({
     stageClearPct: external_exports.number().int().min(10).max(50).default(25),
-    betweenSlicePct: external_exports.number().int().min(25).max(70).default(45),
+    betweenSlicePct: external_exports.number().int().min(25).max(70).optional(),
     wrapUpPct: external_exports.number().int().min(40).max(85).default(55)
   }).strict().optional()
 }).strict();
@@ -6154,20 +6154,28 @@ var RunKernel = class _RunKernel {
                   throw new Error(`Cannot rewrite completed slice "${prev.id}" in boundary/plan update; preserve completed slices verbatim.`);
                 }
               }
+              const prevNonDoneById = new Map(state.plan.slices.filter((s) => s.status !== "done").map((s) => [s.id, s]));
               const stagedSlices = intent.plan.slices.map((s, idx) => {
                 const donePrev = idx < doneSlices.length ? doneSlices[idx] : null;
-                return donePrev ? {
+                if (donePrev) {
+                  return {
+                    ...s,
+                    status: "done",
+                    commitSha: donePrev.commitSha ?? null,
+                    testProof: donePrev.testProof ?? null,
+                    remaining: donePrev.remaining ?? null
+                  };
+                }
+                const prevNonDone = prevNonDoneById.get(s.id);
+                const sameSpec = Boolean(
+                  prevNonDone && prevNonDone.behavior === s.behavior && prevNonDone.test === s.test && prevNonDone.dependsOn.length === s.dependsOn.length && prevNonDone.dependsOn.every((dep, depIdx) => dep === s.dependsOn[depIdx])
+                );
+                return {
                   ...s,
-                  status: "done",
-                  commitSha: donePrev.commitSha ?? null,
-                  testProof: donePrev.testProof ?? null,
-                  remaining: donePrev.remaining ?? null
-                } : {
-                  ...s,
-                  status: "pending",
-                  commitSha: null,
-                  testProof: null,
-                  remaining: null
+                  status: prevNonDone?.status ?? "pending",
+                  commitSha: sameSpec ? prevNonDone?.commitSha ?? null : null,
+                  testProof: sameSpec ? prevNonDone?.testProof ?? null : null,
+                  remaining: sameSpec ? prevNonDone?.remaining ?? null : null
                 };
               });
               stagedPlan = { ...intent.plan, slices: stagedSlices };
@@ -6287,20 +6295,28 @@ var RunKernel = class _RunKernel {
                 throw new Error(`Cannot rewrite completed slice "${prev.id}" in plan.amend; preserve completed slices verbatim.`);
               }
             }
+            const prevNonDoneById = new Map(state.plan.slices.filter((s) => s.status !== "done").map((s) => [s.id, s]));
             const stagedSlices = intent.plan.slices.map((s, idx) => {
               const donePrev = idx < doneSlices.length ? doneSlices[idx] : null;
-              return donePrev ? {
+              if (donePrev) {
+                return {
+                  ...s,
+                  status: "done",
+                  commitSha: donePrev.commitSha ?? null,
+                  testProof: donePrev.testProof ?? null,
+                  remaining: donePrev.remaining ?? null
+                };
+              }
+              const prevNonDone = prevNonDoneById.get(s.id);
+              const sameSpec = Boolean(
+                prevNonDone && prevNonDone.behavior === s.behavior && prevNonDone.test === s.test && prevNonDone.dependsOn.length === s.dependsOn.length && prevNonDone.dependsOn.every((dep, depIdx) => dep === s.dependsOn[depIdx])
+              );
+              return {
                 ...s,
-                status: "done",
-                commitSha: donePrev.commitSha ?? null,
-                testProof: donePrev.testProof ?? null,
-                remaining: donePrev.remaining ?? null
-              } : {
-                ...s,
-                status: "pending",
-                commitSha: null,
-                testProof: null,
-                remaining: null
+                status: prevNonDone?.status ?? "pending",
+                commitSha: sameSpec ? prevNonDone?.commitSha ?? null : null,
+                testProof: sameSpec ? prevNonDone?.testProof ?? null : null,
+                remaining: sameSpec ? prevNonDone?.remaining ?? null : null
               };
             });
             const stagedPlan = { ...intent.plan, slices: stagedSlices };
@@ -6356,13 +6372,21 @@ var RunKernel = class _RunKernel {
             if (sliceIdx < 0) throw new Error(`Unknown slice: ${intent.sliceId}`);
             const slice = state.plan.slices[sliceIdx];
             const firstIncompleteIdx = state.plan.slices.findIndex((s) => s.status !== "done");
+            if (intent.commitSha !== void 0 && intent.commitSha !== null && !/^[a-f0-9]{7,64}$/i.test(intent.commitSha.trim())) {
+              throw new Error(`Slice commitSha ${intent.commitSha || "(empty)"} must be a valid hex commit SHA.`);
+            }
             if (intent.status === "done") {
               if (firstIncompleteIdx >= 0 && sliceIdx !== firstIncompleteIdx) {
                 const expectedId = state.plan.slices[firstIncompleteIdx].id;
                 throw new Error(`Slices must complete sequentially; finish slice "${expectedId}" before marking "${intent.sliceId}" done.`);
               }
               if (intent.commitSha) {
-                const duplicateCommit = state.plan.slices.some((other) => other.id !== slice.id && other.status === "done" && other.commitSha === intent.commitSha);
+                const targetSha = intent.commitSha.trim().toLowerCase();
+                const duplicateCommit = state.plan.slices.some((other) => {
+                  if (other.id === slice.id || other.status !== "done" || !other.commitSha) return false;
+                  const oSha = other.commitSha.trim().toLowerCase();
+                  return oSha === targetSha || oSha.length >= 7 && targetSha.length >= 7 && (oSha.startsWith(targetSha) || targetSha.startsWith(oSha));
+                });
                 if (duplicateCommit) {
                   throw new Error(`Slice ${intent.sliceId} cannot reuse commit ${intent.commitSha.slice(0, 12)} already claimed by another slice.`);
                 }
@@ -7802,12 +7826,130 @@ function isAllowedPostDeliveryLinearCall(toolName, input, boundIdentifier, bound
   }
   return false;
 }
-var ALLOWED_FEATURE_PUSH_FLAGS = { "-u": true, "--set-upstream": true, "-v": true, "--verbose": true, "-q": true, "--quiet": true, "--porcelain": true };
+var ALLOWED_FEATURE_PUSH_FLAGS = { "-u": true, "--set-upstream": true, "-v": true, "--verbose": true, "-q": true, "--quiet": true, "--porcelain": true, "-n": true, "--dry-run": true, "--atomic": true };
 var GH_PR_READ_ONLY_SUBCOMMANDS = { list: true, ls: true, view: true, diff: true, status: true, checks: true };
 var MUTATING_HTTP_METHODS = { POST: true, PUT: true, PATCH: true, DELETE: true };
 var BLOCKED_GIT_REMOTE_SUBCOMMANDS = { add: true, "set-url": true, rename: true, remove: true, rm: true };
-var SHELL_WRAPPERS = { sh: true, bash: true, zsh: true, dash: true, ksh: true, env: true, command: true, nohup: true, eval: true, exec: true, xargs: true, sudo: true };
-var REMOTE_MUTATION_HINT_RE = /\b(?:git\b[^;&|\n]*\bpush|send-pack|gh\s+(?:pr|api))\b/i;
+var SHELL_WRAPPERS = { sh: true, bash: true, zsh: true, dash: true, ksh: true, env: true, command: true, nohup: true, eval: true, exec: true, xargs: true, sudo: true, time: true };
+var REMOTE_MUTATION_HINT_RE = /\b(?:git\b[^;&|\n]*\bpush|send-pack|gh\b)\b/i;
+var GH_GLOBAL_VALUE_FLAGS = { "-R": true, "--repo": true, "--hostname": true, "-H": true };
+var SUB_SENTINEL = "\0sub\0";
+var DYN_SENTINEL = "\0dyn\0";
+var UNQUOTED_SUB_SENTINEL = "\0usub\0";
+var UNQUOTED_DYN_SENTINEL = "\0udyn\0";
+var hasDynamicToken = (token) => token.includes(SUB_SENTINEL) || token.includes(DYN_SENTINEL) || token.includes(UNQUOTED_SUB_SENTINEL) || token.includes(UNQUOTED_DYN_SENTINEL);
+var hasUnquotedDynamicToken = (token) => token.includes(UNQUOTED_SUB_SENTINEL) || token.includes(UNQUOTED_DYN_SENTINEL);
+var ENV_VALUE_FLAGS = { "-u": true, "--unset": true, "-C": true, "--chdir": true, "-a": true, "--argv0": true };
+var ENV_BOOL_FLAGS = { "-i": true, "--ignore-environment": true, "-0": true, "--null": true, "-v": true, "--debug": true };
+var SUDO_VALUE_FLAGS = { "-u": true, "--user": true, "-g": true, "--group": true, "-h": true, "--host": true, "-p": true, "--prompt": true, "-r": true, "--role": true, "-t": true, "--type": true, "-C": true, "--close-from": true, "-D": true, "--chdir": true };
+var SUDO_BOOL_FLAGS = { "-n": true, "--non-interactive": true, "-E": true, "--preserve-env": true, "-H": true, "--set-home": true, "-P": true, "--preserve-groups": true, "-k": true, "--reset-timestamp": true, "-K": true, "-b": true, "--background": true, "-s": true, "--shell": true, "-i": true, "--login": true };
+var XARGS_VALUE_FLAGS = { "-I": true, "-L": true, "-n": true, "-P": true, "-s": true, "-E": true, "-d": true, "-a": true, "--arg-file": true };
+var XARGS_BOOL_FLAGS = { "-0": true, "--null": true, "-r": true, "--no-run-if-empty": true, "-t": true, "--verbose": true, "-p": true, "--interactive": true, "-x": true, "--exit": true };
+var XARGS_SAFE_TAIL_COMMANDS = {
+  grep: true,
+  rg: true,
+  egrep: true,
+  fgrep: true,
+  wc: true,
+  head: true,
+  tail: true,
+  cat: true,
+  sort: true,
+  uniq: true,
+  cut: true,
+  tr: true,
+  ls: true,
+  stat: true,
+  file: true,
+  basename: true,
+  dirname: true,
+  realpath: true,
+  readlink: true,
+  md5: true,
+  md5sum: true,
+  shasum: true,
+  sha256sum: true,
+  echo: true,
+  printf: true,
+  test: true,
+  "[": true
+};
+var EXEC_VALUE_FLAGS = { "-a": true };
+var EXEC_BOOL_FLAGS = { "-c": true, "-l": true };
+var SHELL_GROUPING_HEADS = {
+  "{": true,
+  "}": true,
+  "(": true,
+  ")": true,
+  if: true,
+  then: true,
+  elif: true,
+  else: true,
+  fi: true,
+  while: true,
+  until: true,
+  do: true,
+  done: true,
+  for: true,
+  case: true,
+  in: true,
+  esac: true
+};
+var DANGEROUS_ENV_ASSIGN_RE = /^(?:GIT_[A-Z0-9_]*(?:EDITOR|PAGER|DIFF|SSH_COMMAND|CONFIG)[A-Z0-9_]*|EDITOR|VISUAL|PAGER)=/i;
+var GIT_CONFIG_VALUE_FLAGS = { "-f": true, "--file": true, "--blob": true, "--type": true };
+var GIT_SAFE_CONFIG_KEYS = {
+  "user.name": true,
+  "user.email": true,
+  "commit.gpgsign": true,
+  "tag.gpgsign": true,
+  "core.autocrlf": true,
+  "core.filemode": true,
+  "core.ignorecase": true,
+  "core.quotepath": true,
+  "advice.detachedhead": true,
+  "color.ui": true,
+  "merge.ff": true,
+  "pull.rebase": true,
+  "push.autosetupremote": true,
+  "rerere.enabled": true
+};
+var GH_READ_ONLY_TOP_LEVEL = {
+  api: true,
+  pr: true,
+  run: true,
+  issue: true,
+  release: true,
+  repo: true,
+  search: true,
+  status: true,
+  auth: true,
+  browse: true,
+  config: true,
+  gist: true,
+  label: true,
+  workflow: true,
+  cache: true,
+  secret: true,
+  variable: true,
+  help: true,
+  completion: true,
+  license: true,
+  version: true
+};
+var GH_READ_ONLY_FAMILY_SUBCOMMANDS = {
+  run: { list: true, view: true },
+  issue: { list: true, view: true, status: true },
+  release: { list: true, view: true },
+  repo: { list: true, view: true, browse: true },
+  gist: { list: true, view: true },
+  label: { list: true },
+  config: { get: true, list: true },
+  workflow: { list: true, view: true },
+  cache: { list: true },
+  secret: { list: true },
+  variable: { list: true },
+  auth: { status: true, token: true }
+};
 function commandBase(raw) {
   const lower = raw.toLowerCase();
   return lower.includes("/") ? lower.slice(lower.lastIndexOf("/") + 1) : lower;
@@ -7870,29 +8012,137 @@ function isAllowedSingleFeaturePushSegment(tokens, allowed) {
   ]);
   return allowedRefspecs.has(refspec);
 }
-function segmentHasDisallowedGitOrGhMutation(tokens) {
+function segmentHasDisallowedGitOrGhMutation(tokens, depth = 0) {
   if (tokens.length === 0) return false;
   let idx = 0;
-  while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx])) idx += 1;
+  while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx])) {
+    if (DANGEROUS_ENV_ASSIGN_RE.test(tokens[idx]) || hasUnquotedDynamicToken(tokens[idx])) return true;
+    idx += 1;
+  }
   while (idx < tokens.length && SHELL_WRAPPERS[commandBase(tokens[idx])] === true) {
     const wrapper = commandBase(tokens[idx]);
-    if (wrapper === "sh" || wrapper === "bash" || wrapper === "zsh" || wrapper === "dash" || wrapper === "ksh" || wrapper === "eval") {
-      const restText = tokens.slice(idx + 1).join(" ").replace(/["'`\\]/g, "");
-      if (REMOTE_MUTATION_HINT_RE.test(restText)) return true;
+    if (wrapper === "eval") {
+      const script = tokens.slice(idx + 1).join(" ").replace(/["'`\\]/g, "");
+      if (REMOTE_MUTATION_HINT_RE.test(script) || isRemoteGitOrGhCommand(script, void 0, depth + 1)) return true;
+    } else if (wrapper === "sh" || wrapper === "bash" || wrapper === "zsh" || wrapper === "dash" || wrapper === "ksh") {
+      const args = tokens.slice(idx + 1);
+      let script;
+      for (let a = 0; a < args.length; a += 1) {
+        const arg = args[a];
+        if (arg === "-c" || arg === "--command") {
+          script = args[a + 1] ?? "";
+          break;
+        }
+        if (arg.startsWith("--command=")) {
+          script = arg.slice("--command=".length);
+          break;
+        }
+        if (arg.startsWith("-c") && arg.length > 2) {
+          script = arg[2] === "=" ? arg.slice(3) : arg.slice(2);
+          break;
+        }
+      }
+      if (script !== void 0) {
+        if (!script || isRemoteGitOrGhCommand(script, void 0, depth + 1)) return true;
+      } else {
+        const restText = args.join(" ").replace(/["'`\\]/g, "");
+        if (REMOTE_MUTATION_HINT_RE.test(restText)) return true;
+      }
     }
     idx += 1;
-    while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx])) idx += 1;
-    while (idx < tokens.length && (wrapper === "env" || wrapper === "command" || wrapper === "nohup" || wrapper === "xargs" || wrapper === "sudo") && tokens[idx].startsWith("-")) {
+    while (idx < tokens.length) {
+      const cur = tokens[idx];
+      if (DANGEROUS_ENV_ASSIGN_RE.test(cur) || hasUnquotedDynamicToken(cur)) return true;
+      if (ENV_ASSIGN_RE.test(cur)) {
+        idx += 1;
+        continue;
+      }
+      if (!cur.startsWith("-") || cur === "-") break;
+      if (cur === "--") {
+        idx += 1;
+        continue;
+      }
+      if (wrapper === "env") {
+        if (ENV_VALUE_FLAGS[cur] === true) {
+          if (hasUnquotedDynamicToken(tokens[idx + 1] ?? "")) return true;
+          idx += 2;
+          continue;
+        }
+        if (ENV_BOOL_FLAGS[cur] === true || cur.startsWith("--unset=") || cur.startsWith("--chdir=") || cur.startsWith("--argv0=")) {
+          idx += 1;
+          continue;
+        }
+        return true;
+      }
+      if (wrapper === "sudo") {
+        if (SUDO_VALUE_FLAGS[cur] === true) {
+          if (hasUnquotedDynamicToken(tokens[idx + 1] ?? "")) return true;
+          idx += 2;
+          continue;
+        }
+        if (SUDO_BOOL_FLAGS[cur] === true || cur.startsWith("--user=") || cur.startsWith("--group=")) {
+          idx += 1;
+          continue;
+        }
+        return true;
+      }
+      if (wrapper === "exec") {
+        if (EXEC_VALUE_FLAGS[cur] === true) {
+          if (hasUnquotedDynamicToken(tokens[idx + 1] ?? "")) return true;
+          idx += 2;
+          continue;
+        }
+        if (EXEC_BOOL_FLAGS[cur] === true) {
+          idx += 1;
+          continue;
+        }
+        return true;
+      }
+      if (wrapper === "xargs") {
+        if (XARGS_VALUE_FLAGS[cur] === true) {
+          if (hasUnquotedDynamicToken(tokens[idx + 1] ?? "")) return true;
+          idx += 2;
+          continue;
+        }
+        if (XARGS_BOOL_FLAGS[cur] === true || cur.startsWith("--arg-file=") || /^-[ILnPsEda].+/.test(cur)) {
+          idx += 1;
+          continue;
+        }
+        return true;
+      }
       idx += 1;
+    }
+    if (wrapper === "xargs") {
+      const tailHead = commandBase(tokens[idx] ?? "");
+      if (!tailHead || hasDynamicToken(tailHead) || XARGS_SAFE_TAIL_COMMANDS[tailHead] !== true) return true;
     }
   }
   if (idx >= tokens.length) return false;
   const head = commandBase(tokens[idx]);
+  if (hasDynamicToken(head)) return true;
+  if (SHELL_GROUPING_HEADS[head] === true && REMOTE_MUTATION_HINT_RE.test(tokens.join(" "))) return true;
   if (head === "git") {
     let j = idx + 1;
     while (j < tokens.length) {
       const t = tokens[j];
-      if (t === "-C" || t === "-c" || t === "--git-dir" || t === "--work-tree" || t === "--namespace" || t === "--super-prefix" || t === "--config-env") {
+      if (hasDynamicToken(t)) return true;
+      if (t === "-c" || t === "--config-env") {
+        const val = tokens[j + 1] ?? "";
+        const key = val.slice(0, Math.max(0, val.indexOf("="))).toLowerCase();
+        if (!val || hasDynamicToken(val) || GIT_SAFE_CONFIG_KEYS[key] !== true) return true;
+        j += 2;
+        continue;
+      }
+      if (t.startsWith("-c") && t.length > 2 || t.startsWith("--config-env=")) {
+        const val = t.startsWith("-c") ? t.slice(2) : t.slice("--config-env=".length);
+        const key = val.slice(0, Math.max(0, val.indexOf("="))).toLowerCase();
+        if (!val || hasDynamicToken(val) || GIT_SAFE_CONFIG_KEYS[key] !== true) return true;
+        j += 1;
+        continue;
+      }
+      if (t === "-C" || t === "--git-dir" || t === "--work-tree" || t === "--namespace" || t === "--super-prefix") {
+        const val = tokens[j + 1] ?? "";
+        if (hasDynamicToken(val)) return true;
         j += 2;
         continue;
       }
@@ -7904,11 +8154,27 @@ function segmentHasDisallowedGitOrGhMutation(tokens) {
       if (sub === "push" || sub === "send-pack") return true;
       if (sub === "remote") {
         const remoteSub = tokens.slice(j + 1).find((a) => !a.startsWith("-"))?.toLowerCase() ?? "";
-        if (BLOCKED_GIT_REMOTE_SUBCOMMANDS[remoteSub] === true) return true;
+        if (remoteSub && (hasDynamicToken(remoteSub) || BLOCKED_GIT_REMOTE_SUBCOMMANDS[remoteSub] === true)) return true;
       }
       if (sub === "config") {
-        const cfgArgs = tokens.slice(j + 1).join(" ").toLowerCase();
-        if (/\bremote\.|\burl\.|pushurl|sshcommand|\balias\./.test(cfgArgs)) return true;
+        const cfgSlice = tokens.slice(j + 1);
+        if (cfgSlice.some(hasDynamicToken)) return true;
+        const nonFlags = [];
+        for (let k = 0; k < cfgSlice.length; k += 1) {
+          const a = cfgSlice[k];
+          if (GIT_CONFIG_VALUE_FLAGS[a] === true) {
+            k += 1;
+            continue;
+          }
+          if (a.startsWith("-")) continue;
+          nonFlags.push(a);
+        }
+        const hasWriteFlag = cfgSlice.some((a) => a === "--add" || a === "--set" || a === "--replace-all" || a === "--unset" || a === "--unset-all" || a === "--rename-section" || a === "--remove-section" || a === "--edit" || a === "-e") || nonFlags[0] === "edit";
+        const readOnly = !hasWriteFlag && (cfgSlice.some((a) => a === "--get" || a === "--get-all" || a === "--get-regexp" || a === "--list" || a === "-l") || nonFlags.length <= 1 || nonFlags[0] === "get" || nonFlags[0] === "list");
+        if (!readOnly) {
+          const key = (nonFlags[0] === "set" || nonFlags[0] === "unset" ? nonFlags[1] : nonFlags[0])?.toLowerCase() ?? "";
+          if (GIT_SAFE_CONFIG_KEYS[key] !== true) return true;
+        }
       }
       break;
     }
@@ -7916,62 +8182,326 @@ function segmentHasDisallowedGitOrGhMutation(tokens) {
   }
   if (head === "gh") {
     const args = tokens.slice(idx + 1);
-    const pos = args.filter((t) => !t.startsWith("-"));
-    if (pos[0] === "pr") {
-      const rest = pos.slice(1);
-      if (rest.length > 0 && !rest.some((p) => GH_PR_READ_ONLY_SUBCOMMANDS[p] === true)) return true;
+    const pos = [];
+    for (let k = 0; k < args.length; k += 1) {
+      const a = args[k];
+      if (GH_GLOBAL_VALUE_FLAGS[a] === true) {
+        k += 1;
+        continue;
+      }
+      if (a.startsWith("-")) continue;
+      pos.push(a);
     }
-    if (pos[0] === "api") {
+    const wantsHelp = args.some((a) => a === "--help" || a === "-h");
+    const wantsVersion = pos.length === 0 && args.some((a) => a === "--version" || a === "-v");
+    if ((wantsHelp || wantsVersion) && args.every((a) => !hasDynamicToken(a))) return false;
+    if (args.some(hasUnquotedDynamicToken)) return true;
+    const subCmd = pos[0] ?? "";
+    if (!subCmd || hasDynamicToken(subCmd)) return true;
+    if (subCmd === "pr") {
+      const prIdx = args.indexOf("pr");
+      let prSub = "";
+      for (let k = prIdx + 1; k < args.length; k += 1) {
+        const a = args[k];
+        if (GH_GLOBAL_VALUE_FLAGS[a] === true) {
+          k += 1;
+          continue;
+        }
+        if (a.startsWith("-")) continue;
+        prSub = a;
+        break;
+      }
+      return !prSub || hasDynamicToken(prSub) || GH_PR_READ_ONLY_SUBCOMMANDS[prSub] !== true;
+    }
+    if (subCmd === "api") {
+      const apiIdx = args.indexOf("api");
+      const rest = args.slice(apiIdx + 1);
+      const positionals = [];
       let sawGetMethod = false;
-      for (let k = 1; k < tokens.length; k += 1) {
-        const t = tokens[k];
-        const upper = t.toUpperCase();
+      let sawField = false;
+      for (let k = 0; k < rest.length; k += 1) {
+        const t = rest[k];
+        if (t === "--jq" || t === "-q") {
+          k += 1;
+          continue;
+        }
+        if (t.startsWith("--jq=") || t.startsWith("-q=")) continue;
         if (t === "-X" || t === "--method") {
-          const m = (tokens[k + 1] ?? "").toUpperCase();
+          const rawMethod = rest[k + 1] ?? "";
+          if (hasDynamicToken(rawMethod)) return true;
+          const m = rawMethod.toUpperCase();
           if (MUTATING_HTTP_METHODS[m] === true) return true;
           if (m === "GET") sawGetMethod = true;
           k += 1;
           continue;
         }
-        if (t.startsWith("-X") && MUTATING_HTTP_METHODS[upper.slice(2)] === true) return true;
-        if (t.startsWith("--method=")) {
-          const m = t.slice("--method=".length).toUpperCase();
+        if (t.startsWith("-X") && t.length > 2) {
+          const rawX = t[2] === "=" ? t.slice(3) : t.slice(2);
+          if (hasDynamicToken(rawX)) return true;
+          const m = rawX.toUpperCase();
           if (MUTATING_HTTP_METHODS[m] === true) return true;
           if (m === "GET") sawGetMethod = true;
           continue;
         }
-      }
-      if (!sawGetMethod) {
-        for (let k = 1; k < tokens.length; k += 1) {
-          const t = tokens[k];
-          if (t === "-f" || t === "-F" || t === "--field" || t === "--raw-field" || t === "--input" || t.startsWith("--field=") || t.startsWith("--raw-field=") || t.startsWith("--input=")) {
-            return true;
-          }
+        if (t.startsWith("--method=")) {
+          const rawMethod = t.slice("--method=".length);
+          if (hasDynamicToken(rawMethod)) return true;
+          const m = rawMethod.toUpperCase();
+          if (MUTATING_HTTP_METHODS[m] === true) return true;
+          if (m === "GET") sawGetMethod = true;
+          continue;
         }
+        if (t === "-f" || t === "-F" || t === "--field" || t === "--raw-field" || t === "--input" || t.startsWith("--field=") || t.startsWith("--raw-field=") || t.startsWith("--input=") || (t.startsWith("-f") || t.startsWith("-F")) && t.length > 2) {
+          sawField = true;
+          continue;
+        }
+        if (t.startsWith("-")) {
+          if (hasDynamicToken(t)) return true;
+          continue;
+        }
+        positionals.push(t);
       }
+      const dynamicPos = positionals.filter(hasDynamicToken);
+      if (dynamicPos.length > 0 && (positionals.length !== 1 || dynamicPos.length !== 1)) return true;
+      if (!sawGetMethod && sawField) return true;
+      return false;
+    }
+    if (GH_READ_ONLY_TOP_LEVEL[subCmd] !== true) return true;
+    const family = GH_READ_ONLY_FAMILY_SUBCOMMANDS[subCmd];
+    if (family) {
+      const familySub = pos[1] ?? "";
+      if (!familySub || hasDynamicToken(familySub) || family[familySub] !== true) return true;
     }
     return false;
   }
   return false;
 }
-function isRemoteGitOrGhCommand(cmd, allowedFeaturePush) {
-  if (/api\.linear\.app\/graphql/i.test(cmd)) return true;
-  const parsed = tokenizeAndSplitAndSegments(cmd);
-  if (parsed.ok) {
-    if (parsed.segments.length === 1 && isAllowedSingleFeaturePushSegment(parsed.segments[0], allowedFeaturePush)) {
-      return false;
+function splitShellSegmentsAndSubstitutions(raw) {
+  const segments = [];
+  const substitutions = [];
+  let curTokens = [];
+  let curTok = "";
+  let hasTok = false;
+  let inSingle = false;
+  let inDouble = false;
+  let unextractable = false;
+  let unquotedBacktick = false;
+  let nextSegPiped = false;
+  const pushTok = () => {
+    if (hasTok) {
+      curTokens.push(curTok);
+      curTok = "";
+      hasTok = false;
     }
-    return parsed.segments.some((seg) => segmentHasDisallowedGitOrGhMutation(seg));
+  };
+  const pushSeg = (nextPiped) => {
+    pushTok();
+    if (curTokens.length > 0) {
+      segments.push({ tokens: curTokens, pipedFromPrev: nextSegPiped });
+      curTokens = [];
+    }
+    nextSegPiped = nextPiped;
+  };
+  const readCommandSubstitution = (startIdx) => {
+    let depth = 1;
+    let subSingle = false;
+    let subDouble = false;
+    let i = startIdx + 1;
+    while (i < raw.length) {
+      const ch = raw[i];
+      const next = raw[i + 1] ?? "";
+      if (subSingle) {
+        if (ch === "'") subSingle = false;
+        i += 1;
+        continue;
+      }
+      if (subDouble) {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === "$" && next === "(") return null;
+        if (ch === "`") return null;
+        if (ch === '"') subDouble = false;
+        i += 1;
+        continue;
+      }
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === "'") {
+        subSingle = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        subDouble = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "`") return null;
+      if (ch === "$" && next === "(") return null;
+      if (ch === "(") {
+        depth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) return { body: raw.slice(startIdx + 1, i), endIdx: i };
+        i += 1;
+        continue;
+      }
+      i += 1;
+    }
+    return null;
+  };
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    const next = raw[i + 1] ?? "";
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else {
+        curTok += ch;
+        hasTok = true;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") {
+        if (next) {
+          curTok += next;
+          hasTok = true;
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "$" && next === "(") {
+        const sub = readCommandSubstitution(i + 1);
+        if (!sub) {
+          unextractable = true;
+          break;
+        }
+        substitutions.push(sub.body);
+        curTok += SUB_SENTINEL;
+        hasTok = true;
+        i = sub.endIdx;
+        continue;
+      }
+      if (ch === "`") {
+        unquotedBacktick = true;
+        unextractable = true;
+        break;
+      }
+      if (ch === '"') inDouble = false;
+      else {
+        if (ch === "$") curTok += DYN_SENTINEL;
+        curTok += ch;
+        hasTok = true;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      if (next) {
+        curTok += next;
+        hasTok = true;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      hasTok = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      hasTok = true;
+      continue;
+    }
+    if (ch === "$" && next === "(") {
+      const sub = readCommandSubstitution(i + 1);
+      if (!sub) {
+        unextractable = true;
+        break;
+      }
+      substitutions.push(sub.body);
+      curTok += UNQUOTED_SUB_SENTINEL;
+      hasTok = true;
+      i = sub.endIdx;
+      continue;
+    }
+    if (ch === "`") {
+      unquotedBacktick = true;
+      unextractable = true;
+      break;
+    }
+    if (ch === "(" || ch === ")") {
+      unextractable = true;
+      break;
+    }
+    if (ch === ";" || ch === "\n" || ch === "\r") {
+      pushSeg(false);
+      continue;
+    }
+    if (ch === "|") {
+      if (next === "|") {
+        pushSeg(false);
+        i += 1;
+      } else if (next === "&") {
+        pushSeg(true);
+        i += 1;
+      } else {
+        pushSeg(true);
+      }
+      continue;
+    }
+    if (ch === "&") {
+      pushSeg(false);
+      if (next === "&") i += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pushTok();
+      continue;
+    }
+    if (ch === "$") curTok += UNQUOTED_DYN_SENTINEL;
+    curTok += ch;
+    hasTok = true;
   }
-  for (const pipePart of cmd.split("|").slice(1)) {
-    const head = (pipePart.trim().split(/\s+/)[0] ?? "").replace(/^["']|["']$/g, "");
-    if (SHELL_WRAPPERS[commandBase(head)] === true && REMOTE_MUTATION_HINT_RE.test(cmd)) return true;
+  if (inSingle || inDouble || unextractable) {
+    return { unextractable: true, unquotedBacktick, segments: [], substitutions: [] };
   }
-  const fallbackSegments = cmd.split(/&&|\|\||;|\n|\|/);
-  for (const seg of fallbackSegments) {
-    if ((seg.includes("(") || seg.includes("`")) && REMOTE_MUTATION_HINT_RE.test(seg)) return true;
-    const tokens = seg.trim().split(/\s+/).map((t) => t.replace(/^["']|["']$/g, "")).filter(Boolean);
-    if (segmentHasDisallowedGitOrGhMutation(tokens)) return true;
+  pushSeg(false);
+  return { unextractable: false, unquotedBacktick, segments, substitutions };
+}
+function isRemoteGitOrGhCommand(cmd, allowedFeaturePush, depth = 0) {
+  if (depth >= 3) return true;
+  if (/api\.linear\.app\/graphql/i.test(cmd)) return true;
+  const split = splitShellSegmentsAndSubstitutions(cmd);
+  if (split.unextractable) {
+    return REMOTE_MUTATION_HINT_RE.test(cmd) || split.unquotedBacktick || /\b(?:git\b[^;&|\n]*(?:push|send-pack|remote|config|\$)|gh\b)/i.test(cmd);
+  }
+  if (depth === 0 && split.segments.length === 1 && isAllowedSingleFeaturePushSegment(split.segments[0].tokens, allowedFeaturePush)) {
+    return false;
+  }
+  for (const seg of split.segments) {
+    if (seg.pipedFromPrev) {
+      let q = 0;
+      while (q < seg.tokens.length && ENV_ASSIGN_RE.test(seg.tokens[q])) {
+        if (DANGEROUS_ENV_ASSIGN_RE.test(seg.tokens[q]) || hasUnquotedDynamicToken(seg.tokens[q])) return true;
+        q += 1;
+      }
+      const sinkHead = commandBase(seg.tokens[q] ?? "");
+      if (sinkHead !== "xargs" && SHELL_WRAPPERS[sinkHead] === true && !seg.tokens.slice(q + 1).some((t) => t === "-c" || t === "--command" || t.startsWith("-c") || t.startsWith("--command="))) {
+        return true;
+      }
+    }
+    if (segmentHasDisallowedGitOrGhMutation(seg.tokens, depth)) return true;
+  }
+  for (const sub of split.substitutions) {
+    if (isRemoteGitOrGhCommand(sub, void 0, depth + 1)) return true;
   }
   return false;
 }
@@ -8300,6 +8830,10 @@ function admitToolCall(rt, call) {
     }
     return rt.deny("subagent-read-only");
   }
+  if (call.toolName === "feat_flow_request") {
+    const live = rt.live?.kernel.inspect();
+    if (live?.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
+  }
   if (effect === "read") {
     return { allow: true, reason: "allowed", runId: rt.live?.runId ?? "", revision: null, ownerEpoch: null };
   }
@@ -8314,6 +8848,7 @@ function admitToolCall(rt, call) {
   if (call.toolName.startsWith("mcp__")) {
     if (REMOTE_DELIVERY_MCP_MUTATORS.has(call.toolName)) {
       const deliveredView = rt.live.kernel.inspect();
+      if (deliveredView.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
       if (deliveredView.phase === "delivered" && deliveredView.readiness === "ready" && deliveredView.issue && isAllowedPostDeliveryLinearCall(call.toolName, call.input, deliveredView.issue, deliveredView.issueId)) {
         return {
           allow: true,
@@ -8487,29 +9022,51 @@ function recordToolOutcome(rt, _toolCallId, toolName, input, isError, details) {
     rt.pendingAsyncVerifiers.clear();
   }
 }
+function shaPrefixOrEqual(a, b) {
+  const la = a.trim().toLowerCase();
+  const lb = b.trim().toLowerCase();
+  if (la === lb) return true;
+  if (la.length < 7 || lb.length < 7) return false;
+  return la.startsWith(lb) || lb.startsWith(la);
+}
 async function verifySliceDone(rt, intent) {
-  if (!rt.live || intent.status !== "done") return;
+  if (!rt.live || intent.status !== "done") return "";
   const currentView = rt.live.kernel.inspect();
   const dirty = (await rt.gitText(currentView.worktree, ["status", "--porcelain"])).trim();
   if (dirty) {
     throw new Error("Cannot mark slice done while worktree has uncommitted changes; commit cleanly first.");
   }
-  const head = rt.gitHead(currentView.worktree);
+  const head = rt.gitHead(currentView.worktree).toLowerCase();
+  let targetSha = head;
   if (intent.commitSha !== void 0 && intent.commitSha !== null) {
     const trimmed = intent.commitSha.trim();
-    if (!/^[a-f0-9]{7,64}$/i.test(trimmed) || !head.startsWith(trimmed)) {
-      throw new Error(`Slice commitSha ${intent.commitSha || "(empty)"} does not match worktree HEAD ${head.slice(0, 12)}.`);
+    if (!/^[a-f0-9]{7,64}$/i.test(trimmed)) {
+      throw new Error(`Slice commitSha ${intent.commitSha || "(empty)"} is not a valid commit SHA.`);
     }
+    const rev = Bun.spawnSync(["git", "-C", currentView.worktree, "rev-parse", "--verify", "--end-of-options", `${trimmed}^{commit}`], {
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }
+    });
+    if (rev.exitCode !== 0) {
+      throw new Error(`Slice commitSha ${trimmed} does not resolve to a commit in ${currentView.worktree}.`);
+    }
+    targetSha = rev.stdout.toString().trim().toLowerCase();
   }
-  const descends = await Bun.spawn(
-    ["git", "-C", currentView.worktree, "merge-base", "--is-ancestor", currentView.currentIntegrationSha, head],
+  const descendsBase = await Bun.spawn(
+    ["git", "-C", currentView.worktree, "merge-base", "--is-ancestor", currentView.currentIntegrationSha, targetSha],
     { stdout: "ignore", stderr: "ignore" }
   ).exited === 0;
-  if (!descends || head === currentView.currentIntegrationSha) {
+  if (!descendsBase || targetSha === currentView.currentIntegrationSha.toLowerCase()) {
     throw new Error("Slice completion requires a new commit descending from the current integration base.");
   }
-  if (currentView.plan?.slices.some((s) => s.id !== intent.sliceId && s.status === "done" && s.commitSha === head)) {
-    throw new Error(`Slice ${intent.sliceId} requires a distinct commit beyond the previous completed slice (${head.slice(0, 12)}).`);
+  const ancestorOfHead = targetSha === head || await Bun.spawn(
+    ["git", "-C", currentView.worktree, "merge-base", "--is-ancestor", targetSha, head],
+    { stdout: "ignore", stderr: "ignore" }
+  ).exited === 0;
+  if (!ancestorOfHead) {
+    throw new Error(`Slice commitSha ${targetSha.slice(0, 12)} is not an ancestor of worktree HEAD ${head.slice(0, 12)}.`);
+  }
+  if (currentView.plan?.slices.some((s) => s.id !== intent.sliceId && s.status === "done" && s.commitSha && shaPrefixOrEqual(s.commitSha, targetSha))) {
+    throw new Error(`Slice ${intent.sliceId} requires a distinct commit beyond the previous completed slice (${targetSha.slice(0, 12)}).`);
   }
   const explicitNoTests = typeof intent.testProof === "string" && /^no-tests:\s*\S+/i.test(intent.testProof.trim());
   if (explicitNoTests && repoHasTests(currentView.worktree)) {
@@ -8519,7 +9076,7 @@ async function verifySliceDone(rt, intent) {
   if (trivialScripts.length > 0 && !explicitNoTests) {
     throw new Error(`Repository package.json has trivial verification script(s) (${trivialScripts.join(", ")}); run real tests instead.`);
   }
-  const verifiedOnHead = rt.sawPassingCheck || currentView.lastVerifiedCheckHead === head;
+  const verifiedOnHead = rt.sawPassingCheck || currentView.lastVerifiedCheckHead?.toLowerCase() === head;
   if (!verifiedOnHead && !explicitNoTests) {
     throw new Error("Host did not observe a passing verification command (bash exit 0) after edits on this slice.");
   }
@@ -8535,6 +9092,7 @@ async function verifySliceDone(rt, intent) {
   }
   rt.sawPassingCheck = false;
   rt.pendingAsyncVerifiers.clear();
+  return targetSha;
 }
 
 // src/delivery-saga.ts
@@ -12020,9 +12578,9 @@ function buildStageWidget(view, _usage, status) {
     }
   } else if (view.contextWrapUp) {
     if (view.contextWrapUp.checkpointed) {
-      line2 = `\u23F8 \u63A5\u7EED\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF08${Math.round(view.contextWrapUp.atPct)}%\uFF09\uFF1A\u8F93\u5165 /clear \u6E05\u7A7A\u540E\u5C06\u81EA\u52A8\u7EE7\u7EED`;
+      line2 = "\u23F8 \u8F93\u5165 /clear \u6E05\u7A7A\u540E\u4F1A\u81EA\u52A8\u7EED\u8DD1";
     } else {
-      line2 = `\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u8FBE ${Math.round(view.contextWrapUp.atPct)}%\uFF08\u226555%\uFF09\uFF1AAI \u6B63\u5728\u6536\u5C3E\u5E76\u4FDD\u5B58\u65AD\u70B9\uFF0C\u5148\u52FF /clear`;
+      line2 = `\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u8FBE ${Math.round(view.contextWrapUp.atPct)}%\uFF08\u2265${Math.round(view.contextWrapUp.thresholdPct)}%\uFF09\uFF1AAI \u6B63\u5728\u6536\u5C3E\u5E76\u4FDD\u5B58\u65AD\u70B9\uFF0C\u5148\u52FF /clear`;
     }
   } else if (status?.autoResuming) {
     line2 = "\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u6B63\u5728\u4ECE\u65AD\u70B9\u81EA\u52A8\u63A5\u7EED\u5F53\u524D\u4EFB\u52A1\u2026";
@@ -12143,17 +12701,19 @@ function buildStagePrompt(view, usage, packDir) {
   const gateKind = view.pendingGate?.kind ?? view.gateToken?.kind;
   const jit = jitCommandGuidance(view);
   if (view.contextWrapUp) {
+    const threshold = Math.round(view.contextWrapUp.thresholdPct);
+    const userNotice = `Context usage \u8D85\u8FC7 ${threshold}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C\u8BF7 /clear \u540E\u81EA\u52A8\u63A5\u7EED\u548C\u6267\u884C`;
     if (view.contextWrapUp.checkpointed) {
       return [
         `[feat-flow \xB7 Checkpoint Saved \xB7 ctx ${pct}]`,
-        "Checkpoint is already saved. Do not start new edits; tell the user: \u63A5\u7EED\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u76F4\u63A5\u8F93\u5165 /clear \u6E05\u7A7A\u5BF9\u8BDD\u540E\u4F1A\u81EA\u52A8\u7EE7\u7EED\u5F53\u524D\u4EFB\u52A1\u3002"
+        `Checkpoint is already saved. Do not start new edits; end your reply with: ${userNotice}`
       ].join("\n");
     }
     return [
       `[feat-flow \xB7 ${view.contextWrapUp.mode === "finalizing_slice" ? "FINALIZING_SLICE" : "WRAP_UP"} \xB7 ctx ${pct}]`,
-      "Context soft-wrap threshold (>=55%) reached. Do not start new unrelated slices; complete any wrap-up, tests, or git commit needed for the active step (writes remain open below 75% until checkpoint is saved),",
+      `Context soft-wrap threshold (>=${threshold}%) reached. Do not start new unrelated slices; complete any wrap-up, tests, or git commit needed for the active step (writes remain open below 75% until checkpoint is saved),`,
       `then MUST call ${STEERING_INTENT_HINTS.checkpoint} with your exact current state and discoveries.`,
-      "End your reply by telling the user: \u63A5\u7EED\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u76F4\u63A5\u8F93\u5165 /clear \u6E05\u7A7A\u5BF9\u8BDD\u540E\u4F1A\u81EA\u52A8\u7EE7\u7EED\u5F53\u524D\u4EFB\u52A1\u3002"
+      `End your reply with: ${userNotice}`
     ].join("\n");
   }
   if (gateKind === "knowledge-approval") {
@@ -12508,7 +13068,7 @@ function createFlow(host) {
       return {
         latched: true,
         mode,
-        advisory: mode === "finalizing_slice" ? `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below 75% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user /clear will auto-resume.` : `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, WRAP_UP): prepare handoff cleanly. Finish any wrap-up needed, then call feat_flow_request({ checkpoint }) and tell the user /clear will auto-resume.`
+        advisory: mode === "finalizing_slice" ? `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below 75% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user: Context usage \u8D85\u8FC7 ${wrapUpPct}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C\u8BF7 /clear \u540E\u81EA\u52A8\u63A5\u7EED\u548C\u6267\u884C` : `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, WRAP_UP): prepare handoff cleanly. Finish any wrap-up needed, then call feat_flow_request({ checkpoint }) and tell the user: Context usage \u8D85\u8FC7 ${wrapUpPct}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C\u8BF7 /clear \u540E\u81EA\u52A8\u63A5\u7EED\u548C\u6267\u884C`
       };
     },
     async command(name, arguments_) {
@@ -12584,11 +13144,8 @@ function createFlow(host) {
       }
       let normalizedIntent = intent;
       if (intent.kind === "slice.update" && intent.status === "done") {
-        await verifySliceDone(rt, intent);
-        if (!intent.commitSha) {
-          const head = rt.gitHead(rt.live.kernel.inspect().worktree);
-          normalizedIntent = { ...intent, commitSha: head };
-        }
+        const resolvedSha = await verifySliceDone(rt, intent);
+        normalizedIntent = { ...intent, commitSha: resolvedSha };
       }
       if (intent.kind === "checkpoint") {
         const currentView = rt.live.kernel.inspect();
@@ -12675,6 +13232,12 @@ function createFlow(host) {
         if (missingDesign && alreadyConsumed) {
           skipKernelBecauseArtifactRetry = true;
           snapshotViewForRetry = snapView;
+          const latestRev = snapView.boundaryRevisions.at(-1);
+          if (latestRev) {
+            boundaryChangedCats = new Set(latestRev.changes.map((c) => c.category));
+            boundaryPrevAnswers = new Map(latestRev.changes.map((c) => [c.category, c.before]));
+            boundaryPrevScope = latestRev.scopeBefore;
+          }
         } else {
           const ui = defaultUiFromHost(host);
           if (!ui.hasUI) {
@@ -12802,16 +13365,11 @@ function createFlow(host) {
         }
         return updated;
       }
-      if (intent.kind === "slice.update" && intent.status === "done") {
-        const pendingLeft = outcome.view.plan?.slices.some((s) => s.status !== "done") ?? false;
-        const usage = host.contextUsage?.();
-        const betweenPct = outcome.view.project?.config.context?.betweenSlicePct ?? 45;
-        const wrapUpPct = outcome.view.project?.config.context?.wrapUpPct ?? 55;
-        if (pendingLeft && usage && usage.percent >= betweenPct && usage.percent < wrapUpPct && !outcome.view.gateToken) {
-          const advisory = `\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${Math.round(usage.percent)}% (>=${betweenPct}%)\uFF0C\u4E14\u4ECD\u6709\u672A\u5B8C\u6210\u5207\u7247\u3002\u5EFA\u8BAE\u7ACB\u5373\u8C03\u7528 feat_flow_request({ checkpoint }) \u4FDD\u5B58\u65AD\u70B9\uFF0C\u5E76\u63D0\u793A\u7528\u6237\u6572 /clear \u540E\u8BF4\u300C\u7EE7\u7EED\u300D\u518D\u8FDB\u5165\u4E0B\u4E00\u5207\u7247\u3002`;
-          host.notify(advisory);
-          return { ...outcome, advisory };
-        }
+      if (intent.kind === "checkpoint" && outcome.view.contextWrapUp?.checkpointed) {
+        const threshold = Math.round(outcome.view.contextWrapUp.thresholdPct);
+        const notice = `Context usage \u8D85\u8FC7 ${threshold}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C\u8BF7 /clear \u540E\u81EA\u52A8\u63A5\u7EED\u548C\u6267\u884C`;
+        host.notify(notice, "warning");
+        return { ...outcome, advisory: notice };
       }
       return outcome;
     },
@@ -12926,7 +13484,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "74f9ca6ac89c9370edb6ee399ff3de589bea2d33b51641c4ab5921bb75b79c7f";
+var BUILD_ID = "91ec916c3b9b0c434f5da657ae7e51ad4272cb6b56a1df84261543c7df3c8c07";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -13007,6 +13565,11 @@ async function readInstalledReleaseForCwd(cwd) {
   } catch {
     return null;
   }
+}
+var INPUT_ESCAPE_RE = /^\/(?:clear|new|exit|quit|compact|btw|status|model|help|feat-flow-(?:status|sync|update|start|approve|finish))(?:\s|$)/i;
+function blocksInteractiveInput(view, text, source) {
+  if (source !== "interactive" || !view?.contextWrapUp?.checkpointed) return false;
+  return !INPUT_ESCAPE_RE.test(text.trim());
 }
 function featFlow(pi) {
   const processInstanceId = randomUUID3();
@@ -13360,6 +13923,21 @@ function featFlow(pi) {
       }
     }
     return;
+  });
+  pi.on("input", async (event, ctx) => {
+    if (agentKindOf(ctx) !== "main") return;
+    context = ctx;
+    await start(ctx);
+    const view = controller().context().view;
+    if (view?.readiness !== "ready") return;
+    if (!blocksInteractiveInput(view, event.text, event.source)) return;
+    const threshold = Math.round(view.contextWrapUp.thresholdPct);
+    ctx.ui.notify(
+      `Context usage \u8D85\u8FC7 ${threshold}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C\u8BF7 /clear \u540E\u81EA\u52A8\u63A5\u7EED\u548C\u6267\u884C`,
+      "warning"
+    );
+    refreshUI(ctx);
+    return { handled: true };
   });
   pi.on("tool_call", async (event, ctx) => {
     if (process.env.OMP_FEAT_FLOW_OFF === "1") return;
@@ -13776,7 +14354,15 @@ function featFlow(pi) {
         if (!params.signals) {
           throw new Error("Updating boundaries or scope during implementation requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices) so security/performance review requirements stay up to date.");
         }
-        const grilled = await resolveBoundaries();
+        let grilled;
+        if (params.boundaries !== void 0) {
+          const submitted = params.boundaries.decided;
+          const existing = controller().context().view?.grilling?.decided ?? [];
+          const merged = existing.length > 0 && submitted.length > 0 && submitted.length < 5 ? [...submitted, ...existing.filter((e) => !submitted.some((s) => s.category === e.category))] : submitted;
+          grilled = grillFromConversation(merged, []);
+        } else {
+          grilled = await resolveBoundaries();
+        }
         intent = {
           kind: "boundaries.amend",
           decided: grilled.decided,
@@ -13876,5 +14462,7 @@ ADVISORY: ${outcome.advisory}` : "";
   });
 }
 export {
+  INPUT_ESCAPE_RE,
+  blocksInteractiveInput,
   featFlow as default
 };
