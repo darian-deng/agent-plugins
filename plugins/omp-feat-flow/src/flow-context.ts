@@ -178,7 +178,7 @@ const COMMAND_DESCRIPTIONS: Record<FlowCommand, string> = {
 	start: "Start or resume a requirement from natural language or Linear ID/URL (pass `config` or `reopen [stash]`).",
 	update: "Report bundled private MethodPack ref, local overrides, and running vs installed build.",
 	sync: "Fetch the configured PR base into the run's private ref, rebase owned work and record the new review base.",
-	finish: "Delivery Gate: sync, independent review (+ optional sec/perf audit), push, open 1 PR, and wrap up (`close` to close cmux workspace).",
+	finish: "Delivery Gate: sync, independent review (+ optional sec/perf audit), push, open 1 PR, and wrap up (`reopen` returns to implementation; `close` closes cmux workspace).",
 	approve: "Plan/Checkpoint/Knowledge Gate: open design review & confirm approval (creates/binds Linear issue when required).",
 };
 export function flowCommandDescription(name: FlowCommand): string {

@@ -1407,3 +1407,197 @@ test("v0.2.17: plan.amend/boundaries.amend preserve unchanged partial slices, cl
 	expect(finalView.plan?.slices[1]?.status).toBe("done");
 	expect(finalView.plan?.slices[1]?.commitSha).toBe(shaS2);
 });
+
+test("v0.2.19: /feat-flow-finish reopen unlocks delivery gate without creating a PR, and strict MCP-via-bash enforces formatter & expansion bounds", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	await git(fixture.seed, ["push", "origin", "main:staging"]);
+	await git(fixture.source, ["fetch", "origin"]);
+	const loc = await inspectRepository(fixture.source);
+	await saveProject(loc.commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "staging", remote: "origin", startRef: "origin/staging", worktreeRoot: "../wts" },
+		github: { repository: "acme/app" },
+		linear: { mode: "disabled" },
+	}, 0);
+
+	const launcher = createFlow(makeHost(fixture.source));
+	flows.push(launcher);
+	await launcher.lifecycle({ type: "session_start" });
+	await launcher.command("start", "v0219-reopen");
+	const wt = join(fixture.source, "..", "wts", "v0219-reopen");
+
+	let pct = 10;
+	const prs: Array<{ number: number; url: string; headRefOid: string; body: string; base: string; state: string }> = [];
+	const wtFlow = createFlow(makeHost(wt, {
+		contextUsage: () => ({ tokens: pct * 1000, contextWindow: 100000, percent: pct }),
+		isReadOnlyMcpTool: (name: string) => name === "mcp__linear_get_issue",
+		hasLinearMcp: () => true,
+		helperSdk: () => ({
+			SessionManager: { inMemory: () => ({}) },
+			createAgentSession: async () => {
+				let p = "";
+				return {
+					session: {
+						model: { provider: "p", id: "m" },
+						prompt: async (t: string) => { p = t; return true; },
+						waitForIdle: async () => {},
+						getLastAssistantText: () => p.includes("cold reader")
+							? JSON.stringify({ verdict: "PASS", selectedOptionId: "approve", answers: { decision: "ok", permissions: "ok" }, missing: [], contradictions: [], bloat: [], rationale: "ok" })
+							: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
+						dispose: () => {},
+					},
+				};
+			},
+		}),
+		deliveryPorts: ({ worktree }: { worktree: string }) => ({
+			git: async (args: string[]) => {
+				const r = Bun.spawnSync(["git", "-C", worktree, ...args]);
+				return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
+			},
+			github: {
+				findPullRequests: async () => prs,
+				createPullRequest: async (inp: { head: string; base: string; title: string; body: string }) => {
+					const h = (await git(worktree, ["rev-parse", "HEAD"])).trim();
+					const pr = { number: 19, url: "https://example.invalid/pr/19", headRefOid: h, body: inp.body, base: inp.base, state: "OPEN" };
+					prs.push(pr);
+					return pr;
+				},
+			},
+			linear: { getIssue: async () => null, updateIssue: async () => {} },
+		}),
+	}));
+	flows.push(wtFlow);
+	await wtFlow.lifecycle({ type: "session_start" });
+
+	// Alignment: strict read-only MCP-via-bash works, while shell escapes stay blocked.
+	expect(wtFlow.beforeTool({
+		toolCallId: "align-mcp-ro",
+		toolName: "bash",
+		input: { command: "mcp__linear_get_issue DESK-19 --fields status | jq -c '{id,status}'" },
+	})).toMatchObject({ allow: true, reason: "allowed-mcp-bash" });
+	for (const badCmd of [
+		"mcp__linear_get_issue DESK-19; rm -rf src",
+		"mcp__linear_get_issue DESK-19 > out.txt",
+		"mcp__linear_get_issue DESK-19 | sort -S 1 --compress-program=bash",
+		"mcp__linear_get_issue DESK-19 | jq --rawfile k ~/.ssh/id_rsa .",
+		"mcp__linear_get_issue DESK-19 | jq -nf /tmp/filter.jq",
+		"mcp__linear_get_issue DESK-19 | jq . /etc/hosts",
+		"mcp__linear_get_issue DESK-19 | head -n 1 /etc/hosts",
+		"mcp__linear_get_issue DESK-19 | uniq - /tmp/outside-worktree",
+		"mcp__linear_get_issue DESK-19 | wc -l /etc/hosts",
+		"mcp__linear_get_issue DESK-19 | ./jq .",
+		"mcp__linear_get_issue DESK-19 | /tmp/evil/head -c1",
+		"mcp__linear_get_issue DESK-19 | FOO=1 jq .",
+		"mcp__linear_get_issue $ID",
+		"mcp__linear_get_issue {a,b}",
+		"mcp__linear_get_issue $'foo'",
+		"mcp__linear_get_issue $(id)",
+		"mcp__linear_save_comment --issueId DESK-19 --body hi",
+	]) {
+		expect(wtFlow.beforeTool({ toolCallId: `align-bad-${badCmd}`, toolName: "bash", input: { command: badCmd } }).allow).toBe(false);
+	}
+
+	await wtFlow.request({
+		kind: "boundaries",
+		decided: [
+			{ category: "goals", answer: "g" }, { category: "non-goals", answer: "n" },
+			{ category: "business-boundary", answer: "b" }, { category: "error-path", answer: "e" }, { category: "acceptance", answer: "a" },
+		],
+		open: [],
+	}, "b1");
+	await wtFlow.request({ kind: "issue.bind", issue: "DESK-19" }, "ib-19");
+	await wtFlow.request({
+		kind: "plan", scope: "a.txt", summary: "Do a",
+		profile: deriveRequirementProfile({ signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 } }),
+		plan: { activities: [], slices: [{ id: "s1", behavior: "b", test: "t", dependsOn: [] }], invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers" },
+	}, "p1");
+	await wtFlow.command("approve", "");
+	await writeFile(join(wt, "a.txt"), "one\n");
+	await git(wt, ["add", "a.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: a"]);
+	wtFlow.recordToolOutcome("bt1", "bash", { command: "bun test" }, false);
+	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "s1-done");
+	await wtFlow.request({ kind: "ready_for_delivery" }, "rfd-1");
+
+	// Delivery gate locks repo edits, allows read-only MCP-via-bash, and /feat-flow-finish reopen unlocks back to implementation without opening a PR!
+	expect(wtFlow.beforeTool({ toolCallId: "ed-locked", toolName: "edit", input: { path: "a.txt" } })).toMatchObject({ allow: false, reason: "gate-pending" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "gate-mcp-ro",
+		toolName: "bash",
+		input: { command: "mcp__linear_get_issue DESK-19 --fields status" },
+	})).toMatchObject({ allow: true, reason: "allowed-mcp-bash" });
+
+	await wtFlow.command("finish", "reopen");
+	expect(prs).toHaveLength(0);
+	expect(wtFlow.context().phase).toBe("implementation");
+	expect(wtFlow.context().view?.pendingGate).toBeNull();
+	expect(wtFlow.beforeTool({ toolCallId: "ed-reopened", toolName: "edit", input: { path: "a.txt" } }).allow).toBe(true);
+
+	await writeFile(join(wt, "a.txt"), "two\n");
+	await git(wt, ["add", "a.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "docs: adjust after review"]);
+	const headTwo = (await git(wt, ["rev-parse", "HEAD"])).trim();
+	const kernelMod = await import("../../src/run");
+	const locTwo = await inspectRepository(wt);
+	const runLoc = kernelMod.locateRun(locTwo)!;
+	const snapTwo = wtFlow.context().view!;
+	await wtFlow.dispose({ clean: true });
+	const directK = await kernelMod.openRun({
+		repo: runLoc.repo, runId: runLoc.runId, buildId: "test-build", mode: "owner",
+		binding: { processInstanceId: "p-del", sessionId: "s-del", contextEpoch: 0 },
+	});
+	await directK.apply({
+		kind: "proof.record",
+		proof: { kind: "review", name: "independent", worktree: snapTwo.worktree, base: snapTwo.currentIntegrationSha, head: headTwo, candidateDigest: snapTwo.approvedScope!.digest, configDigest: snapTwo.scopePolicyDigest, inputRevision: snapTwo.inputRevision, detail: "ACCEPT" },
+	}, { processInstanceId: "p-del", sessionId: "s-del", contextEpoch: 0 });
+	await directK.apply({ kind: "beginDelivery" }, { processInstanceId: "p-del", sessionId: "s-del", contextEpoch: 0 });
+	await directK.apply({ kind: "operation.prepare", operation: { id: "prep-1", type: "github-pr", target: "acme/app#feat", intentDigest: "d".repeat(64) } }, { processInstanceId: "p-del", sessionId: "s-del", contextEpoch: 0 });
+	await directK.dispose({ clean: true });
+	await wtFlow.rebindSession();
+	await wtFlow.lifecycle({ type: "session_start" });
+	await wtFlow.command("start", "");
+	expect(wtFlow.context().phase).toBe("delivery");
+	await wtFlow.command("finish", "reopen");
+	expect(wtFlow.context().phase).toBe("implementation");
+
+	await wtFlow.request({ kind: "ready_for_delivery" }, "rfd-2");
+	await wtFlow.command("finish", "");
+	expect(wtFlow.context().phase).toBe("delivered");
+	expect(prs).toHaveLength(1);
+
+	// Delivered phase: read-only MCP-via-bash works, scoped Linear bash writes validate bound issue & keys, and checkpointed wrap-up locks bash again.
+	expect(wtFlow.beforeTool({
+		toolCallId: "deliv-mcp-ro",
+		toolName: "bash",
+		input: { command: "mcp__linear_get_issue DESK-19 --fields status" },
+	})).toMatchObject({ allow: true, reason: "allowed-mcp-bash" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "deliv-lin-ok-cmt",
+		toolName: "bash",
+		input: { command: "mcp__linear_save_comment --issueId DESK-19 --body 'PR #19 opened'" },
+	})).toMatchObject({ allow: true, reason: "allowed-mcp-bash" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "deliv-lin-ok-iss",
+		toolName: "bash",
+		input: { command: "mcp__linear_save_issue --id DESK-19 --state 'In QA'" },
+	})).toMatchObject({ allow: true, reason: "allowed-mcp-bash" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "deliv-lin-bad-iss",
+		toolName: "bash",
+		input: { command: "mcp__linear_save_issue --id OTHER-99 --state 'In QA'" },
+	}).allow).toBe(false);
+	expect(wtFlow.beforeTool({
+		toolCallId: "deliv-lin-bad-flags",
+		toolName: "bash",
+		input: { command: "mcp__linear_save_comment -j '{\"issueId\":\"DESK-19\"}'" },
+	}).allow).toBe(false);
+	pct = 60;
+	await wtFlow.onContextSample();
+	await wtFlow.request({ kind: "checkpoint", reason: "context-wrap-up", activeSliceId: null, currentState: "delivered" }, "chk-1");
+	expect(wtFlow.beforeTool({
+		toolCallId: "deliv-mcp-chk",
+		toolName: "bash",
+		input: { command: "mcp__linear_get_issue DESK-19 --fields status" },
+	})).toMatchObject({ allow: false, reason: "checkpoint-saved-awaiting-clear" });
+});

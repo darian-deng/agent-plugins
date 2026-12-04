@@ -729,3 +729,112 @@ test("slice.update enforces canonical hex commitSha & short-SHA duplicate equiva
 		intent: { kind: "slice.update", sliceId: "s2", status: "done", commitSha: fullSha } }, ctx.binding))
 		.rejects.toThrow(/cannot reuse commit/i);
 });
+
+test("cancelDelivery & cancelKnowledge support repeated cycles while rejecting stale requestId replays and tightening delivery.reopen", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({
+		repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "cancel-cycles", branch: "feat/cancel-cycles", worktree: join(fixture.root, "cancel-cycles"),
+	});
+	const ctx = context(repo, "cancel-cycles", "owner");
+	const kernel = await RunKernel.create(ctx); kernels.push(kernel);
+	const { deriveRequirementProfile } = await import("../../src/profile");
+
+	// 1) Alignment: two rounds of knowledge -> knowledge.cancel succeed cleanly
+	await kernel.apply({
+		kind: "request.submit", requestId: "k-1", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "knowledge", path: "GLOSSARY.md", reason: "first", proposed: "# G1\n" },
+	}, ctx.binding);
+	await kernel.apply({
+		kind: "request.submit", requestId: "kc-1", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "knowledge.cancel" },
+	}, ctx.binding);
+	await kernel.apply({
+		kind: "request.submit", requestId: "k-2", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "knowledge", path: "GLOSSARY.md", reason: "first", proposed: "# G1\n" },
+	}, ctx.binding);
+	await kernel.apply({
+		kind: "request.submit", requestId: "kc-2", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "knowledge.cancel" },
+	}, ctx.binding);
+	expect(kernel.inspect().pendingGate).toBeNull();
+
+	// Approve plan and mark slice done
+	await kernel.apply({
+		kind: "request.submit", requestId: "b-1", expectedRevision: kernel.inspect().revision,
+		intent: {
+			kind: "boundaries",
+			decided: [
+				{ category: "goals", answer: "g" }, { category: "non-goals", answer: "n" },
+				{ category: "business-boundary", answer: "b" }, { category: "error-path", answer: "e" }, { category: "acceptance", answer: "a" },
+			],
+			open: [],
+		},
+	}, ctx.binding);
+	await kernel.apply({
+		kind: "request.submit", requestId: "p-1", expectedRevision: kernel.inspect().revision,
+		intent: {
+			kind: "plan", scope: "a.txt", summary: "s",
+			profile: deriveRequirementProfile({ signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 }, declaredFiles: ["a.txt"] }),
+			plan: { activities: [], slices: [{ id: "s1", behavior: "b", test: "t", dependsOn: [] }], invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers" },
+		},
+	}, ctx.binding);
+	const cand = kernel.inspect().candidate!;
+	await kernel.apply({
+		kind: "approve", source: "native-ui", approved: true, runId: "cancel-cycles",
+		digest: cand.digest, candidateRevision: cand.revision, ownerEpoch: kernel.inspect().ownerEpoch,
+	}, ctx.binding);
+	await kernel.apply({
+		kind: "request.submit", requestId: "s-1", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "slice.update", sliceId: "s1", status: "done" },
+	}, ctx.binding);
+
+	// 2) Two full rounds of ready_for_delivery -> delivery.cancel succeed, while replaying rfd-1 fails
+	await kernel.apply({
+		kind: "request.submit", requestId: "rfd-1", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "ready_for_delivery" },
+	}, ctx.binding);
+	expect(kernel.inspect().pendingGate?.kind).toBe("delivery");
+	await kernel.apply({
+		kind: "request.submit", requestId: "dc-1", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "delivery.cancel" },
+	}, ctx.binding);
+	expect(kernel.inspect().pendingGate).toBeNull();
+	expect(kernel.admit({ toolCallId: "w-after-dc1", effect: "write" }, ctx.binding).allow).toBe(true);
+	await expect(kernel.apply({
+		kind: "request.submit", requestId: "rfd-1", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "ready_for_delivery" },
+	}, ctx.binding)).rejects.toThrow(/already consumed/i);
+
+	await kernel.apply({
+		kind: "request.submit", requestId: "rfd-2", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "ready_for_delivery" },
+	}, ctx.binding);
+	await kernel.apply({
+		kind: "request.submit", requestId: "dc-2", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "delivery.cancel" },
+	}, ctx.binding);
+	expect(kernel.inspect().pendingGate).toBeNull();
+
+	// 3) delivery.reopen still works without pendingGate (direct finish CR reject) & in delivery before github-pr op, but blocks once github-pr op is dispatched
+	await kernel.apply({ kind: "delivery.reopen", reason: "cr-reject-no-gate" }, ctx.binding);
+	await kernel.apply({
+		kind: "proof.record",
+		proof: { kind: "review", name: "independent", worktree: repo.worktree, base: repo.currentIntegrationSha, head: repo.startSha, candidateDigest: cand.digest, configDigest: kernel.inspect().scopePolicyDigest, inputRevision: 1, detail: "ACCEPT" },
+	}, ctx.binding);
+	await kernel.apply({ kind: "beginDelivery" }, ctx.binding);
+	expect(kernel.inspect().phase).toBe("delivery");
+	await kernel.apply({ kind: "delivery.reopen", reason: "pre-pr-abort" }, ctx.binding);
+	expect(kernel.inspect().phase).toBe("implementation");
+
+	// Crash-recovered prepared (undispatched) github-pr op is settled as not-applied on delivery.reopen so a subsequent delivery on new HEAD succeeds
+	await kernel.apply({ kind: "beginDelivery" }, ctx.binding);
+	await kernel.apply({ kind: "operation.prepare", operation: { id: "pr-prep", type: "github-pr", target: "o/r#b", intentDigest: "b".repeat(64) } }, ctx.binding);
+	await kernel.apply({ kind: "delivery.reopen", reason: "user-reopen-prepared" }, ctx.binding);
+	expect(kernel.inspect().phase).toBe("implementation");
+	expect(kernel.inspect().operations.find(o => o.id === "pr-prep")).toMatchObject({ status: "settled", outcome: "not-applied" });
+	await kernel.apply({ kind: "beginDelivery" }, ctx.binding);
+	await kernel.apply({ kind: "operation.prepare", operation: { id: "pr-2", type: "github-pr", target: "o/r#b", intentDigest: "c".repeat(64) } }, ctx.binding);
+	await kernel.apply({ kind: "operation.dispatch", operationId: "pr-2" }, ctx.binding);
+	await expect(kernel.apply({ kind: "delivery.reopen", reason: "too-late" }, ctx.binding)).rejects.toThrow(/dispatched or settled/i);
+});

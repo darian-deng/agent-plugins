@@ -191,6 +191,9 @@ test("migrates v1 state.json to v2 with backup while preserving approvedScope", 
 	expect(view.issue).toBe("DESK-99");
 	expect(view.approvedScope?.digest).toBe(cand.digest);
 	expect(view.plan?.slices[0]?.status).toBe("pending");
+	expect(view.consumedRequestIds).toEqual([]);
+	expect(view.deliveryGateEpoch).toBe(0);
+	expect(view.knowledgeGateEpoch).toBe(0);
 
 	// Unknown schemaVersion still throws RunStateSchemaError.
 	await writeFile(statePath, JSON.stringify({ ...v1Raw, schemaVersion: 99 }));

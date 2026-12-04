@@ -264,7 +264,7 @@
     </li>
     <li><b>实现期遇到新发现或需要调整计划怎么办？（回归自然对话 + 无阻塞 <code>plan.amend</code>）：</b>
       <ul class="steps">
-        <li><b>实现期按正常方式交互（含交付前架构保养）：</b>只有 Gate 1（方案批准）、Gate 2（远端交付）与对齐期修改知识文档（<code>knowledge</code>）是硬门禁；实现期内遇到预期外 bug、增删辅助/测试文件或需要与用户确认实现细节，直接改代码并用正常对话 / <code>ask</code> 沟通，不再强加中段硬锁或中断要求敲 <code>/feat-flow-approve</code>。所有切片完成后、调用 <code>readyForDelivery</code> 之前，AI 会先顺带完成「架构保养」（检查触达模块文档 / ADR / <code>CLAUDE.md</code> / <code>knowledge.entryPaths</code>，有真正陈旧契约或可复用经验则直接编辑并 <code>git commit</code> 进当前分支，让独立 CR 与 PR 一并审查交付；无则跳过不制造文档噪音）。</li>
+        <li><b>实现期按正常方式交互（含交付前架构保养与先审后提交）：</b>只有 Gate 1（方案批准）、Gate 2（远端交付）与对齐期修改知识文档（<code>knowledge</code>）是硬门禁；实现期内遇到预期外 bug、增删辅助/测试文件或需要与用户确认实现细节，直接改代码并用正常对话 / <code>ask</code> 沟通，不再强加中段硬锁或中断要求敲 <code>/feat-flow-approve</code>。所有切片完成后、调用 <code>readyForDelivery</code> 之前，AI 会先做「架构保养」（检查触达模块文档 / ADR / <code>CLAUDE.md</code> / <code>knowledge.entryPaths</code>）：无陈旧则跳过不制造文档噪音；若需要修改，<b>必须先把真实 <code>git diff</code> 展示给你确认后才 <code>git commit</code> 并提交交付确认</b>。</li>
         <li><b>实现期继续使用只读子代理：</b>主会话仍可派发 <code>scout</code>、<code>adversarial-review-*</code> 等只读子代理探路与局部复核，避免上下文膨胀；</li>
         <li><b>无阻塞路线图与人类确认边界更新（<code>plan.amend</code> / <code>boundaries.amend</code>）：</b>若只需重排剩余切片，<code>plan.amend</code> 立即生效，<b>不锁写入、不弹窗</b>并保留原边界与已完成切片；若开发者明确决定调整先前拍板的边界或决策点，AI 可带 <code>boundaries</code>（+ <code>signals</code>）提交一次原子单步对比确认，在不丢弃已完成切片的前提下同步更新核准边界、设计稿与 Gate 2 CR 溯源记录。</li>
       </ul>
@@ -422,7 +422,7 @@
     <tr><th>命令</th><th>常用参数</th><th>何时使用与效果</th></tr>
     <tr><td><code>/feat-flow-start</code></td><td>任意需求描述 / Linear ID 或 URL / <code>config</code> / 空</td><td>日常唯一起手式：首次自动跑引导；老需求查重切入 worktree/cmux；新需求建树并带原始需求入场；传 <code>config</code> 随时修改个人或仓库配置</td></tr>
     <tr><td><code>/feat-flow-approve</code></td><td>无</td><td>手动呼出 Gate 1 / Mid-Checkpoint / Plan Amendment / 知识变更审批（正常空闲时也会自动弹窗），触发冷读、安全/性能覆写与 Linear 建/绑单</td></tr>
-    <tr><td><code>/feat-flow-finish</code></td><td>无</td><td>触发 Gate 2 交付（切片/脏树校验 → sync → 独立审查/安全性能审计 → 幂等 push / PR / Linear 回写 → 安全收尾）</td></tr>
+    <tr><td><code>/feat-flow-finish</code></td><td>无 / <code>reopen</code> / <code>close</code></td><td>触发 Gate 2 交付（切片/脏树校验 → sync → 独立审查/安全性能审计 → 幂等 push / PR / Linear 回写）；传 <code>reopen</code> 可在开 PR 前退回实施继续修改；传 <code>close</code> 关闭托管 cmux 工作区</td></tr>
     <tr><td><code>/feat-flow-sync</code></td><td>无</td><td>手动把最新 <code>prBase</code> 变基进当前分支，并对账修复中断的同步/rebase 冲突</td></tr>
     <tr><td><code>/feat-flow-status</code></td><td>无</td><td>查看实时阶段、<code>readiness</code>、阻塞原因、基线/HEAD、proof 新鲜度与构建版本</td></tr>
     <tr><td><code>/feat-flow-update</code></td><td>无</td><td>检查私有方法包完整性、本地覆盖状态与当前运行/已安装插件版本是否需要重启更新</td></tr>
@@ -438,7 +438,7 @@
   </table>
 </section>
 
-<footer>omp-feat-flow v0.2.0 · 严格对照最新源码与 116 项本地验证用例编写</footer>
+<footer>omp-feat-flow v0.2.19 · 严格对照最新源码编写</footer>
 </div>
 </body>
 </html>

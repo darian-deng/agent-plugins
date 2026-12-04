@@ -41,6 +41,9 @@ function baseView(overrides: Partial<RunView> = {}): RunView {
 		operations: [],
 		lastIntentDigest: null,
 		consumedIntents: [],
+		consumedRequestIds: [],
+		deliveryGateEpoch: 0,
+		knowledgeGateEpoch: 0,
 		coldReadProof: null,
 		autoDeliverGrant: null,
 		deliveryReceipt: null,
@@ -202,7 +205,8 @@ test("buildStageWidget renders 2-line above-editor guidance across all stages wi
 
 	const runningApproveWidget = buildStageWidget(baseView(), undefined, { runningCommand: "approve" });
 	expect(runningApproveWidget.lines[1]).toContain("正在执行 /feat-flow-approve");
-
+	const runningFinishReopenWidget = buildStageWidget(baseView(), undefined, { runningCommand: "finishReopen" });
+	expect(runningFinishReopenWidget.lines[1]).toContain("/feat-flow-finish reopen");
 	const wakingWidget = buildStageWidget(baseView(), undefined, { wakingStage: "✓ 已批准，正在自动启动 AI 开始下一步…" });
 	expect(wakingWidget.lines[1]).toContain("正在自动启动 AI");
 });
@@ -333,9 +337,23 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	}), undefined, "/packs/m");
 	expect(allDoneImplPrompt).toContain("Architecture maintenance");
 	expect(allDoneImplPrompt).toContain("CLAUDE.md, docs/adr/");
+	expect(allDoneImplPrompt).toContain("git diff");
 	expect(allDoneImplPrompt).toContain("git commit");
 	expect(allDoneImplPrompt).toContain("readyForDelivery");
 
+	const deliveryPendingPrompt = buildStagePrompt(baseView({
+		pendingGate: { kind: "delivery", candidateDigest: "c".repeat(64), afterSliceId: null, summary: "done" },
+	}), undefined, "/packs/m");
+	expect(deliveryPendingPrompt).toContain("cancelDelivery");
+	expect(deliveryPendingPrompt).toContain("/feat-flow-finish reopen");
+
+	const knowledgePendingPrompt = buildStagePrompt(baseView({
+		phase: "alignment",
+		approvedScope: null,
+		knowledgeCandidate: { path: "GLOSSARY.md", reason: "fix", proposed: "# G" },
+		pendingGate: { kind: "knowledge-approval", candidateDigest: "k".repeat(64), afterSliceId: null, summary: "GLOSSARY.md" },
+	}), undefined, "/packs/m");
+	expect(knowledgePendingPrompt).toContain("cancelKnowledge");
 	expect(deliveredPrompt).toContain("mcp__linear_save_comment");
 	expect(deliveredPrompt).toContain("DESK-1328");
 	expect(deliveredPrompt).not.toContain("Architecture maintenance");

@@ -206,7 +206,9 @@ export type RequestIntent =
 	}
 	| { kind: "ready_for_delivery"; summary?: string }
 	| { kind: "issue.bind"; issue: string }
-	| { kind: "amendment.cancel" };
+	| { kind: "amendment.cancel" }
+	| { kind: "delivery.cancel" }
+	| { kind: "knowledge.cancel" };
 export type FlowRequestIntent =
 	| Exclude<RequestIntent, { kind: "boundaries.amend" }>
 	| Omit<Extract<RequestIntent, { kind: "boundaries.amend" }>, "humanConfirmed">;
@@ -264,6 +266,9 @@ export interface RunView {
 	operations: RunOperation[];
 	lastIntentDigest: string | null;
 	consumedIntents: string[];
+	consumedRequestIds: string[];
+	deliveryGateEpoch: number;
+	knowledgeGateEpoch: number;
 	outbox: OutboxRecord | null;
 	grilling: GrillingRecord | null;
 	boundaryRevisions: BoundaryRevision[];
@@ -324,6 +329,7 @@ export type RunInput =
 	| { kind: "delivery.checkpoint"; receipt: DeliveryReceiptState }
 	| { kind: "sync.context"; syncContext: SyncContextState | null }
 	| { kind: "beginDelivery" }
+	| { kind: "delivery.cancel"; reason?: string }
 	| { kind: "delivery.reopen"; reason?: string }
 	| { kind: "knowledge.cancel" }
 	| { kind: "returnToImplementation"; reason?: string }
@@ -437,6 +443,8 @@ const requestIntentSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("ready_for_delivery"), summary: z.string().max(4000).optional() }).strict(),
 	z.object({ kind: z.literal("issue.bind"), issue: z.string().regex(/^[A-Z][A-Z0-9]+-\d+$/) }).strict(),
 	z.object({ kind: z.literal("amendment.cancel") }).strict(),
+	z.object({ kind: z.literal("delivery.cancel") }).strict(),
+	z.object({ kind: z.literal("knowledge.cancel") }).strict(),
 ]);
 const outboxSchema = z.object({
 	runId: runIdSchema, requestId: requestIdSchema, role: z.literal("executor"),
@@ -586,6 +594,9 @@ const stateSchemaV2: z.ZodType<RunState, z.ZodTypeDef, unknown> = z.object({
 	operations: z.array(operationSchema).max(128),
 	lastIntentDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
 	consumedIntents: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(64),
+	consumedRequestIds: z.array(requestIdSchema).max(64).default([]),
+	deliveryGateEpoch: z.number().int().nonnegative().default(0),
+	knowledgeGateEpoch: z.number().int().nonnegative().default(0),
 	outbox: outboxSchema.nullable(),
 	grilling: grillingSchema.nullable(),
 	boundaryRevisions: z.array(boundaryRevisionSchema).max(32).default([]),
@@ -652,6 +663,7 @@ const inputSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("delivery.checkpoint"), receipt: deliveryReceiptStateSchema }).strict(),
 	z.object({ kind: z.literal("sync.context"), syncContext: syncContextSchema.nullable() }).strict(),
 	z.object({ kind: z.literal("beginDelivery") }).strict(),
+	z.object({ kind: z.literal("delivery.cancel"), reason: z.string().optional() }).strict(),
 	z.object({ kind: z.literal("delivery.reopen"), reason: z.string().optional() }).strict(),
 	z.object({ kind: z.literal("knowledge.cancel") }).strict(),
 	z.object({ kind: z.literal("returnToImplementation"), reason: z.string().optional() }).strict(),
@@ -910,6 +922,9 @@ export async function provisionRun(input: ProvisionInput): Promise<RunState> {
 			operations: [],
 			lastIntentDigest: null,
 			consumedIntents: [],
+			consumedRequestIds: [],
+			deliveryGateEpoch: 0,
+			knowledgeGateEpoch: 0,
 			outbox: null,
 			grilling: null,
 			plan: null,
@@ -1130,6 +1145,9 @@ export class RunKernel {
 			methodDigest: methodDigest ?? null,
 			lastIntentDigest: null,
 			consumedIntents: [],
+			consumedRequestIds: [],
+			deliveryGateEpoch: 0,
+			knowledgeGateEpoch: 0,
 			knowledgeCandidate: null,
 			outbox: null,
 			grilling: null,
@@ -1327,12 +1345,17 @@ export class RunKernel {
 					if (state.readiness !== "ready") throw new Error("Recovery is blocked; a model request cannot bypass it.");
 					if (request.expectedRevision !== state.revision) throw new Error("This model request observed a stale revision; inspect the run and submit it again.");
 					const intent = request.intent;
-					const intentDigest = digest(JSON.stringify(intent));
+					const digestPayload = intent.kind === "ready_for_delivery" || intent.kind === "delivery.cancel"
+						? { intent, gateEpoch: state.deliveryGateEpoch }
+						: intent.kind === "knowledge" || intent.kind === "knowledge.cancel"
+							? { intent, gateEpoch: state.knowledgeGateEpoch }
+							: intent;
+					const intentDigest = digest(JSON.stringify(digestPayload));
 					const repeat = intent.kind === "task" ? state.currentTask === intent.task
 						: intent.kind === "propose"
 							? state.candidate?.digest === digest(proposalBody(state.scopePolicyDigest, state.inputRevision, intent.content, intent.scope))
 							: state.consumedIntents.includes(intentDigest);
-					if (state.outbox?.requestId === request.requestId || repeat) {
+					if (state.outbox?.requestId === request.requestId || state.consumedRequestIds.includes(request.requestId) || repeat) {
 						throw new Error("An identical model request was already consumed; no further advance is permitted.");
 					}
 					if (intent.kind === "task") {
@@ -1350,6 +1373,25 @@ export class RunKernel {
 							throw new Error("No pending plan amendment to cancel.");
 						}
 						this.#cancelPendingAmendmentState(state);
+					} else if (intent.kind === "delivery.cancel") {
+						if (state.phase !== "implementation" || state.pendingGate?.kind !== "delivery") {
+							throw new Error("No pending delivery gate to cancel.");
+						}
+						if (state.operations.some(op => op.status === "dispatched" || op.status === "unknown")) {
+							throw new Error("Cannot cancel delivery while external operations remain unsettled; reconcile first.");
+						}
+						state.pendingGate = null;
+						if (state.gateToken?.kind === "delivery") state.gateToken = null;
+						if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
+						state.deliveryGateEpoch += 1;
+					} else if (intent.kind === "knowledge.cancel") {
+						if (state.phase !== "alignment" || !state.knowledgeCandidate || state.pendingGate?.kind !== "knowledge-approval") {
+							throw new Error("No pending knowledge approval gate to cancel.");
+						}
+						state.knowledgeCandidate = null;
+						state.pendingGate = null;
+						if (state.gateToken?.kind === "knowledge-approval") state.gateToken = null;
+						state.knowledgeGateEpoch += 1;
 					} else if (intent.kind === "knowledge") {
 						if (state.phase !== "alignment") {
 							throw new Error("Knowledge proposals are only permitted during alignment; in implementation edit docs and commit normally.");
@@ -1716,6 +1758,7 @@ export class RunKernel {
 					};
 					state.lastIntentDigest = intentDigest;
 					state.consumedIntents = [...state.consumedIntents, intentDigest].slice(-64);
+					state.consumedRequestIds = [...state.consumedRequestIds, request.requestId].slice(-64);
 					break;
 				}
 				case "approve": {
@@ -1851,21 +1894,48 @@ export class RunKernel {
 				case "returnToImplementation": {
 					if (state.phase !== "delivery" || !state.approvedScope) throw new Error("Can only return from delivery to approved implementation.");
 					state.phase = "implementation";
+					state.deliveryGateEpoch += 1;
+					break;
+				}
+				case "delivery.cancel": {
+					if (state.readiness !== "ready" || state.phase !== "implementation" || state.pendingGate?.kind !== "delivery") {
+						throw new Error("Delivery cancel is only permitted during ready implementation while the delivery gate is pending.");
+					}
+					if (state.operations.some(op => op.status === "dispatched" || op.status === "unknown")) {
+						throw new Error("Cannot cancel delivery while external operations remain unsettled; reconcile first.");
+					}
+					state.pendingGate = null;
+					if (state.gateToken?.kind === "delivery") state.gateToken = null;
+					if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
+					state.deliveryGateEpoch += 1;
 					break;
 				}
 				case "delivery.reopen": {
 					if (!state.approvedScope || (state.phase !== "implementation" && state.phase !== "delivery")) {
 						throw new Error("Can only reopen delivery during approved implementation or delivery.");
 					}
+					if (state.operations.some(op => op.type === "github-pr" && (op.status === "dispatched" || op.status === "unknown" || (op.status === "settled" && op.outcome === "applied")))) {
+						throw new Error("Cannot reopen delivery after a PR delivery operation was dispatched or settled.");
+					}
+					for (const op of state.operations) {
+						if (op.type === "github-pr" && op.status === "prepared") {
+							op.status = "settled";
+							op.outcome = "not-applied";
+							op.receipt = { target: op.target, intentDigest: op.intentDigest, reference: "cancelled-before-dispatch" };
+						}
+					}
 					state.phase = "implementation";
 					if (state.pendingGate?.kind === "delivery") state.pendingGate = null;
 					if (state.gateToken?.kind === "delivery") state.gateToken = null;
+					if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
+					state.deliveryGateEpoch += 1;
 					break;
 				}
 				case "knowledge.cancel": {
 					state.knowledgeCandidate = null;
 					if (state.pendingGate?.kind === "knowledge-approval") state.pendingGate = null;
 					if (state.gateToken?.kind === "knowledge-approval") state.gateToken = null;
+					state.knowledgeGateEpoch += 1;
 					break;
 				}
 				case "completeDelivery": {

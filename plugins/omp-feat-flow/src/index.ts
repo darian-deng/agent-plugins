@@ -140,7 +140,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 	let warnedCorruptConfig = false;
 	let awaitingManualContinue = false;
 	let autoResuming = false;
-	let runningCommand: "approve" | "finish" | "sync" | "reopen" | null = null;
+	let runningCommand: "approve" | "finish" | "finishReopen" | "sync" | "reopen" | null = null;
 	let wakingStage: string | null = null;
 	let inFlightCommand: string | null = null;
 	let lastApprovedAt = 0;
@@ -652,15 +652,18 @@ export default function featFlow(pi: ExtensionAPI): void {
 					ctx.ui.notify("✓ 方案刚刚已批准，AI 正在启动第 1 切片（无需重复输入 /feat-flow-approve）。", "info");
 					return;
 				}
-				const cmdTag: "approve" | "finish" | "sync" | "reopen" | null = name === "approve"
+				const finishSub = name === "finish" ? args.trim().toLowerCase() : "";
+				const cmdTag: "approve" | "finish" | "finishReopen" | "sync" | "reopen" | null = name === "approve"
 					? "approve"
-					: name === "finish" && args.trim().toLowerCase() !== "close"
-						? "finish"
-						: name === "sync"
-							? "sync"
-							: name === "start" && /^reopen(?:\s+stash)?$/i.test(args.trim())
-								? "reopen"
-								: null;
+					: name === "finish" && finishSub === "reopen"
+						? "finishReopen"
+						: name === "finish" && finishSub !== "close"
+							? "finish"
+							: name === "sync"
+								? "sync"
+								: name === "start" && /^reopen(?:\s+stash)?$/i.test(args.trim())
+									? "reopen"
+									: null;
 				inFlightCommand = `feat-flow-${name}`;
 				runningCommand = cmdTag;
 				if (cmdTag) {
@@ -668,6 +671,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 					const ackMap = {
 						approve: "⏳ 已收到 /feat-flow-approve，正在核验并解锁…",
 						finish: "⏳ 已收到 /feat-flow-finish，正在准备同步与交付检查…",
+						finishReopen: "⏳ 已收到 /feat-flow-finish reopen，正在解锁交付门并退回实施…",
 						sync: "⏳ 已收到 /feat-flow-sync，正在同步最新基线…",
 						reopen: "⏳ 已收到 /feat-flow-start reopen，正在清理并退回对齐…",
 					} as const;
@@ -717,7 +721,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 						}
 					} else if (
 						name === "finish"
-						&& args.trim().toLowerCase() !== "close"
+						&& finishSub !== "close"
+						&& finishSub !== "reopen"
 						&& beforeSnap.phase !== "delivered"
 						&& afterSnap.located
 						&& afterSnap.readiness === "ready"
@@ -731,6 +736,23 @@ export default function featFlow(pi: ExtensionAPI): void {
 							"feat-flow-post-delivery",
 							"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与结果汇总，并在结束后提醒用户可运行 /feat-flow-finish close 关闭工作区。",
 							{ allowDelivered: true },
+						);
+					} else if (
+						name === "finish"
+						&& finishSub === "reopen"
+						&& (beforeSnap.view?.pendingGate?.kind === "delivery" || beforeSnap.phase === "delivery")
+						&& afterSnap.located
+						&& afterSnap.readiness === "ready"
+						&& afterView?.phase === "implementation"
+						&& !afterView?.pendingGate
+					) {
+						wakingStage = "✓ 已退回实施阶段，正在唤醒 AI 继续修改…";
+						scheduleWakeTurn(
+							ctx,
+							activeCtrl,
+							`finish-reopen:${afterSnap.runId}:${afterView.revision}`,
+							"feat-flow-finish-reopen",
+							"交付门已解锁并退回实施阶段（implementation）。请按用户意见完成修改、验证并提交后，再重新调用 readyForDelivery。",
 						);
 					} else if (
 						name === "start"
@@ -904,6 +926,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 			]).optional(),
 			issue: pi.zod.string().min(1).optional().describe("Bind an existing or newly created Linear issue ID/URL (e.g. DESK-1234) during alignment."),
 			cancelAmendment: pi.zod.literal(true).optional().describe("Set true during amendment-approval when the user rejects the amendment and wants to restore the original plan."),
+			cancelDelivery: pi.zod.literal(true).optional().describe("Set true while delivery gate is pending when the user requests code or doc changes before PR creation."),
+			cancelKnowledge: pi.zod.literal(true).optional().describe("Set true during knowledge-approval when the user rejects or wants to revise the proposed knowledge diff."),
 			knowledgePath: pi.zod.string().min(1).optional(),
 			knowledgeReason: pi.zod.string().min(1).optional(),
 			knowledgeProposed: pi.zod.string().optional(),
@@ -923,15 +947,17 @@ export default function featFlow(pi: ExtensionAPI): void {
 				readyForDelivery: hasReadyForDelivery ? params.readyForDelivery : undefined,
 				issue: params.issue,
 				cancelAmendment: params.cancelAmendment,
+				cancelDelivery: params.cancelDelivery,
+				cancelKnowledge: params.cancelKnowledge,
 			});
 			const extraIntents = [params.task !== undefined, hasPropose].filter(Boolean).length;
 
 			if (extraIntents > 0) {
 				if (extraIntents !== 1 || providedIntents.length > 0) {
-					throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, cancelAmendment, readyForDelivery, or knowledgePath.");
+					throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, or knowledgePath.");
 				}
 			} else if (!isAllowedIntentCombination(providedIntents)) {
-				throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, sliceUpdate, checkpoint, cancelAmendment, readyForDelivery, or knowledgePath.");
+				throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, or knowledgePath.");
 			}
 			if ((params.readyForDelivery as unknown) === false) {
 				throw new Error("readyForDelivery cannot be false; pass true or { summary } when ready.");
@@ -1036,6 +1062,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 					intent = { kind: "issue.bind", issue: normalizedIssue };
 				} else if (params.cancelAmendment === true) {
 					intent = { kind: "amendment.cancel" };
+				} else if (params.cancelDelivery === true) {
+					intent = { kind: "delivery.cancel" };
+				} else if (params.cancelKnowledge === true) {
+					intent = { kind: "knowledge.cancel" };
 				} else if (params.knowledgePath !== undefined) {
 					if (!params.knowledgeReason || params.knowledgeProposed === undefined) {
 						throw new Error("A knowledge correction needs knowledgePath, knowledgeReason and knowledgeProposed together.");

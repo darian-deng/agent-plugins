@@ -540,6 +540,17 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 	rt.host.notify(`delivered ${rt.live.runId}: ${prText}; ${linearText}. 正在检查 Linear 收尾；全部完成后可输入 /feat-flow-finish close 关闭工作区。`);
 }
 
+export async function executeFinishReopen(rt: FlowRuntime): Promise<void> {
+	if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+	const view = rt.live.kernel.inspect();
+	if (view.phase === "delivery") {
+		await rt.live.kernel.apply({ kind: "delivery.reopen", reason: "user-reopen" }, rt.live.binding);
+	} else {
+		await rt.live.kernel.apply({ kind: "delivery.cancel", reason: "user-reopen" }, rt.live.binding);
+	}
+	rt.host.notify("已退回实施阶段，可继续修改并提交，完成后再重新发起交付确认。");
+}
+
 export async function executeFinishClose(rt: FlowRuntime): Promise<void> {
 	if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
 	const view = rt.live.kernel.inspect();

@@ -19,6 +19,249 @@ const FORBIDDEN_LINEAR_COMMENT_KEYS = new Set([
 	"statusUpdateId",
 	"statusUpdateType",
 ]);
+const JQ_SAFE_LONG_FLAGS: Record<string, true> = {
+	"--compact-output": true,
+	"--raw-output": true,
+	"--raw-input": true,
+	"--slurp": true,
+	"--sort-keys": true,
+	"--exit-status": true,
+	"--null-input": true,
+	"--join-output": true,
+	"--ascii-output": true,
+	"--monochrome-output": true,
+	"--tab": true,
+};
+const JQ_SAFE_SHORT_RE = /^-[crRsSenjaM]+$/;
+const STRICT_MCP_TOOL_HEAD_RE = /^mcp__[A-Za-z0-9_]+$/;
+
+function isSafeMcpPipeFormatter(cmdName: string, args: string[]): boolean {
+	if (cmdName === "jq") {
+		let positionals = 0;
+		for (let i = 0; i < args.length; i += 1) {
+			const arg = args[i]!;
+			if (arg === "--arg" || arg === "--argjson") {
+				if (i + 2 >= args.length) return false;
+				i += 2;
+				continue;
+			}
+			if (arg.startsWith("-")) {
+				if (JQ_SAFE_LONG_FLAGS[arg] === true || JQ_SAFE_SHORT_RE.test(arg)) continue;
+				return false;
+			}
+			positionals += 1;
+			if (positionals > 1) return false;
+		}
+		return true;
+	}
+	if (cmdName === "head" || cmdName === "tail") {
+		for (let i = 0; i < args.length; i += 1) {
+			const arg = args[i]!;
+			if (arg === "-n" || arg === "-c") {
+				const val = args[i + 1] ?? "";
+				if (!/^\+?\d+[bkmKM]?$/.test(val)) return false;
+				i += 1;
+				continue;
+			}
+			if (
+				/^-[nc]\+?\d+[bkmKM]?$/.test(arg)
+				|| /^--(?:lines|bytes)=\+?\d+[bkmKM]?$/.test(arg)
+				|| arg === "-q" || arg === "-v" || arg === "--quiet" || arg === "--silent" || arg === "--verbose"
+			) {
+				continue;
+			}
+			return false;
+		}
+		return true;
+	}
+	if (cmdName === "wc") {
+		return args.every(arg =>
+			/^-[lwcLm]+$/.test(arg)
+			|| arg === "--lines" || arg === "--words" || arg === "--bytes" || arg === "--chars" || arg === "--max-line-length",
+		);
+	}
+	if (cmdName === "cut") {
+		for (let i = 0; i < args.length; i += 1) {
+			const arg = args[i]!;
+			if (arg === "-d" || arg === "-f" || arg === "-c" || arg === "-b") {
+				if (i + 1 >= args.length) return false;
+				i += 1;
+				continue;
+			}
+			if (
+				/^-[dfcb].+/.test(arg)
+				|| arg.startsWith("--delimiter=")
+				|| arg.startsWith("--fields=")
+				|| arg.startsWith("--characters=")
+				|| arg.startsWith("--bytes=")
+				|| arg === "-s" || arg === "--only-delimited" || arg === "-n"
+			) {
+				continue;
+			}
+			return false;
+		}
+		return true;
+	}
+	if (cmdName === "uniq") {
+		return args.every(arg =>
+			/^-[cdui]+$/.test(arg)
+			|| arg === "--count" || arg === "--repeated" || arg === "--unique" || arg === "--ignore-case",
+		);
+	}
+	if (cmdName === "tr") {
+		let charsets = 0;
+		for (const arg of args) {
+			if (arg.startsWith("-")) {
+				if (/^-[cdsCt]+$/.test(arg) || arg === "--delete" || arg === "--squeeze-repeats" || arg === "--complement" || arg === "--truncate-set1") {
+					continue;
+				}
+				return false;
+			}
+			charsets += 1;
+			if (charsets > 2) return false;
+		}
+		return charsets >= 1;
+	}
+	return false;
+}
+
+function parseStrictMcpBashPipeline(raw: string): string[][] | null {
+	const cmd = raw.trim();
+	if (!cmd) return null;
+	const segments: string[][] = [];
+	let curTokens: string[] = [];
+	let curTok = "";
+	let hasTok = false;
+	let inSingle = false;
+	let inDouble = false;
+	const pushTok = () => {
+		if (hasTok) {
+			curTokens.push(curTok);
+			curTok = "";
+			hasTok = false;
+		}
+	};
+	for (let i = 0; i < cmd.length; i += 1) {
+		const ch = cmd[i]!;
+		const next = cmd[i + 1] ?? "";
+		if (inSingle) {
+			if (ch === "'") inSingle = false;
+			else { curTok += ch; hasTok = true; }
+			continue;
+		}
+		if (inDouble) {
+			if (ch === "\\") {
+				if (!next || next === "\n" || next === "\r") return null;
+				curTok += next;
+				hasTok = true;
+				i += 1;
+				continue;
+			}
+			if (ch === "$" || ch === "`") return null;
+			if (ch === '"') inDouble = false;
+			else { curTok += ch; hasTok = true; }
+			continue;
+		}
+		if (ch === "\\") {
+			if (!next || next === "\n" || next === "\r") return null;
+			curTok += next;
+			hasTok = true;
+			i += 1;
+			continue;
+		}
+		if (ch === "'") { inSingle = true; hasTok = true; continue; }
+		if (ch === '"') { inDouble = true; hasTok = true; continue; }
+		if (
+			ch === "$" || ch === "`" || ch === "(" || ch === ")" || ch === "{" || ch === "}"
+			|| ch === "*" || ch === "?" || ch === "[" || ch === "]"
+			|| ch === ";" || ch === "\n" || ch === "\r" || ch === "<" || ch === ">" || ch === "&"
+		) {
+			return null;
+		}
+		if (ch === "|") {
+			if (next === "|" || next === "&") return null;
+			pushTok();
+			if (curTokens.length === 0) return null;
+			segments.push(curTokens);
+			curTokens = [];
+			continue;
+		}
+		if (/\s/.test(ch)) {
+			pushTok();
+			continue;
+		}
+		curTok += ch;
+		hasTok = true;
+	}
+	if (inSingle || inDouble) return null;
+	pushTok();
+	if (curTokens.length === 0) return null;
+	segments.push(curTokens);
+	if (segments.length > 3) return null;
+	return segments;
+}
+
+function parseLinearCliFlagsToInput(args: string[]): Record<string, unknown> | null {
+	const out: Record<string, unknown> = {};
+	for (let i = 0; i < args.length; i += 1) {
+		const tok = args[i]!;
+		if (!tok.startsWith("--") || tok === "--") return null;
+		const eqIdx = tok.indexOf("=");
+		let key: string;
+		let rawVal: string;
+		if (eqIdx > 2) {
+			key = tok.slice(2, eqIdx);
+			rawVal = tok.slice(eqIdx + 1);
+		} else {
+			key = tok.slice(2);
+			if (i + 1 >= args.length) return null;
+			rawVal = args[i + 1]!;
+			i += 1;
+		}
+		if (!key || Object.prototype.hasOwnProperty.call(out, key)) return null;
+		if (key === "links") {
+			try {
+				const parsed = JSON.parse(rawVal) as unknown;
+				if (!Array.isArray(parsed)) return null;
+				out[key] = parsed;
+			} catch {
+				return null;
+			}
+		} else {
+			out[key] = rawVal;
+		}
+	}
+	return out;
+}
+
+function isAllowedMcpBashWrapper(cmd: string, rt: FlowRuntime, view: ReturnType<NonNullable<FlowRuntime["live"]>["kernel"]["inspect"]>): boolean {
+	const segments = parseStrictMcpBashPipeline(cmd);
+	if (!segments) return false;
+	const first = segments[0]!;
+	const head = first[0] ?? "";
+	if (ENV_ASSIGN_RE.test(head) || !STRICT_MCP_TOOL_HEAD_RE.test(head)) return false;
+	const isReadOnly = rt.host.isReadOnlyMcpTool?.(head) === true;
+	let isDeliveredLinear = false;
+	if (
+		!isReadOnly
+		&& view.phase === "delivered"
+		&& !view.pendingGate
+		&& view.readiness === "ready"
+		&& Boolean(view.issue)
+		&& rt.host.hasLinearMcp?.() === true
+		&& (head === "mcp__linear_save_comment" || head === "mcp__linear_save_issue")
+	) {
+		const parsedArgs = parseLinearCliFlagsToInput(first.slice(1));
+		isDeliveredLinear = parsedArgs !== null && isAllowedPostDeliveryLinearCall(head, parsedArgs, view.issue!, view.issueId);
+	}
+	if (!isReadOnly && !isDeliveredLinear) return false;
+	for (let s = 1; s < segments.length; s += 1) {
+		const seg = segments[s]!;
+		const segHead = seg[0] ?? "";
+		if (ENV_ASSIGN_RE.test(segHead) || !isSafeMcpPipeFormatter(segHead, seg.slice(1))) return false;
+	}
+	return true;
+}
 const ALLOWED_POST_DELIVERY_ISSUE_KEYS = new Set(["id", "state", "links"]);
 const LOCAL_SCRATCH_DOC_RE = /^local:\/\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md$/;
 
@@ -1152,6 +1395,14 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			&& hasValidUsage
 			&& usage!.percent < hardCutoffPct;
 		if (softWrapOpen) {
+			if (
+				call.toolName === "bash"
+				&& view.readiness === "ready"
+				&& (view.phase === "alignment" || view.pendingGate !== null || view.phase === "delivered")
+				&& isAllowedMcpBashWrapper(typeof call.input?.command === "string" ? call.input.command : "", rt, view)
+			) {
+				return { allow: true, reason: "allowed-mcp-bash", runId: view.runId, revision: view.revision, ownerEpoch: view.ownerEpoch };
+			}
 			return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
 		}
 		if (
@@ -1177,6 +1428,20 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		return {
 			allow: true,
 			reason: "allowed-local-scratch-doc",
+			runId: view.runId,
+			revision: view.revision,
+			ownerEpoch: view.ownerEpoch,
+		};
+	}
+	if (
+		call.toolName === "bash"
+		&& view.readiness === "ready"
+		&& (view.phase === "alignment" || view.pendingGate !== null || view.phase === "delivered")
+		&& isAllowedMcpBashWrapper(typeof call.input?.command === "string" ? call.input.command : "", rt, view)
+	) {
+		return {
+			allow: true,
+			reason: "allowed-mcp-bash",
 			runId: view.runId,
 			revision: view.revision,
 			ownerEpoch: view.ownerEpoch,

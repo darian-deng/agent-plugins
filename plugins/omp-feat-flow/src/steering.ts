@@ -15,7 +15,7 @@ export interface GitRecoverySnapshot {
 export interface StageWidgetStatus {
 	awaitingManualContinue?: boolean;
 	autoResuming?: boolean;
-	runningCommand?: "approve" | "finish" | "sync" | "reopen" | null;
+	runningCommand?: "approve" | "finish" | "finishReopen" | "sync" | "reopen" | null;
 	wakingStage?: string | null;
 }
 
@@ -85,9 +85,11 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 			? "⏳ 正在执行 /feat-flow-approve：校验方案冷读与状态，请勿重复输入…"
 			: status.runningCommand === "finish"
 				? "⏳ 正在执行 /feat-flow-finish：同步基线 → 独立CR → 建PR…"
-				: status.runningCommand === "sync"
-					? "⏳ 正在执行 /feat-flow-sync：拉取并变基到最新基线…"
-					: "⏳ 正在执行 /feat-flow-start reopen：整理工作区并退回对齐…";
+				: status.runningCommand === "finishReopen"
+					? "⏳ 正在执行 /feat-flow-finish reopen：解锁交付门并退回实施阶段…"
+					: status.runningCommand === "sync"
+						? "⏳ 正在执行 /feat-flow-sync：拉取并变基到最新基线…"
+						: "⏳ 正在执行 /feat-flow-start reopen：整理工作区并退回对齐…";
 	} else if (status?.wakingStage) {
 		line2 = status.wakingStage;
 	} else if (view.readiness === "blocked") {
@@ -249,7 +251,7 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 	if (gateKind === "knowledge-approval") {
 		return [
 			`[feat-flow · Knowledge Gate Pending · ${view.runId}]`,
-			`Knowledge update (${view.knowledgeCandidate?.path ?? "unknown"}) awaits human approval; code writes remain paused. Invite the user to review/ask questions in chat, or type \`/feat-flow-approve\` to apply it and continue.`,
+			`Knowledge update (${view.knowledgeCandidate?.path ?? "unknown"}) awaits human approval; code writes remain paused. Invite the user to review/ask questions in chat, type \`/feat-flow-approve\` to apply it and continue, or call ${STEERING_INTENT_HINTS.cancelKnowledge} if the user rejects or wants to revise it.`,
 			jit,
 		].join("\n");
 	}
@@ -310,15 +312,15 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 		if (gateKind === "delivery") {
 			return [
 				`[feat-flow · Delivery Gate Pending · ${view.runId}]`,
-				"All slices are complete. Summarize changes, architecture maintenance check result (updated & committed vs none needed), and verified test output, invite questions in chat, and tell the user to type `/feat-flow-finish` (or `/feat-flow-approve`) when ready to sync, run independent CR, push, and open the PR.",
+				`All slices are complete. Summarize changes, architecture maintenance check result (updated & committed vs none needed), and verified test output, invite questions in chat, and tell the user to type \`/feat-flow-finish\` (or \`/feat-flow-approve\`) when ready to sync, run independent CR, push, and open the PR. If the user requests any code or doc edits before opening the PR, immediately call ${STEERING_INTENT_HINTS.cancelDelivery} (or tell them \`/feat-flow-finish reopen\`) to unlock implementation without manual workarounds.`,
 				jit,
 			].join("\n");
 		}
 		const nextSlice = activeSlice(view);
 		const entryPaths = view.project?.config.knowledge?.entryPaths ?? [];
 		const preDeliverySteps = entryPaths.length > 0
-			? `All slices are done. Before calling ${STEERING_INTENT_HINTS.readyForDelivery}: (1) Architecture maintenance — check configured knowledge paths (${entryPaths.join(", ")}) and touched module docs/ADRs/skills for genuinely stale contracts or reusable pitfalls (skip cleanly without doc noise if none; if warranted, edit + \`git commit\` on this branch so PR & CR include it); (2) ensure clean git tree and run final checks on current HEAD; (3) call ${STEERING_INTENT_HINTS.readyForDelivery}.`
-			: `All slices are done. Before calling ${STEERING_INTENT_HINTS.readyForDelivery}: (1) Architecture maintenance — check touched module docs/ADRs/CLAUDE.md for genuinely stale contracts or reusable pitfalls (skip cleanly without doc noise if none; if warranted, edit + \`git commit\` on this branch so PR & CR include it); (2) ensure clean git tree and run final checks on current HEAD; (3) call ${STEERING_INTENT_HINTS.readyForDelivery}.`;
+			? `All slices are done. Before calling ${STEERING_INTENT_HINTS.readyForDelivery}: (1) Architecture maintenance — check configured knowledge paths (${entryPaths.join(", ")}) and touched module docs/ADRs/skills for genuinely stale contracts or reusable pitfalls (skip cleanly without doc noise if none; if edits ARE warranted, apply them, show the user the concise \`git diff\` for confirmation via chat/\`ask\`, and only \`git commit\` after they confirm); (2) ensure clean git tree and run final checks on current HEAD; (3) call ${STEERING_INTENT_HINTS.readyForDelivery}.`
+			: `All slices are done. Before calling ${STEERING_INTENT_HINTS.readyForDelivery}: (1) Architecture maintenance — check touched module docs/ADRs/CLAUDE.md for genuinely stale contracts or reusable pitfalls (skip cleanly without doc noise if none; if edits ARE warranted, apply them, show the user the concise \`git diff\` for confirmation via chat/\`ask\`, and only \`git commit\` after they confirm); (2) ensure clean git tree and run final checks on current HEAD; (3) call ${STEERING_INTENT_HINTS.readyForDelivery}.`;
 		return [
 			`[feat-flow · Implement Stage · ${view.runId} · ctx ${pct}]`,
 			`Autonomous serial TDD loop (read ${methodFile("tdd")} and ${methodFile("tdd", "tests.md")}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,

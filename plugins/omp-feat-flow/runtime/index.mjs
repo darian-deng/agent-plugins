@@ -5218,7 +5218,9 @@ var requestIntentSchema = external_exports.discriminatedUnion("kind", [
   }).strict(),
   external_exports.object({ kind: external_exports.literal("ready_for_delivery"), summary: external_exports.string().max(4e3).optional() }).strict(),
   external_exports.object({ kind: external_exports.literal("issue.bind"), issue: external_exports.string().regex(/^[A-Z][A-Z0-9]+-\d+$/) }).strict(),
-  external_exports.object({ kind: external_exports.literal("amendment.cancel") }).strict()
+  external_exports.object({ kind: external_exports.literal("amendment.cancel") }).strict(),
+  external_exports.object({ kind: external_exports.literal("delivery.cancel") }).strict(),
+  external_exports.object({ kind: external_exports.literal("knowledge.cancel") }).strict()
 ]);
 var outboxSchema = external_exports.object({
   runId: runIdSchema,
@@ -5368,6 +5370,9 @@ var stateSchemaV2 = external_exports.object({
   operations: external_exports.array(operationSchema).max(128),
   lastIntentDigest: external_exports.string().regex(/^[a-f0-9]{64}$/).nullable(),
   consumedIntents: external_exports.array(external_exports.string().regex(/^[a-f0-9]{64}$/)).max(64),
+  consumedRequestIds: external_exports.array(requestIdSchema).max(64).default([]),
+  deliveryGateEpoch: external_exports.number().int().nonnegative().default(0),
+  knowledgeGateEpoch: external_exports.number().int().nonnegative().default(0),
   outbox: outboxSchema.nullable(),
   grilling: grillingSchema.nullable(),
   boundaryRevisions: external_exports.array(boundaryRevisionSchema).max(32).default([]),
@@ -5436,6 +5441,7 @@ var inputSchema = external_exports.discriminatedUnion("kind", [
   external_exports.object({ kind: external_exports.literal("delivery.checkpoint"), receipt: deliveryReceiptStateSchema }).strict(),
   external_exports.object({ kind: external_exports.literal("sync.context"), syncContext: syncContextSchema.nullable() }).strict(),
   external_exports.object({ kind: external_exports.literal("beginDelivery") }).strict(),
+  external_exports.object({ kind: external_exports.literal("delivery.cancel"), reason: external_exports.string().optional() }).strict(),
   external_exports.object({ kind: external_exports.literal("delivery.reopen"), reason: external_exports.string().optional() }).strict(),
   external_exports.object({ kind: external_exports.literal("knowledge.cancel") }).strict(),
   external_exports.object({ kind: external_exports.literal("returnToImplementation"), reason: external_exports.string().optional() }).strict(),
@@ -5674,6 +5680,9 @@ async function provisionRun(input) {
       operations: [],
       lastIntentDigest: null,
       consumedIntents: [],
+      consumedRequestIds: [],
+      deliveryGateEpoch: 0,
+      knowledgeGateEpoch: 0,
       outbox: null,
       grilling: null,
       plan: null,
@@ -5885,6 +5894,9 @@ var RunKernel = class _RunKernel {
       methodDigest: methodDigest ?? null,
       lastIntentDigest: null,
       consumedIntents: [],
+      consumedRequestIds: [],
+      deliveryGateEpoch: 0,
+      knowledgeGateEpoch: 0,
       knowledgeCandidate: null,
       outbox: null,
       grilling: null,
@@ -6074,9 +6086,10 @@ var RunKernel = class _RunKernel {
           if (state.readiness !== "ready") throw new Error("Recovery is blocked; a model request cannot bypass it.");
           if (request.expectedRevision !== state.revision) throw new Error("This model request observed a stale revision; inspect the run and submit it again.");
           const intent = request.intent;
-          const intentDigest = digest(JSON.stringify(intent));
+          const digestPayload = intent.kind === "ready_for_delivery" || intent.kind === "delivery.cancel" ? { intent, gateEpoch: state.deliveryGateEpoch } : intent.kind === "knowledge" || intent.kind === "knowledge.cancel" ? { intent, gateEpoch: state.knowledgeGateEpoch } : intent;
+          const intentDigest = digest(JSON.stringify(digestPayload));
           const repeat = intent.kind === "task" ? state.currentTask === intent.task : intent.kind === "propose" ? state.candidate?.digest === digest(proposalBody(state.scopePolicyDigest, state.inputRevision, intent.content, intent.scope)) : state.consumedIntents.includes(intentDigest);
-          if (state.outbox?.requestId === request.requestId || repeat) {
+          if (state.outbox?.requestId === request.requestId || state.consumedRequestIds.includes(request.requestId) || repeat) {
             throw new Error("An identical model request was already consumed; no further advance is permitted.");
           }
           if (intent.kind === "task") {
@@ -6094,6 +6107,25 @@ var RunKernel = class _RunKernel {
               throw new Error("No pending plan amendment to cancel.");
             }
             this.#cancelPendingAmendmentState(state);
+          } else if (intent.kind === "delivery.cancel") {
+            if (state.phase !== "implementation" || state.pendingGate?.kind !== "delivery") {
+              throw new Error("No pending delivery gate to cancel.");
+            }
+            if (state.operations.some((op) => op.status === "dispatched" || op.status === "unknown")) {
+              throw new Error("Cannot cancel delivery while external operations remain unsettled; reconcile first.");
+            }
+            state.pendingGate = null;
+            if (state.gateToken?.kind === "delivery") state.gateToken = null;
+            if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
+            state.deliveryGateEpoch += 1;
+          } else if (intent.kind === "knowledge.cancel") {
+            if (state.phase !== "alignment" || !state.knowledgeCandidate || state.pendingGate?.kind !== "knowledge-approval") {
+              throw new Error("No pending knowledge approval gate to cancel.");
+            }
+            state.knowledgeCandidate = null;
+            state.pendingGate = null;
+            if (state.gateToken?.kind === "knowledge-approval") state.gateToken = null;
+            state.knowledgeGateEpoch += 1;
           } else if (intent.kind === "knowledge") {
             if (state.phase !== "alignment") {
               throw new Error("Knowledge proposals are only permitted during alignment; in implementation edit docs and commit normally.");
@@ -6456,6 +6488,7 @@ var RunKernel = class _RunKernel {
           };
           state.lastIntentDigest = intentDigest;
           state.consumedIntents = [...state.consumedIntents, intentDigest].slice(-64);
+          state.consumedRequestIds = [...state.consumedRequestIds, request.requestId].slice(-64);
           break;
         }
         case "approve": {
@@ -6583,21 +6616,48 @@ var RunKernel = class _RunKernel {
         case "returnToImplementation": {
           if (state.phase !== "delivery" || !state.approvedScope) throw new Error("Can only return from delivery to approved implementation.");
           state.phase = "implementation";
+          state.deliveryGateEpoch += 1;
+          break;
+        }
+        case "delivery.cancel": {
+          if (state.readiness !== "ready" || state.phase !== "implementation" || state.pendingGate?.kind !== "delivery") {
+            throw new Error("Delivery cancel is only permitted during ready implementation while the delivery gate is pending.");
+          }
+          if (state.operations.some((op) => op.status === "dispatched" || op.status === "unknown")) {
+            throw new Error("Cannot cancel delivery while external operations remain unsettled; reconcile first.");
+          }
+          state.pendingGate = null;
+          if (state.gateToken?.kind === "delivery") state.gateToken = null;
+          if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
+          state.deliveryGateEpoch += 1;
           break;
         }
         case "delivery.reopen": {
           if (!state.approvedScope || state.phase !== "implementation" && state.phase !== "delivery") {
             throw new Error("Can only reopen delivery during approved implementation or delivery.");
           }
+          if (state.operations.some((op) => op.type === "github-pr" && (op.status === "dispatched" || op.status === "unknown" || op.status === "settled" && op.outcome === "applied"))) {
+            throw new Error("Cannot reopen delivery after a PR delivery operation was dispatched or settled.");
+          }
+          for (const op of state.operations) {
+            if (op.type === "github-pr" && op.status === "prepared") {
+              op.status = "settled";
+              op.outcome = "not-applied";
+              op.receipt = { target: op.target, intentDigest: op.intentDigest, reference: "cancelled-before-dispatch" };
+            }
+          }
           state.phase = "implementation";
           if (state.pendingGate?.kind === "delivery") state.pendingGate = null;
           if (state.gateToken?.kind === "delivery") state.gateToken = null;
+          if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
+          state.deliveryGateEpoch += 1;
           break;
         }
         case "knowledge.cancel": {
           state.knowledgeCandidate = null;
           if (state.pendingGate?.kind === "knowledge-approval") state.pendingGate = null;
           if (state.gateToken?.kind === "knowledge-approval") state.gateToken = null;
+          state.knowledgeGateEpoch += 1;
           break;
         }
         case "completeDelivery": {
@@ -7418,7 +7478,7 @@ var COMMAND_DESCRIPTIONS = {
   start: "Start or resume a requirement from natural language or Linear ID/URL (pass `config` or `reopen [stash]`).",
   update: "Report bundled private MethodPack ref, local overrides, and running vs installed build.",
   sync: "Fetch the configured PR base into the run's private ref, rebase owned work and record the new review base.",
-  finish: "Delivery Gate: sync, independent review (+ optional sec/perf audit), push, open 1 PR, and wrap up (`close` to close cmux workspace).",
+  finish: "Delivery Gate: sync, independent review (+ optional sec/perf audit), push, open 1 PR, and wrap up (`reopen` returns to implementation; `close` closes cmux workspace).",
   approve: "Plan/Checkpoint/Knowledge Gate: open design review & confirm approval (creates/binds Linear issue when required)."
 };
 function flowCommandDescription(name) {
@@ -7717,6 +7777,234 @@ var FORBIDDEN_LINEAR_COMMENT_KEYS = /* @__PURE__ */ new Set([
   "statusUpdateId",
   "statusUpdateType"
 ]);
+var JQ_SAFE_LONG_FLAGS = {
+  "--compact-output": true,
+  "--raw-output": true,
+  "--raw-input": true,
+  "--slurp": true,
+  "--sort-keys": true,
+  "--exit-status": true,
+  "--null-input": true,
+  "--join-output": true,
+  "--ascii-output": true,
+  "--monochrome-output": true,
+  "--tab": true
+};
+var JQ_SAFE_SHORT_RE = /^-[crRsSenjaM]+$/;
+var STRICT_MCP_TOOL_HEAD_RE = /^mcp__[A-Za-z0-9_]+$/;
+function isSafeMcpPipeFormatter(cmdName, args) {
+  if (cmdName === "jq") {
+    let positionals = 0;
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === "--arg" || arg === "--argjson") {
+        if (i + 2 >= args.length) return false;
+        i += 2;
+        continue;
+      }
+      if (arg.startsWith("-")) {
+        if (JQ_SAFE_LONG_FLAGS[arg] === true || JQ_SAFE_SHORT_RE.test(arg)) continue;
+        return false;
+      }
+      positionals += 1;
+      if (positionals > 1) return false;
+    }
+    return true;
+  }
+  if (cmdName === "head" || cmdName === "tail") {
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === "-n" || arg === "-c") {
+        const val = args[i + 1] ?? "";
+        if (!/^\+?\d+[bkmKM]?$/.test(val)) return false;
+        i += 1;
+        continue;
+      }
+      if (/^-[nc]\+?\d+[bkmKM]?$/.test(arg) || /^--(?:lines|bytes)=\+?\d+[bkmKM]?$/.test(arg) || arg === "-q" || arg === "-v" || arg === "--quiet" || arg === "--silent" || arg === "--verbose") {
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+  if (cmdName === "wc") {
+    return args.every(
+      (arg) => /^-[lwcLm]+$/.test(arg) || arg === "--lines" || arg === "--words" || arg === "--bytes" || arg === "--chars" || arg === "--max-line-length"
+    );
+  }
+  if (cmdName === "cut") {
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === "-d" || arg === "-f" || arg === "-c" || arg === "-b") {
+        if (i + 1 >= args.length) return false;
+        i += 1;
+        continue;
+      }
+      if (/^-[dfcb].+/.test(arg) || arg.startsWith("--delimiter=") || arg.startsWith("--fields=") || arg.startsWith("--characters=") || arg.startsWith("--bytes=") || arg === "-s" || arg === "--only-delimited" || arg === "-n") {
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+  if (cmdName === "uniq") {
+    return args.every(
+      (arg) => /^-[cdui]+$/.test(arg) || arg === "--count" || arg === "--repeated" || arg === "--unique" || arg === "--ignore-case"
+    );
+  }
+  if (cmdName === "tr") {
+    let charsets = 0;
+    for (const arg of args) {
+      if (arg.startsWith("-")) {
+        if (/^-[cdsCt]+$/.test(arg) || arg === "--delete" || arg === "--squeeze-repeats" || arg === "--complement" || arg === "--truncate-set1") {
+          continue;
+        }
+        return false;
+      }
+      charsets += 1;
+      if (charsets > 2) return false;
+    }
+    return charsets >= 1;
+  }
+  return false;
+}
+function parseStrictMcpBashPipeline(raw) {
+  const cmd = raw.trim();
+  if (!cmd) return null;
+  const segments = [];
+  let curTokens = [];
+  let curTok = "";
+  let hasTok = false;
+  let inSingle = false;
+  let inDouble = false;
+  const pushTok = () => {
+    if (hasTok) {
+      curTokens.push(curTok);
+      curTok = "";
+      hasTok = false;
+    }
+  };
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    const next = cmd[i + 1] ?? "";
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else {
+        curTok += ch;
+        hasTok = true;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") {
+        if (!next || next === "\n" || next === "\r") return null;
+        curTok += next;
+        hasTok = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "$" || ch === "`") return null;
+      if (ch === '"') inDouble = false;
+      else {
+        curTok += ch;
+        hasTok = true;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      if (!next || next === "\n" || next === "\r") return null;
+      curTok += next;
+      hasTok = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      hasTok = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      hasTok = true;
+      continue;
+    }
+    if (ch === "$" || ch === "`" || ch === "(" || ch === ")" || ch === "{" || ch === "}" || ch === "*" || ch === "?" || ch === "[" || ch === "]" || ch === ";" || ch === "\n" || ch === "\r" || ch === "<" || ch === ">" || ch === "&") {
+      return null;
+    }
+    if (ch === "|") {
+      if (next === "|" || next === "&") return null;
+      pushTok();
+      if (curTokens.length === 0) return null;
+      segments.push(curTokens);
+      curTokens = [];
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pushTok();
+      continue;
+    }
+    curTok += ch;
+    hasTok = true;
+  }
+  if (inSingle || inDouble) return null;
+  pushTok();
+  if (curTokens.length === 0) return null;
+  segments.push(curTokens);
+  if (segments.length > 3) return null;
+  return segments;
+}
+function parseLinearCliFlagsToInput(args) {
+  const out = {};
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i];
+    if (!tok.startsWith("--") || tok === "--") return null;
+    const eqIdx = tok.indexOf("=");
+    let key;
+    let rawVal;
+    if (eqIdx > 2) {
+      key = tok.slice(2, eqIdx);
+      rawVal = tok.slice(eqIdx + 1);
+    } else {
+      key = tok.slice(2);
+      if (i + 1 >= args.length) return null;
+      rawVal = args[i + 1];
+      i += 1;
+    }
+    if (!key || Object.prototype.hasOwnProperty.call(out, key)) return null;
+    if (key === "links") {
+      try {
+        const parsed = JSON.parse(rawVal);
+        if (!Array.isArray(parsed)) return null;
+        out[key] = parsed;
+      } catch {
+        return null;
+      }
+    } else {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+function isAllowedMcpBashWrapper(cmd, rt, view) {
+  const segments = parseStrictMcpBashPipeline(cmd);
+  if (!segments) return false;
+  const first = segments[0];
+  const head = first[0] ?? "";
+  if (ENV_ASSIGN_RE.test(head) || !STRICT_MCP_TOOL_HEAD_RE.test(head)) return false;
+  const isReadOnly = rt.host.isReadOnlyMcpTool?.(head) === true;
+  let isDeliveredLinear = false;
+  if (!isReadOnly && view.phase === "delivered" && !view.pendingGate && view.readiness === "ready" && Boolean(view.issue) && rt.host.hasLinearMcp?.() === true && (head === "mcp__linear_save_comment" || head === "mcp__linear_save_issue")) {
+    const parsedArgs = parseLinearCliFlagsToInput(first.slice(1));
+    isDeliveredLinear = parsedArgs !== null && isAllowedPostDeliveryLinearCall(head, parsedArgs, view.issue, view.issueId);
+  }
+  if (!isReadOnly && !isDeliveredLinear) return false;
+  for (let s = 1; s < segments.length; s += 1) {
+    const seg = segments[s];
+    const segHead = seg[0] ?? "";
+    if (ENV_ASSIGN_RE.test(segHead) || !isSafeMcpPipeFormatter(segHead, seg.slice(1))) return false;
+  }
+  return true;
+}
 var ALLOWED_POST_DELIVERY_ISSUE_KEYS = /* @__PURE__ */ new Set(["id", "state", "links"]);
 var LOCAL_SCRATCH_DOC_RE = /^local:\/\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md$/;
 var HASHLINE_TAG_RE = /#[0-9a-fA-F]{4}$/u;
@@ -8914,6 +9202,9 @@ function admitToolCall(rt, call) {
     const bashFinalizingCutoffPct = 85;
     const softWrapOpen = Boolean(view.contextWrapUp) && !view.contextWrapUp.checkpointed && hasValidUsage && usage.percent < hardCutoffPct;
     if (softWrapOpen) {
+      if (call.toolName === "bash" && view.readiness === "ready" && (view.phase === "alignment" || view.pendingGate !== null || view.phase === "delivered") && isAllowedMcpBashWrapper(typeof call.input?.command === "string" ? call.input.command : "", rt, view)) {
+        return { allow: true, reason: "allowed-mcp-bash", runId: view.runId, revision: view.revision, ownerEpoch: view.ownerEpoch };
+      }
       return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
     }
     if (wrapMode === "finalizing_slice" && !view.contextWrapUp?.checkpointed && call.toolName === "bash" && (!hasValidUsage || usage.percent < bashFinalizingCutoffPct)) {
@@ -8929,6 +9220,15 @@ function admitToolCall(rt, call) {
     return {
       allow: true,
       reason: "allowed-local-scratch-doc",
+      runId: view.runId,
+      revision: view.revision,
+      ownerEpoch: view.ownerEpoch
+    };
+  }
+  if (call.toolName === "bash" && view.readiness === "ready" && (view.phase === "alignment" || view.pendingGate !== null || view.phase === "delivered") && isAllowedMcpBashWrapper(typeof call.input?.command === "string" ? call.input.command : "", rt, view)) {
+    return {
+      allow: true,
+      reason: "allowed-mcp-bash",
       runId: view.runId,
       revision: view.revision,
       ownerEpoch: view.ownerEpoch
@@ -11365,6 +11665,16 @@ Use your read/grep tools. Return strict JSON: {"verdict":"ACCEPT|REJECT","findin
   const linearText = delivered.linear ? `Linear ${delivered.linear.identifier} ${delivered.linear.state}` : "GitHub-only";
   rt.host.notify(`delivered ${rt.live.runId}: ${prText}; ${linearText}. \u6B63\u5728\u68C0\u67E5 Linear \u6536\u5C3E\uFF1B\u5168\u90E8\u5B8C\u6210\u540E\u53EF\u8F93\u5165 /feat-flow-finish close \u5173\u95ED\u5DE5\u4F5C\u533A\u3002`);
 }
+async function executeFinishReopen(rt) {
+  if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+  const view = rt.live.kernel.inspect();
+  if (view.phase === "delivery") {
+    await rt.live.kernel.apply({ kind: "delivery.reopen", reason: "user-reopen" }, rt.live.binding);
+  } else {
+    await rt.live.kernel.apply({ kind: "delivery.cancel", reason: "user-reopen" }, rt.live.binding);
+  }
+  rt.host.notify("\u5DF2\u9000\u56DE\u5B9E\u65BD\u9636\u6BB5\uFF0C\u53EF\u7EE7\u7EED\u4FEE\u6539\u5E76\u63D0\u4EA4\uFF0C\u5B8C\u6210\u540E\u518D\u91CD\u65B0\u53D1\u8D77\u4EA4\u4ED8\u786E\u8BA4\u3002");
+}
 async function executeFinishClose(rt) {
   if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
   const view = rt.live.kernel.inspect();
@@ -12535,7 +12845,9 @@ var REQUEST_INTENT_KEYS = [
   "checkpoint",
   "readyForDelivery",
   "issue",
-  "cancelAmendment"
+  "cancelAmendment",
+  "cancelDelivery",
+  "cancelKnowledge"
 ];
 var REQUEST_PLAN_FIELDS = {
   proposalScope: "proposalScope",
@@ -12560,7 +12872,9 @@ var STEERING_INTENT_HINTS = {
   checkpoint: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[4]} })\``,
   readyForDelivery: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[5]}: true })\``,
   issue: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[6]}: "KEY-123" })\``,
-  cancelAmendment: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[7]}: true })\``
+  cancelAmendment: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[7]}: true })\``,
+  cancelDelivery: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[8]}: true })\``,
+  cancelKnowledge: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[9]}: true })\``
 };
 
 // src/steering.ts
@@ -12607,7 +12921,7 @@ function buildStageWidget(view, _usage, status) {
   const line1 = `${chain}${issueSuffix}${tierSuffix}`;
   let line2 = "";
   if (status?.runningCommand) {
-    line2 = status.runningCommand === "approve" ? "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-approve\uFF1A\u6821\u9A8C\u65B9\u6848\u51B7\u8BFB\u4E0E\u72B6\u6001\uFF0C\u8BF7\u52FF\u91CD\u590D\u8F93\u5165\u2026" : status.runningCommand === "finish" ? "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-finish\uFF1A\u540C\u6B65\u57FA\u7EBF \u2192 \u72EC\u7ACBCR \u2192 \u5EFAPR\u2026" : status.runningCommand === "sync" ? "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-sync\uFF1A\u62C9\u53D6\u5E76\u53D8\u57FA\u5230\u6700\u65B0\u57FA\u7EBF\u2026" : "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-start reopen\uFF1A\u6574\u7406\u5DE5\u4F5C\u533A\u5E76\u9000\u56DE\u5BF9\u9F50\u2026";
+    line2 = status.runningCommand === "approve" ? "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-approve\uFF1A\u6821\u9A8C\u65B9\u6848\u51B7\u8BFB\u4E0E\u72B6\u6001\uFF0C\u8BF7\u52FF\u91CD\u590D\u8F93\u5165\u2026" : status.runningCommand === "finish" ? "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-finish\uFF1A\u540C\u6B65\u57FA\u7EBF \u2192 \u72EC\u7ACBCR \u2192 \u5EFAPR\u2026" : status.runningCommand === "finishReopen" ? "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-finish reopen\uFF1A\u89E3\u9501\u4EA4\u4ED8\u95E8\u5E76\u9000\u56DE\u5B9E\u65BD\u9636\u6BB5\u2026" : status.runningCommand === "sync" ? "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-sync\uFF1A\u62C9\u53D6\u5E76\u53D8\u57FA\u5230\u6700\u65B0\u57FA\u7EBF\u2026" : "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-start reopen\uFF1A\u6574\u7406\u5DE5\u4F5C\u533A\u5E76\u9000\u56DE\u5BF9\u9F50\u2026";
   } else if (status?.wakingStage) {
     line2 = status.wakingStage;
   } else if (view.readiness === "blocked") {
@@ -12759,7 +13073,7 @@ function buildStagePrompt(view, usage, packDir) {
   if (gateKind === "knowledge-approval") {
     return [
       `[feat-flow \xB7 Knowledge Gate Pending \xB7 ${view.runId}]`,
-      `Knowledge update (${view.knowledgeCandidate?.path ?? "unknown"}) awaits human approval; code writes remain paused. Invite the user to review/ask questions in chat, or type \`/feat-flow-approve\` to apply it and continue.`,
+      `Knowledge update (${view.knowledgeCandidate?.path ?? "unknown"}) awaits human approval; code writes remain paused. Invite the user to review/ask questions in chat, type \`/feat-flow-approve\` to apply it and continue, or call ${STEERING_INTENT_HINTS.cancelKnowledge} if the user rejects or wants to revise it.`,
       jit
     ].join("\n");
   }
@@ -12810,13 +13124,13 @@ function buildStagePrompt(view, usage, packDir) {
     if (gateKind === "delivery") {
       return [
         `[feat-flow \xB7 Delivery Gate Pending \xB7 ${view.runId}]`,
-        "All slices are complete. Summarize changes, architecture maintenance check result (updated & committed vs none needed), and verified test output, invite questions in chat, and tell the user to type `/feat-flow-finish` (or `/feat-flow-approve`) when ready to sync, run independent CR, push, and open the PR.",
+        `All slices are complete. Summarize changes, architecture maintenance check result (updated & committed vs none needed), and verified test output, invite questions in chat, and tell the user to type \`/feat-flow-finish\` (or \`/feat-flow-approve\`) when ready to sync, run independent CR, push, and open the PR. If the user requests any code or doc edits before opening the PR, immediately call ${STEERING_INTENT_HINTS.cancelDelivery} (or tell them \`/feat-flow-finish reopen\`) to unlock implementation without manual workarounds.`,
         jit
       ].join("\n");
     }
     const nextSlice = activeSlice(view);
     const entryPaths = view.project?.config.knowledge?.entryPaths ?? [];
-    const preDeliverySteps = entryPaths.length > 0 ? `All slices are done. Before calling ${STEERING_INTENT_HINTS.readyForDelivery}: (1) Architecture maintenance \u2014 check configured knowledge paths (${entryPaths.join(", ")}) and touched module docs/ADRs/skills for genuinely stale contracts or reusable pitfalls (skip cleanly without doc noise if none; if warranted, edit + \`git commit\` on this branch so PR & CR include it); (2) ensure clean git tree and run final checks on current HEAD; (3) call ${STEERING_INTENT_HINTS.readyForDelivery}.` : `All slices are done. Before calling ${STEERING_INTENT_HINTS.readyForDelivery}: (1) Architecture maintenance \u2014 check touched module docs/ADRs/CLAUDE.md for genuinely stale contracts or reusable pitfalls (skip cleanly without doc noise if none; if warranted, edit + \`git commit\` on this branch so PR & CR include it); (2) ensure clean git tree and run final checks on current HEAD; (3) call ${STEERING_INTENT_HINTS.readyForDelivery}.`;
+    const preDeliverySteps = entryPaths.length > 0 ? `All slices are done. Before calling ${STEERING_INTENT_HINTS.readyForDelivery}: (1) Architecture maintenance \u2014 check configured knowledge paths (${entryPaths.join(", ")}) and touched module docs/ADRs/skills for genuinely stale contracts or reusable pitfalls (skip cleanly without doc noise if none; if edits ARE warranted, apply them, show the user the concise \`git diff\` for confirmation via chat/\`ask\`, and only \`git commit\` after they confirm); (2) ensure clean git tree and run final checks on current HEAD; (3) call ${STEERING_INTENT_HINTS.readyForDelivery}.` : `All slices are done. Before calling ${STEERING_INTENT_HINTS.readyForDelivery}: (1) Architecture maintenance \u2014 check touched module docs/ADRs/CLAUDE.md for genuinely stale contracts or reusable pitfalls (skip cleanly without doc noise if none; if edits ARE warranted, apply them, show the user the concise \`git diff\` for confirmation via chat/\`ask\`, and only \`git commit\` after they confirm); (2) ensure clean git tree and run final checks on current HEAD; (3) call ${STEERING_INTENT_HINTS.readyForDelivery}.`;
     return [
       `[feat-flow \xB7 Implement Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
       `Autonomous serial TDD loop (read ${methodFile("tdd")} and ${methodFile("tdd", "tests.md")}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
@@ -13126,8 +13440,13 @@ function createFlow(host) {
         return;
       }
       if (name === "finish") {
-        if (arguments_.trim().toLowerCase() === "close") {
+        const sub = arguments_.trim().toLowerCase();
+        if (sub === "close") {
           await executeFinishClose(rt);
+          return;
+        }
+        if (sub === "reopen") {
+          await executeFinishReopen(rt);
           return;
         }
         await executeFinish(rt);
@@ -13524,7 +13843,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "b79de3607ea06cc5c7c343212f4e687d7fd91ff5d2905c8b499dcc78bf61f7ad";
+var BUILD_ID = "3fd2de937a70594ad3c801283bb809ed3580218c77b5561dd044fba9aaedff6e";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -14091,7 +14410,8 @@ function featFlow(pi) {
           ctx.ui.notify("\u2713 \u65B9\u6848\u521A\u521A\u5DF2\u6279\u51C6\uFF0CAI \u6B63\u5728\u542F\u52A8\u7B2C 1 \u5207\u7247\uFF08\u65E0\u9700\u91CD\u590D\u8F93\u5165 /feat-flow-approve\uFF09\u3002", "info");
           return;
         }
-        const cmdTag = name === "approve" ? "approve" : name === "finish" && args.trim().toLowerCase() !== "close" ? "finish" : name === "sync" ? "sync" : name === "start" && /^reopen(?:\s+stash)?$/i.test(args.trim()) ? "reopen" : null;
+        const finishSub = name === "finish" ? args.trim().toLowerCase() : "";
+        const cmdTag = name === "approve" ? "approve" : name === "finish" && finishSub === "reopen" ? "finishReopen" : name === "finish" && finishSub !== "close" ? "finish" : name === "sync" ? "sync" : name === "start" && /^reopen(?:\s+stash)?$/i.test(args.trim()) ? "reopen" : null;
         inFlightCommand = `feat-flow-${name}`;
         runningCommand = cmdTag;
         if (cmdTag) {
@@ -14099,6 +14419,7 @@ function featFlow(pi) {
           const ackMap = {
             approve: "\u23F3 \u5DF2\u6536\u5230 /feat-flow-approve\uFF0C\u6B63\u5728\u6838\u9A8C\u5E76\u89E3\u9501\u2026",
             finish: "\u23F3 \u5DF2\u6536\u5230 /feat-flow-finish\uFF0C\u6B63\u5728\u51C6\u5907\u540C\u6B65\u4E0E\u4EA4\u4ED8\u68C0\u67E5\u2026",
+            finishReopen: "\u23F3 \u5DF2\u6536\u5230 /feat-flow-finish reopen\uFF0C\u6B63\u5728\u89E3\u9501\u4EA4\u4ED8\u95E8\u5E76\u9000\u56DE\u5B9E\u65BD\u2026",
             sync: "\u23F3 \u5DF2\u6536\u5230 /feat-flow-sync\uFF0C\u6B63\u5728\u540C\u6B65\u6700\u65B0\u57FA\u7EBF\u2026",
             reopen: "\u23F3 \u5DF2\u6536\u5230 /feat-flow-start reopen\uFF0C\u6B63\u5728\u6E05\u7406\u5E76\u9000\u56DE\u5BF9\u9F50\u2026"
           };
@@ -14138,7 +14459,7 @@ function featFlow(pi) {
                 scheduleWakeTurn(ctx, activeCtrl, `approve:${afterSnap.runId}:${afterView?.revision ?? 0}`, "feat-flow-approve-wake", wakeMsg);
               }
             }
-          } else if (name === "finish" && args.trim().toLowerCase() !== "close" && beforeSnap.phase !== "delivered" && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "delivered") {
+          } else if (name === "finish" && finishSub !== "close" && finishSub !== "reopen" && beforeSnap.phase !== "delivered" && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "delivered") {
             wakingStage = "\u2713 PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6267\u884C Linear \u6536\u5C3E\u4E0E\u6C47\u603B\u2026";
             scheduleWakeTurn(
               ctx,
@@ -14147,6 +14468,15 @@ function featFlow(pi) {
               "feat-flow-post-delivery",
               "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\u4E0E\u7ED3\u679C\u6C47\u603B\uFF0C\u5E76\u5728\u7ED3\u675F\u540E\u63D0\u9192\u7528\u6237\u53EF\u8FD0\u884C /feat-flow-finish close \u5173\u95ED\u5DE5\u4F5C\u533A\u3002",
               { allowDelivered: true }
+            );
+          } else if (name === "finish" && finishSub === "reopen" && (beforeSnap.view?.pendingGate?.kind === "delivery" || beforeSnap.phase === "delivery") && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "implementation" && !afterView?.pendingGate) {
+            wakingStage = "\u2713 \u5DF2\u9000\u56DE\u5B9E\u65BD\u9636\u6BB5\uFF0C\u6B63\u5728\u5524\u9192 AI \u7EE7\u7EED\u4FEE\u6539\u2026";
+            scheduleWakeTurn(
+              ctx,
+              activeCtrl,
+              `finish-reopen:${afterSnap.runId}:${afterView.revision}`,
+              "feat-flow-finish-reopen",
+              "\u4EA4\u4ED8\u95E8\u5DF2\u89E3\u9501\u5E76\u9000\u56DE\u5B9E\u65BD\u9636\u6BB5\uFF08implementation\uFF09\u3002\u8BF7\u6309\u7528\u6237\u610F\u89C1\u5B8C\u6210\u4FEE\u6539\u3001\u9A8C\u8BC1\u5E76\u63D0\u4EA4\u540E\uFF0C\u518D\u91CD\u65B0\u8C03\u7528 readyForDelivery\u3002"
             );
           } else if (name === "start" && /^reopen(?:\s+stash)?$/i.test(args.trim()) && beforeSnap.phase !== "alignment" && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "alignment") {
             wakingStage = "\u2713 \u5DF2\u9000\u56DE\u5BF9\u9F50\u9636\u6BB5\uFF0C\u6B63\u5728\u5524\u9192 AI \u7EE7\u7EED\u8C03\u7814\u2026";
@@ -14313,6 +14643,8 @@ function featFlow(pi) {
       ]).optional(),
       issue: pi.zod.string().min(1).optional().describe("Bind an existing or newly created Linear issue ID/URL (e.g. DESK-1234) during alignment."),
       cancelAmendment: pi.zod.literal(true).optional().describe("Set true during amendment-approval when the user rejects the amendment and wants to restore the original plan."),
+      cancelDelivery: pi.zod.literal(true).optional().describe("Set true while delivery gate is pending when the user requests code or doc changes before PR creation."),
+      cancelKnowledge: pi.zod.literal(true).optional().describe("Set true during knowledge-approval when the user rejects or wants to revise the proposed knowledge diff."),
       knowledgePath: pi.zod.string().min(1).optional(),
       knowledgeReason: pi.zod.string().min(1).optional(),
       knowledgeProposed: pi.zod.string().optional()
@@ -14331,15 +14663,17 @@ function featFlow(pi) {
         checkpoint: params.checkpoint,
         readyForDelivery: hasReadyForDelivery ? params.readyForDelivery : void 0,
         issue: params.issue,
-        cancelAmendment: params.cancelAmendment
+        cancelAmendment: params.cancelAmendment,
+        cancelDelivery: params.cancelDelivery,
+        cancelKnowledge: params.cancelKnowledge
       });
       const extraIntents = [params.task !== void 0, hasPropose].filter(Boolean).length;
       if (extraIntents > 0) {
         if (extraIntents !== 1 || providedIntents.length > 0) {
-          throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, cancelAmendment, readyForDelivery, or knowledgePath.");
+          throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, or knowledgePath.");
         }
       } else if (!isAllowedIntentCombination(providedIntents)) {
-        throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, sliceUpdate, checkpoint, cancelAmendment, readyForDelivery, or knowledgePath.");
+        throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, or knowledgePath.");
       }
       if (params.readyForDelivery === false) {
         throw new Error("readyForDelivery cannot be false; pass true or { summary } when ready.");
@@ -14434,6 +14768,10 @@ function featFlow(pi) {
           intent = { kind: "issue.bind", issue: normalizedIssue };
         } else if (params.cancelAmendment === true) {
           intent = { kind: "amendment.cancel" };
+        } else if (params.cancelDelivery === true) {
+          intent = { kind: "delivery.cancel" };
+        } else if (params.cancelKnowledge === true) {
+          intent = { kind: "knowledge.cancel" };
         } else if (params.knowledgePath !== void 0) {
           if (!params.knowledgeReason || params.knowledgeProposed === void 0) {
             throw new Error("A knowledge correction needs knowledgePath, knowledgeReason and knowledgeProposed together.");

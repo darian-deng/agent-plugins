@@ -2,7 +2,7 @@
   "name": "darian-omp-plugins",
   "owner": { "name": "darian-deng" },
   "plugins": [
-    { "name": "omp-feat-flow", "source": "./plugins/omp-feat-flow", "version": "0.2.18",
+    { "name": "omp-feat-flow", "source": "./plugins/omp-feat-flow", "version": "0.2.19",
       "description": "Requirement delivery flow: one owned run per requirement worktree." }
   ]
 }

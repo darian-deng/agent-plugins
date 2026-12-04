@@ -3,7 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { admitToolCall, recordToolOutcome as recordOutcome, verifySliceDone } from "./admission";
 import { sha256Hex } from "./config";
-import { executeFinish, executeFinishClose, syncRun } from "./delivery-saga";
+import { executeFinish, executeFinishClose, executeFinishReopen, syncRun } from "./delivery-saga";
 import { deliveryBlockers } from "./evidence";
 import {
 	createFlowRuntime,
@@ -282,8 +282,13 @@ export function createFlow(host: NativeHost): FlowController {
 				return;
 			}
 			if (name === "finish") {
-				if (arguments_.trim().toLowerCase() === "close") {
+				const sub = arguments_.trim().toLowerCase();
+				if (sub === "close") {
 					await executeFinishClose(rt);
+					return;
+				}
+				if (sub === "reopen") {
+					await executeFinishReopen(rt);
 					return;
 				}
 				await executeFinish(rt);
