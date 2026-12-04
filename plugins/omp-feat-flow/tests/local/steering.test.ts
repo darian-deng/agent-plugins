@@ -243,7 +243,35 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	expect(alignPrompt).toContain("/feat-flow-sync");
 	expect(alignPrompt).toContain("/feat-flow-start reopen stash");
 	expect(alignPrompt).not.toContain("/skill:");
-
+	const optionalAlignPrompt = buildStagePrompt(baseView({
+		phase: "alignment",
+		issue: null,
+		approvedScope: null,
+		project: {
+			revision: 1,
+			policyDigest: "0".repeat(64),
+			legacyV1: false,
+			config: {
+				schemaVersion: 2,
+				revision: 1,
+				git: { prBase: "staging", remote: "origin" },
+				github: { repository: "acme/app" },
+				linear: { mode: "optional" },
+			},
+		},
+		grilling: { decided: [], open: [] },
+	}), undefined, "/packs/m");
+	expect(optionalAlignPrompt).toContain("mode: optional");
+	expect(optionalAlignPrompt).toContain("skips issue creation in optional mode");
+	expect(optionalAlignPrompt).not.toContain("create a new one on `/feat-flow-approve`");
+	const requiredAlignPrompt = buildStagePrompt(baseView({
+		phase: "alignment",
+		issue: null,
+		approvedScope: null,
+		grilling: { decided: [], open: [] },
+	}), undefined, "/packs/m");
+	expect(requiredAlignPrompt).toContain("mode: required");
+	expect(requiredAlignPrompt).toContain("create a new one on `/feat-flow-approve`");
 	const wrapUpPrompt = buildStagePrompt(baseView({
 		contextWrapUp: { mode: "finalizing_slice", atPct: 61, thresholdPct: 60, latchedAtRevision: 3, checkpointed: false },
 	}), { tokens: 61000, contextWindow: 100000, percent: 61 }, "/packs/m");
@@ -281,9 +309,36 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 
 	const implPrompt = buildStagePrompt(baseView(), undefined, "/packs/m");
 	expect(implPrompt).toContain("need NO `amendPlan` or approval command");
+	const allDoneImplPrompt = buildStagePrompt(baseView({
+		plan: {
+			activities: [],
+			slices: [
+				{ id: "s1", behavior: "Queue store", test: "queue.test.ts", dependsOn: [], status: "done", commitSha: "1111111" },
+			],
+			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
+		},
+		project: {
+			revision: 1,
+			policyDigest: "0".repeat(64),
+			legacyV1: false,
+			config: {
+				schemaVersion: 2,
+				revision: 1,
+				git: { prBase: "staging", remote: "origin" },
+				github: { repository: "acme/app" },
+				linear: { mode: "required" },
+				knowledge: { entryPaths: ["CLAUDE.md", "docs/adr/"] },
+			},
+		},
+	}), undefined, "/packs/m");
+	expect(allDoneImplPrompt).toContain("Architecture maintenance");
+	expect(allDoneImplPrompt).toContain("CLAUDE.md, docs/adr/");
+	expect(allDoneImplPrompt).toContain("git commit");
+	expect(allDoneImplPrompt).toContain("readyForDelivery");
+
 	expect(deliveredPrompt).toContain("mcp__linear_save_comment");
 	expect(deliveredPrompt).toContain("DESK-1328");
-	expect(deliveredPrompt).toContain("CLAUDE.md, docs/adr/");
+	expect(deliveredPrompt).not.toContain("Architecture maintenance");
 	expect(deliveredPrompt).toContain("/feat-flow-finish close");
 	expect(buildStageWidget(baseView({ phase: "delivered" }), undefined).lines[1]).toContain("/feat-flow-finish close");
 });

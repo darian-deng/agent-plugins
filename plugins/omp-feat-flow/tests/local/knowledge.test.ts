@@ -46,3 +46,17 @@ test("a correction needs a concrete reason and cannot escape the project", async
 	await expect(proposeKnowledge({ root, candidates: [{ path: "../outside.md", proposed: "x", reason: "r" }] }))
 		.rejects.toBeInstanceOf(Error);
 });
+
+test("line insertion at the head or middle reports minimal LCS diff instead of positional shift churn", async () => {
+	const root = await project();
+	const proposal = await proposeKnowledge({
+		root,
+		candidates: [{
+			path: "docs/rules.md",
+			proposed: "Always check worktree root.\nUse the run worktree.\nRun the owning test once.\n",
+			reason: "Agents edited the main checkout twice.",
+		}],
+	});
+	expect(proposal.change).toBe(true);
+	expect(proposal.changes[0]?.diff).toEqual(["+Always check worktree root."]);
+});

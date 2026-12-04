@@ -317,7 +317,7 @@ export function createFlow(host: NativeHost): FlowController {
 				host.notify(`baseline ${run.currentIntegrationSha.slice(0, 12)} (start ${run.startSha.slice(0, 12)}), head ${head.slice(0, 12)}, `
 					+ `issue ${run.issue ?? "unbound"}, proofs ${run.proofs.length}${stale.length ? ` (${stale.length} stale)` : ""}, build ${build.relation}`);
 				host.notify(`next: ${run.knowledgeCandidate ? `approve knowledge diff for ${run.knowledgeCandidate.path}`
-					: !run.approvedScope ? "align & approve plan" : run.phase === "delivered" ? "check Linear/knowledge wrap-up, or /feat-flow-finish close" : "implement slices, then finish"}`);
+					: !run.approvedScope ? "align & approve plan" : run.phase === "delivered" ? "check Linear wrap-up, or /feat-flow-finish close" : "implement slices, then finish"}`);
 			}
 			host.notify(view.located
 				? `run ${view.runId} r${view.revision} ${view.phase} ${view.readiness}${view.waitingReason ? ` (${view.waitingReason})` : ""}, owner ${view.ownerStatus}, approved ${view.approvedScopeDigest ? "yes" : "no"}`

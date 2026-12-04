@@ -259,12 +259,12 @@
       <ul class="steps">
         <li>所有 <code>write</code> / <code>edit</code> 以及 <code>knowledge</code> 写入都会先解析 <code>realpath</code>，哪怕通过 <code>../</code> 或符号链接指向 worktree 外部也会被立刻拦下（<code>path-outside-worktree</code>）；</li>
         <li><code>bash</code> 放开用于本地测试、构建和 <code>git commit</code>，精确拦截 <code>prBase</code>/<code>main</code> 推送、强推、<code>gh pr/api</code> 写入、remote URL 改写与 Linear GraphQL（仅在用户明确授权推中间分支跑 CI 时允许非强推到当前 Run 自身特性分支）；</li>
-        <li>只读查询类 MCP（<code>mcpReadOnlyHint === true</code>，如读 Linear 单、查 PostHog/Notion）正常放行，但会拦截交付类远端写 MCP（如 <code>mcp__linear_save_issue</code> / <code>mcp__linear_save_comment</code> / <code>mcp__linear_merge_diff</code>），确保所有对外交付收敛到 Gate 2。</li>
+        <li>只读查询类 MCP（<code>mcpReadOnlyHint === true</code>，如读 Linear 单、查 PostHog/Notion）正常放行；其余非只读远端写 MCP 默认一律拒绝（<code>workflow-guard</code>），仅在实现期放行针对当前绑定单号的新增评论（<code>mcp__linear_save_comment</code>，用于提测/同步 QA 进度且不重置本地测试记录），以及交付后仅对当前单号做状态/链接/评论收尾，确保所有对外交付收敛到 Gate 2。</li>
       </ul>
     </li>
     <li><b>实现期遇到新发现或需要调整计划怎么办？（回归自然对话 + 无阻塞 <code>plan.amend</code>）：</b>
       <ul class="steps">
-        <li><b>实现期按正常方式交互：</b>只有 Gate 1（方案批准）、Gate 2（远端交付）与共享团队规范修改（<code>knowledge</code>）是硬门禁；实现期内遇到预期外 bug、增删辅助/测试文件或需要与用户确认实现细节，直接改代码并用正常对话 / <code>ask</code> 沟通，不再强加中段硬锁或中断要求敲 <code>/feat-flow-approve</code>；</li>
+        <li><b>实现期按正常方式交互（含交付前架构保养）：</b>只有 Gate 1（方案批准）、Gate 2（远端交付）与对齐期修改知识文档（<code>knowledge</code>）是硬门禁；实现期内遇到预期外 bug、增删辅助/测试文件或需要与用户确认实现细节，直接改代码并用正常对话 / <code>ask</code> 沟通，不再强加中段硬锁或中断要求敲 <code>/feat-flow-approve</code>。所有切片完成后、调用 <code>readyForDelivery</code> 之前，AI 会先顺带完成「架构保养」（检查触达模块文档 / ADR / <code>CLAUDE.md</code> / <code>knowledge.entryPaths</code>，有真正陈旧契约或可复用经验则直接编辑并 <code>git commit</code> 进当前分支，让独立 CR 与 PR 一并审查交付；无则跳过不制造文档噪音）。</li>
         <li><b>实现期继续使用只读子代理：</b>主会话仍可派发 <code>scout</code>、<code>adversarial-review-*</code> 等只读子代理探路与局部复核，避免上下文膨胀；</li>
         <li><b>无阻塞路线图与人类确认边界更新（<code>plan.amend</code> / <code>boundaries.amend</code>）：</b>若只需重排剩余切片，<code>plan.amend</code> 立即生效，<b>不锁写入、不弹窗</b>并保留原边界与已完成切片；若开发者明确决定调整先前拍板的边界或决策点，AI 可带 <code>boundaries</code>（+ <code>signals</code>）提交一次原子单步对比确认，在不丢弃已完成切片的前提下同步更新核准边界、设计稿与 Gate 2 CR 溯源记录。</li>
       </ul>
@@ -274,18 +274,14 @@
 
 <!-- step 5 -->
 <section id="s5">
-  <h2><span class="n">5</span>上下文快满了怎么办？（45% / 60% / <code>/clear</code> / <code>compact</code> / 关窗续跑）</h2>
+  <h2><span class="n">5</span>上下文快满了怎么办？（55% / <code>/clear</code> / <code>compact</code> / 关窗续跑）</h2>
   <div class="story"><b>场景故事：</b>大需求做到第 2 个切片一半时，模型调用了十几次 <code>read</code> 和 <code>bash</code>，上下文一路涨到 61%。小王以前最怕两件事：要么不清理导致后面模型失忆改坏代码，要么清屏后还得背一串恢复指令重新给 AI 讲一遍背景。v0.2.0 把这一步做成了完全无感接续：</div>
   <table>
     <tr><th>触发场景 / 阈值</th><th>插件自动做什么</th><th>开发者只需要做什么</th></tr>
     <tr>
-      <td><b>切片之间上下文 ≥ <code>45%</code></b>（未到 60%）</td>
-      <td>每当一个切片刚标记 <code>done</code> 且后面还有待做切片时，不仅提示用户，还会把 <code>ADVISORY</code> <b>直接写进工具返回结果喂给模型</b>，促成在切片间隙主动 <code>checkpoint</code> 并清屏。</td>
-      <td>让 AI 存个 <code>checkpoint</code> 后敲 <code>/clear</code>，然后直接说「继续」。下次唤醒时 <b>Recovery Brief 会同时带回原始需求目标与 Gate 1 拍板的核心架构/接口契约/失败模式</b>，跨多轮 <code>/clear</code> 也不失忆。</td>
-    </tr>
-    <tr>
-      <td>在 <code>tool_result</code> 采样中立即将状态落盘锁定为 <b><code>FINALIZING_SLICE</code></b>（或非实现期 <code>WRAP_UP</code>）：<b>封锁新文件修改</b>，仅允许运行测试、执行本切片的 <code>git commit</code> 并提交 <code>checkpoint</code>（把当前进展、未决问题、真实 <code>gitHead</code> 写入 <code>handoff</code>）。若模型忘了存断点就想停下，<code>session_stop</code> 会拦截并催它补写一次。</td>
-      <td>看到顶部提示「✓ 断点已保存 · 随时敲 <code>/clear</code>」后，输入 <code>/clear</code>，然后像平常聊天一样打「<b>继续</b>」即可！<b>不需要任何额外恢复命令</b>。</td>
+      <td><b>上下文 ≥ <code>55%</code></b>（含实现期 <code>FINALIZING_SLICE</code> 与非实现期 <code>WRAP_UP</code>）</td>
+      <td>达阈值后 55%–74% 窗口仍允许做完当前收尾并提交，但要求尽快保存 <code>checkpoint</code>（把当前进展、未决问题、真实 <code>gitHead</code> 写入 <code>handoff</code>）；一旦断点已保存，立即弹窗/提示并锁死普通对话输入（仅放行 <code>/clear</code> / <code>/feat-flow-*</code> 等少数命令）。</td>
+      <td>看到顶部提示「输入 /clear 清空后会自动续跑」后，直接输入 <code>/clear</code> 即可，插件会自动注入最新进展并发起续跑，<b>不需要任何额外恢复命令</b>。</td>
     </tr>
     <tr>
       <td><b>直接 <code>/clear</code> 或自动 <code>compact</code></b></td>
@@ -304,7 +300,7 @@
 <!-- step 6 -->
 <section id="s6">
   <h2><span class="n">6</span>Gate 2：独立代码/安全/性能审查与事务化幂等交付</h2>
-  <div class="story"><b>场景故事：</b>最后一个切片完成并干净提交后，AI 核验工作区干净并调用 <code>readyForDelivery</code>，Gate 2 确认框弹出（仅当 Small 级在 Gate 1 经人工勾选自动交付、且此刻终态 <code>HEAD</code> 经宿主二次复核干净、全切片完成、测试通过且改动 100% 落在 <code>declaredFiles</code> 内时才会直通交付）。</div>
+  <div class="story"><b>场景故事：</b>最后一个切片完成、架构保养（若有）也已干净提交到分支后，AI 核验工作区干净并跑完终态校验，随后调用 <code>readyForDelivery</code>，Gate 2 确认框弹出（仅当 Small 级在 Gate 1 经人工勾选自动交付、且此刻终态 <code>HEAD</code> 经宿主二次复核干净、全切片完成、测试通过且改动 100% 落在 <code>declaredFiles</code> 内时才会直通交付）。</div>
   <ol class="steps">
     <li><b>准入硬核验与前置预检：</b>不管是弹出 Gate 2 确认还是开发者直接敲 <code>/feat-flow-finish</code>，插件首先校验：若有计划则<b>全部切片必须为 <code>done</code></b>、工作区必须干净、且前置条件（<code>github.repository</code>、<code>linear.mode === "required"</code> 的单号与凭据）完备——所有预检都在状态机切入 <code>delivery</code> <b>之前</b>完成，避免缺配置时把 run 卡死在不可编辑的交付态。</li>
     <li><b>先 Sync 再封存 Diff 派审（含设计契约对照）：</b>先把最新远端 <code>prBase</code> 变基进来（若基线前进，旧基线上的审查 proof 会立刻失效；若启用了 <code>autoDeliver</code> 且变基改写了 <code>HEAD</code>，自动吊销直通并退回人工验证确认）。随后把完整差异封存到 <code>materials/review-&lt;head12&gt;.patch</code>，派发完全隔离的 <code>reviewer</code> 会话（注入经 <code>realpath</code> 校验 containment 后的项目词汇表、规范文档，<b>以及批准方案中的 Goals / Non-Goals / Contracts / Failure Modes 与完整变动文件清单</b>）执行严格 JSON 规范+规格双轴评审。若 Gate 1 开启了 <b>Security Review</b> 或 <b>Performance Review</b>，同步执行独立的阻塞级安全/性能审计。任何拒绝或格式违规均无损留在 <code>implementation</code> 阶段，修改提交后再重跑 <code>/feat-flow-finish</code> 即可。</li>
@@ -315,7 +311,7 @@
       </ul>
       <span class="toast">delivered desk-1234: PR #7511 (https://github.com/org/repo/pull/7511); Linear DESK-1234 In QA. PR, branch and worktree remain intact.</span>
     </li>
-    <li><b>展示回执后的安全收尾：</b>先让你看到完整 PR URL 和 Linear 状态，再弹窗询问是否关闭本次 run 自建的 <code>cmux</code> 工作区（点关闭前先把 <code>workspace: null</code> 与 <code>cleanRelease</code> 落盘，防止关闭自身 PTY 导致状态写丢；你手动开的窗格绝不误关）。也可留着工作区跑一次 <code>retro</code> 把这次踩过的坑沉淀成团队 lint/规范，等 PR 合入后再自行删 worktree 和分支。</li>
+    <li><b>展示回执后的安全收尾：</b>先让你看到完整 PR URL 和 Linear 状态（若宿主跳过了 API 回写，AI 会在收尾里补齐 Linear 评论与状态），再询问或通过 <code>/feat-flow-finish close</code> 关闭本次 run 自建的 <code>cmux</code> 工作区（关闭前先把 <code>workspace: null</code> 与 <code>cleanRelease</code> 落盘，防止关闭自身 PTY 导致状态写丢；你手动开的窗格绝不误关）。等 PR 合入后再自行删 worktree 和分支。</li>
   </ol>
 </section>
 

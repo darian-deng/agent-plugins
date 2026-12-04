@@ -681,13 +681,13 @@ export default function featFlow(pi: ExtensionAPI): void {
 					if (name === "approve" && afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate) {
 						lastApprovedAt = Date.now();
 						if (beforeSnap.phase !== "delivered" && afterView?.phase === "delivered") {
-							wakingStage = "✓ 已确认交付，正在启动 AI 执行 Linear 与架构收尾…";
+							wakingStage = "✓ 已确认交付，正在启动 AI 执行 Linear 收尾与汇总…";
 							scheduleWakeTurn(
 								ctx,
 								activeCtrl,
 								`post-delivery:${afterSnap.runId}:${afterView.revision}`,
 								"feat-flow-post-delivery",
-								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与架构保养自检，并在结束后提醒用户可运行 /feat-flow-finish close 关闭工作区。",
+								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与结果汇总，并在结束后提醒用户可运行 /feat-flow-finish close 关闭工作区。",
 								{ allowDelivered: true },
 							);
 						} else if (beforeGateKind === "knowledge-approval" && afterView?.phase === "delivered") {
@@ -723,13 +723,13 @@ export default function featFlow(pi: ExtensionAPI): void {
 						&& afterSnap.readiness === "ready"
 						&& afterView?.phase === "delivered"
 					) {
-						wakingStage = "✓ PR 已创建，正在启动 AI 执行 Linear 与架构收尾…";
+						wakingStage = "✓ PR 已创建，正在启动 AI 执行 Linear 收尾与汇总…";
 						scheduleWakeTurn(
 							ctx,
 							activeCtrl,
 							`post-delivery:${afterSnap.runId}:${afterView.revision}`,
 							"feat-flow-post-delivery",
-							"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与架构保养自检，并在结束后提醒用户可运行 /feat-flow-finish close 关闭工作区。",
+							"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与结果汇总，并在结束后提醒用户可运行 /feat-flow-finish close 关闭工作区。",
 							{ allowDelivered: true },
 						);
 					} else if (

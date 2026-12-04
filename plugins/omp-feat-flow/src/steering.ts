@@ -274,7 +274,9 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 			? `Linear issue: ${view.issue}.`
 			: linearMode === "disabled"
 				? "Linear issue: disabled."
-				: `Linear issue: unbound (mode: ${linearMode}). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue, create one now via your \`linear\` MCP tools${linearMode === "optional" ? ", or skip" : ""}, then record it with ${STEERING_INTENT_HINTS.issue}.`;
+				: linearMode === "optional"
+					? `Linear issue: unbound (mode: optional). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or skip (\`/feat-flow-approve\` skips issue creation in optional mode; you can bind an ID later via \`/feat-flow-start <ID>\`), then record any existing ID with ${STEERING_INTENT_HINTS.issue}.`
+					: `Linear issue: unbound (mode: required). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or create a new one on \`/feat-flow-approve\`, then record any existing ID with ${STEERING_INTENT_HINTS.issue}.`;
 		return [
 			`[feat-flow · Align Stage · ${view.runId} · ctx ${pct}]`,
 			...(view.initialTask ? [`Requirement goal: ${view.initialTask}`] : []),
@@ -308,17 +310,21 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 		if (gateKind === "delivery") {
 			return [
 				`[feat-flow · Delivery Gate Pending · ${view.runId}]`,
-				"All slices are complete. Summarize changes + verified test output, invite questions in chat, and tell the user to type `/feat-flow-finish` (or `/feat-flow-approve`) when ready to sync, run independent CR, push, and open the PR.",
+				"All slices are complete. Summarize changes, architecture maintenance check result (updated & committed vs none needed), and verified test output, invite questions in chat, and tell the user to type `/feat-flow-finish` (or `/feat-flow-approve`) when ready to sync, run independent CR, push, and open the PR.",
 				jit,
 			].join("\n");
 		}
 		const nextSlice = activeSlice(view);
+		const entryPaths = view.project?.config.knowledge?.entryPaths ?? [];
+		const preDeliverySteps = entryPaths.length > 0
+			? `All slices are done. Before calling ${STEERING_INTENT_HINTS.readyForDelivery}: (1) Architecture maintenance — check configured knowledge paths (${entryPaths.join(", ")}) and touched module docs/ADRs/skills for genuinely stale contracts or reusable pitfalls (skip cleanly without doc noise if none; if warranted, edit + \`git commit\` on this branch so PR & CR include it); (2) ensure clean git tree and run final checks on current HEAD; (3) call ${STEERING_INTENT_HINTS.readyForDelivery}.`
+			: `All slices are done. Before calling ${STEERING_INTENT_HINTS.readyForDelivery}: (1) Architecture maintenance — check touched module docs/ADRs/CLAUDE.md for genuinely stale contracts or reusable pitfalls (skip cleanly without doc noise if none; if warranted, edit + \`git commit\` on this branch so PR & CR include it); (2) ensure clean git tree and run final checks on current HEAD; (3) call ${STEERING_INTENT_HINTS.readyForDelivery}.`;
 		return [
 			`[feat-flow · Implement Stage · ${view.runId} · ctx ${pct}]`,
 			`Autonomous serial TDD loop (read ${methodFile("tdd")} and ${methodFile("tdd", "tests.md")}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
 			nextSlice
 				? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}`
-				: `All slices appear done — verify clean tree + run final checks, then call ${STEERING_INTENT_HINTS.readyForDelivery}.`,
+				: preDeliverySteps,
 			`After each slice passes tests and is committed cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate} and immediately advance to the next slice without stopping to ask.`,
 			`Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command — edit directly and use normal chat/\`ask\` if user tradeoffs arise. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if the user explicitly decides to revise a prior boundary/decision/scope mid-implementation, do NOT refuse — explain risks first, then submit updated \`boundaries\` (+ \`signals\`, optional \`proposalScope\`/\`amendPlan\`) in \`feat_flow_request\` for one-click inline confirmation without losing completed slices.`,
 			"Workflow guard: do NOT run `git push` on your own unless the user explicitly asks to push this feature branch for intermediate CI/preview; `gh pr` and pushing to `prBase`/`main`/`--force` stay blocked (delivery runs via `/feat-flow-finish`).",
@@ -327,7 +333,6 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 	}
 
 	if (view.phase === "delivered") {
-		const entryPaths = view.project?.config.knowledge?.entryPaths ?? [];
 		const linearDone = view.deliveryReceipt?.steps.linearState === "settled" && view.deliveryReceipt?.steps.linearComment === "settled";
 		const prHint = view.deliveryReceipt?.pr ? `PR #${view.deliveryReceipt.pr.number} (${view.deliveryReceipt.pr.url})` : "PR opened";
 		return [
@@ -338,10 +343,7 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 					? `1. Linear (${view.issue}): already updated by host during delivery — do not duplicate.`
 					: `1. Linear (${view.issue}): host skipped API backwrite. Call \`mcp__linear_save_comment\` (with \`issueId: "${view.issue}"\` + PR link & brief change/verification summary) and \`mcp__linear_save_issue\` (with \`id: "${view.issue}"\` + \`state\` e.g. "In Review" and/or \`links\` attaching the PR URL).`)
 				: "1. Linear: unbound — skip Linear closeout.",
-			entryPaths.length > 0
-				? `2. Architecture maintenance: check configured knowledge paths (${entryPaths.join(", ")}) and touched module docs/ADRs/skills for genuinely stale contracts or reusable pitfalls. If none, skip cleanly without doc noise; if warranted, propose a minimal diff via ${STEERING_INTENT_HINTS.knowledge} for human approval (/feat-flow-approve).`
-				: `2. Architecture maintenance: check touched module docs/ADRs/CLAUDE.md for genuinely stale contracts or reusable pitfalls; if none, skip cleanly without doc noise, else propose via ${STEERING_INTENT_HINTS.knowledge}.`,
-			"3. Finish by summarizing the PR, Linear status, and architecture check in <=5 lines, and clearly tell the user they can type `/feat-flow-finish close` whenever ready to close the cmux workspace.",
+			"2. Finish by summarizing the PR and Linear status in <=4 lines, and clearly tell the user they can type `/feat-flow-finish close` whenever ready to close the cmux workspace.",
 		].join("\n");
 	}
 

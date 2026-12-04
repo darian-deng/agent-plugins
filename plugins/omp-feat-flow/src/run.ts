@@ -1351,6 +1351,9 @@ export class RunKernel {
 						}
 						this.#cancelPendingAmendmentState(state);
 					} else if (intent.kind === "knowledge") {
+						if (state.phase !== "alignment") {
+							throw new Error("Knowledge proposals are only permitted during alignment; in implementation edit docs and commit normally.");
+						}
 						if (state.pendingGate) throw new Error(`Cannot request knowledge approval while gate "${state.pendingGate.kind}" is pending.`);
 						state.knowledgeCandidate = { path: intent.path, reason: intent.reason, proposed: intent.proposed };
 						const kDigest = digest(JSON.stringify(state.knowledgeCandidate));

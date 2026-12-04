@@ -9,14 +9,7 @@ import {
 } from "./flow-context";
 import type { Admission, RequestIntent } from "./run";
 
-const REMOTE_DELIVERY_MCP_MUTATORS = new Set([
-	"mcp__linear_save_issue",
-	"mcp__linear_save_comment",
-	"mcp__linear_save_status_update",
-	"mcp__linear_merge_diff",
-	"mcp__linear_submit_diff_review",
-]);
-const FORBIDDEN_POST_DELIVERY_COMMENT_KEYS = new Set([
+const FORBIDDEN_LINEAR_COMMENT_KEYS = new Set([
 	"id",
 	"parentId",
 	"projectId",
@@ -127,7 +120,7 @@ function isAllowedPostDeliveryLinearCall(
 ): boolean {
 	if (!input) return false;
 	if (toolName === "mcp__linear_save_comment") {
-		for (const key of FORBIDDEN_POST_DELIVERY_COMMENT_KEYS) {
+		for (const key of FORBIDDEN_LINEAR_COMMENT_KEYS) {
 			if (input[key] !== undefined && input[key] !== null) return false;
 		}
 		if (!matchesBoundLinearIssue(input.issueId, boundIdentifier, boundUuid)) return false;
@@ -181,7 +174,7 @@ const SHELL_GROUPING_HEADS: Record<string, true> = {
 	while: true, until: true, do: true, done: true,
 	for: true, case: true, in: true, esac: true,
 };
-const DANGEROUS_ENV_ASSIGN_RE = /^(?:GIT_[A-Z0-9_]*(?:EDITOR|PAGER|DIFF|SSH_COMMAND|CONFIG)[A-Z0-9_]*|EDITOR|VISUAL|PAGER)=/i;
+const DANGEROUS_ENV_ASSIGN_RE = /^(?:GIT_(?:[A-Z0-9_]*(?:EDITOR|PAGER|DIFF|SSH_COMMAND|CONFIG)[A-Z0-9_]*|SSH|EXEC_PATH|TEMPLATE_DIR|ASKPASS)|SSH_ASKPASS|EDITOR|VISUAL|PAGER|BASH_ENV)=/i;
 const GIT_CONFIG_VALUE_FLAGS: Record<string, true> = { "-f": true, "--file": true, "--blob": true, "--type": true };
 const GIT_SAFE_CONFIG_KEYS: Record<string, true> = {
 	"user.name": true, "user.email": true, "commit.gpgsign": true, "tag.gpgsign": true,
@@ -196,7 +189,7 @@ const GH_READ_ONLY_TOP_LEVEL: Record<string, true> = {
 	license: true, version: true,
 };
 const GH_READ_ONLY_FAMILY_SUBCOMMANDS: Record<string, Record<string, true> | undefined> = {
-	run: { list: true, view: true },
+	run: { list: true, view: true, watch: true },
 	issue: { list: true, view: true, status: true },
 	release: { list: true, view: true },
 	repo: { list: true, view: true, browse: true },
@@ -289,7 +282,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boole
 	if (tokens.length === 0) return false;
 	let idx = 0;
 	while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx]!)) {
-		if (DANGEROUS_ENV_ASSIGN_RE.test(tokens[idx]!) || hasUnquotedDynamicToken(tokens[idx]!)) return true;
+		if (DANGEROUS_ENV_ASSIGN_RE.test(tokens[idx]!)) return true;
 		idx += 1;
 	}
 	while (idx < tokens.length && SHELL_WRAPPERS[commandBase(tokens[idx]!)] === true) {
@@ -723,7 +716,7 @@ function isRemoteGitOrGhCommand(cmd: string, allowedFeaturePush?: AllowedFeature
 		if (seg.pipedFromPrev) {
 			let q = 0;
 			while (q < seg.tokens.length && ENV_ASSIGN_RE.test(seg.tokens[q]!)) {
-				if (DANGEROUS_ENV_ASSIGN_RE.test(seg.tokens[q]!) || hasUnquotedDynamicToken(seg.tokens[q]!)) return true;
+				if (DANGEROUS_ENV_ASSIGN_RE.test(seg.tokens[q]!)) return true;
 				q += 1;
 			}
 			const sinkHead = commandBase(seg.tokens[q] ?? "");
@@ -1067,28 +1060,42 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	}
 
 	if (call.toolName.startsWith("mcp__")) {
-		if (REMOTE_DELIVERY_MCP_MUTATORS.has(call.toolName)) {
-			const deliveredView = rt.live.kernel.inspect();
-			if (deliveredView.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
-			if (
-				deliveredView.phase === "delivered"
-				&& deliveredView.readiness === "ready"
-				&& deliveredView.issue
-				&& isAllowedPostDeliveryLinearCall(call.toolName, call.input, deliveredView.issue, deliveredView.issueId)
-			) {
-				return {
-					allow: true,
-					reason: "allowed-post-delivery-linear",
-					runId: deliveredView.runId,
-					revision: deliveredView.revision,
-					ownerEpoch: deliveredView.ownerEpoch,
-				};
-			}
-			return rt.deny("workflow-guard");
-		}
 		if (rt.host.isReadOnlyMcpTool?.(call.toolName)) {
 			return { allow: true, reason: "allowed-readonly-mcp", runId: rt.live.runId, revision: null, ownerEpoch: null };
 		}
+		const mcpView = rt.live.kernel.inspect();
+		if (mcpView.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
+		if (
+			mcpView.phase === "delivered"
+			&& mcpView.readiness === "ready"
+			&& mcpView.issue
+			&& isAllowedPostDeliveryLinearCall(call.toolName, call.input, mcpView.issue, mcpView.issueId)
+		) {
+			return {
+				allow: true,
+				reason: "allowed-post-delivery-linear",
+				runId: mcpView.runId,
+				revision: mcpView.revision,
+				ownerEpoch: mcpView.ownerEpoch,
+			};
+		}
+		if (
+			mcpView.phase === "implementation"
+			&& mcpView.readiness === "ready"
+			&& !mcpView.pendingGate
+			&& mcpView.issue
+			&& call.toolName === "mcp__linear_save_comment"
+			&& isAllowedPostDeliveryLinearCall(call.toolName, call.input, mcpView.issue, mcpView.issueId)
+		) {
+			return {
+				allow: true,
+				reason: "allowed-implementation-linear-comment",
+				runId: mcpView.runId,
+				revision: mcpView.revision,
+				ownerEpoch: mcpView.ownerEpoch,
+			};
+		}
+		return rt.deny("workflow-guard");
 	}
 
 	// Allow read-only/review/vision subagents (runtime subagent hook enforces read-only inside them).
@@ -1281,6 +1288,7 @@ export function recordToolOutcome(
 		}
 		return;
 	}
+	if (toolName.startsWith("mcp__")) return;
 	const writtenTargets = (toolName === "write" || toolName === "edit") ? targetPathsOf(toolName, input) : [];
 	const isPureValidLocalScratch = (toolName === "write" || toolName === "edit")
 		&& writtenTargets.length > 0

@@ -6095,6 +6095,9 @@ var RunKernel = class _RunKernel {
             }
             this.#cancelPendingAmendmentState(state);
           } else if (intent.kind === "knowledge") {
+            if (state.phase !== "alignment") {
+              throw new Error("Knowledge proposals are only permitted during alignment; in implementation edit docs and commit normally.");
+            }
             if (state.pendingGate) throw new Error(`Cannot request knowledge approval while gate "${state.pendingGate.kind}" is pending.`);
             state.knowledgeCandidate = { path: intent.path, reason: intent.reason, proposed: intent.proposed };
             const kDigest = digest(JSON.stringify(state.knowledgeCandidate));
@@ -7704,14 +7707,7 @@ ${standardsText}
 }
 
 // src/admission.ts
-var REMOTE_DELIVERY_MCP_MUTATORS = /* @__PURE__ */ new Set([
-  "mcp__linear_save_issue",
-  "mcp__linear_save_comment",
-  "mcp__linear_save_status_update",
-  "mcp__linear_merge_diff",
-  "mcp__linear_submit_diff_review"
-]);
-var FORBIDDEN_POST_DELIVERY_COMMENT_KEYS = /* @__PURE__ */ new Set([
+var FORBIDDEN_LINEAR_COMMENT_KEYS = /* @__PURE__ */ new Set([
   "id",
   "parentId",
   "projectId",
@@ -7808,7 +7804,7 @@ function matchesBoundLinearIssue(candidate, boundIdentifier, boundUuid) {
 function isAllowedPostDeliveryLinearCall(toolName, input, boundIdentifier, boundUuid) {
   if (!input) return false;
   if (toolName === "mcp__linear_save_comment") {
-    for (const key of FORBIDDEN_POST_DELIVERY_COMMENT_KEYS) {
+    for (const key of FORBIDDEN_LINEAR_COMMENT_KEYS) {
       if (input[key] !== void 0 && input[key] !== null) return false;
     }
     if (!matchesBoundLinearIssue(input.issueId, boundIdentifier, boundUuid)) return false;
@@ -7895,7 +7891,7 @@ var SHELL_GROUPING_HEADS = {
   in: true,
   esac: true
 };
-var DANGEROUS_ENV_ASSIGN_RE = /^(?:GIT_[A-Z0-9_]*(?:EDITOR|PAGER|DIFF|SSH_COMMAND|CONFIG)[A-Z0-9_]*|EDITOR|VISUAL|PAGER)=/i;
+var DANGEROUS_ENV_ASSIGN_RE = /^(?:GIT_(?:[A-Z0-9_]*(?:EDITOR|PAGER|DIFF|SSH_COMMAND|CONFIG)[A-Z0-9_]*|SSH|EXEC_PATH|TEMPLATE_DIR|ASKPASS)|SSH_ASKPASS|EDITOR|VISUAL|PAGER|BASH_ENV)=/i;
 var GIT_CONFIG_VALUE_FLAGS = { "-f": true, "--file": true, "--blob": true, "--type": true };
 var GIT_SAFE_CONFIG_KEYS = {
   "user.name": true,
@@ -7937,7 +7933,7 @@ var GH_READ_ONLY_TOP_LEVEL = {
   version: true
 };
 var GH_READ_ONLY_FAMILY_SUBCOMMANDS = {
-  run: { list: true, view: true },
+  run: { list: true, view: true, watch: true },
   issue: { list: true, view: true, status: true },
   release: { list: true, view: true },
   repo: { list: true, view: true, browse: true },
@@ -8016,7 +8012,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens, depth = 0) {
   if (tokens.length === 0) return false;
   let idx = 0;
   while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx])) {
-    if (DANGEROUS_ENV_ASSIGN_RE.test(tokens[idx]) || hasUnquotedDynamicToken(tokens[idx])) return true;
+    if (DANGEROUS_ENV_ASSIGN_RE.test(tokens[idx])) return true;
     idx += 1;
   }
   while (idx < tokens.length && SHELL_WRAPPERS[commandBase(tokens[idx])] === true) {
@@ -8490,7 +8486,7 @@ function isRemoteGitOrGhCommand(cmd, allowedFeaturePush, depth = 0) {
     if (seg.pipedFromPrev) {
       let q = 0;
       while (q < seg.tokens.length && ENV_ASSIGN_RE.test(seg.tokens[q])) {
-        if (DANGEROUS_ENV_ASSIGN_RE.test(seg.tokens[q]) || hasUnquotedDynamicToken(seg.tokens[q])) return true;
+        if (DANGEROUS_ENV_ASSIGN_RE.test(seg.tokens[q])) return true;
         q += 1;
       }
       const sinkHead = commandBase(seg.tokens[q] ?? "");
@@ -8846,23 +8842,30 @@ function admitToolCall(rt, call) {
     return rt.deny(rt.unavailable ?? "run-loading");
   }
   if (call.toolName.startsWith("mcp__")) {
-    if (REMOTE_DELIVERY_MCP_MUTATORS.has(call.toolName)) {
-      const deliveredView = rt.live.kernel.inspect();
-      if (deliveredView.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
-      if (deliveredView.phase === "delivered" && deliveredView.readiness === "ready" && deliveredView.issue && isAllowedPostDeliveryLinearCall(call.toolName, call.input, deliveredView.issue, deliveredView.issueId)) {
-        return {
-          allow: true,
-          reason: "allowed-post-delivery-linear",
-          runId: deliveredView.runId,
-          revision: deliveredView.revision,
-          ownerEpoch: deliveredView.ownerEpoch
-        };
-      }
-      return rt.deny("workflow-guard");
-    }
     if (rt.host.isReadOnlyMcpTool?.(call.toolName)) {
       return { allow: true, reason: "allowed-readonly-mcp", runId: rt.live.runId, revision: null, ownerEpoch: null };
     }
+    const mcpView = rt.live.kernel.inspect();
+    if (mcpView.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
+    if (mcpView.phase === "delivered" && mcpView.readiness === "ready" && mcpView.issue && isAllowedPostDeliveryLinearCall(call.toolName, call.input, mcpView.issue, mcpView.issueId)) {
+      return {
+        allow: true,
+        reason: "allowed-post-delivery-linear",
+        runId: mcpView.runId,
+        revision: mcpView.revision,
+        ownerEpoch: mcpView.ownerEpoch
+      };
+    }
+    if (mcpView.phase === "implementation" && mcpView.readiness === "ready" && !mcpView.pendingGate && mcpView.issue && call.toolName === "mcp__linear_save_comment" && isAllowedPostDeliveryLinearCall(call.toolName, call.input, mcpView.issue, mcpView.issueId)) {
+      return {
+        allow: true,
+        reason: "allowed-implementation-linear-comment",
+        runId: mcpView.runId,
+        revision: mcpView.revision,
+        ownerEpoch: mcpView.ownerEpoch
+      };
+    }
+    return rt.deny("workflow-guard");
   }
   if (effect === "spawn") {
     if (isReadOnlySubagentSpawn(call.input)) {
@@ -9015,6 +9018,7 @@ function recordToolOutcome(rt, _toolCallId, toolName, input, isError, details) {
     }
     return;
   }
+  if (toolName.startsWith("mcp__")) return;
   const writtenTargets = toolName === "write" || toolName === "edit" ? targetPathsOf(toolName, input) : [];
   const isPureValidLocalScratch = (toolName === "write" || toolName === "edit") && writtenTargets.length > 0 && writtenTargets.every((p) => isLocalScheme(p) && isValidLocalScratchDoc(p));
   if (effect === "write" && !isPureValidLocalScratch) {
@@ -9394,14 +9398,50 @@ function lines(text) {
   return parts;
 }
 function lineDiff(before, after) {
+  let prefix = 0;
+  while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix += 1;
+  let suffix = 0;
+  while (suffix < before.length - prefix && suffix < after.length - prefix && before[before.length - 1 - suffix] === after[after.length - 1 - suffix]) {
+    suffix += 1;
+  }
+  const bMid = before.slice(prefix, before.length - suffix);
+  const aMid = after.slice(prefix, after.length - suffix);
+  if (bMid.length === 0 && aMid.length === 0) return [];
+  if (bMid.length * aMid.length > 25e4) {
+    return [...bMid.map((line) => `-${line}`), ...aMid.map((line) => `+${line}`)];
+  }
+  const m = bMid.length;
+  const n = aMid.length;
+  const dp = new Array((m + 1) * (n + 1)).fill(0);
+  for (let i2 = m - 1; i2 >= 0; i2 -= 1) {
+    const row = i2 * (n + 1);
+    const nextRow = (i2 + 1) * (n + 1);
+    for (let j2 = n - 1; j2 >= 0; j2 -= 1) {
+      dp[row + j2] = bMid[i2] === aMid[j2] ? 1 + dp[nextRow + j2 + 1] : Math.max(dp[nextRow + j2], dp[row + j2 + 1]);
+    }
+  }
   const diff = [];
-  const max = Math.max(before.length, after.length);
-  for (let index = 0; index < max; index += 1) {
-    const old = before[index];
-    const next = after[index];
-    if (old === next) continue;
-    if (old !== void 0) diff.push(`-${old}`);
-    if (next !== void 0) diff.push(`+${next}`);
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (bMid[i] === aMid[j]) {
+      i += 1;
+      j += 1;
+    } else if (dp[(i + 1) * (n + 1) + j] >= dp[i * (n + 1) + j + 1]) {
+      diff.push(`-${bMid[i]}`);
+      i += 1;
+    } else {
+      diff.push(`+${aMid[j]}`);
+      j += 1;
+    }
+  }
+  while (i < m) {
+    diff.push(`-${bMid[i]}`);
+    i += 1;
+  }
+  while (j < n) {
+    diff.push(`+${aMid[j]}`);
+    j += 1;
   }
   return diff;
 }
@@ -11323,7 +11363,7 @@ Use your read/grep tools. Return strict JSON: {"verdict":"ACCEPT|REJECT","findin
   }
   const prText = delivered.pr ? `PR #${delivered.pr.number} (${delivered.pr.url})` : "PR opened";
   const linearText = delivered.linear ? `Linear ${delivered.linear.identifier} ${delivered.linear.state}` : "GitHub-only";
-  rt.host.notify(`delivered ${rt.live.runId}: ${prText}; ${linearText}. \u6B63\u5728\u68C0\u67E5 Linear \u6536\u5C3E\u4E0E\u67B6\u6784\u4FDD\u517B\uFF1B\u5168\u90E8\u5B8C\u6210\u540E\u53EF\u8F93\u5165 /feat-flow-finish close \u5173\u95ED\u5DE5\u4F5C\u533A\u3002`);
+  rt.host.notify(`delivered ${rt.live.runId}: ${prText}; ${linearText}. \u6B63\u5728\u68C0\u67E5 Linear \u6536\u5C3E\uFF1B\u5168\u90E8\u5B8C\u6210\u540E\u53EF\u8F93\u5165 /feat-flow-finish close \u5173\u95ED\u5DE5\u4F5C\u533A\u3002`);
 }
 async function executeFinishClose(rt) {
   if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
@@ -12737,7 +12777,7 @@ function buildStagePrompt(view, usage, packDir) {
       ].join("\n");
     }
     const open2 = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
-    const issueHint = view.issue ? `Linear issue: ${view.issue}.` : linearMode === "disabled" ? "Linear issue: disabled." : `Linear issue: unbound (mode: ${linearMode}). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue, create one now via your \`linear\` MCP tools${linearMode === "optional" ? ", or skip" : ""}, then record it with ${STEERING_INTENT_HINTS.issue}.`;
+    const issueHint = view.issue ? `Linear issue: ${view.issue}.` : linearMode === "disabled" ? "Linear issue: disabled." : linearMode === "optional" ? `Linear issue: unbound (mode: optional). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or skip (\`/feat-flow-approve\` skips issue creation in optional mode; you can bind an ID later via \`/feat-flow-start <ID>\`), then record any existing ID with ${STEERING_INTENT_HINTS.issue}.` : `Linear issue: unbound (mode: required). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or create a new one on \`/feat-flow-approve\`, then record any existing ID with ${STEERING_INTENT_HINTS.issue}.`;
     return [
       `[feat-flow \xB7 Align Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
       ...view.initialTask ? [`Requirement goal: ${view.initialTask}`] : [],
@@ -12770,15 +12810,17 @@ function buildStagePrompt(view, usage, packDir) {
     if (gateKind === "delivery") {
       return [
         `[feat-flow \xB7 Delivery Gate Pending \xB7 ${view.runId}]`,
-        "All slices are complete. Summarize changes + verified test output, invite questions in chat, and tell the user to type `/feat-flow-finish` (or `/feat-flow-approve`) when ready to sync, run independent CR, push, and open the PR.",
+        "All slices are complete. Summarize changes, architecture maintenance check result (updated & committed vs none needed), and verified test output, invite questions in chat, and tell the user to type `/feat-flow-finish` (or `/feat-flow-approve`) when ready to sync, run independent CR, push, and open the PR.",
         jit
       ].join("\n");
     }
     const nextSlice = activeSlice(view);
+    const entryPaths = view.project?.config.knowledge?.entryPaths ?? [];
+    const preDeliverySteps = entryPaths.length > 0 ? `All slices are done. Before calling ${STEERING_INTENT_HINTS.readyForDelivery}: (1) Architecture maintenance \u2014 check configured knowledge paths (${entryPaths.join(", ")}) and touched module docs/ADRs/skills for genuinely stale contracts or reusable pitfalls (skip cleanly without doc noise if none; if warranted, edit + \`git commit\` on this branch so PR & CR include it); (2) ensure clean git tree and run final checks on current HEAD; (3) call ${STEERING_INTENT_HINTS.readyForDelivery}.` : `All slices are done. Before calling ${STEERING_INTENT_HINTS.readyForDelivery}: (1) Architecture maintenance \u2014 check touched module docs/ADRs/CLAUDE.md for genuinely stale contracts or reusable pitfalls (skip cleanly without doc noise if none; if warranted, edit + \`git commit\` on this branch so PR & CR include it); (2) ensure clean git tree and run final checks on current HEAD; (3) call ${STEERING_INTENT_HINTS.readyForDelivery}.`;
     return [
       `[feat-flow \xB7 Implement Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
       `Autonomous serial TDD loop (read ${methodFile("tdd")} and ${methodFile("tdd", "tests.md")}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
-      nextSlice ? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}` : `All slices appear done \u2014 verify clean tree + run final checks, then call ${STEERING_INTENT_HINTS.readyForDelivery}.`,
+      nextSlice ? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}` : preDeliverySteps,
       `After each slice passes tests and is committed cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate} and immediately advance to the next slice without stopping to ask.`,
       `Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command \u2014 edit directly and use normal chat/\`ask\` if user tradeoffs arise. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if the user explicitly decides to revise a prior boundary/decision/scope mid-implementation, do NOT refuse \u2014 explain risks first, then submit updated \`boundaries\` (+ \`signals\`, optional \`proposalScope\`/\`amendPlan\`) in \`feat_flow_request\` for one-click inline confirmation without losing completed slices.`,
       "Workflow guard: do NOT run `git push` on your own unless the user explicitly asks to push this feature branch for intermediate CI/preview; `gh pr` and pushing to `prBase`/`main`/`--force` stay blocked (delivery runs via `/feat-flow-finish`).",
@@ -12786,15 +12828,13 @@ function buildStagePrompt(view, usage, packDir) {
     ].join("\n");
   }
   if (view.phase === "delivered") {
-    const entryPaths = view.project?.config.knowledge?.entryPaths ?? [];
     const linearDone = view.deliveryReceipt?.steps.linearState === "settled" && view.deliveryReceipt?.steps.linearComment === "settled";
     const prHint = view.deliveryReceipt?.pr ? `PR #${view.deliveryReceipt.pr.number} (${view.deliveryReceipt.pr.url})` : "PR opened";
     return [
       `[feat-flow \xB7 Delivered Wrap-Up \xB7 ${view.runId} \xB7 ctx ${pct}]`,
       `Delivery finished (${prHint}). Run this concise post-delivery wrap-up once:`,
       view.issue ? linearDone ? `1. Linear (${view.issue}): already updated by host during delivery \u2014 do not duplicate.` : `1. Linear (${view.issue}): host skipped API backwrite. Call \`mcp__linear_save_comment\` (with \`issueId: "${view.issue}"\` + PR link & brief change/verification summary) and \`mcp__linear_save_issue\` (with \`id: "${view.issue}"\` + \`state\` e.g. "In Review" and/or \`links\` attaching the PR URL).` : "1. Linear: unbound \u2014 skip Linear closeout.",
-      entryPaths.length > 0 ? `2. Architecture maintenance: check configured knowledge paths (${entryPaths.join(", ")}) and touched module docs/ADRs/skills for genuinely stale contracts or reusable pitfalls. If none, skip cleanly without doc noise; if warranted, propose a minimal diff via ${STEERING_INTENT_HINTS.knowledge} for human approval (/feat-flow-approve).` : `2. Architecture maintenance: check touched module docs/ADRs/CLAUDE.md for genuinely stale contracts or reusable pitfalls; if none, skip cleanly without doc noise, else propose via ${STEERING_INTENT_HINTS.knowledge}.`,
-      "3. Finish by summarizing the PR, Linear status, and architecture check in <=5 lines, and clearly tell the user they can type `/feat-flow-finish close` whenever ready to close the cmux workspace."
+      "2. Finish by summarizing the PR and Linear status in <=4 lines, and clearly tell the user they can type `/feat-flow-finish close` whenever ready to close the cmux workspace."
     ].join("\n");
   }
   return `[feat-flow \xB7 ${view.phase} \xB7 ${view.runId} \xB7 ctx ${pct}] Follow host workflow prompts.`;
@@ -13126,7 +13166,7 @@ function createFlow(host) {
         const installed = await host.installedRelease();
         const build = inspectUpdate({ loadedBuildId: host.buildId, installed, unresolvedEffects: 0 });
         host.notify(`baseline ${run.currentIntegrationSha.slice(0, 12)} (start ${run.startSha.slice(0, 12)}), head ${head.slice(0, 12)}, issue ${run.issue ?? "unbound"}, proofs ${run.proofs.length}${stale.length ? ` (${stale.length} stale)` : ""}, build ${build.relation}`);
-        host.notify(`next: ${run.knowledgeCandidate ? `approve knowledge diff for ${run.knowledgeCandidate.path}` : !run.approvedScope ? "align & approve plan" : run.phase === "delivered" ? "check Linear/knowledge wrap-up, or /feat-flow-finish close" : "implement slices, then finish"}`);
+        host.notify(`next: ${run.knowledgeCandidate ? `approve knowledge diff for ${run.knowledgeCandidate.path}` : !run.approvedScope ? "align & approve plan" : run.phase === "delivered" ? "check Linear wrap-up, or /feat-flow-finish close" : "implement slices, then finish"}`);
       }
       host.notify(view.located ? `run ${view.runId} r${view.revision} ${view.phase} ${view.readiness}${view.waitingReason ? ` (${view.waitingReason})` : ""}, owner ${view.ownerStatus}, approved ${view.approvedScopeDigest ? "yes" : "no"}` : `no run: ${view.reason}`);
     },
@@ -13484,7 +13524,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "91ec916c3b9b0c434f5da657ae7e51ad4272cb6b56a1df84261543c7df3c8c07";
+var BUILD_ID = "b79de3607ea06cc5c7c343212f4e687d7fd91ff5d2905c8b499dcc78bf61f7ad";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -14072,13 +14112,13 @@ function featFlow(pi) {
           if (name === "approve" && afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate) {
             lastApprovedAt = Date.now();
             if (beforeSnap.phase !== "delivered" && afterView?.phase === "delivered") {
-              wakingStage = "\u2713 \u5DF2\u786E\u8BA4\u4EA4\u4ED8\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6267\u884C Linear \u4E0E\u67B6\u6784\u6536\u5C3E\u2026";
+              wakingStage = "\u2713 \u5DF2\u786E\u8BA4\u4EA4\u4ED8\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6267\u884C Linear \u6536\u5C3E\u4E0E\u6C47\u603B\u2026";
               scheduleWakeTurn(
                 ctx,
                 activeCtrl,
                 `post-delivery:${afterSnap.runId}:${afterView.revision}`,
                 "feat-flow-post-delivery",
-                "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\u4E0E\u67B6\u6784\u4FDD\u517B\u81EA\u68C0\uFF0C\u5E76\u5728\u7ED3\u675F\u540E\u63D0\u9192\u7528\u6237\u53EF\u8FD0\u884C /feat-flow-finish close \u5173\u95ED\u5DE5\u4F5C\u533A\u3002",
+                "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\u4E0E\u7ED3\u679C\u6C47\u603B\uFF0C\u5E76\u5728\u7ED3\u675F\u540E\u63D0\u9192\u7528\u6237\u53EF\u8FD0\u884C /feat-flow-finish close \u5173\u95ED\u5DE5\u4F5C\u533A\u3002",
                 { allowDelivered: true }
               );
             } else if (beforeGateKind === "knowledge-approval" && afterView?.phase === "delivered") {
@@ -14099,13 +14139,13 @@ function featFlow(pi) {
               }
             }
           } else if (name === "finish" && args.trim().toLowerCase() !== "close" && beforeSnap.phase !== "delivered" && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "delivered") {
-            wakingStage = "\u2713 PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6267\u884C Linear \u4E0E\u67B6\u6784\u6536\u5C3E\u2026";
+            wakingStage = "\u2713 PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6267\u884C Linear \u6536\u5C3E\u4E0E\u6C47\u603B\u2026";
             scheduleWakeTurn(
               ctx,
               activeCtrl,
               `post-delivery:${afterSnap.runId}:${afterView.revision}`,
               "feat-flow-post-delivery",
-              "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\u4E0E\u67B6\u6784\u4FDD\u517B\u81EA\u68C0\uFF0C\u5E76\u5728\u7ED3\u675F\u540E\u63D0\u9192\u7528\u6237\u53EF\u8FD0\u884C /feat-flow-finish close \u5173\u95ED\u5DE5\u4F5C\u533A\u3002",
+              "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\u4E0E\u7ED3\u679C\u6C47\u603B\uFF0C\u5E76\u5728\u7ED3\u675F\u540E\u63D0\u9192\u7528\u6237\u53EF\u8FD0\u884C /feat-flow-finish close \u5173\u95ED\u5DE5\u4F5C\u533A\u3002",
               { allowDelivered: true }
             );
           } else if (name === "start" && /^reopen(?:\s+stash)?$/i.test(args.trim()) && beforeSnap.phase !== "alignment" && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "alignment") {

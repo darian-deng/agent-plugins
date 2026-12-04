@@ -373,7 +373,7 @@ test("a knowledge correction becomes a candidate, needs native approval, and gra
 	delete process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
 });
 
-test("knowledge approval still succeeds after a design proposal and creates nested files", async () => {
+test("knowledge approval succeeds during alignment and is rejected during implementation", async () => {
 	process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = "1";
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
@@ -395,13 +395,14 @@ test("knowledge approval still succeeds after a design proposal and creates nest
 	const flow = createFlow({ ...host(worktree), confirm: async () => true, helperSdk: () => fakeSdk as never });
 	flows.push(flow);
 	await flow.lifecycle({ type: "session_start" });
-	await flow.request({ kind: "propose", content: "Implement feature.", scope: "src/app.ts" }, "p1");
-	await flow.command("approve", "");
-	expect(flow.beforeTool({ toolCallId: "w1", toolName: "write" }).allow).toBe(true);
 	await flow.request({ kind: "knowledge", path: "docs/nested/GLOSSARY.md", reason: "Clarify domain term.",
 		proposed: "# Nested\n\n- **term**: defined\n" }, "k1");
 	await flow.command("approve", "");
 	expect(await Bun.file(join(worktree, "docs/nested/GLOSSARY.md")).text()).toContain("**term**");
+	await flow.request({ kind: "propose", content: "Implement feature.", scope: "src/app.ts" }, "p1");
+	await flow.command("approve", "");
+	await expect(flow.request({ kind: "knowledge", path: "docs/other.md", reason: "Late", proposed: "# X\n" }, "k2"))
+		.rejects.toThrow(/alignment/i);
 	delete process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
 });
 

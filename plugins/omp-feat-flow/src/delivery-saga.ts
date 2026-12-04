@@ -537,7 +537,7 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 
 	const prText = delivered.pr ? `PR #${delivered.pr.number} (${delivered.pr.url})` : "PR opened";
 	const linearText = delivered.linear ? `Linear ${delivered.linear.identifier} ${delivered.linear.state}` : "GitHub-only";
-	rt.host.notify(`delivered ${rt.live.runId}: ${prText}; ${linearText}. 正在检查 Linear 收尾与架构保养；全部完成后可输入 /feat-flow-finish close 关闭工作区。`);
+	rt.host.notify(`delivered ${rt.live.runId}: ${prText}; ${linearText}. 正在检查 Linear 收尾；全部完成后可输入 /feat-flow-finish close 关闭工作区。`);
 }
 
 export async function executeFinishClose(rt: FlowRuntime): Promise<void> {

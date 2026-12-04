@@ -300,6 +300,12 @@ test("implementation enforces bash workflow guard, FINALIZING_SLICE wrap-up, hos
 		"echo 'git push origin main' |& bash",
 		"CMD=push; echo `date`; git $CMD",
 		"G=git; P=push; echo `x`; $G $P origin main",
+		"GIT_SSH=/tmp/evil.sh git fetch origin",
+		"GIT_EXEC_PATH=/tmp/evil git status",
+		"GIT_TEMPLATE_DIR=/tmp/evil git init",
+		"BASH_ENV=/tmp/evil.sh bash -c 'echo ok'",
+		"env X=$(gh pr view 1) git status",
+		"if gh run watch 123; then echo ok; fi",
 	]) {
 		expect(flow.beforeTool({ toolCallId: `b-blk-${blockedCmd}`, toolName: "bash", input: { command: blockedCmd } })).toMatchObject({
 			allow: false,
@@ -330,7 +336,11 @@ test("implementation enforces bash workflow guard, FINALIZING_SLICE wrap-up, hos
 	expect(flow.beforeTool({ toolCallId: "b-gh-sub3", toolName: "bash", input: { command: "set -e; run=repos/o/r/actions/runs/1; while :; do if data=$(gh api \"$run\" --jq '[.status, (.conclusion // \"\"), .head_sha] | @tsv'); then break; fi; done" } }).allow).toBe(true);
 	expect(flow.beforeTool({ toolCallId: "b-gh-sq", toolName: "bash", input: { command: "echo '$(gh api -X POST repos/a/b/issues)'" } }).allow).toBe(true);
 	expect(flow.beforeTool({ toolCallId: "b-test", toolName: "bash", input: { command: "bun test" } }).allow).toBe(true);
-
+	expect(flow.beforeTool({ toolCallId: "b-mktemp-assign", toolName: "bash", input: { command: "probe=$(mktemp -d /tmp/probe.XXXXXX) && node -e \"console.log('$probe')\"" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-exe-assign", toolName: "bash", input: { command: "t=$(mktemp -d \"${TMPDIR:-/tmp}/desk1328-http-XXXXXX\"); trap 'rm -rf \"$t\"' EXIT; node --check \"$t/main.cjs\"" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-pipe-assign", toolName: "bash", input: { command: "echo ok | out=$(cat)" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-gh-run-watch", toolName: "bash", input: { command: "gh run watch 47268886988 --repo Plaud-AI/plaud-web --exit-status" } }).allow).toBe(true);
+	expect(flow.beforeTool({ toolCallId: "b-env-app", toolName: "bash", input: { command: "ENV=staging bun test" } }).allow).toBe(true);
 	// Crossing 55% latches FINALIZING_SLICE in soft-wrap mode: edit/write stay allowed below 75% so handoff prep/commit is never blocked!
 	pct = 56;
 	const sampled56 = await flow.onContextSample();
@@ -781,7 +791,8 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 	expect(wtFlow.beforeTool({ toolCallId: "repo-after-reopen", toolName: "write", input: { path: "a.txt" } }))
 		.toMatchObject({ allow: false, reason: "scope-not-approved" });
 
-	// Re-submit plan, approve, implement, and deliver.
+	// Re-submit plan, bind issue during alignment, approve, implement, and deliver.
+	await wtFlow.request({ kind: "issue.bind", issue: "DESK-77" }, "ib-1");
 	await wtFlow.request({
 		kind: "plan",
 		scope: "a.txt",
@@ -790,7 +801,6 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 		plan: { activities: [], slices: [{ id: "s1", behavior: "b", test: "t", dependsOn: [] }], invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers" },
 	}, "p2");
 	await wtFlow.command("approve", "");
-	await wtFlow.request({ kind: "issue.bind", issue: "DESK-77" }, "ib-1").catch(() => {});
 	const kernelMod = await import("../../src/run");
 	const kRepo = await inspectRepository(wt);
 	const runLoc = kernelMod.locateRun(kRepo)!;
@@ -798,6 +808,38 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 	await git(wt, ["add", "a.txt"]);
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: a"]);
 	wtFlow.recordToolOutcome("bt2", "bash", { command: "bun test" }, false);
+	// Implementation fail-closed MCP policy: bound-issue Linear comment is allowed without wiping sawPassingCheck, while other issues/mutators stay blocked!
+	expect(wtFlow.beforeTool({
+		toolCallId: "impl-lin-cmt-ok",
+		toolName: "mcp__linear_save_comment",
+		input: { issueId: "DESK-77", body: "QA checklist ready" },
+	})).toMatchObject({ allow: true, reason: "allowed-implementation-linear-comment" });
+	wtFlow.recordToolOutcome("impl-lin-cmt-ok", "mcp__linear_save_comment", { issueId: "DESK-77", body: "QA checklist ready" }, false);
+	expect(wtFlow.beforeTool({
+		toolCallId: "impl-lin-cmt-other",
+		toolName: "mcp__linear_save_comment",
+		input: { issueId: "DESK-99", body: "wrong issue" },
+	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "impl-lin-cmt-doc",
+		toolName: "mcp__linear_save_comment",
+		input: { issueId: "DESK-77", documentId: "doc-1", body: "hijack" },
+	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "impl-lin-iss",
+		toolName: "mcp__linear_save_issue",
+		input: { id: "DESK-77", state: "In QA" },
+	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "impl-lin-doc-unlisted",
+		toolName: "mcp__linear_save_document",
+		input: { title: "Unlisted write MCP" },
+	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "impl-slack-unlisted",
+		toolName: "mcp__slack_send_message",
+		input: { channel: "C1", text: "hi" },
+	})).toMatchObject({ allow: false, reason: "workflow-guard" });
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "s1-done");
 	await expect(wtFlow.command("start", "reopen")).rejects.toThrow(/已完成切片|完成切片|committed/i);
 

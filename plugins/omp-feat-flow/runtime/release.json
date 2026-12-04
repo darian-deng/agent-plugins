@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "version": "0.2.17",
-  "buildId": "91ec916c3b9b0c434f5da657ae7e51ad4272cb6b56a1df84261543c7df3c8c07",
-  "bundleBytes": 629754,
-  "bundleSha256": "5bcb8d9cb9f558d6a3a5f5b79617850f7d1d04ab31411a58aa95df24d9c38c0b",
+  "version": "0.2.18",
+  "buildId": "b79de3607ea06cc5c7c343212f4e687d7fd91ff5d2905c8b499dcc78bf61f7ad",
+  "bundleBytes": 631903,
+  "bundleSha256": "65a7aec076fcc41160bd9ef9ab6460af5a79db1e4089bd60976931d5e975accd",
   "tools": {
     "esbuild": "0.25.12",
     "bun": "1.4.4",
