@@ -247,7 +247,6 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		await rt.live.kernel.apply({ kind: "reopenAlignment" }, rt.live.binding);
 		rt.backgroundColdRead = null;
 		rt.pendingWrapUpMode = null;
-		rt.sawPassingCheck = false;
 		rt.needsRecoveryBrief = true;
 		rt.host.notify(
 			stashedCount > 0

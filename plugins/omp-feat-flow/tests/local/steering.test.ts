@@ -49,6 +49,8 @@ function baseView(overrides: Partial<RunView> = {}): RunView {
 		deliveryReceipt: null,
 		lastVerifiedCheckHead: null,
 		syncContext: null,
+		syncConflict: null,
+		lastRecoveryNotice: null,
 		outbox: null,
 		grilling: {
 			decided: [
@@ -183,6 +185,19 @@ test("buildStageWidget renders 2-line above-editor guidance across all stages wi
 
 	const syncBlockedWidget = buildStageWidget(baseView({ readiness: "blocked", waitingReason: "operation-result-unknown" }), undefined);
 	expect(syncBlockedWidget.lines[1]).toContain("/feat-flow-sync");
+	const conflictWidget = buildStageWidget(baseView({
+		syncConflict: {
+			targetBase: "b".repeat(40),
+			preSyncHead: "a".repeat(40),
+			attemptToken: "tok-1",
+			provenanceVerified: true,
+			conflictedFiles: ["pnpm-lock.yaml"],
+			detail: "conflict",
+			detectedAtRevision: 4,
+		},
+	}), undefined);
+	expect(conflictWidget.lines[1]).toContain("同步冲突待解");
+	expect(conflictWidget.lines[1]).toContain("/feat-flow-sync abort");
 
 	expect(gateWidget.lines[1].length).toBeLessThanOrEqual(52);
 
@@ -354,6 +369,23 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 		pendingGate: { kind: "knowledge-approval", candidateDigest: "k".repeat(64), afterSliceId: null, summary: "GLOSSARY.md" },
 	}), undefined, "/packs/m");
 	expect(knowledgePendingPrompt).toContain("cancelKnowledge");
+	const conflictPrompt = buildStagePrompt(baseView({
+		syncConflict: {
+			targetBase: "b".repeat(40),
+			preSyncHead: "a".repeat(40),
+			attemptToken: "tok-1",
+			provenanceVerified: true,
+			conflictedFiles: ["pnpm-lock.yaml"],
+			detail: "conflict in pnpm-lock.yaml",
+			detectedAtRevision: 4,
+		},
+	}), undefined, "/packs/m");
+	expect(conflictPrompt).toContain("GIT_EDITOR=true git rebase --continue");
+	expect(conflictPrompt).toContain("UNTRUSTED_CONFLICT_DATA");
+	expect(conflictPrompt).toContain("/feat-flow-sync abort");
+	const hardCutoffPrompt = buildStagePrompt(baseView(), { tokens: 76_000, contextWindow: 100_000, percent: 76 }, "/packs/m");
+	expect(hardCutoffPrompt).toContain("HARD CONTEXT CUTOFF");
+	expect(hardCutoffPrompt).toContain("Do NOT attempt tests or git commits");
 	expect(deliveredPrompt).toContain("mcp__linear_save_comment");
 	expect(deliveredPrompt).toContain("DESK-1328");
 	expect(deliveredPrompt).not.toContain("Architecture maintenance");

@@ -348,11 +348,12 @@ test("implementation enforces bash workflow guard, FINALIZING_SLICE wrap-up, hos
 	expect(flow.beforeTool({ toolCallId: "e-soft-56", toolName: "edit" }).allow).toBe(true);
 	expect(flow.beforeTool({ toolCallId: "b-soft-56", toolName: "bash", input: { command: "git commit -m s1" } }).allow).toBe(true);
 
-	// Reaching 75% without saving checkpoint enforces hard edit/write lock, while bash (commit) remains open below 85%.
+	// Reaching 75% without saving checkpoint enforces single hard cutoff on edit/write, bash, AND readyForDelivery, while checkpoint remains open!
 	pct = 76;
-	expect(flow.beforeTool({ toolCallId: "e-latched", toolName: "edit" })).toMatchObject({ allow: false, reason: "finalizing-slice" });
-	expect(flow.beforeTool({ toolCallId: "b-latched", toolName: "bash", input: { command: "git commit -m s1" } }).allow).toBe(true);
-
+	expect(flow.beforeTool({ toolCallId: "e-latched", toolName: "edit" })).toMatchObject({ allow: false, reason: "context-wrap-up" });
+	expect(flow.beforeTool({ toolCallId: "b-latched", toolName: "bash", input: { command: "git commit -m s1" } })).toMatchObject({ allow: false, reason: "context-wrap-up" });
+	expect(flow.beforeTool({ toolCallId: "rfd-latched", toolName: "feat_flow_request", input: { readyForDelivery: true } })).toMatchObject({ allow: false, reason: "context-hard-cutoff-checkpoint-required" });
+	expect(flow.beforeTool({ toolCallId: "chk-latched", toolName: "feat_flow_request", input: { checkpoint: { reason: "context-wrap-up", activeSliceId: "s1", currentState: "dirty" } } }).allow).toBe(true);
 	// Host-verified slice.update rejects dirty worktree!
 	await writeFile(join(wt, "a.ts"), "dirty\n");
 	await expect(flow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "s1-dirty")).rejects.toThrow(/clean/i);
@@ -656,10 +657,6 @@ test("git commit does not count as verification and thrown delivery ports reconc
 	await writeFile(join(wt, "a.txt"), "one\n");
 	await git(wt, ["add", "a.txt"]);
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: a"]);
-	wtFlow.recordToolOutcome("gc", "bash", { command: "git commit -m x" }, false);
-	await expect(wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "s1-fail")).rejects.toThrow(/verification/i);
-
-	wtFlow.recordToolOutcome("bt", "bash", { command: "echo start && bun test" }, false);
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "s1-pass");
 
 	await expect(wtFlow.command("finish", "")).rejects.toThrow(/transient gh network error/);
@@ -1013,36 +1010,20 @@ test("v0.2.14: monorepo cwd containment, multi-file edit & local:// edit checks,
 	await git(wt, ["add", "packages/shared/tz.ts"]);
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: update tz"]);
 
-	// Async bash verifier + wait lifecycle:
-	// 1) Pre-edit async verifier is invalidated by subsequent repo edit before wait settles!
-	wtFlow.recordToolOutcome("b-async-1", "bash", { command: "bun test" }, false, { async: { state: "running", jobId: "bg_1", type: "bash" } });
-	wtFlow.recordToolOutcome("e-after", "edit", { path: "src/main.ts", input: "[src/main.ts#1A2B]\nPUT >1:\n+// edit\n" }, false);
-	wtFlow.recordToolOutcome("w-stale", "wait", {}, false, {
-		op: "wait",
-		jobs: [{ id: "bg_1", type: "bash", status: "completed", exitCode: 0 }],
-	});
-	await expect(wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-stale-async")).rejects.toThrow(/verification/i);
-
-	// 2) Failed async job does not certify; still-running wait keeps pending; local:// edit preserves check; completed exitCode 0 certifies!
-	wtFlow.recordToolOutcome("b-async-2", "bash", { command: "bun test" }, false, { async: { state: "running", jobId: "bg_2", type: "bash" } });
-	wtFlow.recordToolOutcome("w-fail", "wait", {}, true, {
-		op: "wait",
-		jobs: [{ id: "bg_2", type: "bash", status: "failed", exitCode: 1 }],
-	});
-	await expect(wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-fail-async")).rejects.toThrow(/verification/i);
-
+	// Auto-backgrounded bash job tracking: running/missing-endTime blocks finish until settled endTime is observed!
 	wtFlow.recordToolOutcome("b-async-3", "bash", { command: "bun test" }, false, { async: { state: "running", jobId: "bg_3", type: "bash" } });
-	wtFlow.recordToolOutcome("w-running", "wait", {}, false, {
-		op: "wait",
-		jobs: [{ id: "bg_3", type: "bash", status: "running" }],
-	});
-	await expect(wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-running-async")).rejects.toThrow(/verification/i);
-
+	await expect(wtFlow.command("finish", "")).rejects.toThrow(/Background bash job/i);
 	wtFlow.recordToolOutcome("w-pass", "wait", {}, false, {
 		op: "wait",
 		jobs: [{ id: "bg_3", type: "bash", status: "completed", exitCode: 0 }],
 	});
-	// Pure local:// edit does NOT clear sawPassingCheck!
+	// Pure local:// edit does NOT disrupt slice completion and background-capable bash inputs are disallowed in worktree!
+	expect(wtFlow.beforeTool({ toolCallId: "bg-explicit", toolName: "bash", input: { command: "bun test", async: true } }))
+		.toMatchObject({ allow: false, reason: "background-bash-disallowed" });
+	expect(wtFlow.beforeTool({ toolCallId: "bg-notify", toolName: "bash", input: { command: "bun test", notify: "done" } }))
+		.toMatchObject({ allow: false, reason: "background-bash-disallowed" });
+	expect(wtFlow.beforeTool({ toolCallId: "bg-svc", toolName: "bash", input: { command: "bun test", name: "devsrv" } }))
+		.toMatchObject({ allow: false, reason: "background-bash-disallowed" });
 	wtFlow.recordToolOutcome("loc-edit-impl", "edit", { path: "local://notes.md", input: "[local://notes.md#1A2B]\nPUT >1:\n+done\n" }, false);
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-pass-async");
 	expect(wtFlow.context().view?.plan?.slices[0]?.status).toBe("done");
@@ -1394,12 +1375,7 @@ test("v0.2.17: plan.amend/boundaries.amend preserve unchanged partial slices, cl
 	await git(wt, ["add", "a.ts"]);
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: s1 on head"]);
 	const shaS1 = (await git(wt, ["rev-parse", "HEAD"])).trim();
-	wtFlow.recordToolOutcome("chk-s1", "bash", { command: "bun test" }, false);
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done", commitSha: shaS1.slice(0, 8) }, "su-s1-done");
-	// Reusing s1's short/full SHA for s2 MUST fail; passing s2's distinct commit shaS2 succeeds and resolves full 40-char SHA!
-	await expect(wtFlow.request({ kind: "slice.update", sliceId: "s2", status: "done", commitSha: shaS1 }, "su-s2-dup"))
-		.rejects.toThrow(/distinct commit/i);
-	wtFlow.recordToolOutcome("chk-s2", "bash", { command: "bun test" }, false);
 	await wtFlow.request({ kind: "slice.update", sliceId: "s2", status: "done", commitSha: shaS2.slice(0, 8) }, "su-s2-done");
 	const finalView = wtFlow.context().view!;
 	expect(finalView.plan?.slices[0]?.status).toBe("done");

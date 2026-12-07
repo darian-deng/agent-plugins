@@ -4,9 +4,9 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { readProject, sha256Hex } from "./config";
 import { deliver, type DeliveryPorts, type DeliveryStepStates } from "./delivery";
-import { effectiveLinearMode, type FlowRuntime } from "./flow-context";
+import { effectiveLinearMode, FeatFlowRecoveryError, type FlowRuntime } from "./flow-context";
 import { ensureLinearIssueForApproval } from "./gates";
-import { sync } from "./git";
+import { boundConflictedFiles, boundSchemaText, probeAncestry, readConflictGitSnapshot, sync, type ConflictGitSnapshot } from "./git";
 import { githubClient } from "./github";
 import { runHelper } from "./helpers";
 import { linearClient, resolveLinearKey } from "./linear";
@@ -15,7 +15,6 @@ import { parseReviewVerdict } from "./questions";
 import { reconcileInterruptedSync } from "./reconcile";
 import type { DeliveryReceiptState, RunView } from "./run";
 import { closeWorkspace, defaultRun } from "./workspace";
-
 function buildSpecContextForReview(view: RunView): string {
 	const lines: string[] = [];
 	const revisions = view.boundaryRevisions ?? [];
@@ -87,6 +86,60 @@ function findTruncatedOrOmittedFiles(patch: string, limit = INLINE_PATCH_LIMIT):
 	return sections.filter(s => s.end > limit).map(s => s.file);
 }
 
+export type LocalSyncClassification =
+	| { kind: "conflicted"; snap: ConflictGitSnapshot; flowOwned: boolean }
+	| { kind: "continued"; snap: ConflictGitSnapshot; targetBase: string }
+	| { kind: "aborted"; snap: ConflictGitSnapshot }
+	| { kind: "indeterminate"; snap: ConflictGitSnapshot; reason: string }
+	| { kind: "clean"; snap: ConflictGitSnapshot };
+
+export function isFlowOwnedRebase(view: RunView, snap: ConflictGitSnapshot): boolean {
+	return Boolean(
+		view.syncConflict?.provenanceVerified === true
+		&& view.syncConflict.attemptToken != null
+		&& view.syncConflict.targetBase != null
+		&& view.syncConflict.preSyncHead != null
+		&& snap.rebaseActive
+		&& snap.rebaseHeadName === `refs/heads/${view.branch}`
+		&& snap.rebaseOnto === view.syncConflict.targetBase.toLowerCase()
+		&& snap.rebaseOrigHead === view.syncConflict.preSyncHead.toLowerCase()
+		&& snap.rebaseAttemptToken === view.syncConflict.attemptToken,
+	);
+}
+
+export async function classifyLocalSyncState(_rt: FlowRuntime, view: RunView): Promise<LocalSyncClassification> {
+	const snap = await readConflictGitSnapshot(view.worktree, view.git.worktreeGitDir);
+	if (snap.rebaseActive || snap.unmergedFiles.length > 0) {
+		return { kind: "conflicted", snap, flowOwned: isFlowOwnedRebase(view, snap) };
+	}
+	if (!snap.probeOk || snap.detachedHead || snap.branch !== view.branch || !snap.head) {
+		const reason = !snap.probeOk
+			? "git-probe-failed"
+			: snap.detachedHead
+				? "detached-head"
+				: snap.branch !== view.branch
+					? `wrong-branch (${snap.branch ?? "none"} != ${view.branch})`
+					: "unreadable-head";
+		return { kind: "indeterminate", snap, reason };
+	}
+	if (view.syncConflict != null) {
+		const targetBase = view.syncConflict.provenanceVerified ? view.syncConflict.targetBase : null;
+		if (targetBase) {
+			const targetAnc = await probeAncestry(view.worktree, targetBase, "HEAD");
+			if (targetAnc === "probe-error") return { kind: "indeterminate", snap, reason: "ancestry-probe-error" };
+			if (targetAnc === "yes") return { kind: "continued", snap, targetBase };
+		}
+		const abortAnchor = view.syncConflict.preSyncHead ?? view.currentIntegrationSha;
+		const abortAnc = snap.head === abortAnchor.toLowerCase()
+			? "yes"
+			: await probeAncestry(view.worktree, abortAnchor, "HEAD");
+		if (abortAnc === "probe-error") return { kind: "indeterminate", snap, reason: "ancestry-probe-error" };
+		if (abortAnc === "yes") return { kind: "aborted", snap };
+		return { kind: "indeterminate", snap, reason: "head-moved-unexplained" };
+	}
+	return { kind: "clean", snap };
+}
+
 export async function syncRun(rt: FlowRuntime): Promise<void> {
 	if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
 	const view = rt.live.kernel.inspect();
@@ -94,23 +147,38 @@ export async function syncRun(rt: FlowRuntime): Promise<void> {
 		throw new Error(`Refusing to sync while gate "${view.pendingGate.kind}" is pending; resolve it first.`);
 	}
 	const unresolved = view.operations.filter(operation => operation.status === "dispatched" || operation.status === "unknown");
-	if (unresolved.length > 0) {
-		if (unresolved.some(operation => operation.type !== "git-sync")) {
-			throw new Error(`${unresolved.length} effect(s) are unsettled and are not a sync; reconcile them first.`);
+	if (unresolved.some(operation => operation.type !== "git-sync")) {
+		const nonSyncCount = unresolved.filter(operation => operation.type !== "git-sync").length;
+		throw new Error(`${nonSyncCount} effect(s) are unsettled and are not a sync; reconcile them first.`);
+	}
+
+	const localPre = await classifyLocalSyncState(rt, view);
+	if (localPre.kind === "conflicted") {
+		if (localPre.flowOwned && view.syncConflict != null) {
+			const files = localPre.snap.unmergedFiles.join(", ") || view.syncConflict.conflictedFiles.join(", ") || "active rebase";
+			throw new FeatFlowRecoveryError(
+				"sync-conflict",
+				`同步变基存在冲突待解（${files}）。AI 可直接解决冲突并运行 GIT_EDITOR=true git rebase --continue，或输入 /feat-flow-sync abort 中止本次同步。`,
+				view.syncConflict.detectedAtRevision,
+				view.deliveryGateEpoch,
+			);
 		}
-		const gitDir = view.git.worktreeGitDir;
+		const foreignFiles = localPre.snap.unmergedFiles.join(", ") || "rebase in progress";
+		throw new Error(`工作区存在非本轮流控可验证的变基或冲突（${foreignFiles}）；请先手工处理（如 git rebase --abort 或解决冲突）后再运行 /feat-flow-sync。`);
+	}
+	if (localPre.kind === "indeterminate" && (localPre.snap.detachedHead || localPre.snap.branch !== view.branch)) {
+		throw new Error(`Worktree is not on branch ${view.branch} (${localPre.reason}); restore branch before syncing.`);
+	}
+
+	if (unresolved.length > 0) {
 		const baseRef = await rt.gitText(view.worktree, ["ls-remote", "--heads", view.git.remote, view.git.prBase]).catch(() => "");
 		const baseSha = view.syncContext?.targetBase ?? (/^([0-9a-f]{40,64})\s/m.exec(baseRef)?.[1] ?? null);
-		const head = rt.gitHead(view.worktree);
-		let descends = false;
-		if (baseSha) {
-			descends = head === baseSha || (await Bun.spawn(["git", "-C", view.worktree, "merge-base", "--is-ancestor", baseSha, head],
-				{ stdout: "ignore", stderr: "ignore" }).exited) === 0;
-		}
+		const snap = localPre.snap;
+		const descends = baseSha ? (await probeAncestry(view.worktree, baseSha, "HEAD")) === "yes" : false;
 		const decision = reconcileInterruptedSync({
-			rebasing: existsSync(join(gitDir, "rebase-merge")) || existsSync(join(gitDir, "rebase-apply")),
-			porcelain: await rt.gitText(view.worktree, ["status", "--porcelain"]),
-			head,
+			rebasing: snap.rebaseActive,
+			porcelain: snap.porcelain,
+			head: snap.head ?? "",
 			integrationSha: view.currentIntegrationSha,
 			preSyncHead: view.syncContext?.preSyncHead ?? null,
 			baseSha,
@@ -121,17 +189,20 @@ export async function syncRun(rt: FlowRuntime): Promise<void> {
 		}
 		for (const operation of unresolved) {
 			await rt.live.kernel.apply({
-				kind: "operation.settle", operationId: operation.id,
+				kind: "sync.complete",
+				operationId: operation.id,
 				outcome: decision.kind === "applied" ? "applied" : "not-applied",
 				receipt: {
-					target: operation.target, intentDigest: operation.intentDigest,
+					target: operation.target,
+					intentDigest: operation.intentDigest,
 					reference: decision.kind === "applied" ? baseSha! : "reconciled-clean-tree",
 				},
+				...(decision.kind === "applied" && baseSha
+					? { previousIntegrationSha: view.currentIntegrationSha, newIntegrationSha: baseSha }
+					: {}),
 			}, rt.live.binding);
 		}
-		await rt.live.kernel.apply({ kind: "sync.context", syncContext: null }, rt.live.binding);
 		if (decision.kind === "applied") {
-			await rt.live.kernel.apply({ kind: "sync", previousIntegrationSha: view.currentIntegrationSha, newIntegrationSha: baseSha! }, rt.live.binding);
 			rt.host.notify(`reconciled ${unresolved.length} interrupted sync operation(s): the rebase had applied onto ${baseSha!.slice(0, 12)}.`);
 		} else {
 			rt.host.notify(`reconciled ${unresolved.length} interrupted sync operation(s) from a clean worktree; nothing was applied.`);
@@ -168,50 +239,118 @@ export async function syncRun(rt: FlowRuntime): Promise<void> {
 	if (prepared) await rt.live.kernel.apply({ kind: "operation.resume", operationId: operation.id, intentDigest: operation.intentDigest }, rt.live.binding);
 	else await rt.live.kernel.apply({ kind: "operation.prepare", operation }, rt.live.binding);
 
-	const preSyncHead = rt.gitHead(currentView.worktree);
-	const targetLs = await rt.gitText(currentView.worktree, ["ls-remote", "--heads", currentView.git.remote, currentView.git.prBase]).catch(() => "");
-	const targetBase = /^([0-9a-f]{40,64})\s/m.exec(targetLs)?.[1];
-	if (targetBase) {
-		await rt.live.kernel.apply({ kind: "sync.context", syncContext: { preSyncHead, targetBase } }, rt.live.binding);
-	}
-
 	await rt.live.kernel.apply({ kind: "operation.dispatch", operationId: operation.id }, rt.live.binding);
 	if (!rt.known) throw new Error("The run's worktree is not bound in this session.");
-	const result = await sync({ repo: { ...rt.known.repo, currentIntegrationSha: currentView.currentIntegrationSha }, operationId: operation.id });
+	const result = await sync({
+		repo: { ...rt.known.repo, currentIntegrationSha: currentView.currentIntegrationSha },
+		operationId: operation.id,
+		onResolvedTarget: async ({ preSyncHead, targetBase }) => {
+			if (!rt.live) return;
+			await rt.live.kernel.apply({ kind: "sync.context", syncContext: { preSyncHead, targetBase } }, rt.live.binding);
+		},
+	});
 	if (result.outcome === "synced" || result.outcome === "unchanged") {
 		await rt.live.kernel.apply({
-			kind: "operation.settle", operationId: operation.id,
+			kind: "sync.complete",
+			operationId: operation.id,
 			outcome: result.outcome === "unchanged" ? "not-applied" : "applied",
 			receipt: {
-				target: view.git.prBase, intentDigest: operation.intentDigest,
-				reference: result.outcome === "unchanged" ? `unchanged:${view.currentIntegrationSha}` : result.newIntegrationSha,
+				target: currentView.git.prBase,
+				intentDigest: operation.intentDigest,
+				reference: result.outcome === "unchanged" ? `unchanged:${currentView.currentIntegrationSha}` : result.newIntegrationSha,
 			},
+			...(result.outcome === "synced"
+				? { previousIntegrationSha: result.previousIntegrationSha, newIntegrationSha: result.newIntegrationSha }
+				: {}),
 		}, rt.live.binding);
-		await rt.live.kernel.apply({ kind: "sync.context", syncContext: null }, rt.live.binding);
-		if (result.outcome === "synced") {
-			await rt.live.kernel.apply({
-				kind: "sync", previousIntegrationSha: result.previousIntegrationSha,
-				newIntegrationSha: result.newIntegrationSha,
-			}, rt.live.binding);
-		}
-		rt.host.notify(result.outcome === "unchanged" ? `${rt.live.runId} is already on the current ${view.git.prBase} base`
+		rt.host.notify(result.outcome === "unchanged" ? `${rt.live.runId} is already on the current ${currentView.git.prBase} base`
 			: `synced ${rt.live.runId} onto ${result.newIntegrationSha.slice(0, 12)}; ${result.detail}`);
 	} else if (result.outcome === "conflict") {
-		// P0-7: rebase conflict leaves rebase-merge active — keep git-sync operation unknown (readiness blocked!).
+		const conflictedFiles = boundConflictedFiles(result.conflictedFiles ?? []);
+		const detail = boundSchemaText(result.detail, 4000);
+		const provenanceVerified = Boolean(result.attemptToken && result.targetBase && result.preSyncHead);
 		await rt.live.kernel.apply({
-			kind: "operation.unknown",
+			kind: "sync.conflict",
 			operationId: operation.id,
-			reason: `sync conflict: ${result.detail}`,
+			receipt: { target: currentView.git.prBase, intentDigest: operation.intentDigest, reference: "conflict-handed-to-ai" },
+			syncConflict: {
+				targetBase: result.targetBase ?? null,
+				preSyncHead: result.preSyncHead ?? null,
+				attemptToken: result.attemptToken ?? null,
+				provenanceVerified,
+				conflictedFiles,
+				detail,
+			},
 		}, rt.live.binding);
-		throw new Error(`sync conflict: ${result.detail}`);
+		const after = rt.live.kernel.inspect();
+		throw new FeatFlowRecoveryError(
+			"sync-conflict",
+			`sync conflict: ${result.detail}`,
+			after.syncConflict?.detectedAtRevision ?? after.revision,
+			after.deliveryGateEpoch,
+		);
 	} else {
 		await rt.live.kernel.apply({
 			kind: "operation.settle", operationId: operation.id, outcome: "not-applied",
-			receipt: { target: view.git.prBase, intentDigest: operation.intentDigest, reference: result.outcome },
+			receipt: { target: currentView.git.prBase, intentDigest: operation.intentDigest, reference: result.outcome },
 		}, rt.live.binding);
 		await rt.live.kernel.apply({ kind: "sync.context", syncContext: null }, rt.live.binding);
 		throw new Error(`sync ${result.outcome}: ${result.detail}`);
 	}
+}
+
+export async function abortSync(rt: FlowRuntime): Promise<void> {
+	if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+	const view = rt.live.kernel.inspect();
+	if (view.waitingReason === "owner-recovery" || view.waitingReason === "owner-authorization-required") {
+		throw new Error("当前会话尚未授权接管此 run，请先运行 /feat-flow-start 确认接管后再执行 /feat-flow-sync abort。");
+	}
+	const nonSyncUnsettled = view.operations.filter(op => (op.status === "dispatched" || op.status === "unknown") && op.type !== "git-sync");
+	if (nonSyncUnsettled.length > 0) {
+		throw new Error(`尚有 ${nonSyncUnsettled.length} 个非同步外部操作未对账，拒绝中止同步。`);
+	}
+	const gitState = await classifyLocalSyncState(rt, view);
+	if (gitState.snap.unmergedFiles.length > 0 && !gitState.snap.rebaseActive) {
+		throw new Error("工作区存在未合并冲突文件但没有活跃的 git rebase；请手工处理或暂存，不能执行 /feat-flow-sync abort。");
+	}
+	if (gitState.snap.rebaseActive) {
+		if (gitState.kind !== "conflicted" || !gitState.flowOwned) {
+			throw new Error("当前活跃 rebase 无法证明由本流本轮发起（可能为外部启动或升级前遗留）；请手工运行 `git rebase --abort` 后再 `/feat-flow-sync`。");
+		}
+		const abortProc = Bun.spawn(["git", "-C", view.worktree, "rebase", "--abort"], {
+			stdout: "pipe",
+			stderr: "pipe",
+			env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+		});
+		const [exitCode, stdoutText, stderrText] = await Promise.all([
+			abortProc.exited,
+			new Response(abortProc.stdout).text(),
+			new Response(abortProc.stderr).text(),
+		]);
+		if (exitCode !== 0) {
+			throw new Error(`git rebase --abort 失败：${(stderrText || stdoutText).trim() || `exit ${exitCode}`}`);
+		}
+		const afterSnap = await readConflictGitSnapshot(view.worktree, view.git.worktreeGitDir);
+		if (afterSnap.rebaseActive || afterSnap.unmergedFiles.length > 0) {
+			throw new Error("git rebase --abort 后工作区仍未恢复干净，请手工检查 git status。");
+		}
+		await rt.live.kernel.apply({ kind: "sync.conflictClear" }, rt.live.binding);
+		rt.host.notify("已中止本次变基冲突并清除 syncConflict；工作区已回到同步前状态。");
+		return;
+	}
+	if (view.syncConflict != null) {
+		if (gitState.kind !== "aborted") {
+			throw new Error(`当前分支 HEAD 无法证明继承自同步前基线（${gitState.kind === "indeterminate" ? gitState.reason : gitState.kind}），请手工核查后再处理。`);
+		}
+		await rt.live.kernel.apply({ kind: "sync.conflictClear" }, rt.live.binding);
+		rt.host.notify(
+			gitState.snap.dirty
+				? "已清除残留同步冲突标记；工作区仍有未提交改动，请先提交或 git stash。"
+				: "已清除同步冲突标记并恢复干净工作区。",
+		);
+		return;
+	}
+	rt.host.notify("当前没有进行中的同步冲突或变基可中止。");
 }
 
 export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliverConfirm?: boolean }): Promise<void> {
@@ -229,10 +368,35 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 		const pending = view.plan.slices.filter(s => s.status !== "done").map(s => s.id).join(", ");
 		throw new Error(`All planned slices must be done before delivery (pending: ${pending}).`);
 	}
-	const dirtyBefore = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
-	if (dirtyBefore) {
+
+	const pendingDeliveryOp = view.operations.some(op => op.type === "github-pr" && (op.status === "dispatched" || op.status === "unknown"));
+	// Explicit Git preflight BEFORE any Linear/PR side effects.
+	const gitPreflight = await classifyLocalSyncState(rt, view);
+	if (gitPreflight.kind === "conflicted") {
+		if (gitPreflight.flowOwned && view.syncConflict != null) {
+			const files = gitPreflight.snap.unmergedFiles.join(", ") || view.syncConflict.conflictedFiles.join(", ") || "active rebase";
+			throw new FeatFlowRecoveryError(
+				"sync-conflict",
+				`同步变基存在冲突（${files}），请先解决并继续（GIT_EDITOR=true git rebase --continue）或输入 /feat-flow-sync abort。`,
+				view.syncConflict.detectedAtRevision,
+				view.deliveryGateEpoch,
+			);
+		}
+		throw new Error("Cannot finish while a rebase or unmerged conflict is active in the worktree.");
+	}
+	if (gitPreflight.kind === "indeterminate") {
+		throw new Error(`Cannot finish while worktree Git state is indeterminate (${gitPreflight.reason}); verify branch ${view.branch}.`);
+	}
+	if (!pendingDeliveryOp && gitPreflight.snap.dirty) {
 		throw new Error("Cannot finish while worktree has uncommitted changes; commit cleanly first.");
 	}
+	if (!pendingDeliveryOp && gitPreflight.kind === "aborted") {
+		await rt.live.kernel.apply({ kind: "sync.conflictClear" }, rt.live.binding);
+	}
+	if (!pendingDeliveryOp && gitPreflight.kind === "continued" && !view.syncConflict?.provenanceVerified) {
+		throw new Error("Run /feat-flow-sync to establish a verified integration base before finishing.");
+	}
+
 	const proj = view.project?.config ?? readProject(view.commonDir)?.config;
 	const linearMode = effectiveLinearMode(proj);
 	const linearOfflineEarly = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1";
@@ -243,9 +407,10 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 		await ensureLinearIssueForApproval(rt, view, proj);
 	}
 
-	const pendingDeliveryOp = view.operations.some(op => op.type === "github-pr" && (op.status === "dispatched" || op.status === "unknown"));
 	// P0-8a: Pin expectedRemoteTip once; on retry reuse the durably persisted receipt instead of overwriting collaborator commits!
-	const initialHead = rt.gitHead(view.worktree);
+	const initialHead = pendingDeliveryOp && view.deliveryReceipt
+		? view.deliveryReceipt.targetHead
+		: rt.gitHead(view.worktree);
 	let expectedRemoteTip: string | null;
 	if (view.deliveryReceipt && view.deliveryReceipt.branch === view.branch && view.deliveryReceipt.targetHead === initialHead) {
 		expectedRemoteTip = view.deliveryReceipt.expectedRemoteTip;
@@ -261,19 +426,23 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 	const synced = rt.live.kernel.inspect();
 	const scope = synced.approvedScope;
 	if (!scope) throw new Error("finish needs an approved scope before it can deliver.");
-	const head = rt.gitHead(synced.worktree);
+	const head = pendingDeliveryOp ? initialHead : rt.gitHead(synced.worktree);
 
 	// Post-sync re-verification for autoDeliver: if rebase changed HEAD, re-verify declaredFiles & check state (fail-closed!).
-	if (options?.skipAutoDeliverConfirm && synced.autoDeliverGrant && !synced.autoDeliverGrant.revoked) {
-		const postDirty = (await rt.gitText(synced.worktree, ["status", "--porcelain"])).trim();
+	if (!pendingDeliveryOp && options?.skipAutoDeliverConfirm && synced.autoDeliverGrant && !synced.autoDeliverGrant.revoked) {
+		const postDirty = (await rt.gitText(synced.worktree, ["status", "--porcelain=v1", "-uall"])).trim();
 		const postScope = await rt.checkChangedFilesWithinDeclared(synced, head, synced.autoDeliverGrant.declaredFiles);
-		const postCheckOk = head === initialHead || synced.lastVerifiedCheckHead === head;
+		const postCheckOk = head === initialHead;
 		if (postDirty || !postScope.ok || !postCheckOk) {
+			const reason = boundSchemaText(`Auto-deliver revoked after base sync (${postDirty ? "dirty tree" : !postScope.ok ? `extra files: ${postScope.extra.join(", ")}` : "HEAD changed after rebase — re-run tests"}); implementation unlocked so you can verify/fix and run /feat-flow-finish.`, 4000);
 			await rt.live.kernel.apply({ kind: "autoDeliver.revoke" }, rt.live.binding);
-			await rt.live.kernel.apply({ kind: "delivery.reopen", reason: "auto-deliver-post-sync-check" }, rt.live.binding);
-			throw new Error(
-				`Auto-deliver revoked after base sync (${postDirty ? "dirty tree" : !postScope.ok ? `extra files: ${postScope.extra.join(", ")}` : "HEAD changed after rebase — re-run tests"}); implementation unlocked so you can verify/fix and run /feat-flow-finish.`,
-			);
+			await rt.live.kernel.apply({
+				kind: "delivery.reopen",
+				reason: "auto-deliver-post-sync-check",
+				recoveryNotice: { kind: "auto-deliver-reopened", reason },
+			}, rt.live.binding);
+			const afterReopen = rt.live.kernel.inspect();
+			throw new FeatFlowRecoveryError("auto-deliver-reopened", reason, null, afterReopen.deliveryGateEpoch);
 		}
 	}
 
@@ -328,8 +497,14 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 		});
 		const verdict = parseReviewVerdict(review.text);
 		if (verdict.verdict !== "ACCEPT") {
-			await rt.live.kernel.apply({ kind: "delivery.reopen", reason: "independent-review-rejected" }, rt.live.binding);
-			throw new Error(`independent review rejected: ${verdict.summary} (${verdict.findings.join("; ")})`);
+			const rejectReason = boundSchemaText(`independent review rejected: ${verdict.summary} (${verdict.findings.join("; ")})`, 4000);
+			await rt.live.kernel.apply({
+				kind: "delivery.reopen",
+				reason: "independent-review-rejected",
+				recoveryNotice: { kind: "review-rejected", reason: rejectReason },
+			}, rt.live.binding);
+			const afterReject = rt.live.kernel.inspect();
+			throw new FeatFlowRecoveryError("review-rejected", rejectReason, null, afterReject.deliveryGateEpoch);
 		}
 		await rt.live.kernel.apply({
 			kind: "proof.record", proof: { kind: "review", name: "independent", ...identity, detail: review.text.slice(0, 2000) },
@@ -355,8 +530,14 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 		});
 		const verdict = parseReviewVerdict(secPerf.text);
 		if (verdict.verdict !== "ACCEPT") {
-			await rt.live.kernel.apply({ kind: "delivery.reopen", reason: "sec-perf-rejected" }, rt.live.binding);
-			throw new Error(`Security/Performance audit rejected: ${verdict.summary} (${verdict.findings.join("; ")})`);
+			const secPerfReason = boundSchemaText(`Security/Performance audit rejected: ${verdict.summary} (${verdict.findings.join("; ")})`, 4000);
+			await rt.live.kernel.apply({
+				kind: "delivery.reopen",
+				reason: "sec-perf-rejected",
+				recoveryNotice: { kind: "review-rejected", reason: secPerfReason },
+			}, rt.live.binding);
+			const afterReject = rt.live.kernel.inspect();
+			throw new FeatFlowRecoveryError("review-rejected", secPerfReason, null, afterReject.deliveryGateEpoch);
 		}
 		await rt.live.kernel.apply({
 			kind: "proof.record", proof: { kind: "review", name: "sec-perf", ...identity, detail: secPerf.text.slice(0, 2000) },
@@ -394,12 +575,24 @@ export async function executeFinish(rt: FlowRuntime, options?: { skipAutoDeliver
 		github: githubClient(repository, proj?.github?.host),
 		linear: linearKey ? linearClient(linearKey) : { getIssue: async () => null, updateIssue: async () => {} },
 	};
+	if (!pendingDeliveryOp) {
+		const prePrState = await classifyLocalSyncState(rt, postReview);
+		if (prePrState.kind !== "clean" || prePrState.snap.dirty || prePrState.snap.head !== head) {
+			const driftReason = "Worktree branch, HEAD, or cleanliness changed during independent review; re-verify and finish again.";
+			await rt.live.kernel.apply({
+				kind: "delivery.reopen",
+				reason: "worktree-changed-during-review",
+				recoveryNotice: { kind: "auto-deliver-reopened", reason: driftReason },
+			}, rt.live.binding);
+			const afterDrift = rt.live.kernel.inspect();
+			throw new FeatFlowRecoveryError("auto-deliver-reopened", driftReason, null, afterDrift.deliveryGateEpoch);
+		}
+	}
 
 	if (postReview.phase === "implementation") {
 		await rt.live.kernel.apply({ kind: "beginDelivery" }, rt.live.binding);
 		rt.host.notify(`independent review accepted; ${rt.live.runId} entered delivery.`);
 	}
-
 	const delivering = rt.live.kernel.inspect();
 	const deliveryTarget = `${repository}#${delivering.branch}`;
 	const deliveryIntentDigest = sha256Hex(JSON.stringify({ runId: delivering.runId, head, prBase: delivering.git.prBase, issue: deliveryIssue }));

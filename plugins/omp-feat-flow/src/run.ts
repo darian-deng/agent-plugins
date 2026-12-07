@@ -15,11 +15,11 @@ import {
 } from "./config";
 import type { DeliveryStepStates } from "./delivery";
 import type { ProofKind } from "./evidence";
-import type { PreparedWorktree, RepositoryLocation } from "./git";
+import { boundConflictedFiles, boundSchemaText, probeAncestry, readConflictGitSnapshot, type PreparedWorktree, type RepositoryLocation } from "./git";
 import type { BoundaryCategory, BoundaryDecision } from "./grilling";
 import { validatePlan, type ImplementationPlan, type SliceStatus } from "./plan";
 import { alignmentDocumentSchema, preserveAmendedReviewOverrides, requirementProfileSchema, type AlignmentDocument, type RequirementProfile } from "./profile";
-
+import { reconcileInterruptedSync } from "./reconcile";
 export { readProject, saveProject, type ProjectConfigV2, type ResolvedProject };
 const OPERATION_TYPES = ["git-sync", "git-commit", "git-push", "github-pr", "linear-issue", "linear-state", "dependency-update"] as const;
 export interface OperationDefinition { id: string; type: typeof OPERATION_TYPES[number]; target: string; intentDigest: string }
@@ -145,6 +145,21 @@ export interface SyncContextState {
 	preSyncHead: string;
 	targetBase: string;
 }
+export interface SyncConflictState {
+	targetBase: string | null;
+	preSyncHead: string | null;
+	attemptToken: string | null;
+	provenanceVerified: boolean;
+	conflictedFiles: string[];
+	detail: string;
+	detectedAtRevision: number;
+}
+export interface LastRecoveryNotice {
+	kind: "review-rejected" | "auto-deliver-reopened";
+	reason: string;
+	revision: number;
+	deliveryGateEpoch: number;
+}
 export interface BoundaryRevision {
 	revision: number;
 	candidateRevision: number;
@@ -203,6 +218,7 @@ export type RequestIntent =
 		lastVerification?: string | null;
 		gitHead?: string | null;
 		gitDirty?: boolean;
+		wrapUp?: { mode: "finalizing_slice" | "wrap_up"; atPct: number; thresholdPct: number };
 	}
 	| { kind: "ready_for_delivery"; summary?: string }
 	| { kind: "issue.bind"; issue: string }
@@ -284,8 +300,10 @@ export interface RunView {
 	coldReadProof: ColdReadProof | null;
 	autoDeliverGrant: AutoDeliverGrant | null;
 	deliveryReceipt: DeliveryReceiptState | null;
-	lastVerifiedCheckHead: string | null;
+	lastVerifiedCheckHead?: string | null;
 	syncContext: SyncContextState | null;
+	syncConflict: SyncConflictState | null;
+	lastRecoveryNotice: LastRecoveryNotice | null;
 	contextWrapUp: ContextWrapUp | null;
 	handoff: RunHandoff | null;
 	proofs: ProofRecord[];
@@ -325,12 +343,34 @@ export type RunInput =
 	| { kind: "checkpoint.continue" }
 	| { kind: "profile.override"; profile: RequirementProfile; autoDeliverGrant: AutoDeliverGrant | null }
 	| { kind: "autoDeliver.revoke" }
-	| { kind: "check.record"; head: string }
 	| { kind: "delivery.checkpoint"; receipt: DeliveryReceiptState }
 	| { kind: "sync.context"; syncContext: SyncContextState | null }
+	| {
+		kind: "sync.complete";
+		operationId: string;
+		outcome: "applied" | "not-applied";
+		receipt: OperationReceipt;
+		previousIntegrationSha?: string;
+		newIntegrationSha?: string;
+	}
+	| {
+		kind: "sync.conflict";
+		operationId: string;
+		receipt: OperationReceipt;
+		syncConflict: Omit<SyncConflictState, "detectedAtRevision">;
+	}
+	| {
+		kind: "sync.conflictClear";
+		settleSyncOp?: {
+			operationId: string;
+			outcome: "applied" | "not-applied";
+			receipt: OperationReceipt;
+			newIntegrationSha?: string;
+		};
+	}
 	| { kind: "beginDelivery" }
 	| { kind: "delivery.cancel"; reason?: string }
-	| { kind: "delivery.reopen"; reason?: string }
+	| { kind: "delivery.reopen"; reason?: string; recoveryNotice?: { kind: "review-rejected" | "auto-deliver-reopened"; reason: string } }
 	| { kind: "knowledge.cancel" }
 	| { kind: "returnToImplementation"; reason?: string }
 	| { kind: "completeDelivery"; deliveredAt?: string }
@@ -439,6 +479,11 @@ const requestIntentSchema = z.discriminatedUnion("kind", [
 		lastVerification: z.string().max(500).nullable().optional(),
 		gitHead: z.string().nullable().optional(),
 		gitDirty: z.boolean().optional(),
+		wrapUp: z.object({
+			mode: z.enum(["finalizing_slice", "wrap_up"]),
+			atPct: z.number().min(0).max(100),
+			thresholdPct: z.number().min(0).max(100),
+		}).strict().optional(),
 	}).strict(),
 	z.object({ kind: z.literal("ready_for_delivery"), summary: z.string().max(4000).optional() }).strict(),
 	z.object({ kind: z.literal("issue.bind"), issue: z.string().regex(/^[A-Z][A-Z0-9]+-\d+$/) }).strict(),
@@ -557,6 +602,21 @@ const syncContextSchema: z.ZodType<SyncContextState> = z.object({
 	preSyncHead: z.string().regex(/^[a-f0-9]{40,64}$/),
 	targetBase: z.string().regex(/^[a-f0-9]{40,64}$/),
 }).strict();
+const syncConflictSchema: z.ZodType<SyncConflictState, z.ZodTypeDef, unknown> = z.object({
+	targetBase: z.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
+	preSyncHead: z.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
+	attemptToken: z.string().min(1).max(128).nullable().optional().default(null),
+	provenanceVerified: z.boolean().optional().default(false),
+	conflictedFiles: z.array(z.string().max(512)).max(256),
+	detail: z.string().max(4096),
+	detectedAtRevision: z.number().int().nonnegative(),
+}).strict();
+const lastRecoveryNoticeSchema: z.ZodType<LastRecoveryNotice> = z.object({
+	kind: z.enum(["review-rejected", "auto-deliver-reopened"]),
+	reason: z.string().max(4096),
+	revision: z.number().int().nonnegative(),
+	deliveryGateEpoch: z.number().int().nonnegative(),
+}).strict();
 
 const resolvedProjectSchema: z.ZodType<ResolvedProject, z.ZodTypeDef, unknown> = z.object({
 	config: projectConfigSchemaV2,
@@ -620,8 +680,10 @@ const stateSchemaV2: z.ZodType<RunState, z.ZodTypeDef, unknown> = z.object({
 	coldReadProof: coldReadProofSchema.nullable(),
 	autoDeliverGrant: autoDeliverGrantSchema.nullable().default(null),
 	deliveryReceipt: deliveryReceiptStateSchema.nullable().default(null),
-	lastVerifiedCheckHead: z.string().regex(/^[a-f0-9]{40,64}$/).nullable().default(null),
+	lastVerifiedCheckHead: z.string().regex(/^[a-f0-9]{40,64}$/).nullable().optional().default(null),
 	syncContext: syncContextSchema.nullable().default(null),
+	syncConflict: syncConflictSchema.nullable().optional().default(null),
+	lastRecoveryNotice: lastRecoveryNoticeSchema.nullable().optional().default(null),
 	contextWrapUp: contextWrapUpSchema.nullable(),
 	handoff: handoffSchema.nullable(),
 	proofs: z.array(proofSchema).max(64),
@@ -659,12 +721,48 @@ const inputSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("checkpoint.continue") }).strict(),
 	z.object({ kind: z.literal("profile.override"), profile: requirementProfileSchema, autoDeliverGrant: autoDeliverGrantSchema.nullable() }).strict(),
 	z.object({ kind: z.literal("autoDeliver.revoke") }).strict(),
-	z.object({ kind: z.literal("check.record"), head: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
 	z.object({ kind: z.literal("delivery.checkpoint"), receipt: deliveryReceiptStateSchema }).strict(),
 	z.object({ kind: z.literal("sync.context"), syncContext: syncContextSchema.nullable() }).strict(),
+	z.object({
+		kind: z.literal("sync.complete"),
+		operationId: z.string(),
+		outcome: z.enum(["applied", "not-applied"]),
+		receipt: operationReceiptSchema,
+		previousIntegrationSha: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
+		newIntegrationSha: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
+	}).strict(),
+	z.object({
+		kind: z.literal("sync.conflict"),
+		operationId: z.string(),
+		receipt: operationReceiptSchema,
+		syncConflict: z.object({
+			targetBase: z.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
+			preSyncHead: z.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
+			attemptToken: z.string().min(1).max(128).nullable(),
+			provenanceVerified: z.boolean(),
+			conflictedFiles: z.array(z.string().max(512)).max(256),
+			detail: z.string().max(4096),
+		}).strict(),
+	}).strict(),
+	z.object({
+		kind: z.literal("sync.conflictClear"),
+		settleSyncOp: z.object({
+			operationId: z.string(),
+			outcome: z.enum(["applied", "not-applied"]),
+			receipt: operationReceiptSchema,
+			newIntegrationSha: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
+		}).strict().optional(),
+	}).strict(),
 	z.object({ kind: z.literal("beginDelivery") }).strict(),
 	z.object({ kind: z.literal("delivery.cancel"), reason: z.string().optional() }).strict(),
-	z.object({ kind: z.literal("delivery.reopen"), reason: z.string().optional() }).strict(),
+	z.object({
+		kind: z.literal("delivery.reopen"),
+		reason: z.string().optional(),
+		recoveryNotice: z.object({
+			kind: z.enum(["review-rejected", "auto-deliver-reopened"]),
+			reason: z.string().max(4096),
+		}).strict().optional(),
+	}).strict(),
 	z.object({ kind: z.literal("knowledge.cancel") }).strict(),
 	z.object({ kind: z.literal("returnToImplementation"), reason: z.string().optional() }).strict(),
 	z.object({ kind: z.literal("completeDelivery"), deliveredAt: z.string().optional() }).strict(),
@@ -808,6 +906,8 @@ function migrateV1ToV2(raw: Record<string, unknown>): RunState {
 		deliveryReceipt: null,
 		lastVerifiedCheckHead: null,
 		syncContext: null,
+		syncConflict: null,
+		lastRecoveryNotice: null,
 		contextWrapUp: null,
 		handoff: null,
 		proofs: (raw.proofs as ProofRecord[] | undefined) ?? [],
@@ -941,6 +1041,8 @@ export async function provisionRun(input: ProvisionInput): Promise<RunState> {
 			deliveryReceipt: null,
 			lastVerifiedCheckHead: null,
 			syncContext: null,
+			syncConflict: null,
+			lastRecoveryNotice: null,
 			contextWrapUp: null,
 			handoff: null,
 			proofs: [],
@@ -1030,6 +1132,115 @@ export class RunKernel {
 							if (operation.status === "dispatched") {
 								operation.status = "unknown";
 								operation.failureReason = "Previous owner ended before settlement.";
+							}
+						}
+						// Migrate legacy unsettled git-sync operations inside owner-mode lock (only when no non-git-sync op is unsettled),
+						// preserving P0-3 cleanRelease authorization fencing.
+						const unsettledOps = state.operations.filter(op => op.status === "dispatched" || op.status === "unknown");
+						if (unsettledOps.length > 0 && unsettledOps.every(op => op.type === "git-sync")) {
+							const snap = await readConflictGitSnapshot(state.worktree, state.git.worktreeGitDir).catch(() => null);
+							const rollbackPrePrDelivery = () => {
+								const hasExternalPr = state.operations.some(op =>
+									op.type === "github-pr" && (op.status === "dispatched" || op.status === "unknown" || (op.status === "settled" && op.outcome === "applied")),
+								);
+								if (!hasExternalPr && (state.pendingGate?.kind === "delivery" || state.phase === "delivery")) {
+									for (const op of state.operations) {
+										if (op.type === "github-pr" && op.status === "prepared") {
+											op.status = "settled";
+											op.outcome = "not-applied";
+											op.receipt = { target: op.target, intentDigest: op.intentDigest, reference: "cancelled-before-dispatch" };
+										}
+									}
+									if (state.phase === "delivery") state.phase = "implementation";
+									if (state.pendingGate?.kind === "delivery") state.pendingGate = null;
+									if (state.gateToken?.kind === "delivery") state.gateToken = null;
+									if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
+									state.deliveryGateEpoch += 1;
+								}
+							};
+							if (snap && (snap.rebaseActive || snap.unmergedFiles.length > 0)) {
+								for (const op of unsettledOps) {
+									op.status = "settled";
+									op.outcome = "not-applied";
+									op.failureReason = null;
+									op.receipt = { target: op.target, intentDigest: op.intentDigest, reference: "migrated-sync-conflict" };
+								}
+								const contextMatches = Boolean(
+									state.syncContext
+									&& snap.rebaseActive
+									&& snap.rebaseHeadName === `refs/heads/${state.branch}`
+									&& snap.rebaseOnto === state.syncContext.targetBase.toLowerCase()
+									&& snap.rebaseOrigHead === state.syncContext.preSyncHead.toLowerCase(),
+								);
+								state.syncConflict = {
+									targetBase: contextMatches ? state.syncContext!.targetBase : null,
+									preSyncHead: contextMatches ? state.syncContext!.preSyncHead : null,
+									attemptToken: null,
+									provenanceVerified: false,
+									conflictedFiles: boundConflictedFiles(snap.unmergedFiles),
+									detail: boundSchemaText(`Migrated interrupted rebase (${boundConflictedFiles(snap.unmergedFiles).join(", ") || "rebase in progress"}). Resolve conflicts with GIT_EDITOR=true git rebase --continue or run manual git rebase --abort, then /feat-flow-sync.`, 4000),
+									detectedAtRevision: state.revision + 1,
+								};
+								state.syncContext = null;
+								rollbackPrePrDelivery();
+							} else {
+								let settledByDecision = false;
+								if (snap && snap.probeOk && snap.head && !snap.rebaseActive && snap.unmergedFiles.length === 0 && snap.branch === state.branch) {
+									const baseSha = state.syncContext?.targetBase ?? null;
+									const ancestry = baseSha ? await probeAncestry(state.worktree, baseSha, "HEAD") : "no";
+									if (ancestry !== "probe-error") {
+										const decision = reconcileInterruptedSync({
+											rebasing: false,
+											porcelain: snap.porcelain,
+											head: snap.head,
+											integrationSha: state.currentIntegrationSha,
+											preSyncHead: state.syncContext?.preSyncHead ?? null,
+											baseSha,
+											headDescendsFromBase: ancestry === "yes",
+										});
+										if (decision.kind === "reclaim") {
+											for (const op of unsettledOps) {
+												op.status = "settled";
+												op.outcome = "not-applied";
+												op.failureReason = null;
+												op.receipt = { target: op.target, intentDigest: op.intentDigest, reference: "migrated-clean-tree" };
+											}
+											state.syncContext = null;
+											state.syncConflict = null;
+											settledByDecision = true;
+										} else if (decision.kind === "applied" && baseSha) {
+											for (const op of unsettledOps) {
+												op.status = "settled";
+												op.outcome = "applied";
+												op.failureReason = null;
+												op.receipt = { target: op.target, intentDigest: op.intentDigest, reference: baseSha };
+											}
+											state.currentIntegrationSha = baseSha;
+											state.syncContext = null;
+											state.syncConflict = null;
+											settledByDecision = true;
+										}
+									}
+								}
+								if (!settledByDecision) {
+									for (const op of unsettledOps) {
+										op.status = "settled";
+										op.outcome = "not-applied";
+										op.failureReason = null;
+										op.receipt = { target: op.target, intentDigest: op.intentDigest, reference: "migrated-fallback-needs-inspection" };
+									}
+									state.syncContext = null;
+									state.syncConflict = {
+										targetBase: null,
+										preSyncHead: null,
+										attemptToken: null,
+										provenanceVerified: false,
+										conflictedFiles: boundConflictedFiles(snap?.unmergedFiles ?? []),
+										detail: "Migrated interrupted git-sync; inspect branch/worktree state and run /feat-flow-sync.",
+										detectedAtRevision: state.revision + 1,
+									};
+									rollbackPrePrDelivery();
+								}
 							}
 						}
 						const hasUnsettled = state.operations.some(op => op.status === "dispatched" || op.status === "unknown");
@@ -1166,6 +1377,8 @@ export class RunKernel {
 			deliveryReceipt: null,
 			lastVerifiedCheckHead: null,
 			syncContext: null,
+			syncConflict: null,
+			lastRecoveryNotice: null,
 			contextWrapUp: null,
 			handoff: null,
 			proofs: [],
@@ -1690,23 +1903,15 @@ export class RunKernel {
 								const expectedId = state.plan.slices[firstIncompleteIdx]!.id;
 								throw new Error(`Slices must complete sequentially; finish slice "${expectedId}" before marking "${intent.sliceId}" done.`);
 							}
-							if (intent.commitSha) {
-								const targetSha = intent.commitSha.trim().toLowerCase();
-								const duplicateCommit = state.plan.slices.some(other => {
-									if (other.id === slice.id || other.status !== "done" || !other.commitSha) return false;
-									const oSha = other.commitSha.trim().toLowerCase();
-									return oSha === targetSha || (oSha.length >= 7 && targetSha.length >= 7 && (oSha.startsWith(targetSha) || targetSha.startsWith(oSha)));
-								});
-								if (duplicateCommit) {
-									throw new Error(`Slice ${intent.sliceId} cannot reuse commit ${intent.commitSha.slice(0, 12)} already claimed by another slice.`);
-								}
-							}
 						}
 						slice.status = intent.status;
 						if (intent.commitSha !== undefined) slice.commitSha = intent.commitSha;
 						if (intent.testProof !== undefined) slice.testProof = intent.testProof;
 						if (intent.remaining !== undefined) slice.remaining = intent.remaining;
 						state.currentTask = intent.status === "done" ? null : intent.sliceId;
+						if (intent.status === "done" || intent.status === "in_progress") {
+							state.lastRecoveryNotice = null;
+						}
 						if (intent.status === "done" && state.midCheckpointAfterSliceId === slice.id && !state.midCheckpointCompleted) {
 							state.midCheckpointCompleted = true;
 						}
@@ -1723,13 +1928,27 @@ export class RunKernel {
 							gitHead: intent.gitHead ?? null,
 							gitDirty: intent.gitDirty ?? false,
 						};
-						if (state.contextWrapUp) state.contextWrapUp.checkpointed = true;
+						if (state.contextWrapUp) {
+							state.contextWrapUp.checkpointed = true;
+						} else if (intent.wrapUp) {
+							state.contextWrapUp = {
+								mode: intent.wrapUp.mode,
+								atPct: intent.wrapUp.atPct,
+								thresholdPct: intent.wrapUp.thresholdPct,
+								latchedAtRevision: state.revision + 1,
+								checkpointed: true,
+							};
+						}
 					} else if (intent.kind === "ready_for_delivery") {
 						if (state.phase !== "implementation" || !state.approvedScope) throw new Error("Delivery readiness requires an active implementation.");
 						if (state.pendingGate) throw new Error(`Cannot request delivery while gate "${state.pendingGate.kind}" is pending.`);
+						if (state.syncConflict != null) {
+							throw new Error("Resolve or clear the active sync conflict before requesting delivery readiness.");
+						}
 						if (state.plan && state.plan.slices.some(s => s.status !== "done")) {
 							throw new Error("All planned slices must be done before requesting delivery.");
 						}
+						state.lastRecoveryNotice = null;
 						state.pendingGate = {
 							kind: "delivery",
 							candidateDigest: state.approvedScope.digest,
@@ -1929,6 +2148,14 @@ export class RunKernel {
 					if (state.gateToken?.kind === "delivery") state.gateToken = null;
 					if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
 					state.deliveryGateEpoch += 1;
+					if (request.recoveryNotice) {
+						state.lastRecoveryNotice = {
+							kind: request.recoveryNotice.kind,
+							reason: request.recoveryNotice.reason,
+							revision: state.revision + 1,
+							deliveryGateEpoch: state.deliveryGateEpoch,
+						};
+					}
 					break;
 				}
 				case "knowledge.cancel": {
@@ -1973,6 +2200,9 @@ export class RunKernel {
 					state.proofs = [];
 					state.lastVerifiedCheckHead = null;
 					state.deliveryReceipt = null;
+					state.syncContext = null;
+					state.syncConflict = null;
+					state.lastRecoveryNotice = null;
 					state.contextWrapUp = null;
 					state.currentTask = null;
 					break;
@@ -2153,10 +2383,6 @@ export class RunKernel {
 					if (state.profile) state.profile = { ...state.profile, autoDeliver: false };
 					break;
 				}
-				case "check.record": {
-					state.lastVerifiedCheckHead = request.head;
-					break;
-				}
 				case "delivery.checkpoint": {
 					state.deliveryReceipt = request.receipt;
 					break;
@@ -2165,11 +2391,118 @@ export class RunKernel {
 					state.syncContext = request.syncContext;
 					break;
 				}
+				case "sync.complete": {
+					const operation = state.operations.find(item => item.id === request.operationId);
+					if (!operation || operation.type !== "git-sync"
+						|| (operation.status !== "dispatched" && operation.status !== "unknown")
+						|| operation.target !== request.receipt.target || operation.intentDigest !== request.receipt.intentDigest) {
+						throw new Error("Sync settlement does not identify the outstanding owned git-sync operation.");
+					}
+					if (request.outcome === "applied") {
+						if (!request.newIntegrationSha) throw new Error("Applied sync settlement requires newIntegrationSha.");
+						if (request.previousIntegrationSha && request.previousIntegrationSha !== state.currentIntegrationSha) {
+							throw new Error("The reviewed base changed; inspect the run before recording a sync.");
+						}
+						state.currentIntegrationSha = request.newIntegrationSha;
+					}
+					operation.status = "settled";
+					operation.outcome = request.outcome;
+					operation.receipt = request.receipt;
+					operation.failureReason = null;
+					state.syncContext = null;
+					state.syncConflict = null;
+					if (!state.operations.some(item => item.status === "dispatched" || item.status === "unknown")) {
+						if (state.approvedScope && this.#authorizedScopeDigest !== state.approvedScope.digest) {
+							state.readiness = "blocked";
+							state.waitingReason = "owner-recovery";
+						} else {
+							state.readiness = "ready";
+							state.waitingReason = null;
+						}
+					}
+					break;
+				}
+				case "sync.conflict": {
+					const operation = state.operations.find(item => item.id === request.operationId);
+					if (!operation || operation.type !== "git-sync"
+						|| (operation.status !== "dispatched" && operation.status !== "unknown")
+						|| operation.target !== request.receipt.target || operation.intentDigest !== request.receipt.intentDigest) {
+						throw new Error("Sync conflict settlement does not identify the outstanding owned git-sync operation.");
+					}
+					const hasExternalPr = state.operations.some(op =>
+						op.type === "github-pr" && (op.status === "dispatched" || op.status === "unknown" || (op.status === "settled" && op.outcome === "applied")),
+					);
+					operation.status = "settled";
+					operation.outcome = "not-applied";
+					operation.receipt = request.receipt;
+					operation.failureReason = null;
+					state.syncConflict = {
+						...request.syncConflict,
+						detectedAtRevision: state.revision + 1,
+					};
+					state.syncContext = null;
+					if (!hasExternalPr && (state.pendingGate?.kind === "delivery" || state.phase === "delivery")) {
+						for (const op of state.operations) {
+							if (op.type === "github-pr" && op.status === "prepared") {
+								op.status = "settled";
+								op.outcome = "not-applied";
+								op.receipt = { target: op.target, intentDigest: op.intentDigest, reference: "cancelled-before-dispatch" };
+							}
+						}
+						if (state.phase === "delivery") state.phase = "implementation";
+						if (state.pendingGate?.kind === "delivery") state.pendingGate = null;
+						if (state.gateToken?.kind === "delivery") state.gateToken = null;
+						if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
+						state.deliveryGateEpoch += 1;
+					}
+					if (!state.operations.some(item => item.status === "dispatched" || item.status === "unknown")) {
+						if (state.approvedScope && this.#authorizedScopeDigest !== state.approvedScope.digest) {
+							state.readiness = "blocked";
+							state.waitingReason = "owner-recovery";
+						} else {
+							state.readiness = "ready";
+							state.waitingReason = null;
+						}
+					}
+					break;
+				}
+				case "sync.conflictClear": {
+					if (request.settleSyncOp) {
+						const op = state.operations.find(item => item.id === request.settleSyncOp!.operationId);
+						if (!op || op.type !== "git-sync"
+							|| (op.status !== "dispatched" && op.status !== "unknown")
+							|| op.target !== request.settleSyncOp.receipt.target
+							|| op.intentDigest !== request.settleSyncOp.receipt.intentDigest) {
+							throw new Error("Sync conflictClear settlement does not identify the outstanding owned git-sync operation.");
+						}
+						op.status = "settled";
+						op.outcome = request.settleSyncOp.outcome;
+						op.receipt = request.settleSyncOp.receipt;
+						op.failureReason = null;
+						if (request.settleSyncOp.outcome === "applied" && request.settleSyncOp.newIntegrationSha) {
+							state.currentIntegrationSha = request.settleSyncOp.newIntegrationSha;
+						}
+					}
+					state.syncConflict = null;
+					state.syncContext = null;
+					if (!state.operations.some(item => item.status === "dispatched" || item.status === "unknown")) {
+						if (state.approvedScope && this.#authorizedScopeDigest !== state.approvedScope.digest) {
+							state.readiness = "blocked";
+							state.waitingReason = "owner-recovery";
+						} else {
+							state.readiness = "ready";
+							state.waitingReason = null;
+						}
+					}
+					break;
+				}
 				case "sync": {
 					if (request.previousIntegrationSha !== state.currentIntegrationSha) {
 						throw new Error("The reviewed base changed; inspect the run before recording a sync.");
 					}
 					state.currentIntegrationSha = request.newIntegrationSha;
+					state.syncConflict = null;
+					state.syncContext = null;
 					break;
 				}
 				case "restore": {

@@ -12,7 +12,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/registry";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { readUserConfigSafe, type RoleEffort, type UserConfigV1 } from "./config";
-import { createFlow, effectOf, flowCommandDescription, READ_ONLY_SUBAGENTS, recoveryReceipt, type FlowController, type ModelStatus } from "./flow";
+import { createFlow, effectOf, FeatFlowRecoveryError, flowCommandDescription, READ_ONLY_SUBAGENTS, recoveryReceipt, type FlowController, type ModelStatus, type RecoveryWakeKind } from "./flow";
 import { grillFromConversation, grillFromPrd, type BoundaryDecision } from "./grilling";
 import { countProvidedIntents, isAllowedIntentCombination } from "./intents";
 import type { ImplementationPlan } from "./plan";
@@ -189,18 +189,26 @@ export default function featFlow(pi: ExtensionAPI): void {
 		ctx.ui.setWidget("feat-flow-stage", widget.lines, { placement: "aboveEditor" });
 	};
 
+	interface WakeExpectation {
+		allowDelivered?: boolean;
+		recoveryKind?: RecoveryWakeKind;
+		expectedConflictRev?: number | null;
+		expectedDeliveryGateEpoch?: number;
+	}
+
 	const scheduleWakeTurn = (
 		ctx: ExtensionContext,
 		expectedCtrl: FlowController,
 		dedupeKey: string,
 		customType: string,
 		promptText: string,
-		options?: { allowDelivered?: boolean },
-	): void => {
-		if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
-		if (wakeScheduledKey === dedupeKey) return;
+		options?: WakeExpectation,
+	): boolean => {
+		if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return false;
+		if (wakeScheduledKey === dedupeKey) return true;
 		wakeScheduledKey = dedupeKey;
 		const expectedSessionId = sessionId;
+		const expectedRunId = expectedCtrl.context().runId;
 		const allowDelivered = options?.allowDelivered === true;
 		scheduleManagedTimer(ctx, 50, () => {
 			if (disposed || sessionId !== expectedSessionId || flow !== expectedCtrl) {
@@ -208,9 +216,33 @@ export default function featFlow(pi: ExtensionAPI): void {
 				return;
 			}
 			const snap = expectedCtrl.context();
-			if (!snap.located || snap.readiness !== "ready" || (!allowDelivered && snap.view?.phase === "delivered")) {
+			if (
+				!snap.located
+				|| (expectedRunId && snap.runId !== expectedRunId)
+				|| snap.readiness !== "ready"
+				|| (!allowDelivered && snap.view?.phase === "delivered")
+			) {
 				if (wakeScheduledKey === dedupeKey) wakeScheduledKey = null;
 				return;
+			}
+			if (options?.recoveryKind) {
+				if (snap.view?.pendingGate) {
+					if (wakeScheduledKey === dedupeKey) wakeScheduledKey = null;
+					return;
+				}
+				if (options.recoveryKind === "sync-conflict") {
+					if (!snap.view?.syncConflict || snap.view.syncConflict.detectedAtRevision !== options.expectedConflictRev) {
+						if (wakeScheduledKey === dedupeKey) wakeScheduledKey = null;
+						return;
+					}
+				} else if (
+					snap.view?.phase !== "implementation"
+					|| snap.view.deliveryGateEpoch !== options.expectedDeliveryGateEpoch
+					|| snap.view.lastRecoveryNotice?.deliveryGateEpoch !== options.expectedDeliveryGateEpoch
+				) {
+					if (wakeScheduledKey === dedupeKey) wakeScheduledKey = null;
+					return;
+				}
 			}
 			autoResuming = false;
 			awaitingManualContinue = false;
@@ -226,6 +258,39 @@ export default function featFlow(pi: ExtensionAPI): void {
 				ctx.isIdle() ? { triggerTurn: true } : { deliverAs: "followUp", triggerTurn: true },
 			);
 		});
+		return true;
+	};
+
+	const triggerRecoveryWake = (ctx: ExtensionContext, activeCtrl: FlowController, err: FeatFlowRecoveryError): boolean => {
+		const snap = activeCtrl.context();
+		if (!snap.located || snap.readiness !== "ready" || snap.view?.pendingGate) return false;
+		if (err.kind === "sync-conflict") {
+			wakingStage = "⚠ 检测到同步冲突，正在唤醒 AI 处理冲突…";
+			return scheduleWakeTurn(
+				ctx,
+				activeCtrl,
+				`sync-conflict:${snap.runId}:${err.expectedConflictRev ?? snap.revision ?? 0}`,
+				"feat-flow-sync-conflict",
+				"同步变基遇到冲突并已退回可写实施态。请依据系统上下文中的实时冲突现场解决冲突、完成变基与验证后再提交。",
+				{
+					recoveryKind: "sync-conflict",
+					expectedConflictRev: err.expectedConflictRev,
+					expectedDeliveryGateEpoch: err.expectedDeliveryGateEpoch,
+				},
+			);
+		}
+		wakingStage = "⚠ 交付检查退回，正在唤醒 AI 根据反馈修复…";
+		return scheduleWakeTurn(
+			ctx,
+			activeCtrl,
+			`delivery-recovery:${snap.runId}:${err.expectedDeliveryGateEpoch}`,
+			"feat-flow-delivery-recovery",
+			"交付检查未通过并已解锁回实施阶段。请依据系统上下文中的最新恢复详情修复问题、重新验证提交后再提交 readyForDelivery。",
+			{
+				recoveryKind: err.kind,
+				expectedDeliveryGateEpoch: err.expectedDeliveryGateEpoch,
+			},
+		);
 	};
 
 	const modelStatus = async (): Promise<ModelStatus> => {
@@ -303,6 +368,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 			modelRegistry: () => context?.modelRegistry,
 			model: () => context?.models.current(),
 			contextUsage: () => context?.getContextUsage(),
+			asyncJobSnapshot: () => (typeof context?.getAsyncJobSnapshot === "function" ? context.getAsyncJobSnapshot() : null),
 			onboarding: {
 				enabled: process.env.OMP_FEAT_FLOW_SKIP_USER_ONBOARDING !== "1",
 				availableModels: () => {
@@ -523,12 +589,24 @@ export default function featFlow(pi: ExtensionAPI): void {
 		if (process.env.OMP_FEAT_FLOW_OFF === "1") return;
 		context = ctx;
 		await start(ctx);
+		const ctrl = controller();
 		const input = (event as { input?: Record<string, unknown> }).input;
-		const admission = controller().beforeTool({ toolCallId: event.toolCallId, toolName: event.toolName, input });
-		if (admission.allow) return;
+		const admission = ctrl.beforeTool({ toolCallId: event.toolCallId, toolName: event.toolName, input });
+		if (admission.allow) {
+			ctrl.noteWriteToolStart(event.toolCallId, event.toolName, input, admission);
+			return;
+		}
 		if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
 		pi.logger.info(`denied ${event.toolName} (${effectOf(event.toolName, input)}): ${admission.reason}`);
 		return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}` };
+	});
+
+	pi.on("tool_execution_end", (event, ctx) => {
+		if (agentKindOf(ctx) !== "main" || !flow) return;
+		const toolCallId = (event as { toolCallId?: string }).toolCallId;
+		if (toolCallId) {
+			flow.recordToolOutcome(toolCallId, "", undefined, false);
+		}
 	});
 
 	pi.on("tool_result", async (event, ctx) => {
@@ -542,6 +620,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 		const input = (event as { input?: Record<string, unknown> }).input;
 		const details = (event as { details?: unknown }).details;
 		ctrl.recordToolOutcome(event.toolCallId, event.toolName, input, event.isError, details);
+		ctrl.reconcileAsyncJobs(typeof ctx.getAsyncJobSnapshot === "function" ? ctx.getAsyncJobSnapshot() : null);
 		const sampled = await ctrl.onContextSample();
 		refreshUI(ctx);
 		if (sampled.latched && sampled.advisory) {
@@ -552,6 +631,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 
 	pi.on("turn_end", (_event, ctx) => {
 		wakingStage = null;
+		if (agentKindOf(ctx) === "main" && flow) {
+			flow.clearForegroundWriteTools();
+			flow.reconcileAsyncJobs(typeof ctx.getAsyncJobSnapshot === "function" ? ctx.getAsyncJobSnapshot() : null);
+		}
 		refreshUI(ctx);
 	});
 
@@ -584,6 +667,12 @@ export default function featFlow(pi: ExtensionAPI): void {
 
 	pi.on("agent_end", (event, ctx) => {
 		if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
+		if (flow) {
+			flow.clearForegroundWriteTools();
+			if (typeof ctx.getAsyncJobSnapshot === "function") {
+				flow.reconcileAsyncJobs(ctx.getAsyncJobSnapshot());
+			}
+		}
 		if (event.willContinue || event.awaitingAsyncWork) return;
 		const view = controller().context().view;
 		const token = controller().context().gateToken;
@@ -616,6 +705,12 @@ export default function featFlow(pi: ExtensionAPI): void {
 				})
 				.catch(err => {
 					promptedGateId = null;
+					if (err instanceof FeatFlowRecoveryError) {
+						ctx.ui.notify(err.message, "warning");
+						triggerRecoveryWake(ctx, activeCtrl, err);
+						refreshUI(ctx);
+						return;
+					}
 					const msg = err instanceof Error ? err.message : String(err);
 					if (/(?:Cancelled|was cancelled)/i.test(msg)) {
 						ctx.ui.notify(deferHint(token.kind), "info");
@@ -778,17 +873,41 @@ export default function featFlow(pi: ExtensionAPI): void {
 						&& !afterView?.pendingGate
 						&& afterView?.phase !== "delivered"
 					) {
-						wakingStage = "✓ 已恢复权限，正在唤醒 AI 继续当前任务…";
-						scheduleWakeTurn(
-							ctx,
-							activeCtrl,
-							`start-restore:${afterSnap.runId}:${afterView?.revision ?? 0}`,
-							"feat-flow-start-resume",
-							"当前运行已恢复并授权，请查看恢复摘要并继续推进当前阶段任务。",
-						);
+						if (afterView?.syncConflict != null) {
+							wakingStage = "✓ 已恢复权限，正在唤醒 AI 处理同步冲突…";
+							scheduleWakeTurn(
+								ctx,
+								activeCtrl,
+								`start-restore-conflict:${afterSnap.runId}:${afterView.syncConflict.detectedAtRevision}`,
+								"feat-flow-sync-conflict",
+								"当前运行已恢复并授权，同步冲突尚未解决。请依据系统上下文中的冲突详情处理、完成变基与验证后再继续。",
+								{
+									recoveryKind: "sync-conflict",
+									expectedConflictRev: afterView.syncConflict.detectedAtRevision,
+									expectedDeliveryGateEpoch: afterView.deliveryGateEpoch,
+								},
+							);
+						} else {
+							wakingStage = "✓ 已恢复权限，正在唤醒 AI 继续当前任务…";
+							scheduleWakeTurn(
+								ctx,
+								activeCtrl,
+								`start-restore:${afterSnap.runId}:${afterView?.revision ?? 0}`,
+								"feat-flow-start-resume",
+								"当前运行已恢复并授权，请查看恢复摘要并继续推进当前阶段任务。",
+							);
+						}
 					}
 					refreshUI(ctx);
 				} catch (error) {
+					runningCommand = null;
+					if (error instanceof FeatFlowRecoveryError) {
+						ctx.ui.notify(error.message, "warning");
+						if (triggerRecoveryWake(ctx, activeCtrl, error)) {
+							refreshUI(ctx);
+							return;
+						}
+					}
 					const msg = error instanceof Error ? error.message : String(error);
 					pi.logger.info(`feat-flow-${name} error: ${msg}`);
 					if ((name === "approve" || name === "finish") && /(?:Cancelled|was cancelled)/i.test(msg)) {

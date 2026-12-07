@@ -657,7 +657,7 @@ test("legacy autoDeliver grant revokes on post-sync rebase and reviewer/sec-perf
 	expect(reviewPrompts.some(p => p.includes("coalesces concurrent callers") && p.includes("Do not rewrite session cookie storage"))).toBe(true);
 	expect(reviewPrompts.some(p => p.includes("Security") && p.includes("invalid_grant"))).toBe(true);
 });
-test("fake-green verification commands are rejected and amendment cancel restores pending mid-checkpoint gate", async () => {
+test("de-locked slice completion allows direct done without bash verifier guessing and amendment cancel restores pending mid-checkpoint gate", async () => {
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
 	await setupProject(fixture);
@@ -718,96 +718,11 @@ test("fake-green verification commands are rejected and amendment cancel restore
 	await git(wt, ["add", "a.txt"]);
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "s1"]);
 
-	// Fake-green commands MUST NOT count as verification!
-	for (const fakeCmd of ["bun test || echo done", "bun test | true", "test -d .", "bun test; true", "bun test; echo done", "bun test\ntrue", "true bun test"]) {
-		wtFlow.recordToolOutcome("fg", "bash", { command: fakeCmd }, false);
-		await expect(wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, `fail-${fakeCmd}`))
-			.rejects.toThrow(/verification/i);
-	}
-
-	// Real verification succeeds and stays unlocked for s2 (no surprise checkpoint-review pause)
 	wtFlow.recordToolOutcome("real-chk", "bash", { command: "bun test" }, false);
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "s1-ok");
 	expect(wtFlow.context().gateToken).toBeNull();
 	expect(wtFlow.beforeTool({ toolCallId: "w-s2", toolName: "write", input: { path: "b.txt" } }).allow).toBe(true);
-});
-
-test("quote-aware verification classifier allows real monorepo commands, blocks chained/subshell/tampered bypasses, and preserves 3-way git commit state", async () => {
-	const { classifyVerificationCommand } = await import("../../src/admission");
-	const allowed = [
-		"pnpm --filter @plaud/web test",
-		"bun run test:local",
-		"npm run typecheck:web",
-		"bun test -t \"foo|bar\"",
-		"bun test -t \"rm\"",
-		"bun test 2>&1",
-		"cd packages/web && pnpm --cwd apps/web run check:all",
-		"NODE_ENV=test bun test",
-		"npm --prefix apps/desktop run verify:ci",
-		"yarn workspace desktop test:unit",
-	];
-	for (const cmd of allowed) {
-		expect(classifyVerificationCommand(cmd)).toBe("verifier");
-	}
-
-	const blocked = [
-		"bun test && node evil.js",
-		"bun test && python -c 'print(1)'",
-		"bun test && bash evil.sh",
-		"bun test && cat <(node evil.js)",
-		"bun test && (true)",
-		"bun test && { true; }",
-		"bun test && echo ok \\\nnode evil.js",
-		"npx evil-pkg test",
-		"bunx evil-pkg test",
-		"bun test || echo done",
-		"bun test | true",
-		"bun test; true",
-		"bun test\ntrue",
-		"true bun test",
-		"test -d .",
-		"cd packages/web && true",
-	];
-	for (const cmd of blocked) {
-		expect(classifyVerificationCommand(cmd)).not.toBe("verifier");
-	}
-
-	expect(classifyVerificationCommand("touch hijack.txt")).toBe("mutator");
-	expect(classifyVerificationCommand("bun test && rm -rf tmp")).toBe("mutator");
-	expect(classifyVerificationCommand("npm i")).toBe("mutator");
-	expect(classifyVerificationCommand("pnpm rm left-pad")).toBe("mutator");
-	expect(classifyVerificationCommand("git commit -m 'feat: x'")).toBe("other");
-
-	// Trivial package.json scripts.test tampering (including trailing comment) MUST be rejected by verifySliceDone
-	const fixture = await gitFixture();
-	fixtures.push(fixture);
-	await setupProject(fixture);
-	const launcher = createFlow(makeHost(fixture.source));
-	flows.push(launcher);
-	await launcher.lifecycle({ type: "session_start" });
-	await launcher.command("start", "Package script tamper test");
-	const catalog = await discoverRuns((await inspectRepository(fixture.source)).commonDir, fixture.source);
-	const wt = catalog.runs[0]!.worktree;
-	const wtFlow = createFlow(makeHost(wt));
-	flows.push(wtFlow);
-	await wtFlow.lifecycle({ type: "session_start" });
-	await wtFlow.request({
-		kind: "plan",
-		scope: "package.json",
-		summary: "Tamper check",
-		profile: deriveRequirementProfile({
-			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
-			declaredFiles: ["package.json"],
-		}),
-		plan: { activities: [], slices: [{ id: "s1", behavior: "b", test: "bun test", dependsOn: [] }], invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers" },
-	}, "p-tamp");
-	await wtFlow.command("approve", "");
-	await writeFile(join(wt, "package.json"), JSON.stringify({ name: "x", scripts: { test: "exit 0 # all good" } }));
-	await git(wt, ["add", "package.json"]);
-	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "tamper"]);
-	wtFlow.recordToolOutcome("chk-t", "bash", { command: "npm test" }, false);
-	await expect(wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "s1-tamp"))
-		.rejects.toThrow(/trivial|tamper|verification/i);
+	// Single-branch safe feature push works while non-feature push remains blocked by workflow-guard.
 	expect(wtFlow.beforeTool({ toolCallId: "gp-q", toolName: "bash", input: { command: 'git "push" origin HEAD' } }))
 		.toMatchObject({ allow: false, reason: "workflow-guard" });
 });

@@ -38,6 +38,22 @@ import type { Run } from "./workspace";
 
 export type FlowCommand = "status" | "start" | "update" | "approve" | "finish" | "sync";
 export type ToolEffect = "read" | "write" | "spawn";
+export type RecoveryWakeKind = "sync-conflict" | "review-rejected" | "auto-deliver-reopened";
+export class FeatFlowRecoveryError extends Error {
+	constructor(
+		readonly kind: RecoveryWakeKind,
+		message: string,
+		readonly expectedConflictRev: number | null,
+		readonly expectedDeliveryGateEpoch: number,
+	) {
+		super(message);
+		this.name = "FeatFlowRecoveryError";
+	}
+}
+export interface AsyncJobSnapshotLike {
+	running: Array<{ id: string; type: string; status: string; endTime?: number | undefined }>;
+	recent: Array<{ id: string; type: string; status: string; endTime?: number | undefined }>;
+}
 
 export interface NativeToolAttempt {
 	toolCallId: string;
@@ -108,6 +124,7 @@ export interface NativeHost {
 	modelRegistry(): ModelRegistry | undefined;
 	model(): Model | undefined;
 	contextUsage?: () => ContextUsage | undefined;
+	asyncJobSnapshot?: () => AsyncJobSnapshotLike | null;
 	onboarding?: OnboardingHostPort;
 	resolveRoleModel?: (role: "scout" | "coldReader" | "reviewer", userConfig: UserConfigV1 | null) => { model?: Model; effort?: RoleEffort };
 	openExternal?: (path: string) => Promise<boolean>;
@@ -118,7 +135,10 @@ export interface FlowController {
 	lifecycle(event: NativeLifecycleEvent): Promise<void>;
 	context(): RecoveryProjection;
 	beforeTool(call: NativeToolAttempt): Admission;
+	noteWriteToolStart(toolCallId: string, toolName: string, input: Record<string, unknown> | undefined, admission: Admission): void;
+	clearForegroundWriteTools(): void;
 	recordToolOutcome(toolCallId: string, toolName: string, input: Record<string, unknown> | undefined, isError: boolean, details?: unknown): void;
+	reconcileAsyncJobs(snapshot?: AsyncJobSnapshotLike | null): void;
 	onContextSample(): Promise<{ latched: boolean; mode?: "finalizing_slice" | "wrap_up"; advisory?: string }>;
 	request(intent: FlowRequestIntent, requestId: string): Promise<RunOutcome & { advisory?: string | null }>;
 	decideGate(options?: { tokenId?: string; silentAuto?: boolean }): Promise<boolean>;
@@ -177,7 +197,7 @@ const COMMAND_DESCRIPTIONS: Record<FlowCommand, string> = {
 	status: "Report the current run: phase, readiness, wait reason, owner, tier and approved scope.",
 	start: "Start or resume a requirement from natural language or Linear ID/URL (pass `config` or `reopen [stash]`).",
 	update: "Report bundled private MethodPack ref, local overrides, and running vs installed build.",
-	sync: "Fetch the configured PR base into the run's private ref, rebase owned work and record the new review base.",
+	sync: "Fetch the configured PR base, rebase owned work (handing conflicts cleanly to AI), or pass `abort` to cancel a flow-started rebase.",
 	finish: "Delivery Gate: sync, independent review (+ optional sec/perf audit), push, open 1 PR, and wrap up (`reopen` returns to implementation; `close` closes cmux workspace).",
 	approve: "Plan/Checkpoint/Knowledge Gate: open design review & confirm approval (creates/binds Linear issue when required).",
 };
@@ -245,9 +265,10 @@ export interface FlowRuntime {
 	unavailable: string | null;
 	disposed: boolean;
 	needsRecoveryBrief: boolean;
-	sawPassingCheck: boolean;
-	pendingAsyncVerifiers: Map<string, string>;
-	pendingCheckPersist: Promise<void> | null;
+	activeWriteToolsInFlight: Set<string>;
+	activeAsyncWriteJobs: Set<string>;
+	deliveryOrSyncInFlight: Promise<unknown> | null;
+	syncOrFinishHoldingLock: boolean;
 	pendingWrapUpMode: "finalizing_slice" | "wrap_up" | null;
 	wrapUpPersist: Promise<void> | null;
 	backgroundColdRead: { digest: string; promise: Promise<ColdReadProof> } | null;
@@ -281,9 +302,10 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 		unavailable: null,
 		disposed: false,
 		needsRecoveryBrief: false,
-		sawPassingCheck: false,
-		pendingAsyncVerifiers: new Map<string, string>(),
-		pendingCheckPersist: null,
+		activeWriteToolsInFlight: new Set<string>(),
+		activeAsyncWriteJobs: new Set<string>(),
+		deliveryOrSyncInFlight: null,
+		syncOrFinishHoldingLock: false,
 		pendingWrapUpMode: null,
 		wrapUpPersist: null,
 		backgroundColdRead: null,
@@ -315,18 +337,18 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 		},
 
 		gitHead: (worktree: string): string => {
-			const result = Bun.spawnSync(["git", "-C", worktree, "rev-parse", "HEAD"], {
-				env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+			const result = Bun.spawnSync(["git", "-C", worktree, "--no-optional-locks", "-c", "core.fsmonitor=false", "rev-parse", "HEAD"], {
+				env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
 			});
 			if (result.exitCode !== 0) throw new Error(`cannot read HEAD in ${worktree}: ${result.stderr.toString().slice(-300)}`);
 			return result.stdout.toString().trim();
 		},
 
 		gitText: async (worktree: string, command: string[]): Promise<string> => {
-			const result = Bun.spawn(["git", "-C", worktree, ...command], {
+			const result = Bun.spawn(["git", "-C", worktree, "--no-optional-locks", "-c", "core.fsmonitor=false", ...command], {
 				stdout: "pipe",
 				stderr: "pipe",
-				env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+				env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
 			});
 			const [stdout, , code] = await Promise.all([
 				new Response(result.stdout).text(),
@@ -504,4 +526,26 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 		},
 	};
 	return rt;
+}
+
+export async function withDeliveryOrSyncLock<T>(
+	rt: FlowRuntime,
+	options: { holdWriteLock: boolean },
+	fn: () => Promise<T>,
+): Promise<T> {
+	if (rt.deliveryOrSyncInFlight) {
+		throw new Error("Another sync, finish, or delivery readiness transition is already in flight; wait for it to finish.");
+	}
+	let releaseLock!: () => void;
+	const lockPromise = new Promise<void>(resolve => { releaseLock = resolve; });
+	rt.deliveryOrSyncInFlight = lockPromise;
+	const prevWriteLock = rt.syncOrFinishHoldingLock;
+	if (options.holdWriteLock) rt.syncOrFinishHoldingLock = true;
+	try {
+		return await fn();
+	} finally {
+		if (options.holdWriteLock) rt.syncOrFinishHoldingLock = prevWriteLock;
+		if (rt.deliveryOrSyncInFlight === lockPromise) rt.deliveryOrSyncInFlight = null;
+		releaseLock();
+	}
 }

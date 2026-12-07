@@ -1,20 +1,23 @@
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { admitToolCall, recordToolOutcome as recordOutcome, verifySliceDone } from "./admission";
+import { admitToolCall, reconcileAsyncWriteJobs, recordToolOutcome as recordOutcome, verifySliceDone } from "./admission";
 import { sha256Hex } from "./config";
-import { executeFinish, executeFinishClose, executeFinishReopen, syncRun } from "./delivery-saga";
+import { abortSync, classifyLocalSyncState, executeFinish, executeFinishClose, executeFinishReopen, syncRun } from "./delivery-saga";
 import { deliveryBlockers } from "./evidence";
 import {
 	createFlowRuntime,
 	defaultUiFromHost,
 	effectiveLinearMode,
 	effectOf,
+	FeatFlowRecoveryError,
 	flowCommandDescription,
 	READ_ONLY_SUBAGENTS,
 	recoveryReceipt,
+	withDeliveryOrSyncLock,
 	type FlowCommand,
 	type FlowController,
+	type RecoveryWakeKind,
 	type ModelStatus,
 	type NativeHost,
 	type NativeLifecycleEvent,
@@ -33,10 +36,12 @@ import { buildAlignmentReadModel, renderTechDesignHtml } from "./tech-design";
 import { inspectUpdate } from "./update";
 export {
 	effectOf,
+	FeatFlowRecoveryError,
 	flowCommandDescription,
 	READ_ONLY_SUBAGENTS,
 	recoveryReceipt,
 	type FlowCommand,
+	type RecoveryWakeKind,
 	type FlowController,
 	type ModelStatus,
 	type NativeHost,
@@ -166,8 +171,8 @@ export function createFlow(host: NativeHost): FlowController {
 					await rt.live.kernel.apply({ kind: "context.handoff", contextEpoch: rt.live.binding.contextEpoch + 1 }, rt.live.binding);
 					rt.live.binding = { ...rt.live.binding, contextEpoch: rt.live.binding.contextEpoch + 1 };
 					rt.pendingWrapUpMode = null;
-					rt.sawPassingCheck = false;
-					rt.pendingAsyncVerifiers.clear();
+					rt.activeWriteToolsInFlight.clear();
+					rt.activeAsyncWriteJobs.clear();
 					rt.needsRecoveryBrief = true;
 					host.notify(`${rt.live.runId}: 上下文已清空，运行断点已就绪。`);
 				}
@@ -187,8 +192,8 @@ export function createFlow(host: NativeHost): FlowController {
 							await rt.live.kernel.apply({ kind: "context.handoff", contextEpoch: nextEpoch, sessionId: nextSessionId }, rt.live.binding);
 							rt.live.binding = { ...rt.live.binding, sessionId: nextSessionId, contextEpoch: nextEpoch };
 							rt.pendingWrapUpMode = null;
-							rt.sawPassingCheck = false;
-							rt.pendingAsyncVerifiers.clear();
+							rt.activeWriteToolsInFlight.clear();
+							rt.activeAsyncWriteJobs.clear();
 							rt.needsRecoveryBrief = true;
 							return;
 						} catch {
@@ -196,12 +201,16 @@ export function createFlow(host: NativeHost): FlowController {
 						}
 					}
 				}
+				rt.activeWriteToolsInFlight.clear();
+				rt.activeAsyncWriteJobs.clear();
 				await rt.live?.kernel.dispose({ clean: true });
 				rt.live = null;
 				rt.loading = null;
 				rt.unavailable = null;
 				await rt.ensureLoaded();
 			} else if (event.type === "session_shutdown") {
+				rt.activeWriteToolsInFlight.clear();
+				rt.activeAsyncWriteJobs.clear();
 				await rt.live?.kernel.dispose({ clean: true });
 				rt.live = null;
 				rt.loading = null;
@@ -234,22 +243,46 @@ export function createFlow(host: NativeHost): FlowController {
 			return admitToolCall(rt, call);
 		},
 
+		noteWriteToolStart(toolCallId, toolName, input, admission) {
+			if (
+				rt.isMainAgent()
+				&& rt.live
+				&& admission.allow
+				&& toolCallId
+				&& effectOf(toolName, input) === "write"
+				&& admission.reason !== "allowed-local-scratch-doc"
+				&& admission.reason !== "allowed-mcp-bash"
+				&& admission.reason !== "allowed-readonly-mcp"
+			) {
+				rt.activeWriteToolsInFlight.add(toolCallId);
+			}
+		},
+
+		clearForegroundWriteTools() {
+			rt.activeWriteToolsInFlight.clear();
+		},
+
 		recordToolOutcome(toolCallId, toolName, input, isError, details) {
 			recordOutcome(rt, toolCallId, toolName, input, isError, details);
+		},
+
+		reconcileAsyncJobs(snapshot) {
+			reconcileAsyncWriteJobs(rt, snapshot);
 		},
 
 		async onContextSample() {
 			if (!rt.isMainAgent() || !rt.live) return { latched: false };
 			const usage = host.contextUsage?.();
-			if (!usage || usage.contextWindow <= 0) return { latched: false };
+			if (!usage || usage.contextWindow <= 0 || !Number.isFinite(usage.percent)) return { latched: false };
 			const view = rt.live.kernel.inspect();
 			const wrapUpPct = view.project?.config.context?.wrapUpPct ?? 55;
-			if (view.contextWrapUp || rt.pendingWrapUpMode || usage.percent < wrapUpPct) return { latched: false };
+			const effectiveThreshold = usage.percent >= 75 ? Math.min(wrapUpPct, 75) : wrapUpPct;
+			if (view.contextWrapUp || rt.pendingWrapUpMode || usage.percent < effectiveThreshold) return { latched: false };
 			const mode = view.phase === "implementation" && view.plan?.slices.some(s => s.status !== "done")
 				? "finalizing_slice"
 				: "wrap_up";
 			rt.pendingWrapUpMode = mode;
-			rt.wrapUpPersist = rt.live.kernel.apply({ kind: "context.wrapUp", mode, atPct: usage.percent, thresholdPct: wrapUpPct }, rt.live.binding)
+			rt.wrapUpPersist = rt.live.kernel.apply({ kind: "context.wrapUp", mode, atPct: usage.percent, thresholdPct: effectiveThreshold }, rt.live.binding)
 				.then(() => {});
 			try {
 				await rt.wrapUpPersist;
@@ -258,12 +291,15 @@ export function createFlow(host: NativeHost): FlowController {
 				rt.wrapUpPersist = null;
 				throw error;
 			}
+			const hardHit = usage.percent >= 75;
 			return {
 				latched: true,
 				mode,
-				advisory: mode === "finalizing_slice"
-					? `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below 75% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user: Context usage 超过 ${wrapUpPct}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`
-					: `Context reached ${Math.round(usage.percent)}% (>=${wrapUpPct}%, WRAP_UP): prepare handoff cleanly. Finish any wrap-up needed, then call feat_flow_request({ checkpoint }) and tell the user: Context usage 超过 ${wrapUpPct}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`,
+				advisory: hardHit
+					? `Context reached ${Math.round(usage.percent)}% (>=75% hard cutoff): repo writes and bash are paused to prevent context rot. Immediately call feat_flow_request({ checkpoint }) with your current state (even if the worktree is dirty) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`
+					: mode === "finalizing_slice"
+						? `Context reached ${Math.round(usage.percent)}% (>=${Math.round(effectiveThreshold)}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below 75% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`
+						: `Context reached ${Math.round(usage.percent)}% (>=${Math.round(effectiveThreshold)}%, WRAP_UP): prepare handoff cleanly. Finish any wrap-up needed, then call feat_flow_request({ checkpoint }) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`,
 			};
 		},
 
@@ -278,7 +314,17 @@ export function createFlow(host: NativeHost): FlowController {
 				return;
 			}
 			if (name === "sync") {
-				await syncRun(rt);
+				const inFlight = reconcileAsyncWriteJobs(rt);
+				if (inFlight.blocked) throw new Error(inFlight.reason ?? "Write work is in flight.");
+				const sub = arguments_.trim().toLowerCase();
+				if (sub === "abort") {
+					await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => abortSync(rt));
+					return;
+				}
+				if (sub) {
+					throw new Error("用法：/feat-flow-sync（同步最新基线）或 /feat-flow-sync abort（中止当前由本流发起的同步变基冲突）。");
+				}
+				await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => syncRun(rt));
 				return;
 			}
 			if (name === "finish") {
@@ -288,10 +334,12 @@ export function createFlow(host: NativeHost): FlowController {
 					return;
 				}
 				if (sub === "reopen") {
-					await executeFinishReopen(rt);
+					await withDeliveryOrSyncLock(rt, { holdWriteLock: false }, () => executeFinishReopen(rt));
 					return;
 				}
-				await executeFinish(rt);
+				const inFlight = reconcileAsyncWriteJobs(rt);
+				if (inFlight.blocked) throw new Error(inFlight.reason ?? "Write work is in flight.");
+				await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => executeFinish(rt));
 				return;
 			}
 			if (name === "update") {
@@ -333,7 +381,6 @@ export function createFlow(host: NativeHost): FlowController {
 			if (!rt.isMainAgent()) throw new Error("Subagents cannot submit feat_flow_request.");
 			await rt.ensureLoaded();
 			if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
-			if (rt.pendingCheckPersist) await rt.pendingCheckPersist;
 			if (rt.wrapUpPersist) {
 				try { await rt.wrapUpPersist; } finally { rt.wrapUpPersist = null; }
 			}
@@ -345,9 +392,28 @@ export function createFlow(host: NativeHost): FlowController {
 			}
 			if (intent.kind === "checkpoint") {
 				const currentView = rt.live.kernel.inspect();
-				const dirty = (await rt.gitText(currentView.worktree, ["status", "--porcelain"]).catch(() => "")).trim().length > 0;
+				const dirty = (await rt.gitText(currentView.worktree, ["status", "--porcelain=v1", "-uall"]).catch(() => "")).trim().length > 0;
 				const head = (() => { try { return rt.gitHead(currentView.worktree); } catch { return null; } })();
-				normalizedIntent = { ...intent, gitHead: head, gitDirty: dirty };
+				const usage = host.contextUsage?.();
+				const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
+				const wrapUpPct = currentView.project?.config.context?.wrapUpPct ?? 55;
+				const hardCutoffHit = !currentView.contextWrapUp && hasValidUsage && usage!.percent >= 75;
+				normalizedIntent = {
+					...intent,
+					gitHead: head,
+					gitDirty: dirty,
+					...(hardCutoffHit
+						? {
+							wrapUp: {
+								mode: currentView.phase === "implementation" && currentView.plan?.slices.some(s => s.status !== "done")
+									? "finalizing_slice" as const
+									: "wrap_up" as const,
+								atPct: usage!.percent,
+								thresholdPct: Math.min(wrapUpPct, 75),
+							},
+						}
+						: {}),
+				};
 			}
 			let gate1FixedBoundaries: { goals: string[]; nonGoals: string[] } | null = null;
 			let boundaryPrevAnswers = new Map<string, string>();
@@ -471,7 +537,59 @@ export function createFlow(host: NativeHost): FlowController {
 			}
 
 			let outcome: RunOutcome;
-			if (skipKernelBecauseArtifactRetry && snapshotViewForRetry) {
+			if (intent.kind === "ready_for_delivery") {
+				outcome = await withDeliveryOrSyncLock(rt, { holdWriteLock: false }, async () => {
+					const preView = rt.live!.kernel.inspect();
+					if (preView.readiness !== "ready") {
+						throw new Error("Recovery is blocked; a model request cannot bypass it.");
+					}
+					if (preView.phase !== "implementation" || !preView.approvedScope) {
+						throw new Error("Delivery readiness requires an active implementation.");
+					}
+					if (preView.pendingGate) {
+						throw new Error(`Cannot request delivery while gate "${preView.pendingGate.kind}" is pending.`);
+					}
+					if (preView.plan && preView.plan.slices.some(s => s.status !== "done")) {
+						throw new Error("All planned slices must be done before requesting delivery.");
+					}
+					const gitState = await classifyLocalSyncState(rt, preView);
+					if (gitState.kind === "conflicted") {
+						const files = gitState.snap.unmergedFiles.join(", ") || "rebase in progress";
+						throw new Error(`Resolve active rebase/conflicts (${files}) with GIT_EDITOR=true git rebase --continue or run /feat-flow-sync abort before requesting delivery.`);
+					}
+					if (gitState.kind === "indeterminate") {
+						throw new Error(`Worktree Git state is indeterminate (${gitState.reason}); verify branch ${preView.branch} or run /feat-flow-sync before requesting delivery.`);
+					}
+					if (preView.syncConflict != null) {
+						if (gitState.kind === "continued") {
+							if (!preView.syncConflict.provenanceVerified) {
+								throw new Error("Active sync conflict has unverified provenance; run /feat-flow-sync before requesting delivery.");
+							}
+							if (preView.currentIntegrationSha !== gitState.targetBase) {
+								await rt.live!.kernel.apply({
+									kind: "sync",
+									previousIntegrationSha: preView.currentIntegrationSha,
+									newIntegrationSha: gitState.targetBase,
+								}, rt.live!.binding);
+							} else {
+								await rt.live!.kernel.apply({ kind: "sync.conflictClear" }, rt.live!.binding);
+							}
+						} else if (gitState.kind === "aborted") {
+							await rt.live!.kernel.apply({ kind: "sync.conflictClear" }, rt.live!.binding);
+						}
+					}
+					if (gitState.snap.dirty) {
+						throw new Error("Cannot request delivery readiness while worktree has uncommitted changes; commit cleanly first.");
+					}
+					const postReconcileRev = rt.live!.kernel.inspect().revision;
+					return rt.live!.kernel.apply({
+						kind: "request.submit",
+						requestId,
+						expectedRevision: postReconcileRev,
+						intent: normalizedIntent as RequestIntent,
+					}, rt.live!.binding);
+				});
+			} else if (skipKernelBecauseArtifactRetry && snapshotViewForRetry) {
 				outcome = { view: snapshotViewForRetry };
 			} else {
 				try {

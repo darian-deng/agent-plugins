@@ -692,7 +692,7 @@ test("boundaries.amend rejects unconfirmed/duplicate-category kernel calls and r
 	expect(parsed?.boundaryRevisions).toEqual([]);
 });
 
-test("slice.update enforces canonical hex commitSha & short-SHA duplicate equivalence", async () => {
+test("slice.update enforces canonical hex commitSha and allows consolidated commits across slices", async () => {
 	const fixture = await gitFixture(); fixtures.push(fixture);
 	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
 		runId: "sha-dup", branch: "feat/sha-dup", worktree: join(fixture.root, "sha-dup") });
@@ -725,9 +725,9 @@ test("slice.update enforces canonical hex commitSha & short-SHA duplicate equiva
 	const fullSha = "0123456789abcdef0123456789abcdef01234567";
 	await kernel.apply({ kind: "request.submit", requestId: "s1-done", expectedRevision: kernel.inspect().revision,
 		intent: { kind: "slice.update", sliceId: "s1", status: "done", commitSha: fullSha.slice(0, 7) } }, ctx.binding);
-	await expect(kernel.apply({ kind: "request.submit", requestId: "s2-dup", expectedRevision: kernel.inspect().revision,
-		intent: { kind: "slice.update", sliceId: "s2", status: "done", commitSha: fullSha } }, ctx.binding))
-		.rejects.toThrow(/cannot reuse commit/i);
+	await kernel.apply({ kind: "request.submit", requestId: "s2-shared", expectedRevision: kernel.inspect().revision,
+		intent: { kind: "slice.update", sliceId: "s2", status: "done", commitSha: fullSha } }, ctx.binding);
+	expect(kernel.inspect().plan?.slices[1]?.commitSha).toBe(fullSha);
 });
 
 test("cancelDelivery & cancelKnowledge support repeated cycles while rejecting stale requestId replays and tightening delivery.reopen", async () => {

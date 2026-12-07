@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { reconcileAsyncWriteJobs } from "./admission";
 import { readProject, sha256Hex, type ProjectConfigV2 } from "./config";
 import { executeFinish } from "./delivery-saga";
-import { defaultUiFromHost, effectiveLinearMode, type FlowRuntime } from "./flow-context";
+import { defaultUiFromHost, effectiveLinearMode, withDeliveryOrSyncLock, type FlowRuntime } from "./flow-context";
 import { runHelper } from "./helpers";
 import { proposeKnowledge } from "./knowledge";
 import { linearClient, resolveLinearKey } from "./linear";
@@ -508,7 +509,6 @@ export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; 
 	}
 	const runGate = async (): Promise<boolean> => {
 		if (!rt.isMainAgent() || !rt.live) return false;
-		if (rt.pendingCheckPersist) await rt.pendingCheckPersist;
 		const view = rt.live.kernel.inspect();
 		const token = view.gateToken;
 		if (!token) return false;
@@ -528,24 +528,30 @@ export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; 
 			const grant = view.autoDeliverGrant;
 			if (options?.silentAuto) {
 				if (grant?.grantedByHuman === true && !grant.revoked && grant.candidateDigest === view.approvedScope?.digest) {
+					const inFlightWrites = reconcileAsyncWriteJobs(rt);
+					if (inFlightWrites.blocked || rt.deliveryOrSyncInFlight) {
+						return false;
+					}
 					const head = rt.gitHead(view.worktree);
-					const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
+					const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain=v1", "-uall"])).trim();
 					const slicesDone = !view.plan || view.plan.slices.every(s => s.status === "done");
-					const checkOk = view.lastVerifiedCheckHead === head || Boolean(view.plan?.slices.some(s => s.status === "done" && s.commitSha === head));
+					const checkOk = Boolean(view.plan?.slices.some(s => s.status === "done" && s.commitSha === head));
 					const scopeCheck = await rt.checkChangedFilesWithinDeclared(view, head, grant.declaredFiles);
 					if (!dirty && slicesDone && checkOk && scopeCheck.ok) {
-						await executeFinish(rt, { skipAutoDeliverConfirm: true });
+						await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => executeFinish(rt, { skipAutoDeliverConfirm: true }));
 						return true;
 					}
 					await rt.live.kernel.apply({ kind: "autoDeliver.revoke" }, rt.live.binding);
 					rt.host.notify(
-						`Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "unverified HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); run /feat-flow-finish to deliver.`,
+						`Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "uncommitted or post-slice HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); run /feat-flow-finish to deliver.`,
 						"warning",
 					);
 				}
 				return false;
 			}
-			await executeFinish(rt);
+			const inFlightWrites = reconcileAsyncWriteJobs(rt);
+			if (inFlightWrites.blocked) throw new Error(inFlightWrites.reason ?? "Write work is in flight.");
+			await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => executeFinish(rt));
 			return true;
 		}
 		return false;

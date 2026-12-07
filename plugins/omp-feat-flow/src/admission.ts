@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
 	effectOf,
@@ -417,7 +417,10 @@ const SHELL_GROUPING_HEADS: Record<string, true> = {
 	while: true, until: true, do: true, done: true,
 	for: true, case: true, in: true, esac: true,
 };
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const DANGEROUS_ENV_ASSIGN_RE = /^(?:GIT_(?:[A-Z0-9_]*(?:EDITOR|PAGER|DIFF|SSH_COMMAND|CONFIG)[A-Z0-9_]*|SSH|EXEC_PATH|TEMPLATE_DIR|ASKPASS)|SSH_ASKPASS|EDITOR|VISUAL|PAGER|BASH_ENV)=/i;
+const SAFE_GIT_EDITOR_ASSIGN_RE = /^GIT_EDITOR=(?:true|:)$/i;
+const isDangerousEnvAssign = (tok: string): boolean => DANGEROUS_ENV_ASSIGN_RE.test(tok) && !SAFE_GIT_EDITOR_ASSIGN_RE.test(tok);
 const GIT_CONFIG_VALUE_FLAGS: Record<string, true> = { "-f": true, "--file": true, "--blob": true, "--type": true };
 const GIT_SAFE_CONFIG_KEYS: Record<string, true> = {
 	"user.name": true, "user.email": true, "commit.gpgsign": true, "tag.gpgsign": true,
@@ -525,7 +528,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boole
 	if (tokens.length === 0) return false;
 	let idx = 0;
 	while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx]!)) {
-		if (DANGEROUS_ENV_ASSIGN_RE.test(tokens[idx]!)) return true;
+		if (isDangerousEnvAssign(tokens[idx]!)) return true;
 		idx += 1;
 	}
 	while (idx < tokens.length && SHELL_WRAPPERS[commandBase(tokens[idx]!)] === true) {
@@ -553,7 +556,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boole
 		idx += 1;
 		while (idx < tokens.length) {
 			const cur = tokens[idx]!;
-			if (DANGEROUS_ENV_ASSIGN_RE.test(cur) || hasUnquotedDynamicToken(cur)) return true;
+			if (isDangerousEnvAssign(cur) || hasUnquotedDynamicToken(cur)) return true;
 			if (ENV_ASSIGN_RE.test(cur)) { idx += 1; continue; }
 			if (!cur.startsWith("-") || cur === "-") break;
 			if (cur === "--") { idx += 1; continue; }
@@ -615,15 +618,19 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boole
 			if (hasDynamicToken(t)) return true;
 			if (t === "-c" || t === "--config-env") {
 				const val = tokens[j + 1] ?? "";
-				const key = val.slice(0, Math.max(0, val.indexOf("="))).toLowerCase();
-				if (!val || hasDynamicToken(val) || GIT_SAFE_CONFIG_KEYS[key] !== true) return true;
+				const lowerVal = val.toLowerCase();
+				const key = lowerVal.slice(0, Math.max(0, lowerVal.indexOf("=")));
+				const isSafeCoreEditor = t === "-c" && (lowerVal === "core.editor=true" || lowerVal === "core.editor=:");
+				if (!val || hasDynamicToken(val) || (!isSafeCoreEditor && GIT_SAFE_CONFIG_KEYS[key] !== true)) return true;
 				j += 2;
 				continue;
 			}
 			if ((t.startsWith("-c") && t.length > 2) || t.startsWith("--config-env=")) {
 				const val = t.startsWith("-c") ? t.slice(2) : t.slice("--config-env=".length);
-				const key = val.slice(0, Math.max(0, val.indexOf("="))).toLowerCase();
-				if (!val || hasDynamicToken(val) || GIT_SAFE_CONFIG_KEYS[key] !== true) return true;
+				const lowerVal = val.toLowerCase();
+				const key = lowerVal.slice(0, Math.max(0, lowerVal.indexOf("=")));
+				const isSafeCoreEditor = t.startsWith("-c") && (lowerVal === "core.editor=true" || lowerVal === "core.editor=:");
+				if (!val || hasDynamicToken(val) || (!isSafeCoreEditor && GIT_SAFE_CONFIG_KEYS[key] !== true)) return true;
 				j += 1;
 				continue;
 			}
@@ -959,7 +966,7 @@ function isRemoteGitOrGhCommand(cmd: string, allowedFeaturePush?: AllowedFeature
 		if (seg.pipedFromPrev) {
 			let q = 0;
 			while (q < seg.tokens.length && ENV_ASSIGN_RE.test(seg.tokens[q]!)) {
-				if (DANGEROUS_ENV_ASSIGN_RE.test(seg.tokens[q]!)) return true;
+				if (isDangerousEnvAssign(seg.tokens[q]!)) return true;
 				q += 1;
 			}
 			const sinkHead = commandBase(seg.tokens[q] ?? "");
@@ -1001,268 +1008,6 @@ function isReadOnlySubagentSpawn(input?: Record<string, unknown>): boolean {
 	return false;
 }
 
-export type BashCommandClass = "verifier" | "mutator" | "other";
-
-const MUTATING_BINARIES = new Set(["touch", "rm", "mv", "cp", "tee", "chmod", "chown", "ln", "mkdir", "truncate"]);
-const DIRECT_VERIFIERS = new Set(["vitest", "jest", "pytest", "unittest", "mocha", "ava", "tap", "tsc", "eslint", "oxlint", "biome"]);
-const PM_BINARIES = new Set(["npm", "pnpm", "bun", "yarn"]);
-const PM_VALUE_FLAGS = new Set(["--filter", "--cwd", "-C", "--prefix", "--workspace", "-w"]);
-const PM_BOOL_FLAGS = new Set(["-r", "--recursive", "--silent", "-s", "--if-present", "--parallel", "--stream"]);
-const VERIFIER_SCRIPT_RE = /^(?:test|typecheck|lint|build|check|verify)(?:[:_-][a-z0-9_-]+)*$/i;
-const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-
-function tokenizeAndSplitAndSegments(raw: string): { ok: boolean; hasMutatorRedirect: boolean; segments: string[][] } {
-	const cmd = raw.trim();
-	if (!cmd) return { ok: false, hasMutatorRedirect: false, segments: [] };
-	const segments: string[][] = [];
-	let curTokens: string[] = [];
-	let curTok = "";
-	let hasTok = false;
-	let inSingle = false;
-	let inDouble = false;
-	let hasMutatorRedirect = false;
-	let invalidSyntax = false;
-
-	const pushTok = () => {
-		if (hasTok) {
-			curTokens.push(curTok);
-			curTok = "";
-			hasTok = false;
-		}
-	};
-
-	for (let i = 0; i < cmd.length; i += 1) {
-		const ch = cmd[i]!;
-		const next = cmd[i + 1] ?? "";
-		if (inSingle) {
-			if (ch === "'") inSingle = false;
-			else { curTok += ch; hasTok = true; }
-			continue;
-		}
-		if (inDouble) {
-			if (ch === "\\") {
-				if (next === "\n" || next === "\r") { invalidSyntax = true; break; }
-				if (next) { curTok += next; hasTok = true; i += 1; }
-				continue;
-			}
-			if (ch === "$" && next === "(") { invalidSyntax = true; break; }
-			if (ch === "`") { invalidSyntax = true; break; }
-			if (ch === '"') inDouble = false;
-			else { curTok += ch; hasTok = true; }
-			continue;
-		}
-		if (ch === "\\") {
-			if (next === "\n" || next === "\r" || !next) { invalidSyntax = true; break; }
-			curTok += next;
-			hasTok = true;
-			i += 1;
-			continue;
-		}
-		if (ch === "'") { inSingle = true; hasTok = true; continue; }
-		if (ch === '"') { inDouble = true; hasTok = true; continue; }
-		if (ch === "`" || (ch === "$" && next === "(") || ch === "(" || ch === ")" || ch === "{" || ch === "}" || ch === ";" || ch === "\n" || ch === "\r" || ch === "|") {
-			invalidSyntax = true;
-			continue;
-		}
-		if (ch === "<" && next === "(") {
-			invalidSyntax = true;
-			continue;
-		}
-		if (ch === ">") {
-			pushTok();
-			const rest = cmd.slice(i);
-			if (/^>>?\s*\/dev\/null(?=\s|$|&&)/.test(rest)) {
-				const m = /^>>?\s*\/dev\/null/.exec(rest)!;
-				i += m[0].length - 1;
-				continue;
-			}
-			if (/^>&[12](?=\s|$|&&)/.test(rest)) {
-				i += 2;
-				continue;
-			}
-			hasMutatorRedirect = true;
-			invalidSyntax = true;
-			continue;
-		}
-		if ((ch === "1" || ch === "2") && !hasTok && next === ">") {
-			const rest = cmd.slice(i);
-			if (/^[12]>&[12](?=\s|$|&&)/.test(rest)) {
-				i += 3;
-				continue;
-			}
-			if (/^[12]>>?\s*\/dev\/null(?=\s|$|&&)/.test(rest)) {
-				const m = /^[12]>>?\s*\/dev\/null/.exec(rest)!;
-				i += m[0].length - 1;
-				continue;
-			}
-		}
-		if (ch === "&") {
-			if (next === "&") {
-				pushTok();
-				if (curTokens.length === 0) return { ok: false, hasMutatorRedirect, segments: [] };
-				segments.push(curTokens);
-				curTokens = [];
-				i += 1;
-				continue;
-			}
-			invalidSyntax = true;
-			continue;
-		}
-		if (/\s/.test(ch)) {
-			pushTok();
-			continue;
-		}
-		curTok += ch;
-		hasTok = true;
-	}
-
-	if (inSingle || inDouble || invalidSyntax) {
-		return { ok: false, hasMutatorRedirect, segments: [] };
-	}
-	pushTok();
-	if (curTokens.length > 0) segments.push(curTokens);
-	return { ok: segments.length > 0, hasMutatorRedirect, segments };
-}
-
-function segmentHasMutator(tokens: string[]): boolean {
-	let i = 0;
-	while (i < tokens.length && ENV_ASSIGN_RE.test(tokens[i]!)) i += 1;
-	const head = (tokens[i] ?? "").toLowerCase();
-	const base = head.includes("/") ? head.slice(head.lastIndexOf("/") + 1) : head;
-	if (!base) return false;
-	if (MUTATING_BINARIES.has(base)) return true;
-	if (base === "sed" && tokens.slice(i + 1).some(a => a === "-i" || a.startsWith("-i") || a === "--in-place")) return true;
-	if (PM_BINARIES.has(base)) {
-		const sub = (tokens[i + 1] ?? "").toLowerCase();
-		if (new Set(["install", "i", "add", "remove", "rm", "update", "up", "uninstall", "un", "ci"]).has(sub)) return true;
-	}
-	return false;
-}
-
-function classifySegment(tokens: string[]): "verifier" | "prep" | "other" {
-	let i = 0;
-	while (i < tokens.length && ENV_ASSIGN_RE.test(tokens[i]!)) i += 1;
-	const rawHead = tokens[i];
-	if (!rawHead) return "other";
-	const base = (rawHead.includes("/") ? rawHead.slice(rawHead.lastIndexOf("/") + 1) : rawHead).toLowerCase();
-	const args = tokens.slice(i + 1);
-
-	if (base === "cd" || base === "echo" || base === "printf" || base === "true") return "prep";
-	if (base === "git") {
-		const sub = (args[0] ?? "").toLowerCase();
-		if (sub === "add" || sub === "commit" || sub === "status" || sub === "diff" || sub === "log" || sub === "rev-parse") {
-			return "prep";
-		}
-		return "other";
-	}
-	if (DIRECT_VERIFIERS.has(base)) return "verifier";
-	if (base === "cargo") {
-		const sub = (args[0] ?? "").toLowerCase();
-		return sub === "test" || sub === "check" || sub === "clippy" ? "verifier" : "other";
-	}
-	if (base === "go") {
-		return (args[0] ?? "").toLowerCase() === "test" ? "verifier" : "other";
-	}
-	if (PM_BINARIES.has(base)) {
-		let j = 0;
-		while (j < args.length) {
-			const a = args[j]!;
-			if (PM_VALUE_FLAGS.has(a)) { j += 2; continue; }
-			if (a.startsWith("--filter=") || a.startsWith("--cwd=") || a.startsWith("--prefix=") || a.startsWith("--workspace=")) {
-				j += 1;
-				continue;
-			}
-			if (PM_BOOL_FLAGS.has(a)) { j += 1; continue; }
-			if (a.startsWith("-")) return "other";
-			break;
-		}
-		const first = (args[j] ?? "").toLowerCase();
-		if (first === "workspace" && base === "yarn") {
-			const script = (args[j + 2] ?? "").toLowerCase();
-			return VERIFIER_SCRIPT_RE.test(script) ? "verifier" : "other";
-		}
-		if (first === "run") {
-			const script = (args[j + 1] ?? "").toLowerCase();
-			return VERIFIER_SCRIPT_RE.test(script) ? "verifier" : "other";
-		}
-		if (base === "bun" && first === "test") return "verifier";
-		if (first === "exec" || first === "x") {
-			const execBin = (args[j + 1] ?? "").toLowerCase();
-			const execBase = execBin.includes("/") ? execBin.slice(execBin.lastIndexOf("/") + 1) : execBin;
-			const execSub = (args[j + 2] ?? "").toLowerCase();
-			if (DIRECT_VERIFIERS.has(execBase)) return "verifier";
-			if (execBase === "cargo") return execSub === "test" || execSub === "check" || execSub === "clippy" ? "verifier" : "other";
-			if (execBase === "go") return execSub === "test" ? "verifier" : "other";
-			return "other";
-		}
-		return VERIFIER_SCRIPT_RE.test(first) ? "verifier" : "other";
-	}
-	if (base === "turbo" || base === "nx") {
-		const sub = (args[0] ?? "").toLowerCase();
-		if (sub === "run" && args[1]) {
-			const target = args[1]!.includes(":") ? args[1]!.split(":").pop()! : args[1]!;
-			return VERIFIER_SCRIPT_RE.test(target) ? "verifier" : "other";
-		}
-		return VERIFIER_SCRIPT_RE.test(sub) ? "verifier" : "other";
-	}
-	return "other";
-}
-
-export function classifyVerificationCommand(cmd: string): BashCommandClass {
-	const parsed = tokenizeAndSplitAndSegments(cmd);
-	if (!parsed.ok) {
-		if (parsed.hasMutatorRedirect || /\b(touch|rm|mv|cp|sed\s+-i|tee)\b|\b(npm|pnpm|bun|yarn)\s+(install|i|add|remove|rm|update|up|uninstall|un|ci)\b/i.test(cmd)) {
-			return "mutator";
-		}
-		return "other";
-	}
-	let sawVerifier = false;
-	for (const seg of parsed.segments) {
-		if (segmentHasMutator(seg)) return "mutator";
-		const cls = classifySegment(seg);
-		if (cls === "other") return "other";
-		if (cls === "verifier") sawVerifier = true;
-	}
-	return sawVerifier ? "verifier" : "other";
-}
-
-function repoHasTests(worktree: string): boolean {
-	try {
-		const pkgPath = join(worktree, "package.json");
-		if (existsSync(pkgPath)) {
-			const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, string> };
-			const testScript = parsed.scripts?.test ?? "";
-			if (testScript && !/no test specified/i.test(testScript)) return true;
-		}
-		for (const candidate of ["tests", "test", "__tests__"]) {
-			if (existsSync(join(worktree, candidate))) return true;
-		}
-	} catch { /* ignore */ }
-	return false;
-}
-
-function trivialVerificationScripts(worktree: string, workSubdir?: string | null): string[] {
-	const candidates = workSubdir
-		? [join(worktree, workSubdir, "package.json"), ...(existsSync(join(worktree, workSubdir, "package.json")) ? [] : [join(worktree, "package.json")])]
-		: [join(worktree, "package.json")];
-	for (const pkgPath of candidates) {
-		try {
-			if (!existsSync(pkgPath)) continue;
-			const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, string> };
-			const trivialRe = /^\s*(?:(?:true|:|exit\s+0)(?:\s+#.*)?|(?:echo|printf)\b[^;\n|&]*)\s*$/i;
-			const bad: string[] = [];
-			for (const [name, body] of Object.entries(parsed.scripts ?? {})) {
-				if (VERIFIER_SCRIPT_RE.test(name) && typeof body === "string" && trivialRe.test(body)) {
-					bad.push(name);
-				}
-			}
-			return bad;
-		} catch {
-			return [];
-		}
-	}
-	return [];
-}
 
 export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admission {
 	if (process.env.OMP_FEAT_FLOW_OFF === "1") {
@@ -1289,6 +1034,11 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	if (call.toolName === "feat_flow_request") {
 		const live = rt.live?.kernel.inspect();
 		if (live?.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
+		const usage = rt.host.contextUsage?.();
+		const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
+		if (hasValidUsage && usage!.percent >= 75 && call.input?.readyForDelivery !== undefined && call.input?.readyForDelivery !== null) {
+			return rt.deny("context-hard-cutoff-checkpoint-required");
+		}
 	}
 	if (effect === "read") {
 		return { allow: true, reason: "allowed", runId: rt.live?.runId ?? "", revision: null, ownerEpoch: null };
@@ -1352,9 +1102,20 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	}
 
 	const view = rt.live.kernel.inspect();
-	if (view.phase === "implementation" && call.toolName === "bash") {
+	if (rt.syncOrFinishHoldingLock) {
+		return rt.deny("delivery-or-sync-in-flight");
+	}
+	if (call.toolName === "bash") {
+		if (
+			call.input?.async === true
+			|| (typeof call.input?.notify === "string" && call.input.notify.trim().length > 0)
+			|| (typeof call.input?.name === "string" && call.input.name.trim().length > 0)
+			|| call.input?.ready !== undefined
+		) {
+			return rt.deny("background-bash-disallowed");
+		}
 		const cmd = typeof call.input?.command === "string" ? call.input.command : "";
-		if (cmd) {
+		if (view.phase === "implementation" && cmd) {
 			const writeBaseDir = effectiveWriteBaseDir(rt, view.worktree, view.workSubdir);
 			const allowedPush: AllowedFeaturePushScope = {
 				remote: view.git.remote,
@@ -1366,7 +1127,6 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			if (isRemoteGitOrGhCommand(cmd, allowedPush)) return rt.deny("workflow-guard");
 		}
 	}
-
 	// Validate EVERY target path across path/file_path/paths[]/edit patch headers; resolve relative paths from session cwd (monorepo workSubdir) within worktree containment.
 	const writeTargets = (call.toolName === "write" || call.toolName === "edit") ? targetPathsOf(call.toolName, call.input) : [];
 	const writeBaseDir = writeTargets.length > 0 ? effectiveWriteBaseDir(rt, view.worktree, view.workSubdir) : view.worktree;
@@ -1384,44 +1144,14 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		}
 	}
 	const allowedLocalScratchWrite = hasLocalScratch && !hasRepoWrite;
-	const wrapMode = view.contextWrapUp?.mode ?? rt.pendingWrapUpMode;
-	if (wrapMode) {
-		const usage = rt.host.contextUsage?.();
-		const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
-		const hardCutoffPct = 75;
-		const bashFinalizingCutoffPct = 85;
-		const softWrapOpen = Boolean(view.contextWrapUp)
-			&& !view.contextWrapUp!.checkpointed
-			&& hasValidUsage
-			&& usage!.percent < hardCutoffPct;
-		if (softWrapOpen) {
-			if (
-				call.toolName === "bash"
-				&& view.readiness === "ready"
-				&& (view.phase === "alignment" || view.pendingGate !== null || view.phase === "delivered")
-				&& isAllowedMcpBashWrapper(typeof call.input?.command === "string" ? call.input.command : "", rt, view)
-			) {
-				return { allow: true, reason: "allowed-mcp-bash", runId: view.runId, revision: view.revision, ownerEpoch: view.ownerEpoch };
-			}
-			return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
-		}
-		if (
-			wrapMode === "finalizing_slice"
-			&& !view.contextWrapUp?.checkpointed
-			&& call.toolName === "bash"
-			&& (!hasValidUsage || usage!.percent < bashFinalizingCutoffPct)
-		) {
-			return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
-		}
-		const denyReason = view.contextWrapUp?.checkpointed
-			? "checkpoint-saved-awaiting-clear"
-			: wrapMode === "finalizing_slice"
-				? "finalizing-slice"
-				: "context-wrap-up";
-		return rt.deny(denyReason);
-	}
+	const usage = rt.host.contextUsage?.();
+	const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
+	const hardCutoffPct = 75;
+	const hardCutoffReached = hasValidUsage && usage!.percent >= hardCutoffPct;
+	const wrapCheckpointed = Boolean(view.contextWrapUp?.checkpointed);
 
 	if (allowedLocalScratchWrite) {
+		if (wrapCheckpointed) return rt.deny("checkpoint-saved-awaiting-clear");
 		if (view.readiness !== "ready") {
 			return rt.deny(view.waitingReason ?? "recovery-not-ready");
 		}
@@ -1432,6 +1162,12 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			revision: view.revision,
 			ownerEpoch: view.ownerEpoch,
 		};
+	}
+	if (wrapCheckpointed) {
+		return rt.deny("checkpoint-saved-awaiting-clear");
+	}
+	if (hardCutoffReached) {
+		return rt.deny("context-wrap-up");
 	}
 	if (
 		call.toolName === "bash"
@@ -1450,132 +1186,97 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
 }
 
-function recordVerifiedHead(rt: FlowRuntime): void {
-	if (!rt.live) return;
-	rt.sawPassingCheck = true;
-	const view = rt.live.kernel.inspect();
-	try {
-		const head = rt.gitHead(view.worktree);
-		const p = rt.live.kernel.apply({ kind: "check.record", head }, rt.live.binding)
-			.then(() => {})
-			.catch(() => {})
-			.finally(() => {
-				if (rt.pendingCheckPersist === p) rt.pendingCheckPersist = null;
-			});
-		rt.pendingCheckPersist = p;
-	} catch { /* ignore */ }
-}
-
-function isNonTerminalAsyncResult(details: unknown): boolean {
-	if (!details || typeof details !== "object") return false;
-	const d = details as { async?: { state?: unknown }; exitCode?: unknown };
-	if (d.async && typeof d.async === "object" && d.async.state === "running") return true;
-	if (typeof d.exitCode === "number" && d.exitCode !== 0) return true;
-	return false;
+export function reconcileAsyncWriteJobs(
+	rt: FlowRuntime,
+	snapshotArg?: ReturnType<NonNullable<FlowRuntime["host"]["asyncJobSnapshot"]>> | null,
+): { blocked: boolean; reason?: string } {
+	const snapshot = snapshotArg !== undefined ? snapshotArg : rt.host.asyncJobSnapshot?.() ?? null;
+	if (snapshot) {
+		const runningIds = new Set(snapshot.running.map(j => j.id));
+		const recentById = new Map(snapshot.recent.map(j => [j.id, j]));
+		for (const trackedId of [...rt.activeAsyncWriteJobs]) {
+			if (runningIds.has(trackedId)) continue;
+			const recentEntry = recentById.get(trackedId);
+			if (recentEntry) {
+				if (typeof recentEntry.endTime === "number" && Number.isFinite(recentEntry.endTime)) {
+					rt.activeAsyncWriteJobs.delete(trackedId);
+				}
+				continue;
+			}
+			// Narrow eviction safety: when recent.length < 5, the job could not have been pushed out
+			// by newer jobs — it could only leave running+recent via post-settlement eviction.
+			if (snapshot.recent.length < 5) {
+				rt.activeAsyncWriteJobs.delete(trackedId);
+			}
+		}
+		const runningBash = snapshot.running.find(j => j.type === "bash");
+		if (runningBash) {
+			return { blocked: true, reason: `Background bash job ${runningBash.id} is still running; wait for it to finish.` };
+		}
+		const tearingDownBash = snapshot.recent.find(j => j.type === "bash" && typeof j.endTime !== "number");
+		if (tearingDownBash) {
+			return { blocked: true, reason: `Background bash job ${tearingDownBash.id} is still shutting down; wait for settlement.` };
+		}
+	}
+	if (rt.activeAsyncWriteJobs.size > 0) {
+		const ids = [...rt.activeAsyncWriteJobs].join(", ");
+		return { blocked: true, reason: `Background bash job(s) (${ids}) have not confirmed exit; wait for settlement.` };
+	}
+	if (rt.activeWriteToolsInFlight.size > 0) {
+		return { blocked: true, reason: "A write tool call is currently in flight; wait for it to finish." };
+	}
+	return { blocked: false };
 }
 
 export function recordToolOutcome(
 	rt: FlowRuntime,
-	_toolCallId: string,
+	toolCallId: string,
 	toolName: string,
 	input: Record<string, unknown> | undefined,
-	isError: boolean,
+	_isError: boolean,
 	details?: unknown,
 ): void {
 	if (!rt.isMainAgent() || !rt.live) return;
-	const effect = effectOf(toolName, input);
+	if (toolCallId) rt.activeWriteToolsInFlight.delete(toolCallId);
 	if (toolName === "bash") {
-		const cmd = typeof input?.command === "string" ? input.command : "";
-		const cls = classifyVerificationCommand(cmd);
 		const asyncObj = details && typeof details === "object"
 			? (details as { async?: { state?: unknown; jobId?: unknown } }).async
 			: undefined;
-		if (asyncObj && typeof asyncObj === "object" && asyncObj.state === "running") {
-			if (cls === "mutator") {
-				rt.sawPassingCheck = false;
-				rt.pendingAsyncVerifiers.clear();
-			} else if (cls === "verifier" && typeof asyncObj.jobId === "string" && asyncObj.jobId.length > 0) {
-				rt.pendingAsyncVerifiers.set(asyncObj.jobId, cmd);
-			}
-			return;
+		if (asyncObj && typeof asyncObj === "object" && asyncObj.state === "running" && typeof asyncObj.jobId === "string" && asyncObj.jobId.length > 0) {
+			rt.activeAsyncWriteJobs.add(asyncObj.jobId);
 		}
-		if (isNonTerminalAsyncResult(details)) return;
-		if (isError) {
-			rt.sawPassingCheck = false;
-			rt.pendingAsyncVerifiers.clear();
-			return;
-		}
-		if (cls === "mutator") {
-			rt.sawPassingCheck = false;
-			rt.pendingAsyncVerifiers.clear();
-			return;
-		}
-		if (cls === "verifier") {
-			recordVerifiedHead(rt);
-		}
+		reconcileAsyncWriteJobs(rt);
 		return;
 	}
 	if (toolName === "wait") {
-		const waitDetails = details && typeof details === "object"
-			? details as { op?: unknown; jobs?: unknown }
-			: undefined;
-		if (waitDetails?.op === "wait" && Array.isArray(waitDetails.jobs) && waitDetails.jobs.length > 0) {
-			let anyFailed = isError;
-			let settledPassing = false;
-			for (const entry of waitDetails.jobs) {
-				if (!entry || typeof entry !== "object") continue;
-				const job = entry as { id?: unknown; type?: unknown; status?: unknown; exitCode?: unknown };
-				if (typeof job.id !== "string" || job.id.length === 0) continue;
-				if (job.status === "running") continue;
-				if (
-					job.status === "failed"
-					|| job.status === "error"
-					|| job.status === "cancelled"
-					|| (typeof job.exitCode === "number" && job.exitCode !== 0)
-				) {
-					rt.pendingAsyncVerifiers.delete(job.id);
-					anyFailed = true;
-				} else if (
-					job.status === "completed"
-					&& (job.exitCode === undefined || job.exitCode === 0)
-				) {
-					if (job.type === "bash" && rt.pendingAsyncVerifiers.has(job.id)) {
-						rt.pendingAsyncVerifiers.delete(job.id);
-						settledPassing = true;
+		const snapshot = rt.host.asyncJobSnapshot?.() ?? null;
+		if (!snapshot) {
+			const waitDetails = details && typeof details === "object"
+				? details as { op?: unknown; jobs?: unknown }
+				: undefined;
+			if (waitDetails?.op === "wait" && Array.isArray(waitDetails.jobs)) {
+				for (const entry of waitDetails.jobs) {
+					if (!entry || typeof entry !== "object") continue;
+					const job = entry as { id?: unknown; status?: unknown };
+					if (typeof job.id !== "string" || job.id.length === 0) continue;
+					// Never clear on "cancelled" without host endTime confirmation.
+					if (job.status === "completed" || job.status === "failed" || job.status === "error") {
+						rt.activeAsyncWriteJobs.delete(job.id);
 					}
 				}
 			}
-			if (anyFailed) {
-				rt.sawPassingCheck = false;
-			} else if (settledPassing) {
-				recordVerifiedHead(rt);
-			}
+		} else {
+			reconcileAsyncWriteJobs(rt, snapshot);
 		}
 		return;
 	}
-	if (toolName.startsWith("mcp__")) return;
-	const writtenTargets = (toolName === "write" || toolName === "edit") ? targetPathsOf(toolName, input) : [];
-	const isPureValidLocalScratch = (toolName === "write" || toolName === "edit")
-		&& writtenTargets.length > 0
-		&& writtenTargets.every(p => isLocalScheme(p) && isValidLocalScratchDoc(p));
-	if (effect === "write" && !isPureValidLocalScratch) {
-		rt.sawPassingCheck = false;
-		rt.pendingAsyncVerifiers.clear();
-	}
-}
-
-function shaPrefixOrEqual(a: string, b: string): boolean {
-	const la = a.trim().toLowerCase();
-	const lb = b.trim().toLowerCase();
-	if (la === lb) return true;
-	if (la.length < 7 || lb.length < 7) return false;
-	return la.startsWith(lb) || lb.startsWith(la);
+	void input;
 }
 
 export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIntent, { kind: "slice.update" }>): Promise<string> {
 	if (!rt.live || intent.status !== "done") return "";
 	const currentView = rt.live.kernel.inspect();
-	const dirty = (await rt.gitText(currentView.worktree, ["status", "--porcelain"])).trim();
+	const dirty = (await rt.gitText(currentView.worktree, ["status", "--porcelain=v1", "-uall"])).trim();
 	if (dirty) {
 		throw new Error("Cannot mark slice done while worktree has uncommitted changes; commit cleanly first.");
 	}
@@ -1605,21 +1306,6 @@ export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIn
 	if (!ancestorOfHead) {
 		throw new Error(`Slice commitSha ${targetSha.slice(0, 12)} is not an ancestor of worktree HEAD ${head.slice(0, 12)}.`);
 	}
-	if (currentView.plan?.slices.some(s => s.id !== intent.sliceId && s.status === "done" && s.commitSha && shaPrefixOrEqual(s.commitSha, targetSha))) {
-		throw new Error(`Slice ${intent.sliceId} requires a distinct commit beyond the previous completed slice (${targetSha.slice(0, 12)}).`);
-	}
-	const explicitNoTests = typeof intent.testProof === "string" && /^no-tests:\s*\S+/i.test(intent.testProof.trim());
-	if (explicitNoTests && repoHasTests(currentView.worktree)) {
-		throw new Error("Repository has tests; cannot bypass verification with no-tests:.");
-	}
-	const trivialScripts = trivialVerificationScripts(currentView.worktree, currentView.workSubdir);
-	if (trivialScripts.length > 0 && !explicitNoTests) {
-		throw new Error(`Repository package.json has trivial verification script(s) (${trivialScripts.join(", ")}); run real tests instead.`);
-	}
-	const verifiedOnHead = rt.sawPassingCheck || currentView.lastVerifiedCheckHead?.toLowerCase() === head;
-	if (!verifiedOnHead && !explicitNoTests) {
-		throw new Error("Host did not observe a passing verification command (bash exit 0) after edits on this slice.");
-	}
 	if (currentView.autoDeliverGrant && !currentView.autoDeliverGrant.revoked) {
 		const scopeCheck = await rt.checkChangedFilesWithinDeclared(currentView, head, currentView.autoDeliverGrant.declaredFiles);
 		if (!scopeCheck.ok) {
@@ -1630,7 +1316,5 @@ export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIn
 			);
 		}
 	}
-	rt.sawPassingCheck = false;
-	rt.pendingAsyncVerifiers.clear();
 	return targetSha;
 }

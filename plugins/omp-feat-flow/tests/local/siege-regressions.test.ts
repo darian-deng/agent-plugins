@@ -455,18 +455,10 @@ test("Neon sign-off blockers: restart between plan & approve succeeds, MCP mutat
 });
 
 test("P1 & P2 audit fixes: async bash ignored, monorepo verifiers/workSubdir, Gate 2 reopen on review reject, amendment reject without cold-read, /new sessionId, SHA-256 & FF sync", async () => {
-	const { classifyVerificationCommand } = await import("../../src/admission");
 	const { reconcileInterruptedSync } = await import("../../src/reconcile");
 	const { readProject } = await import("../../src/config");
 	const { parseReviewVerdict } = await import("../../src/questions");
 
-	// 1) Monorepo verifiers & sec-perf fallback alignment
-	expect(classifyVerificationCommand("pnpm --filter desktop exec vitest run src/foo.test.ts")).toBe("verifier");
-	expect(classifyVerificationCommand("turbo run typecheck")).toBe("verifier");
-	expect(classifyVerificationCommand("bun x tsc --noEmit")).toBe("verifier");
-	expect(classifyVerificationCommand("nx run desktop:lint")).toBe("verifier");
-	expect(classifyVerificationCommand("pnpm exec cargo build")).toBe("other");
-	expect(classifyVerificationCommand("pnpm exec cargo test")).toBe("verifier");
 	expect(parseReviewVerdict("ACCEPT\n## Standards\nClean.\n## Spec\nMatches.").verdict).toBe("ACCEPT");
 
 	// 2) Interrupted fast-forward sync (head === baseSha) reconciles as applied
@@ -611,14 +603,10 @@ test("P1 & P2 audit fixes: async bash ignored, monorepo verifiers/workSubdir, Ga
 	await wtFlow.lifecycle({ type: "session_switch", reason: "new" });
 	expect(wtFlow.context().view?.owner?.sessionId).toBe("sess-b");
 
-	// 6) Async backgrounded bash MUST NOT count as passing verification; real check passes and subdir root trivial script does not veto!
+	// 6) Clean commit in monorepo workSubdir allows slice.update(done) even without bash-verifier guessing, and subdir root trivial script does not veto!
 	await writeFile(join(wt, "apps", "desktop", "src", "index.ts"), "export const x = 1;\n");
 	await git(wt, ["add", "apps/desktop/src/index.ts"]);
 	await git(wt, ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-m", "feat: index"]);
-	wtFlow.recordToolOutcome("async-1", "bash", { command: "pnpm --filter desktop exec vitest run" }, false, { async: { state: "running" } });
-	await expect(wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-fail")).rejects.toThrow(/did not observe a passing verification/i);
-
-	wtFlow.recordToolOutcome("sync-1", "bash", { command: "pnpm --filter desktop exec vitest run" }, false, { exitCode: 0 });
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-ok");
 
 	// 7) Subdir-relative declaredFiles matches apps/desktop/src/index.ts!

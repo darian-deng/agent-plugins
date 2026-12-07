@@ -326,8 +326,8 @@
       • Gate 1 创建 Linear 单时如果断网响应丢失导致 <code>linear-issue</code> 处于 <code>unknown</code>：下次执行 <code>/feat-flow-approve</code> 时会在准入检查<b>之前</b>优先按 <code>originMarker</code>（含已归档检索）查回单据并原子补绑，不会卡死闸门。</p>
     </div>
     <div class="card">
-      <b>Sync 变基冲突 / 断头台重启</b>
-      <p>若 <code>/feat-flow-sync</code> 遇冲突停在 <code>rebase-merge</code>：台账会保持 <code>git-sync</code> 为 <code>unknown</code>（锁住写入），哪怕你中途重启了 <code>omp</code>，<code>inspectRepository</code> 仍能从 <code>rebase-merge/head-name</code> 认出原本的 feature 分支，不会失去定位；待你手工解决冲突并 <code>git rebase --continue</code>（或 <code>--abort</code> 回退到保存的 <code>preSyncHead</code>）后，再跑 <code>/feat-flow-sync</code> 自动对照 Git 真实历史结算续跑。</p>
+      <b>Sync 变基冲突 / 断头台重启（AI 自主解冲突，不死锁）</b>
+      <p>本地 Git 变基冲突不再写入 <code>operation-result-unknown</code>。当 <code>/feat-flow-sync</code> 或 <code>/feat-flow-finish</code> 遇冲突停在 <code>rebase-merge</code> 时，内核原子结算本次 <code>git-sync</code>、写入带单次 <code>attemptToken</code> 凭据的 <code>syncConflict</code>、自动撤回待交付门并保持 <code>readiness: "ready"</code> 唤醒 AI：AI 可直接解决冲突、执行 <code>GIT_EDITOR=true git rebase --continue</code> 并验证测试；对本轮流控发起的变基也可执行 <code>/feat-flow-sync abort</code> 中止回退。若为旧版遗留（如 <code>v0.2.x</code> <code>git-sync: unknown</code>）中断重启，<code>RunKernel.open</code> 会在锁内自动迁移结清本地 <code>git-sync</code> 并严守 P0-3 接管授权边界。</p>
     </div>
   </div>
   <div class="card">
@@ -423,7 +423,7 @@
     <tr><td><code>/feat-flow-start</code></td><td>任意需求描述 / Linear ID 或 URL / <code>config</code> / 空</td><td>日常唯一起手式：首次自动跑引导；老需求查重切入 worktree/cmux；新需求建树并带原始需求入场；传 <code>config</code> 随时修改个人或仓库配置</td></tr>
     <tr><td><code>/feat-flow-approve</code></td><td>无</td><td>手动呼出 Gate 1 / Mid-Checkpoint / Plan Amendment / 知识变更审批（正常空闲时也会自动弹窗），触发冷读、安全/性能覆写与 Linear 建/绑单</td></tr>
     <tr><td><code>/feat-flow-finish</code></td><td>无 / <code>reopen</code> / <code>close</code></td><td>触发 Gate 2 交付（切片/脏树校验 → sync → 独立审查/安全性能审计 → 幂等 push / PR / Linear 回写）；传 <code>reopen</code> 可在开 PR 前退回实施继续修改；传 <code>close</code> 关闭托管 cmux 工作区</td></tr>
-    <tr><td><code>/feat-flow-sync</code></td><td>无</td><td>手动把最新 <code>prBase</code> 变基进当前分支，并对账修复中断的同步/rebase 冲突</td></tr>
+    <tr><td><code>/feat-flow-sync</code></td><td>无 / <code>abort</code></td><td>拉取最新 <code>prBase</code> 并变基到当前分支（遇冲突时原子交还 AI 解决，传 <code>abort</code> 可中止本轮由流控发起的活跃变基冲突）</td></tr>
     <tr><td><code>/feat-flow-status</code></td><td>无</td><td>查看实时阶段、<code>readiness</code>、阻塞原因、基线/HEAD、proof 新鲜度与构建版本</td></tr>
     <tr><td><code>/feat-flow-update</code></td><td>无</td><td>检查私有方法包完整性、本地覆盖状态与当前运行/已安装插件版本是否需要重启更新</td></tr>
   </table>
@@ -433,12 +433,12 @@
     <tr><th>现象 / 提示</th><th>原因与处理方式</th></tr>
     <tr><td><code>This run has an active owner</code></td><td>另一个终端窗口正拿着这个 run 的锁；关掉那个窗口（或直接在那个窗口继续）即可。</td></tr>
     <tr><td><code>Linear issue required before implementation</code></td><td>当前仓库配置了 <code>linear.mode === "required"</code> 且无单/无凭据；先用 <code>/feat-flow-start config user</code> 配好 Linear Key 或用 <code>/feat-flow-start DESK-xxx</code> 绑定已有单号。</td></tr>
-    <tr><td><code>Host did not observe a passing verification command</code></td><td>当前切片修改后还没观察到非平凡测试/构建命令成功；跑一遍真实的 <code>bun test</code> / <code>npm run typecheck</code> 后再提交切片完成。</td></tr>
+    <tr><td><code>sync conflict / Worktree has an active rebase</code></td><td>同步变基停在冲突中；AI 会被自动唤醒处理并用 <code>GIT_EDITOR=true git rebase --continue</code> 续行，本轮流控发起的冲突也可用 <code>/feat-flow-sync abort</code> 回退；若为外部手工发起的变基，请先在终端手工完成或 <code>git rebase --abort</code> 后再同步。</td></tr>
     <tr><td><code>remote tip moved concurrently ... refusing to overwrite</code></td><td>交付重试期间远端同分支被他人提交推进；先确认远端提交并跑 <code>/feat-flow-sync</code> / <code>git pull --rebase</code> 合并后再交付，绝不会盲目覆盖他人代码。</td></tr>
   </table>
 </section>
 
-<footer>omp-feat-flow v0.2.19 · 严格对照最新源码编写</footer>
+<footer>omp-feat-flow v0.3.0 · 严格对照最新源码编写</footer>
 </div>
 </body>
 </html>
