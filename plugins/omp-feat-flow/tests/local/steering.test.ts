@@ -383,6 +383,12 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	expect(conflictPrompt).toContain("GIT_EDITOR=true git rebase --continue");
 	expect(conflictPrompt).toContain("UNTRUSTED_CONFLICT_DATA");
 	expect(conflictPrompt).toContain("/feat-flow-sync abort");
+	const autoResumeDeliveryPrompt = buildStagePrompt(baseView({
+		pendingGate: { kind: "delivery", candidateDigest: "d".repeat(64), afterSliceId: null, summary: "ready" },
+		finishContinuation: { requestedAtRevision: 2, remainingAutoRetries: 3 },
+	}), undefined, "/packs/m");
+	expect(autoResumeDeliveryPrompt).toContain("armed for auto-resume");
+	expect(buildStageWidget(baseView(), undefined, { runningCommand: "finish", helperProgress: "⏳ [2/3] 独立 CR 进行中（已用 45s · 第 3 轮）" }).lines[1]).toContain("第 3 轮");
 	const hardCutoffPrompt = buildStagePrompt(baseView(), { tokens: 76_000, contextWindow: 100_000, percent: 76 }, "/packs/m");
 	expect(hardCutoffPrompt).toContain("HARD CONTEXT CUTOFF");
 	expect(hardCutoffPrompt).toContain("Do NOT attempt tests or git commits");

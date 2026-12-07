@@ -17,6 +17,7 @@ export interface StageWidgetStatus {
 	autoResuming?: boolean;
 	runningCommand?: "approve" | "finish" | "finishReopen" | "sync" | "reopen" | null;
 	wakingStage?: string | null;
+	helperProgress?: string | null;
 }
 
 export interface StageWidgetView {
@@ -91,12 +92,14 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 		line2 = status.runningCommand === "approve"
 			? "⏳ 正在执行 /feat-flow-approve：校验方案冷读与状态，请勿重复输入…"
 			: status.runningCommand === "finish"
-				? "⏳ 正在执行 /feat-flow-finish：同步基线 → 独立CR → 建PR…"
+				? (status.helperProgress || "⏳ 正在执行 /feat-flow-finish：同步基线 → 独立CR → 建PR…")
 				: status.runningCommand === "finishReopen"
 					? "⏳ 正在执行 /feat-flow-finish reopen：解锁交付门并退回实施阶段…"
 					: status.runningCommand === "sync"
 						? "⏳ 正在执行 /feat-flow-sync：拉取并变基到最新基线…"
 						: "⏳ 正在执行 /feat-flow-start reopen：整理工作区并退回对齐…";
+	} else if (status?.helperProgress) {
+		line2 = status.helperProgress;
 	} else if (status?.wakingStage) {
 		line2 = status.wakingStage;
 	} else if (view.readiness === "blocked") {
@@ -329,9 +332,12 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 			].join("\n");
 		}
 		if (gateKind === "delivery") {
+			const autoResumeLine = (view.finishContinuation?.remainingAutoRetries ?? 0) > 0
+				? "A prior `/feat-flow-finish` request is armed for auto-resume: once you finish your response, delivery will continue automatically without asking the user to re-type `/feat-flow-finish`."
+				: "tell the user to type `/feat-flow-finish` (or `/feat-flow-approve`) when ready to sync, run independent CR, push, and open the PR.";
 			return [
 				`[feat-flow · Delivery Gate Pending · ${view.runId}]`,
-				`All slices are complete. Summarize changes, architecture maintenance check result (updated & committed vs none needed), and verified test output, invite questions in chat, and tell the user to type \`/feat-flow-finish\` (or \`/feat-flow-approve\`) when ready to sync, run independent CR, push, and open the PR. Repo code writes (\`edit\`/\`write\`) stay locked, while \`bash\` commands (\`pnpm dev\`, logs, diagnostics, tests) remain allowed; \`/feat-flow-finish\` enforces a clean git tree and re-reviews any new HEAD. If the user requests any code or doc edits before opening the PR, immediately call ${STEERING_INTENT_HINTS.cancelDelivery} (or tell them \`/feat-flow-finish reopen\`) to unlock implementation without manual workarounds.`,
+				`All slices are complete. Summarize changes, architecture maintenance check result (updated & committed vs none needed), and verified test output, invite questions in chat, and ${autoResumeLine} Repo code writes (\`edit\`/\`write\`) stay locked, while \`bash\` commands (\`pnpm dev\`, logs, diagnostics, tests) remain allowed; \`/feat-flow-finish\` enforces a clean git tree and re-reviews any new HEAD. If the user requests any code or doc edits before opening the PR, immediately call ${STEERING_INTENT_HINTS.cancelDelivery} (or tell them \`/feat-flow-finish reopen\`) to unlock implementation without manual workarounds.`,
 				jit,
 			].join("\n");
 		}

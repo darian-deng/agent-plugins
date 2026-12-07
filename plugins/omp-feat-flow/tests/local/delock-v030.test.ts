@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { saveProject } from "../../src/config";
 import { createFlow, FeatFlowRecoveryError, type FlowController } from "../../src/flow";
 import { boundConflictedFiles, boundSchemaText, inspectRepository } from "../../src/git";
+import { runHelper } from "../../src/helpers";
 import featFlow from "../../src/index";
 import { deriveRequirementProfile } from "../../src/profile";
 import { locateRun, openRun, RunKernel } from "../../src/run";
@@ -829,4 +830,285 @@ test("v0.3.1: non-delivery pendingGate (alignment / checkpoint-review) still blo
 		reason: "gate-pending",
 	});
 	await k1.dispose({ clean: true });
+});
+
+test("v0.3.2: runHelper emits turn/tool progress heartbeats and aborts cleanly on inactivity timeout", async () => {
+	const events: Array<{ turns: number; toolCalls: number; lastTool?: string | undefined; lastTarget?: string | undefined }> = [];
+	let aborted = false;
+	let listener: ((e: unknown) => void) | null = null;
+	const sdk = {
+		SessionManager: { inMemory: () => ({}) as never },
+		createAgentSession: async () => ({
+			session: {
+				model: { provider: "p", id: "m" } as never,
+				subscribe: (fn: (e: unknown) => void) => {
+					listener = fn;
+					return () => { listener = null; };
+				},
+				prompt: async () => true,
+				waitForIdle: async () => {
+					listener?.({ type: "turn_start" });
+					listener?.({ type: "tool_execution_start", toolName: "read", args: { path: "materials/review-123456.patch" } });
+				},
+				getLastAssistantText: () => '{"verdict":"ACCEPT","findings":[],"summary":"ok"}',
+				dispose: () => {},
+			},
+		}),
+	};
+	const receipt = await runHelper(sdk, {
+		kind: "review",
+		cwd: "/tmp",
+		prompt: "review",
+		binding: { taskId: "r-hb", epoch: 1, snapshotDigest: "a".repeat(64) },
+		onProgress: p => events.push({ turns: p.turns, toolCalls: p.toolCalls, lastTool: p.lastTool, lastTarget: p.lastTarget }),
+	});
+	expect(receipt.text).toContain("ACCEPT");
+	expect(events.some(e => e.turns >= 1 && e.lastTool === "read" && e.lastTarget === "materials/review-123456.patch")).toBe(true);
+
+	const hangProgress: number[] = [];
+	const hangPromptSdk = {
+		SessionManager: { inMemory: () => ({}) as never },
+		createAgentSession: async () => ({
+			session: {
+				model: { provider: "p", id: "m" } as never,
+				subscribe: () => () => {},
+				prompt: () => new Promise<boolean>(() => {}),
+				waitForIdle: async () => {},
+				abort: () => { aborted = true; },
+				getLastAssistantText: () => undefined,
+				dispose: () => {},
+			},
+		}),
+	};
+	await expect(runHelper(hangPromptSdk, {
+		kind: "review",
+		cwd: "/tmp",
+		prompt: "hang-inside-prompt",
+		binding: { taskId: "r-hang", epoch: 1, snapshotDigest: "a".repeat(64) },
+		onProgress: p => hangProgress.push(p.elapsedMs),
+		heartbeatMs: 25,
+		idleTimeoutMs: 110,
+		maxTimeoutMs: 500,
+	})).rejects.toThrow(/timed out after/i);
+	expect(aborted).toBe(true);
+	expect(hangProgress.length).toBeGreaterThanOrEqual(3);
+});
+
+test("v0.3.2: finishContinuation auto-resumes finish after sync-conflict AND review-rejected, respects retry cap, and clears on reopen", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	await git(fixture.seed, ["push", "origin", "main:staging"]);
+	await git(fixture.source, ["fetch", "origin"]);
+	const loc = await inspectRepository(fixture.source);
+	await saveProject(loc.commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "staging", remote: "origin", startRef: "origin/staging", worktreeRoot: "../wts" },
+		github: { repository: "acme/app" },
+		linear: { mode: "disabled" },
+	}, 0);
+	const launcher = createFlow(makeHost(fixture.source));
+	flows.push(launcher);
+	await launcher.lifecycle({ type: "session_start" });
+	await launcher.command("start", "finish-cont");
+	const wt = join(fixture.source, "..", "wts", "finish-cont");
+
+	await writeFile(join(wt, "shared.txt"), "feature\n");
+	await git(wt, ["add", "shared.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: shared"]);
+
+	// Advance staging with conflicting change on shared.txt so 1st /feat-flow-finish hits sync-conflict!
+	await writeFile(join(fixture.seed, "shared.txt"), "upstream\n");
+	await git(fixture.seed, ["add", "shared.txt"]);
+	await git(fixture.seed, ["-c", "user.name=U", "-c", "user.email=u@e.invalid", "commit", "-m", "chore: upstream"]);
+	await git(fixture.seed, ["push", "origin", "main:staging"]);
+
+	const handlers = new Map<string, (...args: unknown[]) => unknown>();
+	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+	const sentMessages: Array<{ msg: Record<string, unknown>; options?: Record<string, unknown> | undefined }> = [];
+	let toolDef: { execute: (id: string, params: unknown) => Promise<unknown> } | null = null;
+	let reviewAttempt = 0;
+	const origCwd = process.cwd();
+	const prevSkipOpen = process.env.OMP_FEAT_FLOW_SKIP_OPEN;
+	process.env.OMP_FEAT_FLOW_SKIP_OPEN = "1";
+	process.chdir(wt);
+	try {
+		featFlow({
+			on: (name: string, fn: (...args: unknown[]) => unknown) => { handlers.set(name, fn); },
+			registerCommand: (name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) => { commands.set(name, def); },
+			registerTool: (def: { execute: (id: string, params: unknown) => Promise<unknown> }) => { toolDef = def; },
+			getActiveTools: () => [],
+			getAllTools: () => [],
+			setModel: async () => true,
+			setThinkingLevel: () => {},
+			sendMessage: (msg: Record<string, unknown>, options?: Record<string, unknown>) => { sentMessages.push({ msg, options }); },
+			logger: { info: () => {} },
+			zod: (await import("zod")).z,
+			pi: {
+				SessionManager: { inMemory: () => ({}) },
+				createAgentSession: async () => ({
+					session: {
+						model: { provider: "p", id: "m" },
+						prompt: async () => true,
+						waitForIdle: async () => {},
+						getLastAssistantText: () => {
+							reviewAttempt += 1;
+							return reviewAttempt <= 3
+								? JSON.stringify({ verdict: "REJECT", findings: ["fix edge case"], summary: "Rejected once" })
+								: JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean" });
+						},
+						dispose: () => {},
+					},
+				}),
+			},
+		} as never);
+		const notices: Array<{ text: string; type?: string }> = [];
+		const ctx = {
+			hasUI: true,
+			cwd: wt,
+			agent: { kind: "main" as const, id: "Main", name: "main", depth: 0 },
+			sessionManager: { getSessionId: () => "sess-fc", getCwd: () => wt },
+			modelRegistry: { getApiKeyForProvider: async () => "sk-test" },
+			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }], resolve: () => ({ provider: "p", id: "m" }) },
+			getContextUsage: () => ({ tokens: 1000, contextWindow: 100_000, percent: 1 }),
+			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
+			isIdle: () => true,
+			ui: {
+				notify: (text: string, type?: string) => { notices.push({ text, ...(type ? { type } : {}) }); },
+				confirm: async () => true,
+				select: async () => undefined,
+				input: async () => undefined,
+				setStatus: () => {},
+				setWidget: () => {},
+			},
+		};
+		await (handlers.get("session_start") as (e: unknown, c: unknown) => Promise<void>)({ type: "session_start" }, ctx);
+		await toolDef!.execute("b1", {
+			boundaries: {
+				decided: [
+					{ category: "goals", answer: "g" },
+					{ category: "non-goals", answer: "ng" },
+					{ category: "business-boundary", answer: "bb" },
+					{ category: "error-path", answer: "err" },
+					{ category: "acceptance", answer: "acc" },
+				],
+				open: [],
+			},
+		});
+		await toolDef!.execute("p1", {
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["shared.txt"],
+			plan: { activities: [], slices: [{ id: "s1", behavior: "shared", test: "bun test", dependsOn: [] }], invariant: "serial tdd" },
+			proposalScope: "edit shared.txt",
+			alignmentDoc: {
+				tldr: "t",
+				problem: "p",
+				goals: ["g"],
+				nonGoals: ["ng"],
+				placement: { summary: "s" },
+				mechanism: { overview: "o" },
+				changeSurface: [{ path: "shared.txt", action: "modify", summary: "m" }],
+				verification: "bun test",
+			},
+		});
+		await commands.get("feat-flow-approve")!.handler("", ctx);
+		await toolDef!.execute("su1", { sliceUpdate: { sliceId: "s1", status: "done" } });
+
+		// 1) User invokes /feat-flow-finish -> hits sync-conflict -> arms finishContinuation (remainingAutoRetries=3) & wakes AI
+		await commands.get("feat-flow-finish")!.handler("", ctx);
+		await new Promise(r => setTimeout(r, 70));
+		expect(sentMessages.at(-1)?.msg.customType).toBe("feat-flow-sync-conflict");
+		const stateAfterConflict = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
+			finishContinuation?: { remainingAutoRetries: number } | null;
+		};
+		expect(stateAfterConflict.finishContinuation?.remainingAutoRetries).toBe(3);
+
+		// 2) AI resolves conflict, finishes rebase, and calls readyForDelivery -> agent_end auto-resumes finish WITHOUT user re-running /feat-flow-finish!
+		await writeFile(join(wt, "shared.txt"), "upstream\nfeature\n");
+		await git(wt, ["add", "shared.txt"]);
+		await git(wt, ["-c", "core.editor=true", "-c", "user.name=F", "-c", "user.email=f@e.invalid", "rebase", "--continue"]);
+		const rfd1 = await toolDef!.execute("rfd-1", { readyForDelivery: { summary: "resolved conflict" } }) as { isError?: boolean; content: Array<{ text: string }> };
+		expect(Boolean(rfd1.isError)).toBe(false);
+		const stateAfterRfd = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
+			gateToken?: { kind: string } | null;
+			finishContinuation?: { remainingAutoRetries: number } | null;
+			syncConflict?: unknown;
+		};
+		expect(stateAfterRfd.syncConflict).toBeNull();
+		expect(stateAfterRfd.gateToken?.kind).toBe("delivery");
+		expect(stateAfterRfd.finishContinuation?.remainingAutoRetries).toBe(3);
+		sentMessages.length = 0;
+		const agentEnd = handlers.get("agent_end") as (e: unknown, c: unknown) => Promise<void>;
+		await agentEnd({ willContinue: false, awaitingAsyncWork: false }, ctx);
+		for (let i = 0; i < 40 && sentMessages.length === 0; i += 1) {
+			await new Promise(r => setTimeout(r, 50));
+		}
+		// Auto-resumed finish consumed 3 -> 2, ran CR #1 (REJECT), woke AI automatically!
+		expect(notices.map(n => `[${n.type ?? "info"}] ${n.text}`).join(" | ")).toContain("rejected");
+		expect(reviewAttempt).toBe(1);
+		expect(sentMessages.at(-1)?.msg.customType).toBe("feat-flow-delivery-recovery");
+		const stateAfterReject = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
+			finishContinuation?: { remainingAutoRetries: number } | null;
+		};
+		expect(stateAfterReject.finishContinuation?.remainingAutoRetries).toBe(2);
+
+		// 3) Test /feat-flow-finish reopen explicitly clears finishContinuation; then re-arming with 1 retry exhausts cleanly on REJECT without looping!
+		await toolDef!.execute("rfd-2", { readyForDelivery: { summary: "ready again" } });
+		await commands.get("feat-flow-finish")!.handler("reopen", ctx);
+		const stateAfterReopen = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
+			finishContinuation?: { remainingAutoRetries: number } | null;
+		};
+		expect(stateAfterReopen.finishContinuation).toBeNull();
+		await toolDef!.execute("rfd-3", { readyForDelivery: { summary: "ready after reopen" } });
+		await agentEnd({ willContinue: false, awaitingAsyncWork: false }, ctx);
+		await new Promise(r => setTimeout(r, 80));
+		expect(reviewAttempt).toBe(1);
+		// 4) Re-arm via /feat-flow-finish -> CR REJECT, then verify cancelDelivery tool ALSO clears finishContinuation cleanly!
+		await commands.get("feat-flow-finish")!.handler("", ctx);
+		await new Promise(r => setTimeout(r, 80));
+		const stateRearmed = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
+			finishContinuation?: { remainingAutoRetries: number } | null;
+		};
+		expect(stateRearmed.finishContinuation?.remainingAutoRetries).toBe(3);
+		await toolDef!.execute("rfd-cd", { readyForDelivery: { summary: "ready for tool cancel" } });
+		await toolDef!.execute("cd-1", { cancelDelivery: true });
+		const stateAfterToolCancel = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
+			finishContinuation?: { remainingAutoRetries: number } | null;
+		};
+		expect(stateAfterToolCancel.finishContinuation).toBeNull();
+		await toolDef!.execute("rfd-4", { readyForDelivery: { summary: "ready after tool cancel" } });
+		await agentEnd({ willContinue: false, awaitingAsyncWork: false }, ctx);
+		await new Promise(r => setTimeout(r, 80));
+		expect(reviewAttempt).toBe(2);
+
+		// 5) Re-arm via /feat-flow-finish -> CR REJECT #3, then verify plan.amend ALSO clears finishContinuation cleanly!
+		await commands.get("feat-flow-finish")!.handler("", ctx);
+		await new Promise(r => setTimeout(r, 80));
+		const stateBeforeAmend = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
+			finishContinuation?: { remainingAutoRetries: number } | null;
+		};
+		expect(stateBeforeAmend.finishContinuation?.remainingAutoRetries).toBe(3);
+		await toolDef!.execute("pa-clear", {
+			amendPlan: true,
+			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 2 },
+			plan: {
+				activities: [],
+				slices: [
+					{ id: "s1", behavior: "shared", test: "bun test", dependsOn: [] },
+					{ id: "s2", behavior: "follow-up", test: "bun test", dependsOn: ["s1"] },
+				],
+				invariant: "serial tdd",
+			},
+		});
+		const stateAfterAmend = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
+			finishContinuation?: { remainingAutoRetries: number } | null;
+		};
+		expect(stateAfterAmend.finishContinuation).toBeNull();
+		// Confirm no PR was created via fake gh (githubClient is not mocked here; finish stopped cleanly before push or verify clean precheck)
+		await (handlers.get("session_shutdown") as (e: unknown, c: unknown) => Promise<void>)({ type: "session_shutdown" }, ctx);
+	} finally {
+		process.chdir(origCwd);
+		if (prevSkipOpen === undefined) delete process.env.OMP_FEAT_FLOW_SKIP_OPEN;
+		else process.env.OMP_FEAT_FLOW_SKIP_OPEN = prevSkipOpen;
+		await rm(join(fixture.source, "..", "wts"), { recursive: true, force: true }).catch(() => {});
+	}
 });

@@ -111,6 +111,7 @@ export interface NativeHost {
 	readonly buildId: string;
 	agentKind?: () => "main" | "sub";
 	notify(text: string, type?: "info" | "warning" | "error"): void;
+	setProgress?: (text: string | null) => void;
 	modelStatus(): Promise<ModelStatus>;
 	confirm(title: string, message: string): Promise<boolean>;
 	ui?: OnboardingUI;

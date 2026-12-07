@@ -546,6 +546,22 @@ export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; 
 						`Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "uncommitted or post-slice HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); run /feat-flow-finish to deliver.`,
 						"warning",
 					);
+					return false;
+				}
+				const cont = view.finishContinuation;
+				if (cont && cont.remainingAutoRetries > 0 && view.readiness === "ready") {
+					const inFlightWrites = reconcileAsyncWriteJobs(rt);
+					if (inFlightWrites.blocked || rt.deliveryOrSyncInFlight) {
+						return false;
+					}
+					const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain=v1", "-uall"])).trim();
+					const slicesDone = !view.plan || view.plan.slices.every(s => s.status === "done");
+					if (!dirty && slicesDone) {
+						await rt.live.kernel.apply({ kind: "finishContinuation.consume" }, rt.live.binding);
+						rt.host.notify("⏳ 阻塞项已修复，自动继续执行 /feat-flow-finish 交付检查…", "info");
+						await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => executeFinish(rt, { autoResumed: true }));
+						return true;
+					}
 				}
 				return false;
 			}

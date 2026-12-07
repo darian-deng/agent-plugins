@@ -251,6 +251,10 @@ export interface WorkspaceState {
 	handoff: string;
 }
 
+export interface FinishContinuationState {
+	requestedAtRevision: number;
+	remainingAutoRetries: number;
+}
 export interface RunView {
 	schemaVersion: 2;
 	runId: string;
@@ -304,6 +308,7 @@ export interface RunView {
 	syncContext: SyncContextState | null;
 	syncConflict: SyncConflictState | null;
 	lastRecoveryNotice: LastRecoveryNotice | null;
+	finishContinuation?: FinishContinuationState | null;
 	contextWrapUp: ContextWrapUp | null;
 	handoff: RunHandoff | null;
 	proofs: ProofRecord[];
@@ -374,6 +379,9 @@ export type RunInput =
 	| { kind: "knowledge.cancel" }
 	| { kind: "returnToImplementation"; reason?: string }
 	| { kind: "completeDelivery"; deliveredAt?: string }
+	| { kind: "finishContinuation.arm"; remainingAutoRetries?: number }
+	| { kind: "finishContinuation.consume" }
+	| { kind: "finishContinuation.clear" }
 	| { kind: "reopenAlignment" }
 	| { kind: "sync"; previousIntegrationSha: string; newIntegrationSha: string }
 	| { kind: "restore" };
@@ -618,6 +626,10 @@ const lastRecoveryNoticeSchema: z.ZodType<LastRecoveryNotice> = z.object({
 	deliveryGateEpoch: z.number().int().nonnegative(),
 }).strict();
 
+const finishContinuationSchema: z.ZodType<FinishContinuationState> = z.object({
+	requestedAtRevision: z.number().int().nonnegative(),
+	remainingAutoRetries: z.number().int().min(0).max(5),
+}).strict();
 const resolvedProjectSchema: z.ZodType<ResolvedProject, z.ZodTypeDef, unknown> = z.object({
 	config: projectConfigSchemaV2,
 	revision: z.number().int().nonnegative(),
@@ -684,6 +696,7 @@ const stateSchemaV2: z.ZodType<RunState, z.ZodTypeDef, unknown> = z.object({
 	syncContext: syncContextSchema.nullable().default(null),
 	syncConflict: syncConflictSchema.nullable().optional().default(null),
 	lastRecoveryNotice: lastRecoveryNoticeSchema.nullable().optional().default(null),
+	finishContinuation: finishContinuationSchema.nullable().optional().default(null),
 	contextWrapUp: contextWrapUpSchema.nullable(),
 	handoff: handoffSchema.nullable(),
 	proofs: z.array(proofSchema).max(64),
@@ -766,6 +779,9 @@ const inputSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("knowledge.cancel") }).strict(),
 	z.object({ kind: z.literal("returnToImplementation"), reason: z.string().optional() }).strict(),
 	z.object({ kind: z.literal("completeDelivery"), deliveredAt: z.string().optional() }).strict(),
+	z.object({ kind: z.literal("finishContinuation.arm"), remainingAutoRetries: z.number().int().min(1).max(5).optional() }).strict(),
+	z.object({ kind: z.literal("finishContinuation.consume") }).strict(),
+	z.object({ kind: z.literal("finishContinuation.clear") }).strict(),
 	z.object({ kind: z.literal("reopenAlignment") }).strict(),
 	z.object({ kind: z.literal("bindIssue"), issue: z.string().regex(/^[A-Z][A-Z0-9]+-\d+$/), issueId: z.string().nullable().optional() }).strict(),
 	z.object({ kind: z.literal("workspace.record"), workspace: workspaceSchema.nullable() }).strict(),
@@ -908,6 +924,7 @@ function migrateV1ToV2(raw: Record<string, unknown>): RunState {
 		syncContext: null,
 		syncConflict: null,
 		lastRecoveryNotice: null,
+		finishContinuation: null,
 		contextWrapUp: null,
 		handoff: null,
 		proofs: (raw.proofs as ProofRecord[] | undefined) ?? [],
@@ -1043,6 +1060,7 @@ export async function provisionRun(input: ProvisionInput): Promise<RunState> {
 			syncContext: null,
 			syncConflict: null,
 			lastRecoveryNotice: null,
+			finishContinuation: null,
 			contextWrapUp: null,
 			handoff: null,
 			proofs: [],
@@ -1379,6 +1397,7 @@ export class RunKernel {
 			syncContext: null,
 			syncConflict: null,
 			lastRecoveryNotice: null,
+			finishContinuation: null,
 			contextWrapUp: null,
 			handoff: null,
 			proofs: [],
@@ -1603,6 +1622,7 @@ export class RunKernel {
 						if (state.gateToken?.kind === "delivery") state.gateToken = null;
 						if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
 						state.deliveryGateEpoch += 1;
+						state.finishContinuation = null;
 					} else if (intent.kind === "knowledge.cancel") {
 						if (state.phase !== "alignment" || !state.knowledgeCandidate || state.pendingGate?.kind !== "knowledge-approval") {
 							throw new Error("No pending knowledge approval gate to cancel.");
@@ -1755,6 +1775,7 @@ export class RunKernel {
 								scopeAfter,
 							},
 						].slice(-32);
+						state.finishContinuation = null;
 					} else if (intent.kind === "plan") {
 						if (state.phase !== "alignment" || state.approvedScope) throw new Error("Plan can only change while the design is unapproved.");
 						if (state.pendingGate && state.pendingGate.kind !== "plan-approval") {
@@ -1894,6 +1915,7 @@ export class RunKernel {
 							state.pendingGate = null;
 							state.gateToken = null;
 						}
+						state.finishContinuation = null;
 					} else if (intent.kind === "slice.update") {
 						if (state.phase !== "implementation" || !state.plan) throw new Error("Slices can only update during implementation with an active plan.");
 						if (state.pendingGate) throw new Error(`Cannot update slices while gate "${state.pendingGate.kind}" is pending.`);
@@ -2133,6 +2155,7 @@ export class RunKernel {
 					if (state.gateToken?.kind === "delivery") state.gateToken = null;
 					if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
 					state.deliveryGateEpoch += 1;
+					state.finishContinuation = null;
 					break;
 				}
 				case "delivery.reopen": {
@@ -2154,6 +2177,7 @@ export class RunKernel {
 					if (state.gateToken?.kind === "delivery") state.gateToken = null;
 					if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
 					state.deliveryGateEpoch += 1;
+					if (request.reason === "user-reopen") state.finishContinuation = null;
 					if (request.recoveryNotice) {
 						state.lastRecoveryNotice = {
 							kind: request.recoveryNotice.kind,
@@ -2177,6 +2201,7 @@ export class RunKernel {
 					state.deliveredAt = request.deliveredAt ?? new Date().toISOString();
 					state.pendingGate = null;
 					state.gateToken = null;
+					state.finishContinuation = null;
 					break;
 				}
 				case "reopenAlignment": {
@@ -2209,6 +2234,7 @@ export class RunKernel {
 					state.syncContext = null;
 					state.syncConflict = null;
 					state.lastRecoveryNotice = null;
+					state.finishContinuation = null;
 					state.contextWrapUp = null;
 					state.currentTask = null;
 					break;
@@ -2522,6 +2548,27 @@ export class RunKernel {
 					}
 					state.readiness = "ready";
 					state.waitingReason = null;
+					break;
+				}
+				case "finishContinuation.arm": {
+					if (state.phase !== "implementation") throw new Error("Finish continuation can only be armed during implementation.");
+					state.finishContinuation = {
+						requestedAtRevision: state.revision,
+						remainingAutoRetries: request.remainingAutoRetries ?? 3,
+					};
+					break;
+				}
+				case "finishContinuation.consume": {
+					if (state.finishContinuation && state.finishContinuation.remainingAutoRetries > 0) {
+						state.finishContinuation = {
+							...state.finishContinuation,
+							remainingAutoRetries: state.finishContinuation.remainingAutoRetries - 1,
+						};
+					}
+					break;
+				}
+				case "finishContinuation.clear": {
+					state.finishContinuation = null;
 					break;
 				}
 			}

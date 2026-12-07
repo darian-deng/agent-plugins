@@ -302,7 +302,7 @@
   <div class="story"><b>场景故事：</b>最后一个切片完成、架构保养（若有）也已干净提交到分支后，AI 核验工作区干净并跑完终态校验，随后调用 <code>readyForDelivery</code>，Gate 2 确认框弹出（仅当 Small 级在 Gate 1 经人工勾选自动交付、且此刻终态 <code>HEAD</code> 经宿主二次复核干净、全切片完成、测试通过且改动 100% 落在 <code>declaredFiles</code> 内时才会直通交付）。</div>
   <ol class="steps">
     <li><b>准入硬核验与前置预检：</b>不管是弹出 Gate 2 确认还是开发者直接敲 <code>/feat-flow-finish</code>，插件首先校验：若有计划则<b>全部切片必须为 <code>done</code></b>、工作区必须干净、且前置条件（<code>github.repository</code>、<code>linear.mode === "required"</code> 的单号与凭据）完备——所有预检都在状态机切入 <code>delivery</code> <b>之前</b>完成，避免缺配置时把 run 卡死在不可编辑的交付态。</li>
-    <li><b>先 Sync 再封存 Diff 派审（含设计契约对照）：</b>先把最新远端 <code>prBase</code> 变基进来（若基线前进，旧基线上的审查 proof 会立刻失效；若启用了 <code>autoDeliver</code> 且变基改写了 <code>HEAD</code>，自动吊销直通并退回人工验证确认）。随后把完整差异封存到 <code>materials/review-&lt;head12&gt;.patch</code>，派发完全隔离的 <code>reviewer</code> 会话（注入经 <code>realpath</code> 校验 containment 后的项目词汇表、规范文档，<b>以及批准方案中的 Goals / Non-Goals / Contracts / Failure Modes 与完整变动文件清单</b>）执行严格 JSON 规范+规格双轴评审。若 Gate 1 开启了 <b>Security Review</b> 或 <b>Performance Review</b>，同步执行独立的阻塞级安全/性能审计。任何拒绝或格式违规均无损留在 <code>implementation</code> 阶段，修改提交后再重跑 <code>/feat-flow-finish</code> 即可。</li>
+    <li><b>先 Sync 再封存 Diff 派审（实时心跳 + 超时兜底 + 断点续推）：</b>先把最新远端 <code>prBase</code> 变基进来（若基线前进，旧基线上的审查 proof 会立刻失效；若启用了 <code>autoDeliver</code> 且变基改写了 <code>HEAD</code>，自动吊销直通并退回人工验证确认）。随后把完整差异封存到 <code>materials/review-&lt;head12&gt;.patch</code>，派发完全隔离的 <code>reviewer</code> 会话（注入经 <code>realpath</code> 校验 containment 后的项目词汇表、规范文档，<b>以及批准方案中的 Goals / Non-Goals / Contracts / Failure Modes 与完整变动文件清单</b>）执行严格 JSON 规范+规格双轴评审（<code>runHelper</code> 订阅隔离会话事件，实时把当前工具/轮次/已耗时心跳刷新到顶部进度条与 60 秒日志提示，并带无活动/总时长超时保护，避免大补丁看似假死）。若 Gate 1 开启了 <b>Security Review</b> 或 <b>Performance Review</b>，同步执行独立的阻塞级安全/性能审计。若开发者已运行过 <code>/feat-flow-finish</code> 后遭遇变基冲突或 CR 驳回，AI 修复提交并再次调 <code>readyForDelivery</code> 后，内核通过持久化 <code>finishContinuation</code>（最多 3 次自动续跑保护）在回合结束自动续接交付检查，无需反复手输 <code>/feat-flow-finish</code>。</li>
     <li><b>锁定旧 Tip 的四步幂等交付事务：</b>进入 <code>delivery</code> 后，台账先持久钉死首次观测到的远端分支旧 tip（<code>expectedRemoteTip</code>），再按 <code>push → pr → linearState → linearComment</code> 分步落地回执（任一步持久化失败立即中止而不盲目推进下一外部副作用）：
       <ul class="steps">
         <li><b>开且仅开 1 个同仓 PR：</b>在证明 <code>remoteSha === HEAD</code> 后按同仓（<code>!isCrossRepository</code>）+ 分支 + <code>prBase</code> + <code>OPEN</code> 匹配现有 PR（免受 GitHub <code>headRefOid</code> 短暂索引延迟导致重复建 PR 的坑）；</li>
@@ -437,7 +437,7 @@
   </table>
 </section>
 
-<footer>omp-feat-flow v0.3.1 · 严格对照最新源码编写</footer>
+<footer>omp-feat-flow v0.3.2 · 严格对照最新源码编写</footer>
 </div>
 </body>
 </html>

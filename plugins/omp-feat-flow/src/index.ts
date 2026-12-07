@@ -142,7 +142,9 @@ export default function featFlow(pi: ExtensionAPI): void {
 	let autoResuming = false;
 	let runningCommand: "approve" | "finish" | "finishReopen" | "sync" | "reopen" | null = null;
 	let wakingStage: string | null = null;
+	let helperProgress: string | null = null;
 	let inFlightCommand: string | null = null;
+	let deferredDeliveryAutoResume = false;
 	let lastApprovedAt = 0;
 	let wakeScheduledKey: string | null = null;
 	let disposed = false;
@@ -181,7 +183,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 	const refreshUI = (ctx: ExtensionContext | null): void => {
 		if (!ctx || agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
 		ctx.ui.setStatus("feat-flow", undefined);
-		const widget = controller().stageWidget({ awaitingManualContinue, autoResuming, runningCommand, wakingStage });
+		const widget = controller().stageWidget({ awaitingManualContinue, autoResuming, runningCommand, wakingStage, helperProgress });
 		if (!widget) {
 			ctx.ui.setWidget("feat-flow-stage", undefined);
 			return;
@@ -323,6 +325,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 			notify: (text, type) => {
 				pi.logger.info(text);
 				if (context?.hasUI) context.ui.notify(text, type);
+			},
+			setProgress: text => {
+				helperProgress = text;
+				refreshUI(context);
 			},
 			modelStatus,
 			ui: {
@@ -665,24 +671,20 @@ export default function featFlow(pi: ExtensionAPI): void {
 		}
 	};
 
-	pi.on("agent_end", (event, ctx) => {
+	const scheduleDeliveryAutoResume = (ctx: ExtensionContext): void => {
 		if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
-		if (flow) {
-			flow.clearForegroundWriteTools();
-			if (typeof ctx.getAsyncJobSnapshot === "function") {
-				flow.reconcileAsyncJobs(ctx.getAsyncJobSnapshot());
-			}
-		}
-		if (event.willContinue || event.awaitingAsyncWork) return;
 		const view = controller().context().view;
 		const token = controller().context().gateToken;
 		const scheduledSessionId = sessionId;
-		// Never hijack the terminal with unsolicited modals; only silent small-tier auto-deliver runs automatically.
+		// Never hijack the terminal with unsolicited modals; only silent small-tier auto-deliver or armed finishContinuation runs automatically.
 		const eligibleAutoDeliver = token?.kind === "delivery"
 			&& view?.autoDeliverGrant?.grantedByHuman === true
 			&& !view.autoDeliverGrant.revoked
 			&& view.autoDeliverGrant.candidateDigest === view.approvedScope?.digest;
-		if (!token || !eligibleAutoDeliver || promptedGateId === token.id) {
+		const eligibleFinishContinuation = token?.kind === "delivery"
+			&& view?.readiness === "ready"
+			&& (view?.finishContinuation?.remainingAutoRetries ?? 0) > 0;
+		if (!token || (!eligibleAutoDeliver && !eligibleFinishContinuation) || promptedGateId === token.id) {
 			refreshUI(ctx);
 			return;
 		}
@@ -691,19 +693,47 @@ export default function featFlow(pi: ExtensionAPI): void {
 			if (disposed || !ctx.isIdle() || sessionId !== scheduledSessionId || flow !== activeCtrl) return;
 			const liveToken = activeCtrl.context().gateToken;
 			if (!liveToken || liveToken.id !== token.id || liveToken.contextEpoch !== token.contextEpoch || promptedGateId === token.id) return;
+			if (inFlightCommand) {
+				deferredDeliveryAutoResume = true;
+				return;
+			}
+			deferredDeliveryAutoResume = false;
 			promptedGateId = token.id;
+			inFlightCommand = "feat-flow-finish";
+			runningCommand = "finish";
+			refreshUI(ctx);
 			void activeCtrl.decideGate({ tokenId: token.id, silentAuto: true })
 				.then(decided => {
+					if (inFlightCommand === "feat-flow-finish") inFlightCommand = null;
+					runningCommand = null;
+					helperProgress = null;
 					if (!decided) {
 						promptedGateId = null;
 						const afterToken = activeCtrl.context().gateToken;
 						if (afterToken && afterToken.id === token.id) {
 							ctx.ui.notify(deferHint(token.kind), "info");
 						}
+					} else {
+						const afterSnap = activeCtrl.context();
+						const afterView = afterSnap.view;
+						if (afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "delivered") {
+							wakingStage = "✓ PR 已创建，正在启动 AI 执行 Linear 收尾与汇总…";
+							scheduleWakeTurn(
+								ctx,
+								activeCtrl,
+								`post-delivery:${afterSnap.runId}:${afterView.revision}`,
+								"feat-flow-post-delivery",
+								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与结果汇总，并在结束后提醒用户可运行 /feat-flow-finish close 关闭工作区。",
+								{ allowDelivered: true },
+							);
+						}
 					}
 					refreshUI(ctx);
 				})
 				.catch(err => {
+					if (inFlightCommand === "feat-flow-finish") inFlightCommand = null;
+					runningCommand = null;
+					helperProgress = null;
 					promptedGateId = null;
 					if (err instanceof FeatFlowRecoveryError) {
 						ctx.ui.notify(err.message, "warning");
@@ -720,6 +750,18 @@ export default function featFlow(pi: ExtensionAPI): void {
 					refreshUI(ctx);
 				});
 		});
+	};
+
+	pi.on("agent_end", (event, ctx) => {
+		if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
+		if (flow) {
+			flow.clearForegroundWriteTools();
+			if (typeof ctx.getAsyncJobSnapshot === "function") {
+				flow.reconcileAsyncJobs(ctx.getAsyncJobSnapshot());
+			}
+		}
+		if (event.willContinue || event.awaitingAsyncWork) return;
+		scheduleDeliveryAutoResume(ctx);
 	});
 
 	const registerSimpleCommand = (name: "status" | "start" | "approve" | "sync" | "finish" | "update") => {
@@ -919,7 +961,12 @@ export default function featFlow(pi: ExtensionAPI): void {
 				} finally {
 					inFlightCommand = null;
 					runningCommand = null;
+					helperProgress = null;
 					refreshUI(ctx);
+					if (deferredDeliveryAutoResume) {
+						deferredDeliveryAutoResume = false;
+						scheduleDeliveryAutoResume(ctx);
+					}
 				}
 			},
 		});
