@@ -58,7 +58,9 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 								bloat: [],
 								summary: "All 7 core sections clear.",
 							})
-							: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
+							: p.includes("Architecture Maintenance Check")
+								? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean." })
+								: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
 						dispose: () => {},
 					},
 				};
@@ -412,7 +414,9 @@ test("plan.amend preserves approvedScope on rejection/restart, enforces immutabl
 								bloat: [],
 								summary: "Clear.",
 							})
-							: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
+							: p.includes("Architecture Maintenance Check")
+								? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean." })
+								: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
 						dispose: () => {},
 					},
 				};
@@ -591,7 +595,9 @@ test("legacy autoDeliver grant revokes on post-sync rebase and reviewer/sec-perf
 								],
 								missing: [], contradictions: [], bloat: [], summary: "ok",
 							})
-							: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
+							: p.includes("Architecture Maintenance Check")
+								? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean." })
+								: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
 						dispose: () => {},
 					},
 				};
@@ -837,7 +843,9 @@ test("large diffs (>60KB) emit truncated/omitted file pointers to reviewer & sec
 								],
 								missing: [], contradictions: [], bloat: [], summary: "ok",
 							})
-							: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
+							: p.includes("Architecture Maintenance Check")
+								? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean." })
+								: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
 						dispose: () => {},
 					},
 				};

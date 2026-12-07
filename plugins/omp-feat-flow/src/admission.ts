@@ -385,8 +385,22 @@ const ALLOWED_FEATURE_PUSH_FLAGS: Record<string, true> = { "-u": true, "--set-up
 const GH_PR_READ_ONLY_SUBCOMMANDS: Record<string, true> = { list: true, ls: true, view: true, diff: true, status: true, checks: true };
 const MUTATING_HTTP_METHODS: Record<string, true> = { POST: true, PUT: true, PATCH: true, DELETE: true };
 const BLOCKED_GIT_REMOTE_SUBCOMMANDS: Record<string, true> = { add: true, "set-url": true, rename: true, remove: true, rm: true };
-const SHELL_WRAPPERS: Record<string, true> = { sh: true, bash: true, zsh: true, dash: true, ksh: true, env: true, command: true, nohup: true, eval: true, exec: true, xargs: true, sudo: true, time: true };
+const SHELL_WRAPPERS: Record<string, true> = {
+	sh: true, bash: true, zsh: true, dash: true, ksh: true, env: true, command: true,
+	builtin: true, nohup: true, eval: true, exec: true, xargs: true, sudo: true, time: true,
+	nice: true, ionice: true, setsid: true, timeout: true, stdbuf: true, watch: true, coproc: true, "!": true,
+};
 const REMOTE_MUTATION_HINT_RE = /\b(?:git\b[^;&|\n]*\bpush|send-pack|gh\b)\b/i;
+const DELIVERED_REMOTE_HINT_RE = /\b(?:git\b[^;&|\n]*(?:push|send-pack|remote|config|\$)|gh\s+\S+)/i;
+const DELIVERED_SAFE_GH_TOP_LEVEL: Record<string, true> = {
+	workflow: true, run: true, issue: true, release: true, cache: true, secret: true,
+	variable: true, auth: true, gist: true, label: true, config: true, status: true,
+	search: true, browse: true, help: true, completion: true, license: true, version: true,
+	repo: true,
+};
+const DELIVERED_SAFE_GH_REPO_SUBS: Record<string, true> = {
+	view: true, list: true, ls: true, clone: true, gitignore: true, license: true, credits: true,
+};
 const GH_GLOBAL_VALUE_FLAGS: Record<string, true> = { "-R": true, "--repo": true, "--hostname": true, "-H": true };
 const SUB_SENTINEL = "\u0000sub\u0000";
 const DYN_SENTINEL = "\u0000dyn\u0000";
@@ -411,6 +425,14 @@ const XARGS_SAFE_TAIL_COMMANDS: Record<string, true> = {
 };
 const EXEC_VALUE_FLAGS: Record<string, true> = { "-a": true };
 const EXEC_BOOL_FLAGS: Record<string, true> = { "-c": true, "-l": true };
+const TIMEOUT_VALUE_FLAGS: Record<string, true> = { "-k": true, "--kill-after": true, "-s": true, "--signal": true };
+const TIMEOUT_BOOL_FLAGS: Record<string, true> = { "--preserve-status": true, "-v": true, "--verbose": true, "--foreground": true };
+const NICE_VALUE_FLAGS: Record<string, true> = { "-n": true, "--adjustment": true };
+const IONICE_VALUE_FLAGS: Record<string, true> = { "-c": true, "--class": true, "-n": true, "--classdata": true, "-p": true, "--pid": true, "-P": true, "--pgid": true, "-u": true, "--uid": true };
+const STDBUF_VALUE_FLAGS: Record<string, true> = { "-i": true, "--input": true, "-o": true, "--output": true, "-e": true, "--error": true };
+const WATCH_VALUE_FLAGS: Record<string, true> = { "-n": true, "--interval": true, "-d": true, "--differences": true };
+const WATCH_BOOL_FLAGS: Record<string, true> = { "-b": true, "--beep": true, "-c": true, "--color": true, "-e": true, "--errexit": true, "-g": true, "--chgexit": true, "-p": true, "--precise": true, "-t": true, "--no-title": true, "-x": true, "--exec": true };
+const DELIVERED_GH_API_TARGET_RE = /(?:^|\/)(?:pulls|git\/refs|merges|merge-updates|graphql)(?:[/?#]|$)/i;
 const SHELL_GROUPING_HEADS: Record<string, true> = {
 	"{": true, "}": true, "(": true, ")": true,
 	if: true, then: true, elif: true, else: true, fi: true,
@@ -524,8 +546,9 @@ function isAllowedSingleFeaturePushSegment(tokens: string[], allowed?: AllowedFe
 	return allowedRefspecs.has(refspec);
 }
 
-function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boolean {
+function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0, mode: "full" | "delivered" = "full"): boolean {
 	if (tokens.length === 0) return false;
+	const hintRe = mode === "delivered" ? DELIVERED_REMOTE_HINT_RE : REMOTE_MUTATION_HINT_RE;
 	let idx = 0;
 	while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx]!)) {
 		if (isDangerousEnvAssign(tokens[idx]!)) return true;
@@ -535,7 +558,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boole
 		const wrapper = commandBase(tokens[idx]!);
 		if (wrapper === "eval") {
 			const script = tokens.slice(idx + 1).join(" ").replace(/["'`\\]/g, "");
-			if (REMOTE_MUTATION_HINT_RE.test(script) || isRemoteGitOrGhCommand(script, undefined, depth + 1)) return true;
+			if (hintRe.test(script) || isRemoteGitOrGhCommand(script, undefined, depth + 1, mode)) return true;
 		} else if (wrapper === "sh" || wrapper === "bash" || wrapper === "zsh" || wrapper === "dash" || wrapper === "ksh") {
 			const args = tokens.slice(idx + 1);
 			let script: string | undefined;
@@ -546,18 +569,37 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boole
 				if (arg.startsWith("-c") && arg.length > 2) { script = arg[2] === "=" ? arg.slice(3) : arg.slice(2); break; }
 			}
 			if (script !== undefined) {
-				if (!script || isRemoteGitOrGhCommand(script, undefined, depth + 1)) return true;
+				if (!script || isRemoteGitOrGhCommand(script, undefined, depth + 1, mode)) return true;
 			} else {
 				// No -c: the wrapper runs a file, stdin, or an env assignment; keep the raw hint scan.
 				const restText = args.join(" ").replace(/["'`\\]/g, "");
-				if (REMOTE_MUTATION_HINT_RE.test(restText)) return true;
+				if (hintRe.test(restText)) return true;
 			}
 		}
+		if (wrapper === "coproc") {
+			const coprocArgs = tokens.slice(idx + 1);
+			const coprocText = coprocArgs.join(" ");
+			if (hintRe.test(coprocText.replace(/["'`\\]/g, "")) || isRemoteGitOrGhCommand(coprocText, undefined, depth + 1, mode)) {
+				return true;
+			}
+			idx += 1;
+			if (tokens[idx] && /^[A-Za-z_][A-Za-z0-9_]*$/.test(tokens[idx]!) && tokens[idx + 1] && SHELL_GROUPING_HEADS[tokens[idx + 1]!] === true) {
+				idx += 1;
+			}
+			continue;
+		}
 		idx += 1;
+		if (wrapper === "!" || wrapper === "builtin") continue;
+		let skippedTimeoutDuration = false;
 		while (idx < tokens.length) {
 			const cur = tokens[idx]!;
 			if (isDangerousEnvAssign(cur) || hasUnquotedDynamicToken(cur)) return true;
 			if (ENV_ASSIGN_RE.test(cur)) { idx += 1; continue; }
+			if (wrapper === "timeout" && !skippedTimeoutDuration && !cur.startsWith("-") && /^[0-9]+(?:\.[0-9]+)?[smhd]?$/i.test(cur)) {
+				skippedTimeoutDuration = true;
+				idx += 1;
+				break;
+			}
 			if (!cur.startsWith("-") || cur === "-") break;
 			if (cur === "--") { idx += 1; continue; }
 			if (wrapper === "env") {
@@ -599,7 +641,41 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boole
 				}
 				return true;
 			}
+			if (wrapper === "timeout") {
+				if (TIMEOUT_VALUE_FLAGS[cur] === true) { idx += 2; continue; }
+				if (TIMEOUT_BOOL_FLAGS[cur] === true || cur.startsWith("--kill-after=") || cur.startsWith("--signal=")) { idx += 1; continue; }
+				return true;
+			}
+			if (wrapper === "nice") {
+				if (NICE_VALUE_FLAGS[cur] === true) { idx += 2; continue; }
+				if (/^-[0-9]+$/.test(cur) || cur.startsWith("--adjustment=") || /^-[n][0-9]+$/.test(cur)) { idx += 1; continue; }
+				return true;
+			}
+			if (wrapper === "ionice") {
+				if (IONICE_VALUE_FLAGS[cur] === true) { idx += 2; continue; }
+				if (cur === "-t" || cur === "--ignore" || /^--(?:class|classdata|pid|pgid|uid)=/.test(cur)) { idx += 1; continue; }
+				return true;
+			}
+			if (wrapper === "stdbuf") {
+				if (STDBUF_VALUE_FLAGS[cur] === true) { idx += 2; continue; }
+				if (/^-[ioe].+/.test(cur) || /^--(?:input|output|error)=/.test(cur)) { idx += 1; continue; }
+				return true;
+			}
+			if (wrapper === "watch") {
+				if (WATCH_VALUE_FLAGS[cur] === true) { idx += 2; continue; }
+				if (WATCH_BOOL_FLAGS[cur] === true || /^--(?:interval|differences)=/.test(cur)) { idx += 1; continue; }
+				return true;
+			}
+			if (wrapper === "setsid") {
+				if (cur === "-w" || cur === "--wait" || cur === "-c" || cur === "--ctty" || cur === "-f" || cur === "--fork") { idx += 1; continue; }
+				return true;
+			}
 			idx += 1;
+		}
+		if (wrapper === "watch") {
+			const watchArgs = tokens.slice(idx).join(" ");
+			const restText = watchArgs.replace(/["'`\\]/g, "");
+			if (hintRe.test(restText) || isRemoteGitOrGhCommand(watchArgs, undefined, depth + 1, mode)) return true;
 		}
 		if (wrapper === "xargs") {
 			const tailHead = commandBase(tokens[idx] ?? "");
@@ -609,7 +685,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boole
 	if (idx >= tokens.length) return false;
 	const head = commandBase(tokens[idx]!);
 	if (hasDynamicToken(head)) return true;
-	if (SHELL_GROUPING_HEADS[head] === true && REMOTE_MUTATION_HINT_RE.test(tokens.join(" "))) return true;
+	if (SHELL_GROUPING_HEADS[head] === true && hintRe.test(tokens.join(" "))) return true;
 
 	if (head === "git") {
 		let j = idx + 1;
@@ -721,6 +797,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boole
 			const rest = args.slice(apiIdx + 1);
 			const positionals: string[] = [];
 			let sawGetMethod = false;
+			let sawMutatingMethod = false;
 			let sawField = false;
 			for (let k = 0; k < rest.length; k += 1) {
 				const t = rest[k]!;
@@ -733,7 +810,10 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boole
 					const rawMethod = rest[k + 1] ?? "";
 					if (hasDynamicToken(rawMethod)) return true;
 					const m = rawMethod.toUpperCase();
-					if (MUTATING_HTTP_METHODS[m] === true) return true;
+					if (MUTATING_HTTP_METHODS[m] === true) {
+						if (mode === "full") return true;
+						sawMutatingMethod = true;
+					}
 					if (m === "GET") sawGetMethod = true;
 					k += 1;
 					continue;
@@ -742,7 +822,10 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boole
 					const rawX = t[2] === "=" ? t.slice(3) : t.slice(2);
 					if (hasDynamicToken(rawX)) return true;
 					const m = rawX.toUpperCase();
-					if (MUTATING_HTTP_METHODS[m] === true) return true;
+					if (MUTATING_HTTP_METHODS[m] === true) {
+						if (mode === "full") return true;
+						sawMutatingMethod = true;
+					}
 					if (m === "GET") sawGetMethod = true;
 					continue;
 				}
@@ -750,7 +833,10 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boole
 					const rawMethod = t.slice("--method=".length);
 					if (hasDynamicToken(rawMethod)) return true;
 					const m = rawMethod.toUpperCase();
-					if (MUTATING_HTTP_METHODS[m] === true) return true;
+					if (MUTATING_HTTP_METHODS[m] === true) {
+						if (mode === "full") return true;
+						sawMutatingMethod = true;
+					}
 					if (m === "GET") sawGetMethod = true;
 					continue;
 				}
@@ -768,7 +854,22 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0): boole
 			// word-split by the shell and can inject -X/-f/--method as separate arguments.
 			const dynamicPos = positionals.filter(hasDynamicToken);
 			if (dynamicPos.length > 0 && (positionals.length !== 1 || dynamicPos.length !== 1)) return true;
-			if (!sawGetMethod && sawField) return true;
+			const isMutatingApi = sawMutatingMethod || (!sawGetMethod && sawField);
+			if (mode === "delivered") {
+				if (positionals.some(ep => /(?:^|\/)graphql(?:[/?#]|$)/i.test(ep))) return true;
+				if (!isMutatingApi) return false;
+				if (dynamicPos.length > 0) return true;
+				return positionals.some(ep => DELIVERED_GH_API_TARGET_RE.test(ep));
+			}
+			if (isMutatingApi) return true;
+			return false;
+		}
+		if (mode === "delivered") {
+			if (DELIVERED_SAFE_GH_TOP_LEVEL[subCmd] !== true) return true;
+			if (subCmd === "repo") {
+				const repoSub = pos[1] ?? "";
+				return !repoSub || hasDynamicToken(repoSub) || DELIVERED_SAFE_GH_REPO_SUBS[repoSub] !== true;
+			}
 			return false;
 		}
 		if (GH_READ_ONLY_TOP_LEVEL[subCmd] !== true) return true;
@@ -950,16 +1051,24 @@ function splitShellSegmentsAndSubstitutions(raw: string): { unextractable: boole
  * `gh` mutations, shell-wrapper/`xargs`/`$()`/`$var` spoofing, and piped shell sinks) while
  * keeping read-only queries, local dev commands, and single-branch feature pushes open.
  */
-function isRemoteGitOrGhCommand(cmd: string, allowedFeaturePush?: AllowedFeaturePushScope, depth = 0): boolean {
+function isRemoteGitOrGhCommand(
+	cmd: string,
+	allowedFeaturePush?: AllowedFeaturePushScope,
+	depth = 0,
+	mode: "full" | "delivered" = "full",
+): boolean {
 	if (depth >= 3) return true;
-	if (/api\.linear\.app\/graphql/i.test(cmd)) return true;
+	if (mode === "full" && /api\.linear\.app\/graphql/i.test(cmd)) return true;
 	const split = splitShellSegmentsAndSubstitutions(cmd);
 	if (split.unextractable) {
+		if (mode === "delivered") {
+			return DELIVERED_REMOTE_HINT_RE.test(cmd) || split.unquotedBacktick;
+		}
 		return REMOTE_MUTATION_HINT_RE.test(cmd)
 			|| split.unquotedBacktick
 			|| /\b(?:git\b[^;&|\n]*(?:push|send-pack|remote|config|\$)|gh\b)/i.test(cmd);
 	}
-	if (depth === 0 && split.segments.length === 1 && isAllowedSingleFeaturePushSegment(split.segments[0]!.tokens, allowedFeaturePush)) {
+	if (mode === "full" && depth === 0 && split.segments.length === 1 && isAllowedSingleFeaturePushSegment(split.segments[0]!.tokens, allowedFeaturePush)) {
 		return false;
 	}
 	for (const seg of split.segments) {
@@ -975,10 +1084,10 @@ function isRemoteGitOrGhCommand(cmd: string, allowedFeaturePush?: AllowedFeature
 				return true;
 			}
 		}
-		if (segmentHasDisallowedGitOrGhMutation(seg.tokens, depth)) return true;
+		if (segmentHasDisallowedGitOrGhMutation(seg.tokens, depth, mode)) return true;
 	}
 	for (const sub of split.substitutions) {
-		if (isRemoteGitOrGhCommand(sub, undefined, depth + 1)) return true;
+		if (isRemoteGitOrGhCommand(sub, undefined, depth + 1, mode)) return true;
 	}
 	return false;
 }
@@ -1015,15 +1124,24 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	}
 	const effect = effectOf(call.toolName, call.input);
 	if (!rt.isMainAgent()) {
-		if (rt.subagentInFeatFlow === false) {
-			return { allow: true, reason: "subagent-outside-feat-flow", runId: "", revision: null, ownerEpoch: null };
-		}
 		if (rt.subagentInFeatFlow === null) {
 			// Synchronous fallback when tool_call fires before async session_start finishes.
 			void rt.checkSubagentWorkspace();
 		}
+		if (rt.subagentInFeatFlow === false) {
+			return { allow: true, reason: "subagent-outside-feat-flow", runId: "", revision: null, ownerEpoch: null };
+		}
 		if (call.toolName === "feat_flow_request") {
 			return rt.deny("subagent-read-only");
+		}
+		if (rt.subagentRunPhase === "delivered" && rt.subagentRunReadiness === "ready") {
+			if (call.toolName === "bash") {
+				const cmd = typeof call.input?.command === "string" ? call.input.command : "";
+				if (cmd && isRemoteGitOrGhCommand(cmd, undefined, 0, "delivered")) {
+					return { allow: false, reason: "delivered-remote-confirm-required", runId: "", revision: null, ownerEpoch: null };
+				}
+			}
+			return { allow: true, reason: "subagent-post-delivery", runId: "", revision: null, ownerEpoch: null };
 		}
 		if (effect === "read") {
 			return { allow: true, reason: "subagent-read", runId: "", revision: null, ownerEpoch: null };
@@ -1052,26 +1170,41 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		return rt.deny(rt.unavailable ?? "run-loading");
 	}
 
+	const initialView = rt.live.kernel.inspect();
+	if (initialView.phase === "delivered") {
+		if (rt.syncOrFinishHoldingLock) {
+			return rt.deny("delivery-or-sync-in-flight");
+		}
+		if (initialView.readiness !== "ready") {
+			return rt.deny(initialView.waitingReason ?? "recovery-not-ready");
+		}
+		if (call.toolName === "bash") {
+			const cmd = typeof call.input?.command === "string" ? call.input.command : "";
+			if (cmd && isRemoteGitOrGhCommand(cmd, undefined, 0, "delivered")) {
+				return {
+					allow: false,
+					reason: "delivered-remote-confirm-required",
+					runId: initialView.runId,
+					revision: initialView.revision,
+					ownerEpoch: initialView.ownerEpoch,
+				};
+			}
+		}
+		return {
+			allow: true,
+			reason: "allowed-post-delivery",
+			runId: initialView.runId,
+			revision: initialView.revision,
+			ownerEpoch: initialView.ownerEpoch,
+		};
+	}
+
 	if (call.toolName.startsWith("mcp__")) {
 		if (rt.host.isReadOnlyMcpTool?.(call.toolName)) {
 			return { allow: true, reason: "allowed-readonly-mcp", runId: rt.live.runId, revision: null, ownerEpoch: null };
 		}
-		const mcpView = rt.live.kernel.inspect();
+		const mcpView = initialView;
 		if (mcpView.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
-		if (
-			mcpView.phase === "delivered"
-			&& mcpView.readiness === "ready"
-			&& mcpView.issue
-			&& isAllowedPostDeliveryLinearCall(call.toolName, call.input, mcpView.issue, mcpView.issueId)
-		) {
-			return {
-				allow: true,
-				reason: "allowed-post-delivery-linear",
-				runId: mcpView.runId,
-				revision: mcpView.revision,
-				ownerEpoch: mcpView.ownerEpoch,
-			};
-		}
 		if (
 			mcpView.phase === "implementation"
 			&& mcpView.readiness === "ready"
@@ -1094,14 +1227,13 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	// Allow read-only/review/vision subagents (runtime subagent hook enforces read-only inside them).
 	if (effect === "spawn") {
 		if (isReadOnlySubagentSpawn(call.input)) {
-			const view = rt.live.kernel.inspect();
 			const reason = isStrictlyScoutSpawn(call.input) ? "allowed-scout" : "allowed-readonly-subagent";
-			return { allow: true, reason, runId: view.runId, revision: view.revision, ownerEpoch: view.ownerEpoch };
+			return { allow: true, reason, runId: initialView.runId, revision: initialView.revision, ownerEpoch: initialView.ownerEpoch };
 		}
 		return rt.deny("scope-not-approved");
 	}
 
-	const view = rt.live.kernel.inspect();
+	const view = initialView;
 	if (rt.syncOrFinishHoldingLock) {
 		return rt.deny("delivery-or-sync-in-flight");
 	}

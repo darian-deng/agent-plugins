@@ -22,6 +22,7 @@ import type { AlignmentDocument, RequirementProfile } from "./profile";
 import {
 	locateRun,
 	openRun,
+	readRunState,
 	RunBusyError,
 	type Admission,
 	type ColdReadProof,
@@ -38,7 +39,7 @@ import type { Run } from "./workspace";
 
 export type FlowCommand = "status" | "start" | "update" | "approve" | "finish" | "sync";
 export type ToolEffect = "read" | "write" | "spawn";
-export type RecoveryWakeKind = "sync-conflict" | "review-rejected" | "auto-deliver-reopened";
+export type RecoveryWakeKind = "sync-conflict" | "review-rejected" | "auto-deliver-reopened" | "arch-maintenance-needed";
 export class FeatFlowRecoveryError extends Error {
 	constructor(
 		readonly kind: RecoveryWakeKind,
@@ -146,6 +147,7 @@ export interface FlowController {
 	stagePrompt(): string | null;
 	recoveryBrief(consumeTurnFlag?: boolean): Promise<string | null>;
 	stageWidget(status?: StageWidgetStatus): StageWidgetView | null;
+	inspectDeliveredPrState?: () => Promise<{ number: number | null; url: string | null; state: "OPEN" | "MERGED" | "CLOSED" | "NOT_FOUND" | "UNKNOWN" }>;
 	userConfig(): UserConfigV1 | null;
 	packDir(): string | null;
 	rebindSession(): Promise<void>;
@@ -199,7 +201,7 @@ const COMMAND_DESCRIPTIONS: Record<FlowCommand, string> = {
 	start: "Start or resume a requirement from natural language or Linear ID/URL (pass `config` or `reopen [stash]`).",
 	update: "Report bundled private MethodPack ref, local overrides, and running vs installed build.",
 	sync: "Fetch the configured PR base, rebase owned work (handing conflicts cleanly to AI), or pass `abort` to cancel a flow-started rebase.",
-	finish: "Delivery Gate: sync, independent review (+ optional sec/perf audit), push, open 1 PR, and wrap up (`reopen` returns to implementation; `close` closes cmux workspace).",
+	finish: "Delivery Gate: sync baseline, run architecture maintenance if needed, push, and open/update PR (`reopen` returns to implementation).",
 	approve: "Plan/Checkpoint/Knowledge Gate: open design review & confirm approval (creates/binds Linear issue when required).",
 };
 export function flowCommandDescription(name: FlowCommand): string {
@@ -259,6 +261,8 @@ export interface FlowRuntime {
 	cachedUserConfig: UserConfigV1 | null;
 	cachedPack: MaterializedMethodPack | null;
 	subagentInFeatFlow: boolean | null;
+	subagentRunPhase: "alignment" | "implementation" | "delivery" | "delivered" | null;
+	subagentRunReadiness: "ready" | "blocked" | null;
 	subagentCheckedCwd: string | null;
 	cachedReadModels: Map<string, AlignmentReadModel>;
 	openedDesignDigests: Set<string>;
@@ -296,6 +300,8 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 		cachedUserConfig: safeCfg.ok ? safeCfg.config : null,
 		cachedPack: null,
 		subagentInFeatFlow: null,
+		subagentRunPhase: null,
+		subagentRunReadiness: null,
 		subagentCheckedCwd: null,
 		cachedReadModels: new Map<string, AlignmentReadModel>(),
 		openedDesignDigests: new Set<string>(),
@@ -379,13 +385,23 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 
 		checkSubagentWorkspace: async (): Promise<void> => {
 			const cwd = host.cwd();
-			if (rt.subagentCheckedCwd === cwd && rt.subagentInFeatFlow !== null) return;
 			rt.subagentCheckedCwd = cwd;
 			try {
 				const loc = await inspectRepository(cwd);
-				rt.subagentInFeatFlow = locateRun(loc) !== null;
+				const located = locateRun(loc);
+				rt.subagentInFeatFlow = located !== null;
+				if (located) {
+					const state = readRunState(join(located.repo.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"));
+					rt.subagentRunPhase = state?.phase ?? null;
+					rt.subagentRunReadiness = state?.readiness ?? null;
+				} else {
+					rt.subagentRunPhase = null;
+					rt.subagentRunReadiness = null;
+				}
 			} catch {
 				rt.subagentInFeatFlow = false;
+				rt.subagentRunPhase = null;
+				rt.subagentRunReadiness = null;
 			}
 		},
 

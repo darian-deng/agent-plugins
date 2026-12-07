@@ -44,7 +44,7 @@ export const STEERING_INTENT_HINTS = {
 		`\`feat_flow_request({ amendPlan: true, ${REQUEST_INTENT_KEYS[1]}, ${REQUEST_PLAN_FIELDS.summary}, ${REQUEST_PLAN_FIELDS.signals}, ${REQUEST_PLAN_FIELDS.declaredFiles}, ${REQUEST_PLAN_FIELDS.alignmentDoc} })\``,
 	sliceUpdate: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[3]} })\``,
 	checkpoint: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[4]} })\``,
-	readyForDelivery: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[5]}: true })\``,
+	readyForDelivery: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[5]}: true })\` (or \`{ summary, selfTest: "passed" | "skipped" }\`)`,
 	issue: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[6]}: "KEY-123" })\``,
 	cancelAmendment: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[7]}: true })\``,
 	cancelDelivery: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[8]}: true })\``,

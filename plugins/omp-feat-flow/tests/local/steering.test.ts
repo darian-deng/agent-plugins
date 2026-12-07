@@ -350,11 +350,9 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 			},
 		},
 	}), undefined, "/packs/m");
-	expect(allDoneImplPrompt).toContain("Architecture maintenance");
-	expect(allDoneImplPrompt).toContain("CLAUDE.md, docs/adr/");
-	expect(allDoneImplPrompt).toContain("git diff");
-	expect(allDoneImplPrompt).toContain("git commit");
 	expect(allDoneImplPrompt).toContain("readyForDelivery");
+	expect(allDoneImplPrompt).toContain("independent CR");
+	expect(allDoneImplPrompt).toContain("self-test");
 
 	const deliveryPendingPrompt = buildStagePrompt(baseView({
 		pendingGate: { kind: "delivery", candidateDigest: "c".repeat(64), afterSliceId: null, summary: "done" },
@@ -395,6 +393,10 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	expect(deliveredPrompt).toContain("mcp__linear_save_comment");
 	expect(deliveredPrompt).toContain("DESK-1328");
 	expect(deliveredPrompt).not.toContain("Architecture maintenance");
-	expect(deliveredPrompt).toContain("/feat-flow-finish close");
-	expect(buildStageWidget(baseView({ phase: "delivered" }), undefined).lines[1]).toContain("/feat-flow-finish close");
+	expect(deliveredPrompt).not.toContain("/feat-flow-finish close");
+	expect(deliveredPrompt).toContain("MERGED");
+	expect(buildStageWidget(baseView({ phase: "delivered" }), undefined).lines[1]).not.toContain("/feat-flow-finish close");
+	const deliveredHighCtxPrompt = buildStagePrompt(baseView({ phase: "delivered", issue: "DESK-1328" }), { tokens: 80_000, contextWindow: 100_000, percent: 80 }, "/packs/m");
+	expect(deliveredHighCtxPrompt).toContain("[feat-flow · Delivered ·");
+	expect(deliveredHighCtxPrompt).not.toContain("HARD CONTEXT CUTOFF");
 });

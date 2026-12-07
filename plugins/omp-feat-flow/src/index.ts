@@ -121,11 +121,11 @@ async function readInstalledReleaseForCwd(cwd: string): Promise<{ buildId: strin
 export const INPUT_ESCAPE_RE = /^\/(?:clear|new|exit|quit|compact|btw|status|model|help|feat-flow-(?:status|sync|update|start|approve|finish))(?:\s|$)/i;
 
 export function blocksInteractiveInput(
-	view: { contextWrapUp?: { checkpointed: boolean } | null } | null | undefined,
+	view: { phase?: string; contextWrapUp?: { checkpointed: boolean } | null } | null | undefined,
 	text: string,
 	source: string,
 ): boolean {
-	if (source !== "interactive" || !view?.contextWrapUp?.checkpointed) return false;
+	if (source !== "interactive" || view?.phase === "delivered" || !view?.contextWrapUp?.checkpointed) return false;
 	return !INPUT_ESCAPE_RE.test(text.trim());
 }
 
@@ -281,13 +281,17 @@ export default function featFlow(pi: ExtensionAPI): void {
 				},
 			);
 		}
-		wakingStage = "⚠ 交付检查退回，正在唤醒 AI 根据反馈修复…";
+		wakingStage = err.kind === "arch-maintenance-needed"
+			? "⚠ 架构保养检查发现待确认文档，正在唤醒 AI 核实…"
+			: "⚠ 交付检查退回，正在唤醒 AI 根据反馈修复…";
 		return scheduleWakeTurn(
 			ctx,
 			activeCtrl,
 			`delivery-recovery:${snap.runId}:${err.expectedDeliveryGateEpoch}`,
 			"feat-flow-delivery-recovery",
-			"交付检查未通过并已解锁回实施阶段。请依据系统上下文中的最新恢复详情修复问题、重新验证提交后再提交 readyForDelivery。",
+			err.kind === "arch-maintenance-needed"
+				? "同步后架构保养检查发现可能需要更新的文档。请核实系统上下文中的目标文件：若确需更新，修改后向开发者展示简洁 diff 确认并提交，然后带 archMaintenance: \"updated\" 重新调用 readyForDelivery；若无需修改，直接带 archMaintenance: \"skipped\" 调用 readyForDelivery 即可继续提 PR。"
+				: "交付检查未通过并已解锁回实施阶段。请依据系统上下文中的最新恢复详情修复问题、重新验证提交后再提交 readyForDelivery。",
 			{
 				recoveryKind: err.kind,
 				expectedDeliveryGateEpoch: err.expectedDeliveryGateEpoch,
@@ -558,6 +562,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 		if (agentKindOf(ctx) !== "main") return;
 		const view = controller().context();
 		if (!view.located) return;
+		if (view.view?.phase === "delivered" && view.readiness === "ready") return;
 		if (!READ_ONLY_SUBAGENTS.has(event.agent)) {
 			return {
 				block: true,
@@ -601,6 +606,35 @@ export default function featFlow(pi: ExtensionAPI): void {
 		if (admission.allow) {
 			ctrl.noteWriteToolStart(event.toolCallId, event.toolName, input, admission);
 			return;
+		}
+		if (!admission.allow && admission.reason === "delivered-remote-confirm-required" && ctx.hasUI) {
+			const cmd = typeof input?.command === "string" ? input.command : "";
+			const snap = ctrl.context();
+			const prInfo = await ctrl.inspectDeliveredPrState?.() ?? { number: null, url: null, state: "UNKNOWN" as const };
+			const prLabel = prInfo.number ? `PR #${prInfo.number}` : snap.view?.branch ?? "当前分支";
+			const prUrlLine = prInfo.url ? `（${prInfo.url}）` : "";
+			const isMerged = prInfo.state === "MERGED" || prInfo.state === "CLOSED";
+			const isUnknown = prInfo.state === "UNKNOWN" || prInfo.state === "NOT_FOUND";
+			const confirmed = isMerged
+				? await ctx.ui.confirm(
+					"⚠️ 原 PR 已合入 — 确认远程操作",
+					`${prLabel}${prUrlLine} 状态为 ${prInfo.state}，直接 push 到原分支不会修改旧 PR，通常需要创建新 PR（也可直接运行 /feat-flow-finish 自动创建跟进分支与新 PR）。\n\n仍要允许执行以下命令吗？\n${cmd}`,
+				)
+				: isUnknown
+					? await ctx.ui.confirm(
+						"⚠️ 原 PR 状态未知 — 确认远程操作",
+						`无法从 GitHub 获取 ${prLabel}${prUrlLine} 的当前状态（${prInfo.state}）。如果原 PR 已合入，直接 push 不会更新旧 PR。\n\n仍要允许执行以下命令吗？\n${cmd}`,
+					)
+					: await ctx.ui.confirm(
+						"确认推送到远程以更新 PR？",
+						`${prLabel}${prUrlLine} 当前状态为 OPEN。\n是否允许执行以下远程命令？\n\n${cmd}`,
+					);
+			if (confirmed) {
+				ctrl.noteWriteToolStart(event.toolCallId, event.toolName, input, { ...admission, allow: true, reason: "allowed-post-delivery-confirmed" });
+				return;
+			}
+			if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
+			return { block: true, reason: "用户取消了远程推送 / PR 操作。" };
 		}
 		if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
 		pi.logger.info(`denied ${event.toolName} (${effectOf(event.toolName, input)}): ${admission.reason}`);
@@ -723,7 +757,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 								activeCtrl,
 								`post-delivery:${afterSnap.runId}:${afterView.revision}`,
 								"feat-flow-post-delivery",
-								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与结果汇总，并在结束后提醒用户可运行 /feat-flow-finish close 关闭工作区。",
+								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与结果汇总。",
 								{ allowDelivered: true },
 							);
 						}
@@ -828,7 +862,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 								activeCtrl,
 								`post-delivery:${afterSnap.runId}:${afterView.revision}`,
 								"feat-flow-post-delivery",
-								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与结果汇总，并在结束后提醒用户可运行 /feat-flow-finish close 关闭工作区。",
+								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与结果汇总。",
 								{ allowDelivered: true },
 							);
 						} else if (beforeGateKind === "knowledge-approval" && afterView?.phase === "delivered") {
@@ -838,7 +872,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 								activeCtrl,
 								`post-delivery-knowledge:${afterSnap.runId}:${afterView.revision}`,
 								"feat-flow-post-delivery",
-								"架构文档更新已审批写入。请确认交付收尾是否还有未完事项（如 Linear 状态），并提醒用户可运行 /feat-flow-finish close 关闭工作区。",
+								"架构文档更新已审批写入。请确认交付收尾是否还有未完事项（如 Linear 状态）。",
 								{ allowDelivered: true },
 							);
 						} else if (afterView?.phase !== "delivered") {
@@ -871,7 +905,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 							activeCtrl,
 							`post-delivery:${afterSnap.runId}:${afterView.revision}`,
 							"feat-flow-post-delivery",
-							"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与结果汇总，并在结束后提醒用户可运行 /feat-flow-finish close 关闭工作区。",
+							"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与结果汇总。",
 							{ allowDelivered: true },
 						);
 					} else if (
@@ -1088,7 +1122,11 @@ export default function featFlow(pi: ExtensionAPI): void {
 			}).strict().optional(),
 			readyForDelivery: pi.zod.union([
 				pi.zod.literal(true),
-				pi.zod.object({ summary: pi.zod.string().optional() }).strict(),
+				pi.zod.object({
+					summary: pi.zod.string().optional(),
+					selfTest: pi.zod.enum(["passed", "skipped"]).optional(),
+					archMaintenance: pi.zod.enum(["updated", "skipped"]).optional(),
+				}).strict(),
 			]).optional(),
 			issue: pi.zod.string().min(1).optional().describe("Bind an existing or newly created Linear issue ID/URL (e.g. DESK-1234) during alignment."),
 			cancelAmendment: pi.zod.literal(true).optional().describe("Set true during amendment-approval when the user rejects the amendment and wants to restore the original plan."),
@@ -1273,10 +1311,12 @@ export default function featFlow(pi: ExtensionAPI): void {
 						...(params.checkpoint.lastVerification !== undefined ? { lastVerification: params.checkpoint.lastVerification } : {}),
 					};
 				} else if (params.readyForDelivery !== undefined) {
-					const summary = typeof params.readyForDelivery === "object" ? params.readyForDelivery.summary : undefined;
+					const obj = typeof params.readyForDelivery === "object" ? params.readyForDelivery : undefined;
 					intent = {
 						kind: "ready_for_delivery",
-						...(summary !== undefined ? { summary } : {}),
+						...(obj?.summary !== undefined ? { summary: obj.summary } : {}),
+						...(obj?.selfTest !== undefined ? { selfTest: obj.selfTest } : {}),
+						...(obj?.archMaintenance !== undefined ? { archMaintenance: obj.archMaintenance } : {}),
 					};
 				} else {
 					if (!params.proposalContent || !params.proposalScope) throw new Error("A proposal needs both proposalContent and proposalScope.");

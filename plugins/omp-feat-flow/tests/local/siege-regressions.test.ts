@@ -169,6 +169,18 @@ test("P0-4 & E2: zero-popup Gate 1 clears autoDeliver and issue.bind / amendment
 			input: async () => undefined,
 			formDialog: async () => { formDialogCalled = true; return { decision: "approve_auto" }; },
 		},
+		helperSdk: () => ({
+			SessionManager: { inMemory: () => ({}) as never },
+			createAgentSession: async () => ({
+				session: {
+					model: { provider: "p", id: "m" },
+					prompt: async () => true,
+					waitForIdle: async () => {},
+					getLastAssistantText: () => '{"verdict":"ACCEPT","findings":[],"summary":"clean"}',
+					dispose: () => {},
+				},
+			}) as never,
+		}),
 	}));
 	flows.push(flow);
 	await flow.lifecycle({ type: "session_start" });
@@ -203,7 +215,7 @@ test("P0-4 & E2: zero-popup Gate 1 clears autoDeliver and issue.bind / amendment
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: a"]);
 	flow.recordToolOutcome("t1", "bash", { command: "bun test" }, false);
 	await flow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "s1");
-	await flow.request({ kind: "ready_for_delivery" }, "rfd");
+	await flow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd");
 
 	const decided = await flow.decideGate({ silentAuto: true });
 	expect(decided).toBe(false);
@@ -541,6 +553,8 @@ test("P1 & P2 audit fixes: async bash ignored, monorepo verifiers/workSubdir, Ga
 						if (promptText.includes("cold reader") || promptText.includes("newly joined developer")) {
 							if (coldReadFail) throw new Error("cold-read transient outage");
 							lastPromptKind = "cold-read";
+						} else if (promptText.includes("Architecture Maintenance Check")) {
+							lastPromptKind = "arch-check";
 						} else {
 							lastPromptKind = "review";
 						}
@@ -555,11 +569,13 @@ test("P1 & P2 audit fixes: async bash ignored, monorepo verifiers/workSubdir, Ga
 							],
 							missing: [], contradictions: [], bloat: [], summary: "ok",
 						})
-						: JSON.stringify({
-							verdict: reviewAction === "reject" ? "REJECT" : "ACCEPT",
-							findings: reviewAction === "reject" ? ["missing edge check"] : [],
-							summary: reviewAction === "reject" ? "needs fix" : "clean",
-						}),
+						: lastPromptKind === "arch-check"
+							? JSON.stringify({ needsUpdate: false, targets: [], reason: "clean" })
+							: JSON.stringify({
+								verdict: reviewAction === "reject" ? "REJECT" : "ACCEPT",
+								findings: reviewAction === "reject" ? ["missing edge check"] : [],
+								summary: reviewAction === "reject" ? "needs fix" : "clean",
+							}),
 					dispose: async () => {},
 				},
 			}) as never,
@@ -612,9 +628,8 @@ test("P1 & P2 audit fixes: async bash ignored, monorepo verifiers/workSubdir, Ga
 	// 7) Subdir-relative declaredFiles matches apps/desktop/src/index.ts!
 	const head = (await git(wt, ["rev-parse", "HEAD"])).trim();
 	const viewNow = wtFlow.context().view!;
-	// Also verify Gate 2 rejection unlocks implementation instead of deadlocking!
-	await wtFlow.request({ kind: "ready_for_delivery" }, "rfd-1");
-	await expect(wtFlow.command("finish", "")).rejects.toThrow(/independent review rejected/i);
+	// Pre-delivery CR rejection throws directly inside readyForDelivery and stays unlocked in implementation!
+	await expect(wtFlow.request({ kind: "ready_for_delivery" }, "rfd-1")).rejects.toThrow(/independent review rejected/i);
 	expect(wtFlow.context().gateToken).toBeNull();
 	expect(wtFlow.beforeTool({ toolCallId: "fix-write", toolName: "write", input: { path: "apps/desktop/src/index.ts", content: "export const x = 2;\n" } }).allow).toBe(true);
 

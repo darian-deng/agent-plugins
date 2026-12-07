@@ -53,6 +53,9 @@ function makeHelperSdk(onPrompt?: (opts: { prompt: string }) => Promise<string>)
 					model: { provider: "p", id: "m" },
 					prompt: async (text: string) => {
 						if (onPrompt) lastText = await onPrompt({ prompt: text });
+						else if (text.includes("Architecture Maintenance Check")) {
+							lastText = JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean." });
+						}
 						return true;
 					},
 					waitForIdle: async () => {},
@@ -308,7 +311,7 @@ test("abortSync verifies flow-owned attemptToken, rejects external abort + same-
 	fixtures.push(fixture);
 	const { wt } = await setupRepoAndStartRun(fixture, "abort-provenance");
 
-	const wtFlow = createFlow(makeHost(wt));
+	const wtFlow = createFlow(makeHost(wt, { helperSdk: () => makeHelperSdk() }));
 	flows.push(wtFlow);
 	await wtFlow.lifecycle({ type: "session_start" });
 	await alignAndApproveSingleSlice(wtFlow, "conflict.txt");
@@ -402,7 +405,10 @@ test("paused reviewer fences writes via delivery-or-sync-in-flight and rejects i
 
 	const wtFlow = createFlow(makeHost(wt, {
 		contextUsage: () => ({ tokens: pct * 1000, contextWindow: 100_000, percent: pct }),
-		helperSdk: () => makeHelperSdk(async () => {
+		helperSdk: () => makeHelperSdk(async ({ prompt }) => {
+			if (prompt.includes("Architecture Maintenance Check")) {
+				return JSON.stringify({ needsUpdate: false, targets: [], reason: "ok" });
+			}
 			reviewCount += 1;
 			if (reviewCount === 1) {
 				markReviewStarted();
@@ -738,6 +744,9 @@ test("v0.3.1: pending delivery gate allows bash diagnostics/dev servers (includi
 	const wtFlow = createFlow(makeHost(wt, {
 		asyncJobSnapshot: () => snapshotState,
 		helperSdk: () => makeHelperSdk(async opts => {
+			if (opts.prompt.includes("Architecture Maintenance Check")) {
+				return JSON.stringify({ needsUpdate: false, targets: [], reason: "ok" });
+			}
 			const m = /review-([0-9a-f]{12})\.patch/.exec(opts.prompt);
 			if (m?.[1]) reviewedHeads.push(m[1]);
 			return JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "ok" });
@@ -945,20 +954,26 @@ test("v0.3.2: finishContinuation auto-resumes finish after sync-conflict AND rev
 			zod: (await import("zod")).z,
 			pi: {
 				SessionManager: { inMemory: () => ({}) },
-				createAgentSession: async () => ({
-					session: {
-						model: { provider: "p", id: "m" },
-						prompt: async () => true,
-						waitForIdle: async () => {},
-						getLastAssistantText: () => {
-							reviewAttempt += 1;
-							return reviewAttempt <= 3
-								? JSON.stringify({ verdict: "REJECT", findings: ["fix edge case"], summary: "Rejected once" })
-								: JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean" });
+				createAgentSession: async () => {
+					let lastPrompt = "";
+					return {
+						session: {
+							model: { provider: "p", id: "m" },
+							prompt: async (p: string) => { lastPrompt = p; return true; },
+							waitForIdle: async () => {},
+							getLastAssistantText: () => {
+								if (lastPrompt.includes("Architecture Maintenance Check")) {
+									reviewAttempt += 1;
+									return reviewAttempt <= 3
+										? JSON.stringify({ needsUpdate: true, targets: ["README.md"], reason: "Update README contract" })
+										: JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean" });
+								}
+								return JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean" });
+							},
+							dispose: () => {},
 						},
-						dispose: () => {},
-					},
-				}),
+					};
+				},
 			},
 		} as never);
 		const notices: Array<{ text: string; type?: string }> = [];
@@ -1026,7 +1041,14 @@ test("v0.3.2: finishContinuation auto-resumes finish after sync-conflict AND rev
 		await writeFile(join(wt, "shared.txt"), "upstream\nfeature\n");
 		await git(wt, ["add", "shared.txt"]);
 		await git(wt, ["-c", "core.editor=true", "-c", "user.name=F", "-c", "user.email=f@e.invalid", "rebase", "--continue"]);
-		const rfd1 = await toolDef!.execute("rfd-1", { readyForDelivery: { summary: "resolved conflict" } }) as { isError?: boolean; content: Array<{ text: string }> };
+		const rfdPromptOnly = await toolDef!.execute("rfd-1-ask", { readyForDelivery: { summary: "resolved conflict" } }) as { isError?: boolean; content: Array<{ text: string }> };
+		expect(Boolean(rfdPromptOnly.isError)).toBe(false);
+		expect(rfdPromptOnly.content[0]!.text).toContain("ask");
+		const stateBeforeSelfTest = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
+			gateToken?: { kind: string } | null;
+		};
+		expect(stateBeforeSelfTest.gateToken).toBeNull();
+		const rfd1 = await toolDef!.execute("rfd-1", { readyForDelivery: { summary: "resolved conflict", selfTest: "passed" } }) as { isError?: boolean; content: Array<{ text: string }> };
 		expect(Boolean(rfd1.isError)).toBe(false);
 		const stateAfterRfd = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
 			gateToken?: { kind: string } | null;
@@ -1042,45 +1064,48 @@ test("v0.3.2: finishContinuation auto-resumes finish after sync-conflict AND rev
 		for (let i = 0; i < 40 && sentMessages.length === 0; i += 1) {
 			await new Promise(r => setTimeout(r, 50));
 		}
-		// Auto-resumed finish consumed 3 -> 2, ran CR #1 (REJECT), woke AI automatically!
-		expect(notices.map(n => `[${n.type ?? "info"}] ${n.text}`).join(" | ")).toContain("rejected");
+		// Auto-resumed finish consumed 3 -> 2, ran post-sync Scheme A arch-check (#1 needsUpdate=true), woke AI automatically!
+		expect(notices.map(n => `[${n.type ?? "info"}] ${n.text}`).join(" | ")).toContain("Architecture maintenance");
 		expect(reviewAttempt).toBe(1);
 		expect(sentMessages.at(-1)?.msg.customType).toBe("feat-flow-delivery-recovery");
-		const stateAfterReject = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
+		const stateAfterArchReject = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
 			finishContinuation?: { remainingAutoRetries: number } | null;
+			lastRecoveryNotice?: { kind: string } | null;
 		};
-		expect(stateAfterReject.finishContinuation?.remainingAutoRetries).toBe(2);
+		expect(stateAfterArchReject.finishContinuation?.remainingAutoRetries).toBe(2);
+		expect(stateAfterArchReject.lastRecoveryNotice?.kind).toBe("arch-maintenance-needed");
 
-		// 3) Test /feat-flow-finish reopen explicitly clears finishContinuation; then re-arming with 1 retry exhausts cleanly on REJECT without looping!
-		await toolDef!.execute("rfd-2", { readyForDelivery: { summary: "ready again" } });
+		// 3) Test /feat-flow-finish reopen explicitly clears finishContinuation cleanly!
+		await toolDef!.execute("rfd-2", { readyForDelivery: { summary: "ready again", archMaintenance: "skipped", selfTest: "passed" } });
 		await commands.get("feat-flow-finish")!.handler("reopen", ctx);
 		const stateAfterReopen = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
 			finishContinuation?: { remainingAutoRetries: number } | null;
 		};
 		expect(stateAfterReopen.finishContinuation).toBeNull();
-		await toolDef!.execute("rfd-3", { readyForDelivery: { summary: "ready after reopen" } });
+		await toolDef!.execute("rfd-3", { readyForDelivery: { summary: "ready after reopen", selfTest: "passed" } });
 		await agentEnd({ willContinue: false, awaitingAsyncWork: false }, ctx);
 		await new Promise(r => setTimeout(r, 80));
 		expect(reviewAttempt).toBe(1);
-		// 4) Re-arm via /feat-flow-finish -> CR REJECT, then verify cancelDelivery tool ALSO clears finishContinuation cleanly!
+
+		// 4) Re-arm via /feat-flow-finish -> arch-check #2 needsUpdate=true, then verify cancelDelivery tool ALSO clears finishContinuation cleanly!
 		await commands.get("feat-flow-finish")!.handler("", ctx);
 		await new Promise(r => setTimeout(r, 80));
 		const stateRearmed = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
 			finishContinuation?: { remainingAutoRetries: number } | null;
 		};
 		expect(stateRearmed.finishContinuation?.remainingAutoRetries).toBe(3);
-		await toolDef!.execute("rfd-cd", { readyForDelivery: { summary: "ready for tool cancel" } });
+		await toolDef!.execute("rfd-cd", { readyForDelivery: { summary: "ready for tool cancel", archMaintenance: "skipped", selfTest: "passed" } });
 		await toolDef!.execute("cd-1", { cancelDelivery: true });
 		const stateAfterToolCancel = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
 			finishContinuation?: { remainingAutoRetries: number } | null;
 		};
 		expect(stateAfterToolCancel.finishContinuation).toBeNull();
-		await toolDef!.execute("rfd-4", { readyForDelivery: { summary: "ready after tool cancel" } });
+		await toolDef!.execute("rfd-4", { readyForDelivery: { summary: "ready after tool cancel", selfTest: "passed" } });
 		await agentEnd({ willContinue: false, awaitingAsyncWork: false }, ctx);
 		await new Promise(r => setTimeout(r, 80));
 		expect(reviewAttempt).toBe(2);
 
-		// 5) Re-arm via /feat-flow-finish -> CR REJECT #3, then verify plan.amend ALSO clears finishContinuation cleanly!
+		// 5) Re-arm via /feat-flow-finish -> arch-check #3 needsUpdate=true, then verify plan.amend ALSO clears finishContinuation cleanly!
 		await commands.get("feat-flow-finish")!.handler("", ctx);
 		await new Promise(r => setTimeout(r, 80));
 		const stateBeforeAmend = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
@@ -1111,4 +1136,552 @@ test("v0.3.2: finishContinuation auto-resumes finish after sync-conflict AND rev
 		else process.env.OMP_FEAT_FLOW_SKIP_OPEN = prevSkipOpen;
 		await rm(join(fixture.source, "..", "wts"), { recursive: true, force: true }).catch(() => {});
 	}
+});
+
+test("v0.4.0: pre-delivery CR carries forward across clean rebase, Scheme A arch-check runs post-sync, and delivered follow-ups handle OPEN update vs MERGED new PR", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	const { wt } = await setupRepoAndStartRun(fixture, "v040-followup");
+	const prs: Array<{ number: number; url: string; headRefOid: string; body: string; base: string; state: string; head: string }> = [];
+	const confirmCalls: Array<{ title: string; message: string }> = [];
+	let confirmAnswer = true;
+	let crRuns = 0;
+	let archRuns = 0;
+	let archNeedsUpdate = true;
+	let failCreatePrOnce = false;
+	let failPushOnce = false;
+	let failFindPrOnce = false;
+
+	const wtFlow = createFlow(makeHost(wt, {
+		ui: {
+			hasUI: true,
+			notify: () => {},
+			confirm: async (title: string, message: string) => {
+				confirmCalls.push({ title, message });
+				return confirmAnswer;
+			},
+			select: async () => undefined,
+			input: async () => undefined,
+		},
+		confirm: async (title: string, message: string) => {
+			confirmCalls.push({ title, message });
+			return confirmAnswer;
+		},
+		helperSdk: () => makeHelperSdk(async ({ prompt }) => {
+			if (prompt.includes("Architecture Maintenance Check")) {
+				archRuns += 1;
+				return archNeedsUpdate
+					? JSON.stringify({ needsUpdate: true, targets: ["README.md"], reason: "Document v0.4.0 option" })
+					: JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean" });
+			}
+			crRuns += 1;
+			return JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean CR" });
+		}),
+		deliveryPorts: ({ worktree }: { worktree: string }) => ({
+			git: async (command: string[], cwdArg?: string) => {
+				if (failPushOnce && command[0] === "push") {
+					failPushOnce = false;
+					return { code: 1, stdout: "", stderr: "simulated push failure" };
+				}
+				const p = Bun.spawn(["git", "-C", cwdArg || worktree, ...command], { stdout: "pipe", stderr: "pipe" });
+				const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+				return { code, stdout, stderr };
+			},
+			github: {
+				findPullRequests: async (headBranch: string) => {
+					if (failFindPrOnce) {
+						failFindPrOnce = false;
+						throw new Error("simulated gh network outage");
+					}
+					return prs.filter(p => p.head === headBranch);
+				},
+				createPullRequest: async (inp: { head: string; base: string; title: string; body: string }) => {
+					if (failCreatePrOnce) {
+						failCreatePrOnce = false;
+						throw new Error("simulated createPullRequest failure");
+					}
+					const h = (await git(worktree, ["rev-parse", "HEAD"])).trim();
+					const pr = {
+						number: prs.length + 1,
+						url: `https://example.invalid/pr/${prs.length + 1}`,
+						headRefOid: h,
+						body: inp.body,
+						base: inp.base,
+						state: "OPEN",
+						head: inp.head,
+					};
+					prs.push(pr);
+					return pr;
+				},
+			},
+			linear: { getIssue: async () => null, updateIssue: async () => {} },
+		}),
+	}));
+	flows.push(wtFlow);
+	await wtFlow.lifecycle({ type: "session_start" });
+	await alignAndApproveSingleSlice(wtFlow, "feature.txt");
+
+	await writeFile(join(wt, "feature.txt"), "feature v1\n");
+	await git(wt, ["add", "feature.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: v1"]);
+	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-1");
+
+	// 1) readyForDelivery runs CR once, then asks for selfTest before opening delivery gate.
+	const askSelfTest = await wtFlow.request({ kind: "ready_for_delivery" }, "rfd-ask");
+	expect(crRuns).toBe(1);
+	expect(askSelfTest.advisory).toContain("ask");
+	expect(wtFlow.context().view?.pendingGate).toBeNull();
+
+	// 2) Confirming selfTest opens delivery gate immediately WITHOUT re-running CR.
+	await wtFlow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-pass");
+	expect(crRuns).toBe(1);
+	expect(wtFlow.context().view?.pendingGate?.kind).toBe("delivery");
+
+	// 2b) Must-fix 5: archMaintenance does NOT bypass self-test freshness when HEAD changes!
+	await wtFlow.request({ kind: "delivery.cancel" }, "dc-stale");
+	await writeFile(join(wt, "feature.txt"), "feature v1.1 unconfirmed\n");
+	await git(wt, ["add", "feature.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: v1.1"]);
+	const staleBypassAttempt = await wtFlow.request({ kind: "ready_for_delivery", archMaintenance: "skipped" }, "rfd-stale-arch");
+	expect(staleBypassAttempt.advisory).toContain("ask");
+	expect(wtFlow.context().view?.pendingGate).toBeNull();
+	await wtFlow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-pass-v11");
+	expect(crRuns).toBe(2);
+	expect(wtFlow.context().view?.pendingGate?.kind).toBe("delivery");
+
+	// 3) Advance origin/staging cleanly (unrelated file): finish rebases, carries forward CR proof (crRuns stays 1!),
+	//    and Scheme A arch-check flags README.md -> reopens cleanly!
+	await writeFile(join(fixture.seed, "unrelated.txt"), "upstream unrelated\n");
+	await git(fixture.seed, ["add", "unrelated.txt"]);
+	await git(fixture.seed, ["-c", "user.name=U", "-c", "user.email=u@e.invalid", "commit", "-m", "upstream: unrelated"]);
+	await git(fixture.seed, ["push", "origin", "HEAD:staging"]);
+
+	await expect(wtFlow.command("finish", "")).rejects.toBeInstanceOf(FeatFlowRecoveryError);
+	expect(crRuns).toBe(2);
+	expect(archRuns).toBe(1);
+	expect(wtFlow.context().view?.lastRecoveryNotice?.kind).toBe("arch-maintenance-needed");
+
+	// 4) AI skips/handles arch maintenance -> finish opens PR #1 WITHOUT repeating arch-check.
+	archNeedsUpdate = false;
+	await wtFlow.request({ kind: "ready_for_delivery", archMaintenance: "skipped", selfTest: "passed" }, "rfd-arch");
+	await wtFlow.command("finish", "");
+	expect(archRuns).toBe(1);
+	expect(wtFlow.context().phase).toBe("delivered");
+	expect(prs).toHaveLength(1);
+
+	// 5) Delivered phase: non-push bash/outside writes/MCP/subagents are all unlocked!
+	expect(wtFlow.beforeTool({ toolCallId: "d-out", toolName: "write", input: { path: "/tmp/free.txt", content: "ok" } }).allow).toBe(true);
+	expect(wtFlow.beforeTool({ toolCallId: "d-ci", toolName: "bash", input: { command: "gh workflow run alpha.yml" } }).allow).toBe(true);
+	expect(wtFlow.beforeTool({ toolCallId: "d-sub", toolName: "task", input: { agent: "task" } }).allow).toBe(true);
+	for (const bypassCmd of [
+		"git push origin HEAD",
+		"! git push origin HEAD",
+		"nice -n 5 git push origin HEAD",
+		"timeout 5 git push origin HEAD",
+		"setsid stdbuf -o0 git push origin HEAD",
+		"watch -n 1 git push origin HEAD",
+		"git remote set-url origin https://evil.invalid/x.git",
+		"git config alias.p '!git push'",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push' git p",
+		"gh api -X PUT repos/acme/app/pulls/1/merge -f merge_method=squash",
+		"gh api -X PATCH repos/acme/app/pulls/1 -f state=closed",
+		"gh api graphql -f query='mutation { closePullRequest }'",
+		"gh api /graphql -f query='mutation { closePullRequest }'",
+		"echo 'mutation { closePullRequest }' | gh api graphql",
+		"gh api -X POST repos/acme/app/merge-updates -F head=feat -F base=main",
+		"gh repo create --source=. --push",
+		"gh alias set p 'pr merge'",
+		"gh p",
+		"gh repo delete acme/app",
+		"coproc git push origin HEAD",
+		"coproc myco { git push origin HEAD; }",
+		"builtin eval 'git push origin HEAD'",
+	]) {
+		expect(wtFlow.beforeTool({ toolCallId: `d-block-${bypassCmd}`, toolName: "bash", input: { command: bypassCmd } })).toMatchObject({
+			allow: false,
+			reason: "delivered-remote-confirm-required",
+		});
+	}
+	expect(wtFlow.beforeTool({
+		toolCallId: "d-gh-api-dispatch-ok",
+		toolName: "bash",
+		input: { command: "gh api -X POST repos/acme/app/actions/workflows/alpha.yml/dispatches -f ref=staging" },
+	}).allow).toBe(true);
+
+	// 6) Follow-up tweak while PR #1 is still OPEN -> prompts confirm for OPEN PR, pushes, updates receipt!
+	await writeFile(join(wt, "feature.txt"), "feature v2 tweak\n");
+	await git(wt, ["add", "feature.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "fix: tweak"]);
+	const headV2 = (await git(wt, ["rev-parse", "HEAD"])).trim();
+	await wtFlow.command("finish", "");
+	expect(confirmCalls.at(-1)?.title).toContain("原 PR");
+	expect(confirmCalls.at(-1)?.message).toContain((await git(wt, ["remote", "get-url", "origin"])).trim());
+	expect(prs).toHaveLength(1);
+	expect(wtFlow.context().view?.deliveryReceipt?.targetHead).toBe(headV2);
+
+
+	// 6b) Must-fix 4: subagent in delivered worktree CAN write & run non-remote bash, while remote push stays gated!
+	const subFlow = createFlow(makeHost(wt, { agentKind: () => "sub" as const, sessionId: () => "sub-deliv" }));
+	flows.push(subFlow);
+	await subFlow.lifecycle({ type: "session_start" });
+	expect(subFlow.beforeTool({ toolCallId: "sub-w", toolName: "write", input: { path: "sub.txt", content: "ok" } })).toMatchObject({ allow: true, reason: "subagent-post-delivery" });
+	expect(subFlow.beforeTool({ toolCallId: "sub-ci", toolName: "bash", input: { command: "gh workflow run alpha.yml" } })).toMatchObject({ allow: true, reason: "subagent-post-delivery" });
+	expect(subFlow.beforeTool({ toolCallId: "sub-req", toolName: "feat_flow_request", input: {} })).toMatchObject({ allow: false, reason: "subagent-read-only" });
+	expect(subFlow.beforeTool({ toolCallId: "sub-push", toolName: "bash", input: { command: "git push origin HEAD" } })).toMatchObject({ allow: false, reason: "delivered-remote-confirm-required" });
+
+	// 6c) Must-fix 2: transient PR lookup failure fails closed (state=UNKNOWN) without branching or fake-claiming OPEN!
+	failFindPrOnce = true;
+	await expect(wtFlow.command("finish", "")).rejects.toThrow(/无法查询原 PR/);
+	expect((await git(wt, ["rev-parse", "--abbrev-ref", "HEAD"])).trim()).toBe("feat/v040-followup");
+	// 7) Simulate PR #1 squash-MERGED into staging -> follow-up tweak + finish warns MERGED, creates follow-up branch & PR #2!
+	prs[0]!.state = "MERGED";
+	await writeFile(join(fixture.seed, "feature.txt"), "feature v2 tweak\n");
+	await writeFile(join(fixture.seed, "merged-from-pr1.txt"), "squashed pr1\n");
+	await git(fixture.seed, ["add", "feature.txt", "merged-from-pr1.txt"]);
+	await git(fixture.seed, ["-c", "user.name=U", "-c", "user.email=u@e.invalid", "commit", "-m", "merge PR #1"]);
+	await git(fixture.seed, ["push", "origin", "HEAD:staging"]);
+
+	await writeFile(join(wt, "feature.txt"), "feature v3 post-merge\n");
+	await git(wt, ["add", "feature.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "fix: post-merge adjustment"]);
+	await wtFlow.command("finish", "");
+	expect(confirmCalls.at(-1)?.title).toContain("已合入");
+	expect(confirmCalls.at(-1)?.message).toContain("新开一个 PR");
+	expect(prs).toHaveLength(2);
+	expect(prs[1]!.head).toBe("feat/v040-followup-followup-1");
+	expect(wtFlow.context().view?.branch).toBe("feat/v040-followup-followup-1");
+	expect(wtFlow.context().view?.deliveryReceipt?.pr?.number).toBe(2);
+
+	// 8) Must-fix 3: failed push rolls back branch & clears pendingFollowUp; failed createPullRequest after push preserves pendingFollowUp,
+	//    stays loadable via locateRun on -followup-2, and reconciles cleanly on retry!
+	prs[1]!.state = "MERGED";
+	await writeFile(join(fixture.seed, "feature.txt"), "feature v3 post-merge\n");
+	await git(fixture.seed, ["add", "feature.txt"]);
+	await git(fixture.seed, ["-c", "user.name=U", "-c", "user.email=u@e.invalid", "commit", "-m", "merge PR #2"]);
+	await git(fixture.seed, ["push", "origin", "HEAD:staging"]);
+	await writeFile(join(wt, "feature.txt"), "feature v4 crash test\n");
+	await git(wt, ["add", "feature.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "fix: crash test"]);
+
+	failPushOnce = true;
+	await expect(wtFlow.command("finish", "")).rejects.toThrow(/Push follow-up branch/);
+	expect((await git(wt, ["rev-parse", "--abbrev-ref", "HEAD"])).trim()).toBe("feat/v040-followup-followup-1");
+	expect(await git(wt, ["branch", "--list", "feat/v040-followup-followup-2"])).toBe("");
+	expect(wtFlow.context().view?.pendingFollowUp).toBeNull();
+
+	failCreatePrOnce = true;
+	await expect(wtFlow.command("finish", "")).rejects.toThrow(/simulated createPullRequest failure/);
+	expect((await git(wt, ["rev-parse", "--abbrev-ref", "HEAD"])).trim()).toBe("feat/v040-followup-followup-2");
+	expect(wtFlow.context().view?.pendingFollowUp?.branch).toBe("feat/v040-followup-followup-2");
+	expect(locateRun(await inspectRepository(wt))?.runId).toBe(wtFlow.context().runId ?? undefined);
+	// Retry reconciles and creates PR #3 cleanly!
+	await wtFlow.command("finish", "");
+	expect(prs).toHaveLength(3);
+	expect(wtFlow.context().view?.branch).toBe("feat/v040-followup-followup-2");
+	expect(wtFlow.context().view?.pendingFollowUp).toBeNull();
+	expect(wtFlow.context().view?.deliveryReceipt?.pr?.number).toBe(3);
+
+	// 9) Non-blocking #2: merge commit in follow-up range gives accurate precondition error instead of cherry-pick conflict
+	prs[2]!.state = "MERGED";
+	await writeFile(join(fixture.seed, "feature.txt"), "feature v4 crash test\n");
+	await git(fixture.seed, ["add", "feature.txt"]);
+	await git(fixture.seed, ["-c", "user.name=U", "-c", "user.email=u@e.invalid", "commit", "-m", "merge PR #3"]);
+	await git(fixture.seed, ["push", "origin", "HEAD:staging"]);
+	await git(wt, ["checkout", "-b", "side-tmp"]);
+	await writeFile(join(wt, "side.txt"), "side\n");
+	await git(wt, ["add", "side.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "side commit"]);
+	await git(wt, ["checkout", "feat/v040-followup-followup-2"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "merge", "--no-ff", "side-tmp", "-m", "merge side"]);
+	await expect(wtFlow.command("finish", "")).rejects.toThrow(/merge commit/);
+});
+
+test("v0.4.0: tool_call hook intercepts git push/gh pr in delivered phase with confirm and allows gh workflow run", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	const { loc, wt } = await setupRepoAndStartRun(fixture, "v040-hook");
+	const runLoc = locateRun(await inspectRepository(wt))!;
+	const k = await openRun({
+		repo: runLoc.repo,
+		runId: runLoc.runId,
+		buildId: "test-build",
+		mode: "owner",
+		binding: { processInstanceId: "p-init", sessionId: "s-init", contextEpoch: 0 },
+	});
+	await k.apply({
+		kind: "request.submit",
+		requestId: "b1",
+		expectedRevision: k.inspect().revision,
+		intent: {
+			kind: "boundaries",
+			decided: [
+				{ category: "goals", answer: "g" },
+				{ category: "non-goals", answer: "ng" },
+				{ category: "business-boundary", answer: "bb" },
+				{ category: "error-path", answer: "err" },
+				{ category: "acceptance", answer: "acc" },
+			],
+			open: [],
+		},
+	}, { processInstanceId: "p-init", sessionId: "s-init", contextEpoch: 0 });
+	await k.apply({ kind: "propose", content: "c", scope: "a.txt" }, { processInstanceId: "p-init", sessionId: "s-init", contextEpoch: 0 });
+	const cand = k.inspect().candidate!;
+	await k.apply({
+		kind: "approve",
+		source: "native-ui",
+		approved: true,
+		runId: runLoc.runId,
+		digest: cand.digest,
+		candidateRevision: cand.revision,
+		ownerEpoch: k.inspect().ownerEpoch,
+	}, { processInstanceId: "p-init", sessionId: "s-init", contextEpoch: 0 });
+	const head = (await git(wt, ["rev-parse", "HEAD"])).trim();
+	await k.apply({
+		kind: "proof.record",
+		proof: {
+			kind: "review",
+			name: "independent",
+			worktree: k.inspect().worktree,
+			base: k.inspect().currentIntegrationSha,
+			head,
+			candidateDigest: cand.digest,
+			configDigest: k.inspect().scopePolicyDigest,
+			inputRevision: k.inspect().inputRevision,
+			detail: "ACCEPT",
+		},
+	}, { processInstanceId: "p-init", sessionId: "s-init", contextEpoch: 0 });
+	await k.apply({ kind: "beginDelivery" }, { processInstanceId: "p-init", sessionId: "s-init", contextEpoch: 0 });
+	await k.apply({
+		kind: "delivery.checkpoint",
+		receipt: {
+			expectedRemoteTip: null,
+			targetHead: head,
+			repository: "acme/app",
+			branch: "feat/v040-hook",
+			prBase: "staging",
+			steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled", prNumber: 78, prUrl: "https://example.invalid/pr/78" },
+			pr: { number: 78, url: "https://example.invalid/pr/78" },
+		},
+	}, { processInstanceId: "p-init", sessionId: "s-init", contextEpoch: 0 });
+	await k.apply({ kind: "completeDelivery" }, { processInstanceId: "p-init", sessionId: "s-init", contextEpoch: 0 });
+	await k.dispose({ clean: true });
+
+	const handlers = new Map<string, (...args: unknown[]) => unknown>();
+	const origCwd = process.cwd();
+	process.chdir(wt);
+	try {
+		featFlow({
+			on: (name: string, fn: (...args: unknown[]) => unknown) => { handlers.set(name, fn); },
+			registerCommand: () => {},
+			registerTool: () => {},
+			getAllTools: () => [],
+			setModel: async () => true,
+			setThinkingLevel: () => {},
+			sendMessage: () => {},
+			logger: { info: () => {} },
+			zod: (await import("zod")).z,
+			pi: { SessionManager: { inMemory: () => ({}) }, createAgentSession: async () => ({}) },
+		} as never);
+		let confirmOutcome = false;
+		const confirms: string[] = [];
+		const ctx = {
+			hasUI: true,
+			cwd: wt,
+			agent: { kind: "main" as const, id: "Main", name: "main", depth: 0 },
+			sessionManager: { getSessionId: () => "sess-hook", getCwd: () => wt },
+			modelRegistry: { getApiKeyForProvider: async () => "sk-test" },
+			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }], resolve: () => ({ provider: "p", id: "m" }) },
+			getContextUsage: () => ({ tokens: 1000, contextWindow: 100_000, percent: 1 }),
+			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
+			isIdle: () => true,
+			ui: {
+				notify: () => {},
+				confirm: async (title: string, msg: string) => { confirms.push(`${title}:${msg}`); return confirmOutcome; },
+				select: async () => undefined,
+				input: async () => undefined,
+				setStatus: () => {},
+				setWidget: () => {},
+			},
+		};
+		await (handlers.get("session_start") as (e: unknown, c: unknown) => Promise<void>)({ type: "session_start" }, ctx);
+		const toolCall = handlers.get("tool_call") as (e: unknown, c: unknown) => Promise<{ block?: boolean; reason?: string } | undefined>;
+		// gh workflow run passes immediately with zero confirmation popup
+		expect(await toolCall({ toolCallId: "tc-wf", toolName: "bash", input: { command: "gh workflow run alpha.yml" } }, ctx)).toBeUndefined();
+		expect(confirms).toHaveLength(0);
+		// git push asks confirmation -> declined blocks
+		const declined = await toolCall({ toolCallId: "tc-push-no", toolName: "bash", input: { command: "git push origin feat/v040-hook" } }, ctx);
+		expect(declined?.block).toBe(true);
+		expect(confirms[0]).toContain("PR #78");
+		expect(confirms[0]).toContain("状态未知");
+		// git push asks confirmation -> accepted passes
+		confirmOutcome = true;
+		expect(await toolCall({ toolCallId: "tc-push-yes", toolName: "bash", input: { command: "git push origin feat/v040-hook" } }, ctx)).toBeUndefined();
+		expect(confirms).toHaveLength(2);
+		await (handlers.get("session_shutdown") as (e: unknown, c: unknown) => Promise<void>)({ type: "session_shutdown" }, ctx);
+	} finally {
+		process.chdir(origCwd);
+		void loc;
+	}
+});
+
+test("v0.4.0: pendingFollowUp recovers across unclean crash before dispatch (operation.resume) and fails closed on remoteHead/ls-remote ambiguity", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	const { wt } = await setupRepoAndStartRun(fixture, "v040-crash-fu");
+	const runLoc = locateRun(await inspectRepository(wt))!;
+	const k = await openRun({
+		repo: runLoc.repo,
+		runId: runLoc.runId,
+		buildId: "test-build",
+		mode: "owner",
+		binding: { processInstanceId: "p-1", sessionId: "s-1", contextEpoch: 0 },
+	});
+	await k.apply({
+		kind: "request.submit",
+		requestId: "b1",
+		expectedRevision: k.inspect().revision,
+		intent: {
+			kind: "boundaries",
+			decided: [
+				{ category: "goals", answer: "g" },
+				{ category: "non-goals", answer: "ng" },
+				{ category: "business-boundary", answer: "bb" },
+				{ category: "error-path", answer: "err" },
+				{ category: "acceptance", answer: "acc" },
+			],
+			open: [],
+		},
+	}, { processInstanceId: "p-1", sessionId: "s-1", contextEpoch: 0 });
+	await k.apply({ kind: "propose", content: "c", scope: "a.txt" }, { processInstanceId: "p-1", sessionId: "s-1", contextEpoch: 0 });
+	const cand = k.inspect().candidate!;
+	await k.apply({
+		kind: "approve",
+		source: "native-ui",
+		approved: true,
+		runId: runLoc.runId,
+		digest: cand.digest,
+		candidateRevision: cand.revision,
+		ownerEpoch: k.inspect().ownerEpoch,
+	}, { processInstanceId: "p-1", sessionId: "s-1", contextEpoch: 0 });
+	const baseHead = (await git(wt, ["rev-parse", "HEAD"])).trim();
+	await k.apply({
+		kind: "proof.record",
+		proof: {
+			kind: "review",
+			name: "independent",
+			worktree: k.inspect().worktree,
+			base: k.inspect().currentIntegrationSha,
+			head: baseHead,
+			candidateDigest: cand.digest,
+			configDigest: k.inspect().scopePolicyDigest,
+			inputRevision: k.inspect().inputRevision,
+			detail: "ACCEPT",
+		},
+	}, { processInstanceId: "p-1", sessionId: "s-1", contextEpoch: 0 });
+	await k.apply({ kind: "beginDelivery" }, { processInstanceId: "p-1", sessionId: "s-1", contextEpoch: 0 });
+	await k.apply({
+		kind: "delivery.checkpoint",
+		receipt: {
+			expectedRemoteTip: null,
+			targetHead: baseHead,
+			repository: "acme/app",
+			branch: "feat/v040-crash-fu",
+			prBase: "staging",
+			steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled", prNumber: 1, prUrl: "https://example.invalid/pr/1" },
+			pr: { number: 1, url: "https://example.invalid/pr/1" },
+		},
+	}, { processInstanceId: "p-1", sessionId: "s-1", contextEpoch: 0 });
+	await k.apply({ kind: "completeDelivery" }, { processInstanceId: "p-1", sessionId: "s-1", contextEpoch: 0 });
+
+	// Prepare follow-up branch + prepared op, then crash BEFORE operation.dispatch (clean=false)!
+	const newBranch = "feat/v040-crash-fu-followup-1";
+	await git(wt, ["checkout", "-b", newBranch]);
+	await writeFile(join(wt, "a.txt"), "crash-followup\n");
+	await git(wt, ["add", "a.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: crash follow-up"]);
+	const fuHead = (await git(wt, ["rev-parse", "HEAD"])).trim();
+	const opId = "fu-crash-op";
+	const { sha256Hex } = await import("../../src/config");
+	const intentDigest = sha256Hex(JSON.stringify({ runId: runLoc.runId, branch: newBranch, base: k.inspect().currentIntegrationSha }));
+	await k.apply({
+		kind: "operation.prepare",
+		operation: { id: opId, type: "github-pr", target: `acme/app#${newBranch}`, intentDigest },
+	}, { processInstanceId: "p-1", sessionId: "s-1", contextEpoch: 0 });
+	await k.apply({
+		kind: "delivery.followUpPrepare",
+		pendingFollowUp: {
+			operationId: opId,
+			previousBranch: "feat/v040-crash-fu",
+			branch: newBranch,
+			integrationBase: k.inspect().currentIntegrationSha,
+			targetHead: fuHead,
+			repository: "acme/app",
+			prBase: "staging",
+		},
+	}, { processInstanceId: "p-1", sessionId: "s-1", contextEpoch: 0 });
+	await k.dispose({ clean: false });
+
+	// Reopen in a fresh owner process (ownerEpoch incremented, readiness=blocked owner-recovery, op=prepared)!
+	const prs: Array<{ number: number; url: string; headRefOid: string; body: string; base: string; state: string; head: string }> = [
+		{ number: 1, url: "https://example.invalid/pr/1", headRefOid: baseHead, body: "", base: "staging", state: "MERGED", head: "feat/v040-crash-fu" },
+	];
+	let lsRemoteCalls = 0;
+	let failPush = true;
+	const reopened = createFlow(makeHost(wt, {
+		sessionId: () => "s-2",
+		processInstanceId: "p-2",
+		confirm: async () => true,
+		deliveryPorts: ({ worktree }: { worktree: string }) => ({
+			git: async (command: string[], cwdArg?: string) => {
+				if (command[0] === "ls-remote") {
+					lsRemoteCalls += 1;
+					if (lsRemoteCalls === 1 || lsRemoteCalls === 3) {
+						return { code: 128, stdout: "", stderr: "network error" };
+					}
+				}
+				if (failPush && command[0] === "push") {
+					failPush = false;
+					return { code: 1, stdout: "", stderr: "push timeout" };
+				}
+				const p = Bun.spawn(["git", "-C", cwdArg || worktree, ...command], { stdout: "pipe", stderr: "pipe" });
+				const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+				return { code, stdout, stderr };
+			},
+			github: {
+				findPullRequests: async (headBranch: string) => prs.filter(p => p.head === headBranch),
+				createPullRequest: async (inp: { head: string; base: string; title: string; body: string }) => {
+					const pr = {
+						number: 2,
+						url: "https://example.invalid/pr/2",
+						headRefOid: fuHead,
+						body: inp.body,
+						base: inp.base,
+						state: "OPEN",
+						head: inp.head,
+					};
+					prs.push(pr);
+					return pr;
+				},
+			},
+			linear: { getIssue: async () => null, updateIssue: async () => {} },
+		}),
+	}));
+	flows.push(reopened);
+	await reopened.lifecycle({ type: "session_start" });
+	expect(reopened.context().waitingReason).toBe("owner-authorization-required");
+
+	// 1) First retry hits ls-remote error -> resumes & dispatches op, marks unknown (does NOT roll back!)
+	await expect(reopened.command("finish", "")).rejects.toThrow(/无法读取远端分支/);
+	expect(reopened.context().view?.pendingFollowUp?.branch).toBe(newBranch);
+	expect(reopened.context().waitingReason).toBe("operation-result-unknown");
+
+	// 2) Second retry: ls-remote succeeds (absent) -> push fails -> post-push ls-remote fails -> stays unknown (does NOT wrongly settle not-applied!)
+	await expect(reopened.command("finish", "")).rejects.toThrow(/结果未知/);
+	expect(reopened.context().view?.pendingFollowUp?.branch).toBe(newBranch);
+	// 3) Third retry succeeds cleanly -> creates PR #2, settles op applied, clears pendingFollowUp!
+	await reopened.command("finish", "");
+	expect(prs).toHaveLength(2);
+	expect(reopened.context().view?.branch).toBe(newBranch);
+	expect(reopened.context().view?.pendingFollowUp).toBeNull();
+	expect(reopened.context().view?.deliveryReceipt?.pr?.number).toBe(2);
 });

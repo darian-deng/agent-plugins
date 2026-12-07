@@ -169,6 +169,28 @@ export function parseReviewVerdict(rawText: string): ReviewVerdict {
 		throw new Error(`Reviewer returned invalid JSON verdict: ${trimmed.slice(0, 160)}`);
 	}
 }
+const archCheckVerdictSchema = z.object({
+	needsUpdate: z.boolean(),
+	targets: z.array(z.string().max(512)).max(64).default([]),
+	reason: z.string().min(1).max(4000).optional(),
+});
+export interface ArchCheckVerdict {
+	needsUpdate: boolean;
+	targets: string[];
+	reason: string;
+}
+
+export function parseArchCheckVerdict(rawText: string): ArchCheckVerdict {
+	const trimmed = rawText.trim();
+	try {
+		const parsed = archCheckVerdictSchema.parse(extractJsonObject(trimmed));
+		const targets = parsed.targets.map(s => s.trim()).filter(Boolean);
+		const reason = parsed.reason?.trim() || (parsed.needsUpdate ? "Architecture docs may need updates." : "No architecture doc updates needed.");
+		return { needsUpdate: parsed.needsUpdate, targets, reason };
+	} catch {
+		throw new Error(`Architecture check helper returned invalid JSON verdict: ${trimmed.slice(0, 160)}`);
+	}
+}
 
 const knowledgeColdReadSchema = z.object({
 	verdict: z.enum(["PASS", "FAIL_MISSING", "FAIL_BLOAT"]),

@@ -569,7 +569,9 @@ test("git commit does not count as verification and thrown delivery ports reconc
 						waitForIdle: async () => {},
 						getLastAssistantText: () => p.includes("cold reader")
 							? JSON.stringify({ verdict: "PASS", selectedOptionId: "approve", answers: { decision: "ok", permissions: "ok" }, missing: [], contradictions: [], bloat: [], rationale: "ok" })
-							: "ACCEPT\n## Standards\nClean.\n## Spec\nMatches.",
+							: p.includes("Architecture Maintenance Check")
+								? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean." })
+								: "ACCEPT\n## Standards\nClean.\n## Spec\nMatches.",
 						dispose: () => {},
 					},
 				};
@@ -611,7 +613,9 @@ test("git commit does not count as verification and thrown delivery ports reconc
 						waitForIdle: async () => {},
 						getLastAssistantText: () => p.includes("cold reader")
 							? JSON.stringify({ verdict: "PASS", selectedOptionId: "approve", answers: { decision: "ok", permissions: "ok" }, missing: [], contradictions: [], bloat: [], rationale: "ok" })
-							: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
+							: p.includes("Architecture Maintenance Check")
+								? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean." })
+								: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
 						dispose: () => {},
 					},
 				};
@@ -708,15 +712,20 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 		},
 		helperSdk: () => ({
 			SessionManager: { inMemory: () => ({}) },
-			createAgentSession: async () => ({
-				session: {
-					model: { provider: "p", id: "m" },
-					prompt: async () => true,
-					waitForIdle: async () => {},
-					getLastAssistantText: () => '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
-					dispose: () => {},
-				},
-			}),
+			createAgentSession: async () => {
+				let p = "";
+				return {
+					session: {
+						model: { provider: "p", id: "m" },
+						prompt: async (t: string) => { p = t; return true; },
+						waitForIdle: async () => {},
+						getLastAssistantText: () => p.includes("Architecture Maintenance Check")
+							? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean." })
+							: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
+						dispose: () => {},
+					},
+				};
+			},
 		}),
 		deliveryPorts: ({ worktree }: { worktree: string }) => ({
 			git: async (args: string[]) => {
@@ -859,51 +868,41 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 	await wtFlow.rebindSession();
 	await wtFlow.lifecycle({ type: "session_start" });
 	await wtFlow.command("start", "");
+	// v0.4.0: delivered retires workflow locks (all MCPs, bash, edits work freely; only remote git push/gh pr requires confirm).
 	expect(wtFlow.beforeTool({
 		toolCallId: "lin-cmt-ok",
 		toolName: "mcp__linear_save_comment",
 		input: { issueId: "DESK-77", body: "PR #7 opened" },
-	}).allow).toBe(true);
+	})).toMatchObject({ allow: true, reason: "allowed-post-delivery" });
 	expect(wtFlow.beforeTool({
-		toolCallId: "lin-cmt-reply",
-		toolName: "mcp__linear_save_comment",
-		input: { issueId: "DESK-77", parentId: "c-1", body: "reply hijack" },
-	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+		toolCallId: "slack-post-ok",
+		toolName: "mcp__slack_send_message",
+		input: { channel: "C1", text: "alpha ready" },
+	})).toMatchObject({ allow: true, reason: "allowed-post-delivery" });
 	expect(wtFlow.beforeTool({
-		toolCallId: "lin-cmt-other",
-		toolName: "mcp__linear_save_comment",
-		input: { issueId: "DESK-99", body: "wrong issue" },
-	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+		toolCallId: "edit-outside-ok",
+		toolName: "write",
+		input: { path: "/tmp/post-delivery-note.txt", content: "ok" },
+	})).toMatchObject({ allow: true, reason: "allowed-post-delivery" });
 	expect(wtFlow.beforeTool({
-		toolCallId: "lin-iss-ok",
-		toolName: "mcp__linear_save_issue",
-		input: { id: "DESK-77", state: "In Review" },
-	}).allow).toBe(true);
+		toolCallId: "ci-workflow-ok",
+		toolName: "bash",
+		input: { command: "gh workflow run alpha.yml" },
+	})).toMatchObject({ allow: true, reason: "allowed-post-delivery" });
 	expect(wtFlow.beforeTool({
-		toolCallId: "lin-iss-blocks",
-		toolName: "mcp__linear_save_issue",
-		input: { id: "DESK-77", blocks: ["DESK-1"] },
-	})).toMatchObject({ allow: false, reason: "workflow-guard" });
-	expect(wtFlow.beforeTool({
-		toolCallId: "lin-status-upd",
-		toolName: "mcp__linear_save_status_update",
-		input: { body: "x" },
-	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+		toolCallId: "post-deliv-push",
+		toolName: "bash",
+		input: { command: "git push origin HEAD" },
+	})).toMatchObject({ allow: false, reason: "delivered-remote-confirm-required" });
 
-	// A delivered run that latches wrap-up and saves a checkpoint MUST lock the post-delivery Linear writes too.
+	// Context wrap-up does NOT latch or lock post-delivery follow-up work.
 	pct = 65;
-	await wtFlow.onContextSample();
-	await wtFlow.request({ kind: "checkpoint", reason: "context-wrap-up", activeSliceId: null, currentState: "delivered" }, "chk-post-delivery");
+	expect((await wtFlow.onContextSample()).latched).toBe(false);
 	expect(wtFlow.beforeTool({
-		toolCallId: "lin-iss-after-chk",
+		toolCallId: "lin-iss-after-65",
 		toolName: "mcp__linear_save_issue",
-		input: { id: "DESK-77", state: "In Review" },
-	})).toMatchObject({ allow: false, reason: "checkpoint-saved-awaiting-clear" });
-	expect(wtFlow.beforeTool({
-		toolCallId: "lin-cmt-after-chk",
-		toolName: "mcp__linear_save_comment",
-		input: { issueId: "DESK-77", body: "late comment" },
-	})).toMatchObject({ allow: false, reason: "checkpoint-saved-awaiting-clear" });
+		input: { id: "DESK-77", state: "In QA" },
+	}).allow).toBe(true);
 
 	await wtFlow.command("finish", "close");
 	expect(closedWorkspaces).toEqual(["ws-close-1"]);
@@ -1237,15 +1236,19 @@ test("v0.2.16: developer-confirmed boundaries.amend updates decisions/scope/docs
 		helperSdk: (() => ({
 			SessionManager: { inMemory: () => ({}) },
 			createAgentSession: async () => {
+				let p = "";
 				return {
 					session: {
 						model: { provider: "p", id: "m" },
 						prompt: async (t: string) => {
+							p = t;
 							if (t.includes("Review this change") || t.includes("Security")) reviewPrompts.push(t);
 							return true;
 						},
 						waitForIdle: async () => {},
-						getLastAssistantText: () => '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
+						getLastAssistantText: () => p.includes("Architecture Maintenance Check")
+							? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean." })
+							: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
 						dispose: () => {},
 					},
 				};
@@ -1420,7 +1423,9 @@ test("v0.2.19: /feat-flow-finish reopen unlocks delivery gate without creating a
 						waitForIdle: async () => {},
 						getLastAssistantText: () => p.includes("cold reader")
 							? JSON.stringify({ verdict: "PASS", selectedOptionId: "approve", answers: { decision: "ok", permissions: "ok" }, missing: [], contradictions: [], bloat: [], rationale: "ok" })
-							: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
+							: p.includes("Architecture Maintenance Check")
+								? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean." })
+								: '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}',
 						dispose: () => {},
 					},
 				};
@@ -1542,38 +1547,27 @@ test("v0.2.19: /feat-flow-finish reopen unlocks delivery gate without creating a
 	expect(wtFlow.context().phase).toBe("delivered");
 	expect(prs).toHaveLength(1);
 
-	// Delivered phase: read-only MCP-via-bash works, scoped Linear bash writes validate bound issue & keys, and checkpointed wrap-up locks bash again.
+	// v0.4.0 delivered phase unlocks non-push bash/edit/mcp while requiring confirmation for remote push/PR mutations.
 	expect(wtFlow.beforeTool({
 		toolCallId: "deliv-mcp-ro",
 		toolName: "bash",
 		input: { command: "mcp__linear_get_issue DESK-19 --fields status" },
-	})).toMatchObject({ allow: true, reason: "allowed-mcp-bash" });
+	})).toMatchObject({ allow: true, reason: "allowed-post-delivery" });
 	expect(wtFlow.beforeTool({
-		toolCallId: "deliv-lin-ok-cmt",
+		toolCallId: "deliv-gh-wf",
 		toolName: "bash",
-		input: { command: "mcp__linear_save_comment --issueId DESK-19 --body 'PR #19 opened'" },
-	})).toMatchObject({ allow: true, reason: "allowed-mcp-bash" });
+		input: { command: "gh workflow run build-alpha.yml" },
+	})).toMatchObject({ allow: true, reason: "allowed-post-delivery" });
 	expect(wtFlow.beforeTool({
-		toolCallId: "deliv-lin-ok-iss",
+		toolCallId: "deliv-gh-pr",
 		toolName: "bash",
-		input: { command: "mcp__linear_save_issue --id DESK-19 --state 'In QA'" },
-	})).toMatchObject({ allow: true, reason: "allowed-mcp-bash" });
+		input: { command: "gh pr create --base staging" },
+	})).toMatchObject({ allow: false, reason: "delivered-remote-confirm-required" });
+	pct = 78;
+	expect((await wtFlow.onContextSample()).latched).toBe(false);
 	expect(wtFlow.beforeTool({
-		toolCallId: "deliv-lin-bad-iss",
+		toolCallId: "deliv-bash-after-78",
 		toolName: "bash",
-		input: { command: "mcp__linear_save_issue --id OTHER-99 --state 'In QA'" },
-	}).allow).toBe(false);
-	expect(wtFlow.beforeTool({
-		toolCallId: "deliv-lin-bad-flags",
-		toolName: "bash",
-		input: { command: "mcp__linear_save_comment -j '{\"issueId\":\"DESK-19\"}'" },
-	}).allow).toBe(false);
-	pct = 60;
-	await wtFlow.onContextSample();
-	await wtFlow.request({ kind: "checkpoint", reason: "context-wrap-up", activeSliceId: null, currentState: "delivered" }, "chk-1");
-	expect(wtFlow.beforeTool({
-		toolCallId: "deliv-mcp-chk",
-		toolName: "bash",
-		input: { command: "mcp__linear_get_issue DESK-19 --fields status" },
-	})).toMatchObject({ allow: false, reason: "checkpoint-saved-awaiting-clear" });
+		input: { command: "gh run watch 123" },
+	})).toMatchObject({ allow: true, reason: "allowed-post-delivery" });
 });

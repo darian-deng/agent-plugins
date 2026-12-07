@@ -276,7 +276,9 @@ test("finish syncs, reviews the synced state, records proof, delivers once, then
 					waitForIdle: async () => {},
 					getLastAssistantText: () => lastPrompt.includes("cold reader")
 						? JSON.stringify({ verdict: "PASS", summary: "clear" })
-						: '{"verdict":"ACCEPT","findings":[],"summary":"No standards or spec violations."}',
+						: lastPrompt.includes("Architecture Maintenance Check")
+							? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean." })
+							: '{"verdict":"ACCEPT","findings":[],"summary":"No standards or spec violations."}',
 					dispose: () => {},
 				},
 			};
@@ -324,7 +326,7 @@ test("finish syncs, reviews the synced state, records proof, delivers once, then
 	expect(linearUpdates).toBe(1);
 	// One cold read at approval, one review at delivery; the review judged the post-sync change
 	// with the project's own vocabulary (knowledge.entryPaths) in its prompt.
-	const reviews = reviewPrompts.filter(prompt => prompt.includes("Changed files:"));
+	const reviews = reviewPrompts.filter(prompt => prompt.includes("Review this change"));
 	expect(reviews).toHaveLength(1);
 	expect(reviews[0]).toContain("change.txt");
 	expect(reviews[0]).toContain("Project context");

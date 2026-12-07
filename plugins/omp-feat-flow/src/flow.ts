@@ -3,7 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { admitToolCall, reconcileAsyncWriteJobs, recordToolOutcome as recordOutcome, verifySliceDone } from "./admission";
 import { sha256Hex } from "./config";
-import { abortSync, classifyLocalSyncState, executeFinish, executeFinishClose, executeFinishReopen, syncRun } from "./delivery-saga";
+import { abortSync, classifyLocalSyncState, executeFinish, executeFinishClose, executeFinishReopen, inspectDeliveredPrState, runPreDeliveryReviews, syncRun } from "./delivery-saga";
 import { deliveryBlockers } from "./evidence";
 import {
 	createFlowRuntime,
@@ -275,6 +275,7 @@ export function createFlow(host: NativeHost): FlowController {
 			const usage = host.contextUsage?.();
 			if (!usage || usage.contextWindow <= 0 || !Number.isFinite(usage.percent)) return { latched: false };
 			const view = rt.live.kernel.inspect();
+			if (view.phase === "delivered") return { latched: false };
 			const wrapUpPct = view.project?.config.context?.wrapUpPct ?? 55;
 			const effectiveThreshold = usage.percent >= 75 ? Math.min(wrapUpPct, 75) : wrapUpPct;
 			if (view.contextWrapUp || rt.pendingWrapUpMode || usage.percent < effectiveThreshold) return { latched: false };
@@ -370,7 +371,7 @@ export function createFlow(host: NativeHost): FlowController {
 				host.notify(`baseline ${run.currentIntegrationSha.slice(0, 12)} (start ${run.startSha.slice(0, 12)}), head ${head.slice(0, 12)}, `
 					+ `issue ${run.issue ?? "unbound"}, proofs ${run.proofs.length}${stale.length ? ` (${stale.length} stale)` : ""}, build ${build.relation}`);
 				host.notify(`next: ${run.knowledgeCandidate ? `approve knowledge diff for ${run.knowledgeCandidate.path}`
-					: !run.approvedScope ? "align & approve plan" : run.phase === "delivered" ? "check Linear wrap-up, or /feat-flow-finish close" : "implement slices, then finish"}`);
+					: !run.approvedScope ? "align & approve plan" : run.phase === "delivered" ? "delivered (unlocked; run /feat-flow-finish after follow-up commits to push/open PR)" : "implement slices, then finish"}`);
 			}
 			host.notify(view.located
 				? `run ${view.runId} r${view.revision} ${view.phase} ${view.readiness}${view.waitingReason ? ` (${view.waitingReason})` : ""}, owner ${view.ownerStatus}, approved ${view.approvedScopeDigest ? "yes" : "no"}`
@@ -538,7 +539,7 @@ export function createFlow(host: NativeHost): FlowController {
 
 			let outcome: RunOutcome;
 			if (intent.kind === "ready_for_delivery") {
-				outcome = await withDeliveryOrSyncLock(rt, { holdWriteLock: false }, async () => {
+				const preResult = await withDeliveryOrSyncLock(rt, { holdWriteLock: false }, async (): Promise<{ outcome?: RunOutcome; earlyAdvisory?: { view: ReturnType<typeof rt.live.kernel.inspect>; advisory: string } }> => {
 					const preView = rt.live!.kernel.inspect();
 					if (preView.readiness !== "ready") {
 						throw new Error("Recovery is blocked; a model request cannot bypass it.");
@@ -581,14 +582,47 @@ export function createFlow(host: NativeHost): FlowController {
 					if (gitState.snap.dirty) {
 						throw new Error("Cannot request delivery readiness while worktree has uncommitted changes; commit cleanly first.");
 					}
+					const readyView = rt.live!.kernel.inspect();
+					const head = rt.gitHead(readyView.worktree);
+					await runPreDeliveryReviews(rt, readyView, head, "pre-delivery");
+					const postCrView = rt.live!.kernel.inspect();
+					if (intent.selfTest) {
+						await rt.live!.kernel.apply({
+							kind: "selfTest.record",
+							status: intent.selfTest,
+							head,
+						}, rt.live!.binding);
+					} else if (
+						defaultUiFromHost(host).hasUI
+						&& postCrView.selfTestConfirmation?.head !== head
+					) {
+						return {
+							earlyAdvisory: {
+								view: postCrView,
+								advisory: "独立 CR（及审计）已通过并记录 proof。请立即使用 `ask` 工具询问开发者是否已完成自测（选项：「自测通过」「忽略自测，准备交付」「还要继续修改」）；得到确认后再带 `readyForDelivery: { selfTest: \"passed\" | \"skipped\" }` 重新提交（若开发者选择继续修改，直接修改即可）。",
+							},
+						};
+					}
+					if (intent.archMaintenance) {
+						await rt.live!.kernel.apply({
+							kind: "archMaintenance.record",
+							base: postCrView.currentIntegrationSha,
+							head,
+							status: intent.archMaintenance,
+						}, rt.live!.binding);
+					}
 					const postReconcileRev = rt.live!.kernel.inspect().revision;
-					return rt.live!.kernel.apply({
-						kind: "request.submit",
-						requestId,
-						expectedRevision: postReconcileRev,
-						intent: normalizedIntent as RequestIntent,
-					}, rt.live!.binding);
+					return {
+						outcome: await rt.live!.kernel.apply({
+							kind: "request.submit",
+							requestId,
+							expectedRevision: postReconcileRev,
+							intent: normalizedIntent as RequestIntent,
+						}, rt.live!.binding),
+					};
 				});
+				if (preResult.earlyAdvisory) return preResult.earlyAdvisory;
+				outcome = preResult.outcome!;
 			} else if (skipKernelBecauseArtifactRetry && snapshotViewForRetry) {
 				outcome = { view: snapshotViewForRetry };
 			} else {
@@ -734,6 +768,9 @@ export function createFlow(host: NativeHost): FlowController {
 		stageWidget(status) {
 			if (!rt.isMainAgent() || !rt.live) return null;
 			return buildStageWidget(rt.live.kernel.inspect(), host.contextUsage?.(), status);
+		},
+		async inspectDeliveredPrState() {
+			return inspectDeliveredPrState(rt);
 		},
 
 		userConfig() {

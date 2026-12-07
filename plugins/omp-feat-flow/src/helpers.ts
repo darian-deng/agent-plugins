@@ -29,7 +29,7 @@ export interface HelperSession {
 	abort?: () => Promise<void> | void;
 }
 
-export type HelperKind = "cold-read" | "review" | "sec-perf-review";
+export type HelperKind = "cold-read" | "review" | "sec-perf-review" | "arch-check";
 
 export interface HelperBinding {
 	taskId: string;
@@ -72,6 +72,7 @@ export const HELPER_TOOLS: Record<HelperKind, string[]> = {
 	"cold-read": [],
 	review: ["read", "grep", "glob"],
 	"sec-perf-review": ["read", "grep", "glob"],
+	"arch-check": ["read", "grep", "glob"],
 };
 
 /**
@@ -133,8 +134,8 @@ export async function runHelper(sdk: HelperSdk, job: HelperJob): Promise<HelperR
 	let lastTool: string | undefined;
 	let lastTarget: string | undefined;
 	let lastProgressEmitAt = 0;
-	const idleTimeoutMs = job.idleTimeoutMs ?? (job.kind === "cold-read" ? 3 * 60_000 : 5 * 60_000);
-	const maxTimeoutMs = job.maxTimeoutMs ?? (job.kind === "cold-read" ? 5 * 60_000 : 25 * 60_000);
+	const idleTimeoutMs = job.idleTimeoutMs ?? (job.kind === "cold-read" || job.kind === "arch-check" ? 2 * 60_000 : 5 * 60_000);
+	const maxTimeoutMs = job.maxTimeoutMs ?? (job.kind === "cold-read" || job.kind === "arch-check" ? 5 * 60_000 : 25 * 60_000);
 	const emitProgress = (force = false) => {
 		if (!job.onProgress) return;
 		const now = Date.now();

@@ -155,7 +155,7 @@ export interface SyncConflictState {
 	detectedAtRevision: number;
 }
 export interface LastRecoveryNotice {
-	kind: "review-rejected" | "auto-deliver-reopened";
+	kind: "review-rejected" | "auto-deliver-reopened" | "arch-maintenance-needed";
 	reason: string;
 	revision: number;
 	deliveryGateEpoch: number;
@@ -220,7 +220,7 @@ export type RequestIntent =
 		gitDirty?: boolean;
 		wrapUp?: { mode: "finalizing_slice" | "wrap_up"; atPct: number; thresholdPct: number };
 	}
-	| { kind: "ready_for_delivery"; summary?: string }
+	| { kind: "ready_for_delivery"; summary?: string; selfTest?: "passed" | "skipped"; archMaintenance?: "updated" | "skipped" }
 	| { kind: "issue.bind"; issue: string }
 	| { kind: "amendment.cancel" }
 	| { kind: "delivery.cancel" }
@@ -254,6 +254,26 @@ export interface WorkspaceState {
 export interface FinishContinuationState {
 	requestedAtRevision: number;
 	remainingAutoRetries: number;
+}
+export interface SelfTestConfirmationState {
+	status: "passed" | "skipped";
+	head: string;
+	confirmedAt: string;
+}
+export interface ArchMaintenanceState {
+	base: string;
+	head: string;
+	status: "none-needed" | "updated" | "skipped";
+	summary?: string | null | undefined;
+}
+export interface PendingFollowUpState {
+	operationId: string;
+	previousBranch: string;
+	branch: string;
+	integrationBase: string;
+	targetHead: string | null;
+	repository: string;
+	prBase: string;
 }
 export interface RunView {
 	schemaVersion: 2;
@@ -309,6 +329,9 @@ export interface RunView {
 	syncConflict: SyncConflictState | null;
 	lastRecoveryNotice: LastRecoveryNotice | null;
 	finishContinuation?: FinishContinuationState | null;
+	selfTestConfirmation?: SelfTestConfirmationState | null;
+	archMaintenance?: ArchMaintenanceState | null;
+	pendingFollowUp?: PendingFollowUpState | null;
 	contextWrapUp: ContextWrapUp | null;
 	handoff: RunHandoff | null;
 	proofs: ProofRecord[];
@@ -375,13 +398,19 @@ export type RunInput =
 	}
 	| { kind: "beginDelivery" }
 	| { kind: "delivery.cancel"; reason?: string }
-	| { kind: "delivery.reopen"; reason?: string; recoveryNotice?: { kind: "review-rejected" | "auto-deliver-reopened"; reason: string } }
+	| { kind: "delivery.reopen"; reason?: string; recoveryNotice?: { kind: "review-rejected" | "auto-deliver-reopened" | "arch-maintenance-needed"; reason: string } }
 	| { kind: "knowledge.cancel" }
 	| { kind: "returnToImplementation"; reason?: string }
 	| { kind: "completeDelivery"; deliveredAt?: string }
 	| { kind: "finishContinuation.arm"; remainingAutoRetries?: number }
 	| { kind: "finishContinuation.consume" }
 	| { kind: "finishContinuation.clear" }
+	| { kind: "selfTest.record"; status: "passed" | "skipped"; head: string; confirmedAt?: string }
+	| { kind: "archMaintenance.record"; base: string; head: string; status: "none-needed" | "updated" | "skipped"; summary?: string | null }
+	| { kind: "delivery.followUpPrepare"; pendingFollowUp: PendingFollowUpState }
+	| { kind: "delivery.followUpHead"; targetHead: string }
+	| { kind: "delivery.followUpClear" }
+	| { kind: "delivery.followUpComplete"; branch?: string; integrationBase?: string; receipt: DeliveryReceiptState; deliveredAt?: string }
 	| { kind: "reopenAlignment" }
 	| { kind: "sync"; previousIntegrationSha: string; newIntegrationSha: string }
 	| { kind: "restore" };
@@ -493,7 +522,12 @@ const requestIntentSchema = z.discriminatedUnion("kind", [
 			thresholdPct: z.number().min(0).max(100),
 		}).strict().optional(),
 	}).strict(),
-	z.object({ kind: z.literal("ready_for_delivery"), summary: z.string().max(4000).optional() }).strict(),
+	z.object({
+		kind: z.literal("ready_for_delivery"),
+		summary: z.string().max(4000).optional(),
+		selfTest: z.enum(["passed", "skipped"]).optional(),
+		archMaintenance: z.enum(["updated", "skipped"]).optional(),
+	}).strict(),
 	z.object({ kind: z.literal("issue.bind"), issue: z.string().regex(/^[A-Z][A-Z0-9]+-\d+$/) }).strict(),
 	z.object({ kind: z.literal("amendment.cancel") }).strict(),
 	z.object({ kind: z.literal("delivery.cancel") }).strict(),
@@ -620,7 +654,7 @@ const syncConflictSchema: z.ZodType<SyncConflictState, z.ZodTypeDef, unknown> = 
 	detectedAtRevision: z.number().int().nonnegative(),
 }).strict();
 const lastRecoveryNoticeSchema: z.ZodType<LastRecoveryNotice> = z.object({
-	kind: z.enum(["review-rejected", "auto-deliver-reopened"]),
+	kind: z.enum(["review-rejected", "auto-deliver-reopened", "arch-maintenance-needed"]),
 	reason: z.string().max(4096),
 	revision: z.number().int().nonnegative(),
 	deliveryGateEpoch: z.number().int().nonnegative(),
@@ -629,6 +663,26 @@ const lastRecoveryNoticeSchema: z.ZodType<LastRecoveryNotice> = z.object({
 const finishContinuationSchema: z.ZodType<FinishContinuationState> = z.object({
 	requestedAtRevision: z.number().int().nonnegative(),
 	remainingAutoRetries: z.number().int().min(0).max(5),
+}).strict();
+const selfTestConfirmationSchema: z.ZodType<SelfTestConfirmationState> = z.object({
+	status: z.enum(["passed", "skipped"]),
+	head: z.string().regex(/^[a-f0-9]{40,64}$/),
+	confirmedAt: z.string().min(1),
+}).strict();
+const archMaintenanceSchema: z.ZodType<ArchMaintenanceState> = z.object({
+	base: z.string().regex(/^[a-f0-9]{40,64}$/),
+	head: z.string().regex(/^[a-f0-9]{40,64}$/),
+	status: z.enum(["none-needed", "updated", "skipped"]),
+	summary: z.string().max(4000).nullable().optional(),
+}).strict();
+const pendingFollowUpSchema: z.ZodType<PendingFollowUpState> = z.object({
+	operationId: z.string().min(1),
+	previousBranch: z.string().min(1),
+	branch: z.string().min(1),
+	integrationBase: z.string().regex(/^[a-f0-9]{40,64}$/),
+	targetHead: z.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
+	repository: z.string().min(1),
+	prBase: z.string().min(1),
 }).strict();
 const resolvedProjectSchema: z.ZodType<ResolvedProject, z.ZodTypeDef, unknown> = z.object({
 	config: projectConfigSchemaV2,
@@ -697,6 +751,9 @@ const stateSchemaV2: z.ZodType<RunState, z.ZodTypeDef, unknown> = z.object({
 	syncConflict: syncConflictSchema.nullable().optional().default(null),
 	lastRecoveryNotice: lastRecoveryNoticeSchema.nullable().optional().default(null),
 	finishContinuation: finishContinuationSchema.nullable().optional().default(null),
+	selfTestConfirmation: selfTestConfirmationSchema.nullable().optional().default(null),
+	archMaintenance: archMaintenanceSchema.nullable().optional().default(null),
+	pendingFollowUp: pendingFollowUpSchema.nullable().optional().default(null),
 	contextWrapUp: contextWrapUpSchema.nullable(),
 	handoff: handoffSchema.nullable(),
 	proofs: z.array(proofSchema).max(64),
@@ -772,7 +829,7 @@ const inputSchema = z.discriminatedUnion("kind", [
 		kind: z.literal("delivery.reopen"),
 		reason: z.string().optional(),
 		recoveryNotice: z.object({
-			kind: z.enum(["review-rejected", "auto-deliver-reopened"]),
+			kind: z.enum(["review-rejected", "auto-deliver-reopened", "arch-maintenance-needed"]),
 			reason: z.string().max(4096),
 		}).strict().optional(),
 	}).strict(),
@@ -782,6 +839,29 @@ const inputSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("finishContinuation.arm"), remainingAutoRetries: z.number().int().min(1).max(5).optional() }).strict(),
 	z.object({ kind: z.literal("finishContinuation.consume") }).strict(),
 	z.object({ kind: z.literal("finishContinuation.clear") }).strict(),
+	z.object({
+		kind: z.literal("selfTest.record"),
+		status: z.enum(["passed", "skipped"]),
+		head: z.string().regex(/^[a-f0-9]{40,64}$/),
+		confirmedAt: z.string().min(1).optional(),
+	}).strict(),
+	z.object({
+		kind: z.literal("archMaintenance.record"),
+		base: z.string().regex(/^[a-f0-9]{40,64}$/),
+		head: z.string().regex(/^[a-f0-9]{40,64}$/),
+		status: z.enum(["none-needed", "updated", "skipped"]),
+		summary: z.string().max(4000).nullable().optional(),
+	}).strict(),
+	z.object({ kind: z.literal("delivery.followUpPrepare"), pendingFollowUp: pendingFollowUpSchema }).strict(),
+	z.object({ kind: z.literal("delivery.followUpHead"), targetHead: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
+	z.object({ kind: z.literal("delivery.followUpClear") }).strict(),
+	z.object({
+		kind: z.literal("delivery.followUpComplete"),
+		branch: z.string().min(1).optional(),
+		integrationBase: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
+		receipt: deliveryReceiptStateSchema,
+		deliveredAt: z.string().optional(),
+	}).strict(),
 	z.object({ kind: z.literal("reopenAlignment") }).strict(),
 	z.object({ kind: z.literal("bindIssue"), issue: z.string().regex(/^[A-Z][A-Z0-9]+-\d+$/), issueId: z.string().nullable().optional() }).strict(),
 	z.object({ kind: z.literal("workspace.record"), workspace: workspaceSchema.nullable() }).strict(),
@@ -925,6 +1005,9 @@ function migrateV1ToV2(raw: Record<string, unknown>): RunState {
 		syncConflict: null,
 		lastRecoveryNotice: null,
 		finishContinuation: null,
+		selfTestConfirmation: null,
+		archMaintenance: null,
+		pendingFollowUp: null,
 		contextWrapUp: null,
 		handoff: null,
 		proofs: (raw.proofs as ProofRecord[] | undefined) ?? [],
@@ -958,12 +1041,13 @@ export function locateRun(location: RepositoryLocation): { runId: string; repo: 
 	if (locator.commonDir !== location.commonDir) throw new Error("Worktree locator points to another repository.");
 	const state = readRunState(join(location.commonDir, "omp-feat-flow", "runs", locator.runId, "state.json"));
 	if (!state || state.runId !== locator.runId || state.repoIdentity !== location.repoIdentity
-		|| state.commonDir !== location.commonDir || state.worktree !== location.repo || state.branch !== location.branch
+		|| state.commonDir !== location.commonDir || state.worktree !== location.repo
+		|| (state.branch !== location.branch && state.pendingFollowUp?.branch !== location.branch)
 		|| state.git.worktreeGitDir !== location.worktreeGitDir) throw new Error("The locator does not identify this actual Git worktree; no authority was inherited.");
 	return {
 		runId: state.runId,
 		repo: {
-			runId: state.runId, repo: location.repo, repoIdentity: state.repoIdentity, commonDir: state.commonDir,
+			runId: state.runId, repo: location.repo, repoIdentity: location.repoIdentity, commonDir: state.commonDir,
 			worktree: state.worktree, worktreeGitDir: state.git.worktreeGitDir, branch: state.branch,
 			remote: state.git.remote, prBase: state.git.prBase, privateStartRef: state.git.privateStartRef,
 			startSha: state.startSha, currentIntegrationSha: state.currentIntegrationSha,
@@ -1061,6 +1145,9 @@ export async function provisionRun(input: ProvisionInput): Promise<RunState> {
 			syncConflict: null,
 			lastRecoveryNotice: null,
 			finishContinuation: null,
+			selfTestConfirmation: null,
+			archMaintenance: null,
+			pendingFollowUp: null,
 			contextWrapUp: null,
 			handoff: null,
 			proofs: [],
@@ -1138,7 +1225,7 @@ export class RunKernel {
 					const previous = readRunState(statePath);
 					const state = previous ?? kernel.#initialState();
 					if (state.runId !== context.runId || state.commonDir !== context.repo.commonDir
-						|| state.worktree !== context.repo.worktree || state.branch !== context.repo.branch
+						|| state.worktree !== context.repo.worktree || (state.branch !== context.repo.branch && state.pendingFollowUp?.branch !== context.repo.branch)
 						|| state.startSha !== context.repo.startSha || state.git.worktreeGitDir !== context.repo.worktreeGitDir
 						|| state.git.remote !== context.repo.remote || state.git.prBase !== context.repo.prBase
 						|| state.git.privateStartRef !== context.repo.privateStartRef) {
@@ -1398,6 +1485,9 @@ export class RunKernel {
 			syncConflict: null,
 			lastRecoveryNotice: null,
 			finishContinuation: null,
+			selfTestConfirmation: null,
+			archMaintenance: null,
+			pendingFollowUp: null,
 			contextWrapUp: null,
 			handoff: null,
 			proofs: [],
@@ -1538,6 +1628,7 @@ export class RunKernel {
 			this.#owned(state, binding);
 			if (state.readiness !== "ready") reason = state.waitingReason ?? "recovery-not-ready";
 			else if (attempt.effect === "read") reason = "allowed";
+			else if (state.phase === "delivered") reason = "allowed";
 			else if (attempt.effect === "write" && state.phase === "implementation" && state.approvedScope) {
 				this.#verifyMaterial(state.approvedScope);
 				const gateBlocksAttempt = (state.gateToken !== null || state.pendingGate !== null)
@@ -1622,6 +1713,7 @@ export class RunKernel {
 						if (state.gateToken?.kind === "delivery") state.gateToken = null;
 						if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
 						state.deliveryGateEpoch += 1;
+						state.archMaintenance = null;
 						state.finishContinuation = null;
 					} else if (intent.kind === "knowledge.cancel") {
 						if (state.phase !== "alignment" || !state.knowledgeCandidate || state.pendingGate?.kind !== "knowledge-approval") {
@@ -2156,6 +2248,7 @@ export class RunKernel {
 					if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
 					state.deliveryGateEpoch += 1;
 					state.finishContinuation = null;
+					state.archMaintenance = null;
 					break;
 				}
 				case "delivery.reopen": {
@@ -2177,7 +2270,10 @@ export class RunKernel {
 					if (state.gateToken?.kind === "delivery") state.gateToken = null;
 					if (state.autoDeliverGrant) state.autoDeliverGrant = { ...state.autoDeliverGrant, revoked: true };
 					state.deliveryGateEpoch += 1;
-					if (request.reason === "user-reopen") state.finishContinuation = null;
+					if (request.reason === "user-reopen") {
+						state.finishContinuation = null;
+						state.archMaintenance = null;
+					}
 					if (request.recoveryNotice) {
 						state.lastRecoveryNotice = {
 							kind: request.recoveryNotice.kind,
@@ -2202,6 +2298,8 @@ export class RunKernel {
 					state.pendingGate = null;
 					state.gateToken = null;
 					state.finishContinuation = null;
+					state.lastRecoveryNotice = null;
+					state.contextWrapUp = null;
 					break;
 				}
 				case "reopenAlignment": {
@@ -2569,6 +2667,47 @@ export class RunKernel {
 				}
 				case "finishContinuation.clear": {
 					state.finishContinuation = null;
+					break;
+				}
+				case "selfTest.record": {
+					if (state.phase !== "implementation") throw new Error("Self-test confirmation can only be recorded during implementation.");
+					state.selfTestConfirmation = {
+						status: request.status,
+						head: request.head,
+						confirmedAt: request.confirmedAt ?? new Date().toISOString(),
+					};
+					break;
+				}
+				case "archMaintenance.record": {
+					state.archMaintenance = {
+						base: request.base,
+						head: request.head,
+						status: request.status,
+						...(request.summary !== undefined ? { summary: request.summary } : {}),
+					};
+					break;
+				}
+				case "delivery.followUpPrepare": {
+					if (state.phase !== "delivered") throw new Error("Follow-up preparation is only valid after delivery.");
+					state.pendingFollowUp = request.pendingFollowUp;
+					break;
+				}
+				case "delivery.followUpHead": {
+					if (state.phase !== "delivered" || !state.pendingFollowUp) throw new Error("No pending follow-up delivery to update.");
+					state.pendingFollowUp = { ...state.pendingFollowUp, targetHead: request.targetHead };
+					break;
+				}
+				case "delivery.followUpClear": {
+					state.pendingFollowUp = null;
+					break;
+				}
+				case "delivery.followUpComplete": {
+					if (state.phase !== "delivered") throw new Error("Follow-up delivery completion is only valid after delivery.");
+					if (request.branch) state.branch = request.branch;
+					if (request.integrationBase) state.currentIntegrationSha = request.integrationBase;
+					state.deliveryReceipt = request.receipt;
+					state.pendingFollowUp = null;
+					state.deliveredAt = request.deliveredAt ?? new Date().toISOString();
 					break;
 				}
 			}

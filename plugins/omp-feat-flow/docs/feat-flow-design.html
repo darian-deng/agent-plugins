@@ -299,10 +299,10 @@
 <!-- step 6 -->
 <section id="s6">
   <h2><span class="n">6</span>Gate 2：独立代码/安全/性能审查与事务化幂等交付</h2>
-  <div class="story"><b>场景故事：</b>最后一个切片完成、架构保养（若有）也已干净提交到分支后，AI 核验工作区干净并跑完终态校验，随后调用 <code>readyForDelivery</code>，Gate 2 确认框弹出（仅当 Small 级在 Gate 1 经人工勾选自动交付、且此刻终态 <code>HEAD</code> 经宿主二次复核干净、全切片完成、测试通过且改动 100% 落在 <code>declaredFiles</code> 内时才会直通交付）。</div>
+  <div class="story"><b>场景故事：</b>最后一个切片完成并自测通过后，AI 核验工作区干净并调用 <code>readyForDelivery</code>：独立 CR（及触发的安全/性能审计）会在<b>进入交付门之前</b>先完成评审并给出心跳进度，随后引导通过 <code>ask</code> 或对话确认开发者是否自测通过或跳过自测，通过后才开放 <code>/feat-flow-finish</code> 交付门。</div>
   <ol class="steps">
-    <li><b>准入硬核验与前置预检：</b>不管是弹出 Gate 2 确认还是开发者直接敲 <code>/feat-flow-finish</code>，插件首先校验：若有计划则<b>全部切片必须为 <code>done</code></b>、工作区必须干净、且前置条件（<code>github.repository</code>、<code>linear.mode === "required"</code> 的单号与凭据）完备——所有预检都在状态机切入 <code>delivery</code> <b>之前</b>完成，避免缺配置时把 run 卡死在不可编辑的交付态。</li>
-    <li><b>先 Sync 再封存 Diff 派审（实时心跳 + 超时兜底 + 断点续推）：</b>先把最新远端 <code>prBase</code> 变基进来（若基线前进，旧基线上的审查 proof 会立刻失效；若启用了 <code>autoDeliver</code> 且变基改写了 <code>HEAD</code>，自动吊销直通并退回人工验证确认）。随后把完整差异封存到 <code>materials/review-&lt;head12&gt;.patch</code>，派发完全隔离的 <code>reviewer</code> 会话（注入经 <code>realpath</code> 校验 containment 后的项目词汇表、规范文档，<b>以及批准方案中的 Goals / Non-Goals / Contracts / Failure Modes 与完整变动文件清单</b>）执行严格 JSON 规范+规格双轴评审（<code>runHelper</code> 订阅隔离会话事件，实时把当前工具/轮次/已耗时心跳刷新到顶部进度条与 60 秒日志提示，并带无活动/总时长超时保护，避免大补丁看似假死）。若 Gate 1 开启了 <b>Security Review</b> 或 <b>Performance Review</b>，同步执行独立的阻塞级安全/性能审计。若开发者已运行过 <code>/feat-flow-finish</code> 后遭遇变基冲突或 CR 驳回，AI 修复提交并再次调 <code>readyForDelivery</code> 后，内核通过持久化 <code>finishContinuation</code>（最多 3 次自动续跑保护）在回合结束自动续接交付检查，无需反复手输 <code>/feat-flow-finish</code>。</li>
+    <li><b>前置质量链与自测确认：</b>代码审查（独立 CR + Sec/Perf）与开发者自测确认均前置到 <code>readyForDelivery</code>，不让开发者输入 <code>/feat-flow-finish</code> 后才被漫长审查打回；若有驳回直接在实施阶段修好再提交。</li>
+    <li><b><code>/feat-flow-finish</code>：同步基线 → 方案 A 架构保养 → 提 PR：</b>先将最新远端 <code>prBase</code> 变基进来（若无冲突且功能差异字节一致，直接复用前置 CR proof 免重复评审；若遇变基冲突则由 <code>syncConflict</code> + <code>finishContinuation</code> 交回 AI 解决后自动续跑）；随后执行<b>方案 A 架构保养检查</b>（无需改文档秒过；确有契约/踩坑过时才唤醒 AI 更新提交后自动续接）。</li>
     <li><b>锁定旧 Tip 的四步幂等交付事务：</b>进入 <code>delivery</code> 后，台账先持久钉死首次观测到的远端分支旧 tip（<code>expectedRemoteTip</code>），再按 <code>push → pr → linearState → linearComment</code> 分步落地回执（任一步持久化失败立即中止而不盲目推进下一外部副作用）：
       <ul class="steps">
         <li><b>开且仅开 1 个同仓 PR：</b>在证明 <code>remoteSha === HEAD</code> 后按同仓（<code>!isCrossRepository</code>）+ 分支 + <code>prBase</code> + <code>OPEN</code> 匹配现有 PR（免受 GitHub <code>headRefOid</code> 短暂索引延迟导致重复建 PR 的坑）；</li>
@@ -310,7 +310,7 @@
       </ul>
       <span class="toast">delivered desk-1234: PR #7511 (https://github.com/org/repo/pull/7511); Linear DESK-1234 In QA. PR, branch and worktree remain intact.</span>
     </li>
-    <li><b>展示回执后的安全收尾：</b>先让你看到完整 PR URL 和 Linear 状态（若宿主跳过了 API 回写，AI 会在收尾里补齐 Linear 评论与状态），再询问或通过 <code>/feat-flow-finish close</code> 关闭本次 run 自建的 <code>cmux</code> 工作区（关闭前先把 <code>workspace: null</code> 与 <code>cleanRelease</code> 落盘，防止关闭自身 PTY 导致状态写丢；你手动开的窗格绝不误关）。等 PR 合入后再自行删 worktree 和分支。</li>
+    <li><b>交付后工作流退场 + 逐次推送/合入新开 PR 确认：</b>PR 创建完成后即解除主会话与子代理的常规工作流封锁（<code>bash</code> 触发 Alpha CI、任意路径读写、子代理写操作与全量 <code>mcp__*</code> 均自由放行，也不再催促关闭工作区）。后续在同对话继续让 AI 改代码并涉及远程推送/PR 变更（<code>git push</code>、<code>gh pr</code> 修改、<code>gh api</code> PR/refs/GraphQL 写操作、<code>gh alias/repo</code> 与 <code>git remote/config</code> 变更等）时，每次均会弹窗确认：原 PR 仍为 <code>OPEN</code> 时推送更新原 PR；若无法查到原 PR 状态（<code>UNKNOWN</code>）则保守阻断防止误开重复 PR；原 PR 已 <code>MERGED</code> 时明确警示并持久化 <code>pendingFollowUp</code> 基于最新基线创建跟进分支发起新 PR（失败自动回滚或断线对账恢复）。</li>
   </ol>
 </section>
 
@@ -437,7 +437,7 @@
   </table>
 </section>
 
-<footer>omp-feat-flow v0.3.2 · 严格对照最新源码编写</footer>
+<footer>omp-feat-flow v0.4.0 · 严格对照最新源码编写</footer>
 </div>
 </body>
 </html>
