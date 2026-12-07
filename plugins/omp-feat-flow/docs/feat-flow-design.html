@@ -249,17 +249,16 @@
   <h2><span class="n">4</span>实现期（非 Gate）：AI 自动串行 TDD 与宿主实测护栏</h2>
   <div class="story"><b>场景故事：</b>Gate 1 一通过，进度条立刻变为 <code>✓ 对齐 ── ✓ 方案 ── ◉ 实现 [1/3] ── ○ 交付</code>。小王不需要一句一句催促「做下一个」，AI 自动按切片顺序推进：写红测 → 最小实现变绿 → 跑验证 → <code>git commit</code> → 报完成 → 自动进入切片 2。</div>
   <ul class="steps">
-    <li><b>宿主亲自验票（不轻信口头汇报）：</b>AI 每完成一个切片调 <code>feat_flow_request({ sliceUpdate: { status: "done" } })</code> 时，插件后台强制检查四件事：
+    <li><b>宿主亲自验票（不搞脆弱的命令行正则猜测）：</b>AI 完成切片调 <code>feat_flow_request({ sliceUpdate: { status: "done" } })</code> 时，插件检查硬事实：
       ① 工作区干净（<code>git status --porcelain</code> 无未提交文件）；
-      ② <code>HEAD</code> 严格位于当前基线之后、匹配传入 SHA 且<b>不与之前切片共用同一个提交</b>；
-      ③ 宿主在本次切片写编辑之后确实在 <code>tool_result</code> 里观测到过非平凡测试/构建/类型检查命令以 <code>exit 0</code> 通过（<code>git commit</code> / <code>echo test</code> 不算数；若仓库本身有 <code>tests/</code> 或 <code>package.json test</code> 脚本，禁止用 <code>no-tests:</code> 蒙混过关）；
-      ④ 若此前勾选了 Small 级 <code>autoDeliver</code>，顺带预检是否超出 <code>declaredFiles</code>。
+      ② 若传入 <code>commitSha</code>，<code>HEAD</code> 严格位于当前基线之后并满足祖先关系（允许合并提交多片，不再卡「每片必须独占独立 commit」或用正则猜测试命令）。
+      ③ 若此前勾选了 Small 级 <code>autoDeliver</code>，顺带预检是否超出 <code>declaredFiles</code>。
     </li>
     <li><b>worktree 文件防火墙 + 命令行/MCP 护栏：</b>
       <ul class="steps">
         <li>所有 <code>write</code> / <code>edit</code> 以及 <code>knowledge</code> 写入都会先解析 <code>realpath</code>，哪怕通过 <code>../</code> 或符号链接指向 worktree 外部也会被立刻拦下（<code>path-outside-worktree</code>）；</li>
-        <li><code>bash</code> 放开用于本地测试、构建和 <code>git commit</code>，精确拦截 <code>prBase</code>/<code>main</code> 推送、强推、<code>gh pr/api</code> 写入、remote URL 改写与 Linear GraphQL（仅在用户明确授权推中间分支跑 CI 时允许非强推到当前 Run 自身特性分支）；</li>
-        <li>只读查询类 MCP（<code>mcpReadOnlyHint === true</code>，如读 Linear 单、查 PostHog/Notion）正常放行；其余非只读远端写 MCP 默认一律拒绝（<code>workflow-guard</code>），仅在实现期放行针对当前绑定单号的新增评论（<code>mcp__linear_save_comment</code>，用于提测/同步 QA 进度且不重置本地测试记录），以及交付后仅对当前单号做状态/链接/评论收尾，确保所有对外交付收敛到 Gate 2。</li>
+        <li><code>bash</code> 放开用于本地测试、构建、<code>git commit</code>、冲突续接（<code>GIT_EDITOR=true git rebase --continue</code>）以及 <code>pnpm dev</code> 等长驻服务（<code>name</code>/<code>ready</code> 走宿主独立 service 注册表，不由 <code>AsyncJobSnapshot</code> 阻塞；<code>async</code>/超时自动后台化的 <code>bash</code> 作业则在进入 <code>/feat-flow-sync</code> / <code>/feat-flow-finish</code> 时由 <code>reconcileAsyncWriteJobs</code> 确认结算完成；Delivery Gate 等待期间也保留 <code>bash</code> 方便本地自测与排障，同时继续锁定仓库 <code>edit</code>/<code>write</code> 并由 <code>finish</code> 强校验干净树与当前 <code>HEAD</code> 的 CR），精确拦截 <code>prBase</code>/<code>main</code> 推送、强推、<code>gh pr/api</code> 写入、remote URL 改写与 Linear GraphQL（仅在用户明确授权推中间分支跑 CI 时允许非强推到当前 Run 自身特性分支）；</li>
+        <li>只读查询类 MCP（<code>mcpReadOnlyHint === true</code>，如读 Linear 单、查 PostHog/Notion）正常放行；其余非只读远端写 MCP 默认一律拒绝（<code>workflow-guard</code>），仅在实现期放行针对当前绑定单号的新增评论（<code>mcp__linear_save_comment</code>），以及交付后仅对当前单号做状态/链接/评论收尾，确保所有对外交付收敛到 Gate 2。</li>
       </ul>
     </li>
     <li><b>实现期遇到新发现或需要调整计划怎么办？（回归自然对话 + 无阻塞 <code>plan.amend</code>）：</b>
@@ -438,7 +437,7 @@
   </table>
 </section>
 
-<footer>omp-feat-flow v0.3.0 · 严格对照最新源码编写</footer>
+<footer>omp-feat-flow v0.3.1 · 严格对照最新源码编写</footer>
 </div>
 </body>
 </html>

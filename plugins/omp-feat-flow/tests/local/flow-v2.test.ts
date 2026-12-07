@@ -1017,13 +1017,13 @@ test("v0.2.14: monorepo cwd containment, multi-file edit & local:// edit checks,
 		op: "wait",
 		jobs: [{ id: "bg_3", type: "bash", status: "completed", exitCode: 0 }],
 	});
-	// Pure local:// edit does NOT disrupt slice completion and background-capable bash inputs are disallowed in worktree!
+	// Pure local:// edit does NOT disrupt slice completion and async/service bash inputs (e.g. pnpm dev) are allowed in implementation!
 	expect(wtFlow.beforeTool({ toolCallId: "bg-explicit", toolName: "bash", input: { command: "bun test", async: true } }))
-		.toMatchObject({ allow: false, reason: "background-bash-disallowed" });
+		.toMatchObject({ allow: true });
 	expect(wtFlow.beforeTool({ toolCallId: "bg-notify", toolName: "bash", input: { command: "bun test", notify: "done" } }))
-		.toMatchObject({ allow: false, reason: "background-bash-disallowed" });
-	expect(wtFlow.beforeTool({ toolCallId: "bg-svc", toolName: "bash", input: { command: "bun test", name: "devsrv" } }))
-		.toMatchObject({ allow: false, reason: "background-bash-disallowed" });
+		.toMatchObject({ allow: true });
+	expect(wtFlow.beforeTool({ toolCallId: "bg-svc", toolName: "bash", input: { command: "pnpm dev", name: "devsrv", ready: { port: 3000 } } }))
+		.toMatchObject({ allow: true });
 	wtFlow.recordToolOutcome("loc-edit-impl", "edit", { path: "local://notes.md", input: "[local://notes.md#1A2B]\nPUT >1:\n+done\n" }, false);
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-pass-async");
 	expect(wtFlow.context().view?.plan?.slices[0]?.status).toBe("done");

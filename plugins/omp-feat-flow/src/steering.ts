@@ -331,7 +331,7 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 		if (gateKind === "delivery") {
 			return [
 				`[feat-flow · Delivery Gate Pending · ${view.runId}]`,
-				`All slices are complete. Summarize changes, architecture maintenance check result (updated & committed vs none needed), and verified test output, invite questions in chat, and tell the user to type \`/feat-flow-finish\` (or \`/feat-flow-approve\`) when ready to sync, run independent CR, push, and open the PR. If the user requests any code or doc edits before opening the PR, immediately call ${STEERING_INTENT_HINTS.cancelDelivery} (or tell them \`/feat-flow-finish reopen\`) to unlock implementation without manual workarounds.`,
+				`All slices are complete. Summarize changes, architecture maintenance check result (updated & committed vs none needed), and verified test output, invite questions in chat, and tell the user to type \`/feat-flow-finish\` (or \`/feat-flow-approve\`) when ready to sync, run independent CR, push, and open the PR. Repo code writes (\`edit\`/\`write\`) stay locked, while \`bash\` commands (\`pnpm dev\`, logs, diagnostics, tests) remain allowed; \`/feat-flow-finish\` enforces a clean git tree and re-reviews any new HEAD. If the user requests any code or doc edits before opening the PR, immediately call ${STEERING_INTENT_HINTS.cancelDelivery} (or tell them \`/feat-flow-finish reopen\`) to unlock implementation without manual workarounds.`,
 				jit,
 			].join("\n");
 		}

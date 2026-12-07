@@ -42,7 +42,7 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 	};
 }
 
-function makeHelperSdk(onPrompt?: () => Promise<string>) {
+function makeHelperSdk(onPrompt?: (opts: { prompt: string }) => Promise<string>) {
 	return {
 		SessionManager: { inMemory: () => ({}) },
 		createAgentSession: async () => {
@@ -50,8 +50,8 @@ function makeHelperSdk(onPrompt?: () => Promise<string>) {
 			return {
 				session: {
 					model: { provider: "p", id: "m" },
-					prompt: async () => {
-						if (onPrompt) lastText = await onPrompt();
+					prompt: async (text: string) => {
+						if (onPrompt) lastText = await onPrompt({ prompt: text });
 						return true;
 					},
 					waitForIdle: async () => {},
@@ -725,4 +725,108 @@ test("prompt injection boundary: conflict filenames, rebase details, review find
 	const postInner = postScopePrompt.split("<<<UNTRUSTED_RECOVERY_DATA\n")[1]!.split("\nUNTRUSTED_RECOVERY_DATA>>>")[0]!;
 	expect(postInner).not.toContain("\n");
 	expect(JSON.parse(postInner).reason).toContain(maliciousPostScope);
+});
+
+test("v0.3.1: pending delivery gate allows bash diagnostics/dev servers (including async/name/ready) while keeping repo edit/write locked and enforcing clean tree on finish", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	const { wt } = await setupRepoAndStartRun(fixture, "delivery-bash");
+	let prs = 0;
+	const reviewedHeads: string[] = [];
+	let snapshotState: { running: Array<Record<string, unknown>>; recent: Array<Record<string, unknown>> } = { running: [], recent: [] };
+	const wtFlow = createFlow(makeHost(wt, {
+		asyncJobSnapshot: () => snapshotState,
+		helperSdk: () => makeHelperSdk(async opts => {
+			const m = /review-([0-9a-f]{12})\.patch/.exec(opts.prompt);
+			if (m?.[1]) reviewedHeads.push(m[1]);
+			return JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "ok" });
+		}),
+		deliveryPorts: ({ worktree }: { worktree: string }) => ({
+			git: async (command: string[], cwdArg: string) => {
+				const p = Bun.spawn(["git", "-C", cwdArg || worktree, ...command], { stdout: "pipe", stderr: "pipe" });
+				const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+				return { code, stdout, stderr };
+			},
+			github: {
+				findPullRequests: async () => [],
+				createPullRequest: async (inp: { base: string }) => {
+					prs += 1;
+					return { number: prs, url: `https://example.invalid/pr/${prs}`, headRefOid: (await git(worktree, ["rev-parse", "HEAD"])).trim(), body: "", base: inp.base, state: "OPEN" };
+				},
+			},
+			linear: { getIssue: async () => null, updateIssue: async () => {} },
+		}),
+	}));
+	flows.push(wtFlow);
+	await wtFlow.lifecycle({ type: "session_start" });
+	await alignAndApproveSingleSlice(wtFlow, "a.txt");
+	await writeFile(join(wt, "a.txt"), "v1\n");
+	await git(wt, ["add", "a.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: a"]);
+	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-d1");
+	await wtFlow.request({ kind: "ready_for_delivery", summary: "ready" }, "rfd-d1");
+	expect(wtFlow.context().view?.pendingGate?.kind).toBe("delivery");
+
+	// Repo edit/write stay locked at delivery gate, while bash (ps, log show, pnpm dev with name/ready/async) is allowed and remote git/gh stays blocked!
+	expect(wtFlow.beforeTool({ toolCallId: "dg-edit", toolName: "edit", input: { path: "a.txt" } })).toMatchObject({ allow: false, reason: "gate-pending" });
+	expect(wtFlow.beforeTool({ toolCallId: "dg-write", toolName: "write", input: { path: "b.txt" } })).toMatchObject({ allow: false, reason: "gate-pending" });
+	expect(wtFlow.beforeTool({ toolCallId: "dg-ps", toolName: "bash", input: { command: "ps -axo pid,command" } })).toMatchObject({ allow: true });
+	expect(wtFlow.beforeTool({ toolCallId: "dg-dev", toolName: "bash", input: { command: "pnpm dev", name: "dev", ready: { port: 5173 } } })).toMatchObject({ allow: true });
+	expect(wtFlow.beforeTool({ toolCallId: "dg-async", toolName: "bash", input: { command: "pnpm dev", async: true } })).toMatchObject({ allow: true });
+	expect(wtFlow.beforeTool({ toolCallId: "dg-gh", toolName: "bash", input: { command: "gh pr create" } })).toMatchObject({ allow: false, reason: "workflow-guard" });
+
+	// Live async bash job still blocks finish via reconcileAsyncWriteJobs until it settles!
+	snapshotState = { running: [{ id: "bg_live", type: "bash", status: "running" }], recent: [] };
+	wtFlow.recordToolOutcome("dg-async", "bash", { command: "pnpm dev", async: true }, false, { async: { state: "running", jobId: "bg_live" } });
+	await expect(wtFlow.command("finish", "")).rejects.toThrow(/still running/i);
+	snapshotState = { running: [], recent: [{ id: "bg_live", type: "bash", status: "completed", endTime: 1234 }] };
+
+	// Dirty file left by bash is still caught cleanly by /feat-flow-finish before touching remote;
+	// and a new commit made via bash during delivery gate forces CR on the new HEAD!
+	await writeFile(join(wt, "temp.log"), "dirty\n");
+	await expect(wtFlow.command("finish", "")).rejects.toThrow(/uncommitted changes/i);
+	await rm(join(wt, "temp.log"));
+	await writeFile(join(wt, "a.txt"), "v2-via-bash\n");
+	await git(wt, ["add", "a.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "chore: gate commit"]);
+	const newHead12 = (await git(wt, ["rev-parse", "HEAD"])).trim().slice(0, 12);
+	await wtFlow.command("finish", "");
+	expect(reviewedHeads).toContain(newHead12);
+	expect(prs).toBe(1);
+	expect(wtFlow.context().phase).toBe("delivered");
+});
+
+test("v0.3.1: non-delivery pendingGate (alignment / checkpoint-review) still blocks bash even with allowDuringDeliveryGate", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	const { wt } = await setupRepoAndStartRun(fixture, "non-delivery-gate");
+	const wtFlow = createFlow(makeHost(wt));
+	flows.push(wtFlow);
+	await wtFlow.lifecycle({ type: "session_start" });
+	expect(wtFlow.beforeTool({ toolCallId: "align-bash", toolName: "bash", input: { command: "pnpm dev" } })).toMatchObject({
+		allow: false,
+		reason: "scope-not-approved",
+	});
+	await alignAndApproveSingleSlice(wtFlow, "a.txt");
+	await wtFlow.dispose({ clean: true });
+
+	const loc = await inspectRepository(wt);
+	const runLoc = locateRun(loc)!;
+	const statePath = join(loc.commonDir, "omp-feat-flow", "runs", runLoc.runId, "state.json");
+	const raw = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
+	const approvedScope = raw.approvedScope as { digest: string; revision: number };
+	const approvedDigest = approvedScope.digest;
+	const binding = { processInstanceId: "p-k", sessionId: "s-k", contextEpoch: 0 };
+
+	// 1) Legacy/active checkpoint-review pendingGate + gateToken blocks bash even with allowDuringDeliveryGate
+	raw.pendingGate = { kind: "checkpoint-review", candidateDigest: approvedDigest, afterSliceId: "s1", summary: "chk" };
+	raw.gateToken = { id: "g-chk", kind: "checkpoint-review", ownerEpoch: 1, contextEpoch: 0, gateRevision: 10, candidateDigest: approvedDigest };
+	await writeFile(statePath, JSON.stringify(raw, null, 2) + "\n");
+	const k1 = await openRun({ repo: runLoc.repo, runId: runLoc.runId, buildId: "v030-build", mode: "owner", binding });
+	kernels.push(k1);
+	expect(k1.admit({ toolCallId: "chk-bash", effect: "write", allowDuringDeliveryGate: true }, binding)).toMatchObject({
+		allow: false,
+		reason: "gate-pending",
+	});
+	await k1.dispose({ clean: true });
 });

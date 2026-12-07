@@ -122,17 +122,45 @@ function extractJsonObject(raw: string): unknown {
 	}
 }
 
+function formatReviewFinding(item: string | Record<string, unknown>): string {
+	if (typeof item === "string") return item.trim();
+	const str = (key: string) => {
+		const v = item[key];
+		return typeof v === "string" && v.trim().length > 0 ? v.trim() : "";
+	};
+	const tags = [str("severity"), str("category"), str("kind")].filter(Boolean);
+	const file = str("file") || str("path");
+	const line = typeof item.line === "number" && Number.isFinite(item.line)
+		? String(item.line)
+		: str("line");
+	const loc = file ? (line ? `${file}:${line}` : file) : "";
+	const msg = str("message") || str("detail") || str("details") || str("description")
+		|| str("summary") || str("issue") || str("reason") || str("finding") || str("text") || str("title");
+	const head = [tags.length > 0 ? `[${tags.join("/")}]` : "", loc].filter(Boolean).join(" ");
+	if (head && msg) return `${head}: ${msg}`;
+	if (msg) return msg;
+	if (head) return head;
+	return JSON.stringify(item);
+}
+
 const reviewVerdictSchema = z.object({
 	verdict: z.enum(["ACCEPT", "REJECT"]),
-	findings: z.array(z.string()).default([]),
-	summary: z.string().min(1),
-}).strict();
-export type ReviewVerdict = z.infer<typeof reviewVerdictSchema>;
+	findings: z.array(z.union([z.string(), z.record(z.unknown())])).default([]),
+	summary: z.string().optional(),
+});
+export interface ReviewVerdict {
+	verdict: "ACCEPT" | "REJECT";
+	findings: string[];
+	summary: string;
+}
 
 export function parseReviewVerdict(rawText: string): ReviewVerdict {
 	const trimmed = rawText.trim();
 	try {
-		return reviewVerdictSchema.parse(extractJsonObject(trimmed));
+		const parsed = reviewVerdictSchema.parse(extractJsonObject(trimmed));
+		const findings = parsed.findings.map(formatReviewFinding).filter(Boolean);
+		const summary = parsed.summary?.trim() || findings[0] || (parsed.verdict === "ACCEPT" ? "Accepted" : "Rejected");
+		return { verdict: parsed.verdict, findings, summary };
 	} catch {
 		// Graceful compatibility fallback only when plain-text ACCEPT/REJECT contains required headings and valid framing.
 		if (trimmed.startsWith("ACCEPT\n") && trimmed.includes("## Standards") && trimmed.includes("## Spec")) {

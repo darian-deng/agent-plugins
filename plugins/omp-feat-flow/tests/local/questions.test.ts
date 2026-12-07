@@ -142,9 +142,24 @@ test("alignment doc cold-read requires ALL core sections with verbatim quotes an
 	expect(valid.verdict).toBe("PASS");
 });
 
-test("parseReviewVerdict accepts strict JSON and legacy ACCEPT headings while rejecting invalid prose", () => {
+test("parseReviewVerdict accepts strict JSON, structured finding objects, extra keys, and legacy ACCEPT headings while rejecting invalid prose", () => {
 	expect(parseReviewVerdict('{"verdict":"ACCEPT","findings":[],"summary":"Clean"}').verdict).toBe("ACCEPT");
 	expect(parseReviewVerdict('{"verdict":"REJECT","findings":["Bug"],"summary":"Unsafe"}').verdict).toBe("REJECT");
+	const structured = parseReviewVerdict(JSON.stringify({
+		verdict: "ACCEPT",
+		findings: [{ category: "spec", severity: "low", file: "apps/desktop/electron-builder.config.ts", line: 42, message: "minor note" }],
+		summary: "All good",
+		notes: "extra metadata",
+	}));
+	expect(structured.verdict).toBe("ACCEPT");
+	expect(structured.findings).toEqual(["[low/spec] apps/desktop/electron-builder.config.ts:42: minor note"]);
+	const structuredReject = parseReviewVerdict(JSON.stringify({
+		verdict: "REJECT",
+		findings: [{ severity: "high", file: "src/a.ts", detail: "missing check" }],
+	}));
+	expect(structuredReject.verdict).toBe("REJECT");
+	expect(structuredReject.findings).toEqual(["[high] src/a.ts: missing check"]);
+	expect(structuredReject.summary).toBe("[high] src/a.ts: missing check");
 	expect(parseReviewVerdict("ACCEPT\n## Standards\nok\n## Spec\nok").verdict).toBe("ACCEPT");
 	expect(() => parseReviewVerdict("Looks fine to me!")).toThrow();
 });

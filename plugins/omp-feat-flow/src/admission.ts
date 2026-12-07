@@ -1106,14 +1106,6 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		return rt.deny("delivery-or-sync-in-flight");
 	}
 	if (call.toolName === "bash") {
-		if (
-			call.input?.async === true
-			|| (typeof call.input?.notify === "string" && call.input.notify.trim().length > 0)
-			|| (typeof call.input?.name === "string" && call.input.name.trim().length > 0)
-			|| call.input?.ready !== undefined
-		) {
-			return rt.deny("background-bash-disallowed");
-		}
 		const cmd = typeof call.input?.command === "string" ? call.input.command : "";
 		if (view.phase === "implementation" && cmd) {
 			const writeBaseDir = effectiveWriteBaseDir(rt, view.worktree, view.workSubdir);
@@ -1183,7 +1175,11 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			ownerEpoch: view.ownerEpoch,
 		};
 	}
-	return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
+	return rt.live.kernel.admit({
+		toolCallId: call.toolCallId,
+		effect,
+		...(call.toolName === "bash" ? { allowDuringDeliveryGate: true } : {}),
+	}, rt.live.binding);
 }
 
 export function reconcileAsyncWriteJobs(
@@ -1211,7 +1207,7 @@ export function reconcileAsyncWriteJobs(
 		}
 		const runningBash = snapshot.running.find(j => j.type === "bash");
 		if (runningBash) {
-			return { blocked: true, reason: `Background bash job ${runningBash.id} is still running; wait for it to finish.` };
+			return { blocked: true, reason: `Background bash job ${runningBash.id} is still running; wait for it to finish or stop it before syncing/finishing.` };
 		}
 		const tearingDownBash = snapshot.recent.find(j => j.type === "bash" && typeof j.endTime !== "number");
 		if (tearingDownBash) {

@@ -6398,7 +6398,8 @@ var RunKernel = class _RunKernel {
       else if (attempt.effect === "read") reason = "allowed";
       else if (attempt.effect === "write" && state.phase === "implementation" && state.approvedScope) {
         this.#verifyMaterial(state.approvedScope);
-        reason = state.gateToken !== null || state.pendingGate !== null ? "gate-pending" : this.#authorizedScopeDigest !== state.approvedScope.digest ? "owner-authorization-required" : state.approvedScope.configDigest === state.scopePolicyDigest && state.approvedScope.inputRevision === state.inputRevision ? "allowed" : "approval-object-changed";
+        const gateBlocksAttempt = (state.gateToken !== null || state.pendingGate !== null) && !(attempt.allowDuringDeliveryGate === true && state.pendingGate?.kind === "delivery" && (state.gateToken === null || state.gateToken.kind === "delivery"));
+        reason = gateBlocksAttempt ? "gate-pending" : this.#authorizedScopeDigest !== state.approvedScope.digest ? "owner-authorization-required" : state.approvedScope.configDigest === state.scopePolicyDigest && state.approvedScope.inputRevision === state.inputRevision ? "allowed" : "approval-object-changed";
       } else reason = "scope-not-approved";
     } catch (error) {
       reason = this.#storageFailed ? "durable-state-write-failed" : error instanceof RunOwnershipError ? "owner-or-context-mismatch" : "bound-material-or-state-unavailable";
@@ -9387,9 +9388,6 @@ function admitToolCall(rt, call) {
     return rt.deny("delivery-or-sync-in-flight");
   }
   if (call.toolName === "bash") {
-    if (call.input?.async === true || typeof call.input?.notify === "string" && call.input.notify.trim().length > 0 || typeof call.input?.name === "string" && call.input.name.trim().length > 0 || call.input?.ready !== void 0) {
-      return rt.deny("background-bash-disallowed");
-    }
     const cmd = typeof call.input?.command === "string" ? call.input.command : "";
     if (view.phase === "implementation" && cmd) {
       const writeBaseDir2 = effectiveWriteBaseDir(rt, view.worktree, view.workSubdir);
@@ -9452,7 +9450,11 @@ function admitToolCall(rt, call) {
       ownerEpoch: view.ownerEpoch
     };
   }
-  return rt.live.kernel.admit({ toolCallId: call.toolCallId, effect }, rt.live.binding);
+  return rt.live.kernel.admit({
+    toolCallId: call.toolCallId,
+    effect,
+    ...call.toolName === "bash" ? { allowDuringDeliveryGate: true } : {}
+  }, rt.live.binding);
 }
 function reconcileAsyncWriteJobs(rt, snapshotArg) {
   const snapshot = snapshotArg !== void 0 ? snapshotArg : rt.host.asyncJobSnapshot?.() ?? null;
@@ -9474,7 +9476,7 @@ function reconcileAsyncWriteJobs(rt, snapshotArg) {
     }
     const runningBash = snapshot.running.find((j) => j.type === "bash");
     if (runningBash) {
-      return { blocked: true, reason: `Background bash job ${runningBash.id} is still running; wait for it to finish.` };
+      return { blocked: true, reason: `Background bash job ${runningBash.id} is still running; wait for it to finish or stop it before syncing/finishing.` };
     }
     const tearingDownBash = snapshot.recent.find((j) => j.type === "bash" && typeof j.endTime !== "number");
     if (tearingDownBash) {
@@ -10276,15 +10278,35 @@ function extractJsonObject(raw) {
     throw new Error("Unterminated JSON object in model response.");
   }
 }
+function formatReviewFinding(item) {
+  if (typeof item === "string") return item.trim();
+  const str = (key) => {
+    const v = item[key];
+    return typeof v === "string" && v.trim().length > 0 ? v.trim() : "";
+  };
+  const tags = [str("severity"), str("category"), str("kind")].filter(Boolean);
+  const file = str("file") || str("path");
+  const line = typeof item.line === "number" && Number.isFinite(item.line) ? String(item.line) : str("line");
+  const loc = file ? line ? `${file}:${line}` : file : "";
+  const msg = str("message") || str("detail") || str("details") || str("description") || str("summary") || str("issue") || str("reason") || str("finding") || str("text") || str("title");
+  const head = [tags.length > 0 ? `[${tags.join("/")}]` : "", loc].filter(Boolean).join(" ");
+  if (head && msg) return `${head}: ${msg}`;
+  if (msg) return msg;
+  if (head) return head;
+  return JSON.stringify(item);
+}
 var reviewVerdictSchema = external_exports.object({
   verdict: external_exports.enum(["ACCEPT", "REJECT"]),
-  findings: external_exports.array(external_exports.string()).default([]),
-  summary: external_exports.string().min(1)
-}).strict();
+  findings: external_exports.array(external_exports.union([external_exports.string(), external_exports.record(external_exports.unknown())])).default([]),
+  summary: external_exports.string().optional()
+});
 function parseReviewVerdict(rawText) {
   const trimmed = rawText.trim();
   try {
-    return reviewVerdictSchema.parse(extractJsonObject(trimmed));
+    const parsed = reviewVerdictSchema.parse(extractJsonObject(trimmed));
+    const findings = parsed.findings.map(formatReviewFinding).filter(Boolean);
+    const summary = parsed.summary?.trim() || findings[0] || (parsed.verdict === "ACCEPT" ? "Accepted" : "Rejected");
+    return { verdict: parsed.verdict, findings, summary };
   } catch {
     if (trimmed.startsWith("ACCEPT\n") && trimmed.includes("## Standards") && trimmed.includes("## Spec")) {
       return { verdict: "ACCEPT", findings: [], summary: trimmed.split("\n")[1]?.trim() || "Accepted" };
@@ -11752,7 +11774,7 @@ Head of the diff (full version in the sealed file):
 ${patch.slice(0, INLINE_PATCH_LIMIT)}
 
 Verify both ## Standards (against project vocabulary/standards) and ## Spec (against approved scope, contracts, and non-goals).
-Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":[],"summary":"..."} (or start with ACCEPT\\n## Standards\\n...\\n## Spec\\n...).`,
+Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":["string"],"summary":"..."} (or start with ACCEPT\\n## Standards\\n...\\n## Spec\\n...).`,
       ...rt.roleModelAndEffort("reviewer"),
       binding: { taskId: synced.runId, epoch: synced.ownerEpoch, snapshotDigest: synced.scopePolicyDigest }
     });
@@ -11788,7 +11810,7 @@ ${specContext}
 
 ` : ""}Changed files:
 ${safeChangedFiles}
-Use your read/grep tools. Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":[],"summary":"..."} (or start with ACCEPT\\n## Standards\\n...\\n## Spec\\n...).`,
+Use your read/grep tools. Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":["string"],"summary":"..."} (or start with ACCEPT\\n## Standards\\n...\\n## Spec\\n...).`,
       ...rt.roleModelAndEffort("reviewer"),
       binding: { taskId: synced.runId, epoch: synced.ownerEpoch, snapshotDigest: synced.scopePolicyDigest }
     });
@@ -13456,7 +13478,7 @@ function buildStagePrompt(view, usage, packDir) {
     if (gateKind === "delivery") {
       return [
         `[feat-flow \xB7 Delivery Gate Pending \xB7 ${view.runId}]`,
-        `All slices are complete. Summarize changes, architecture maintenance check result (updated & committed vs none needed), and verified test output, invite questions in chat, and tell the user to type \`/feat-flow-finish\` (or \`/feat-flow-approve\`) when ready to sync, run independent CR, push, and open the PR. If the user requests any code or doc edits before opening the PR, immediately call ${STEERING_INTENT_HINTS.cancelDelivery} (or tell them \`/feat-flow-finish reopen\`) to unlock implementation without manual workarounds.`,
+        `All slices are complete. Summarize changes, architecture maintenance check result (updated & committed vs none needed), and verified test output, invite questions in chat, and tell the user to type \`/feat-flow-finish\` (or \`/feat-flow-approve\`) when ready to sync, run independent CR, push, and open the PR. Repo code writes (\`edit\`/\`write\`) stay locked, while \`bash\` commands (\`pnpm dev\`, logs, diagnostics, tests) remain allowed; \`/feat-flow-finish\` enforces a clean git tree and re-reviews any new HEAD. If the user requests any code or doc edits before opening the PR, immediately call ${STEERING_INTENT_HINTS.cancelDelivery} (or tell them \`/feat-flow-finish reopen\`) to unlock implementation without manual workarounds.`,
         jit
       ].join("\n");
     }
@@ -14298,7 +14320,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "96a637d9e61754a51e45889369705e7cde2e09d71ce14f22f20cfda96e990ea2";
+var BUILD_ID = "9cd5d01986e607f9481d463f72c84e8177afb6263f7854217e56c706fc8c8077";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,

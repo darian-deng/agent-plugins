@@ -239,7 +239,7 @@ export interface OutboxRecord {
 	intentDigest: string;
 	status: "consumed";
 }
-export interface ToolAttempt { toolCallId: string; effect: "read" | "write" | "spawn" }
+export interface ToolAttempt { toolCallId: string; effect: "read" | "write" | "spawn"; allowDuringDeliveryGate?: boolean }
 export interface Admission { allow: boolean; reason: string; runId: string; revision: number | null; ownerEpoch: number | null }
 
 export interface WorkspaceState {
@@ -1521,7 +1521,13 @@ export class RunKernel {
 			else if (attempt.effect === "read") reason = "allowed";
 			else if (attempt.effect === "write" && state.phase === "implementation" && state.approvedScope) {
 				this.#verifyMaterial(state.approvedScope);
-				reason = (state.gateToken !== null || state.pendingGate !== null) ? "gate-pending"
+				const gateBlocksAttempt = (state.gateToken !== null || state.pendingGate !== null)
+					&& !(
+						attempt.allowDuringDeliveryGate === true
+						&& state.pendingGate?.kind === "delivery"
+						&& (state.gateToken === null || state.gateToken.kind === "delivery")
+					);
+				reason = gateBlocksAttempt ? "gate-pending"
 					: this.#authorizedScopeDigest !== state.approvedScope.digest ? "owner-authorization-required"
 						: state.approvedScope.configDigest === state.scopePolicyDigest && state.approvedScope.inputRevision === state.inputRevision
 							? "allowed" : "approval-object-changed";
