@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deliver, deliveryMarker, hasDeliveryMarker, type DeliveryPorts, type PullRequestHandle } from "../../src/delivery";
+import { upsertBugControllerMetadata } from "../../src/linear";
 import type { Proof, ProofCurrent } from "../../src/evidence";
 import { git as realGit } from "../support/git-fixture";
 
@@ -175,4 +176,154 @@ test("pinned expectedRemoteTip prevents blindly overwriting a concurrent remote 
 	expect(receipt.outcome).toBe("unknown");
 	expect(receipt.detail).toContain("remote tip moved");
 	expect(gitOps.some(op => op[0] === "push")).toBe(false);
+});
+
+test("upsertBugControllerMetadata preserves human description, enforces single Dev Branch / Feature PR, and appends Integration PRs on follow-up", () => {
+	const baseDesc = "## 背景\n支持桌面端导出。\n\n## 验收标准\n- 导出正常";
+	const first = upsertBugControllerMetadata(baseDesc, {
+		devBranch: "feat/desk-1523",
+		prUrl: "https://github.com/Plaud-AI/plaud-web/pull/7876",
+	});
+	expect(first).toBe(
+		"## 背景\n支持桌面端导出。\n\n## 验收标准\n- 导出正常\n\nDev Branch: feat/desk-1523\nFeature PR: https://github.com/Plaud-AI/plaud-web/pull/7876\n",
+	);
+	// Idempotent when re-run with identical values
+	expect(upsertBugControllerMetadata(first, {
+		devBranch: "feat/desk-1523",
+		prUrl: "https://github.com/Plaud-AI/plaud-web/pull/7876",
+	})).toBe(first);
+	// Follow-up PR on a followup branch keeps original Dev Branch & Feature PR intact and appends Integration PRs
+	const second = upsertBugControllerMetadata(first, {
+		devBranch: "feat/desk-1523-followup-1",
+		prUrl: "https://github.com/Plaud-AI/plaud-web/pull/7890",
+		isFollowUp: true,
+	});
+	expect(second).toContain("Dev Branch: feat/desk-1523\n");
+	expect(second).not.toContain("feat/desk-1523-followup-1");
+	expect(second).toContain("Feature PR: https://github.com/Plaud-AI/plaud-web/pull/7876\n");
+	expect(second).toContain("Integration PRs: https://github.com/Plaud-AI/plaud-web/pull/7890\n");
+	// Second follow-up PR appends to the same Integration PRs line without duplicating
+	const third = upsertBugControllerMetadata(second, {
+		devBranch: "feat/desk-1523-followup-2",
+		prUrl: "https://github.com/Plaud-AI/plaud-web/pull/7901",
+		isFollowUp: true,
+	});
+	expect(third).toContain("Integration PRs: https://github.com/Plaud-AI/plaud-web/pull/7890 https://github.com/Plaud-AI/plaud-web/pull/7901\n");
+	// B3: follow-up on an issue with NO Dev Branch line yet must NOT write the followup branch as Dev Branch!
+	const noBranchYet = upsertBugControllerMetadata("human description", {
+		devBranch: "feat/desk-1523-followup-1",
+		prUrl: "https://github.com/Plaud-AI/plaud-web/pull/7890",
+		isFollowUp: true,
+	});
+	expect(noBranchYet).not.toContain("Dev Branch:");
+	expect(noBranchYet).not.toContain("Feature PR:");
+	expect(noBranchYet).toContain("Integration PRs: https://github.com/Plaud-AI/plaud-web/pull/7890\n");
+	// Kimi B1: preserve Markdown link/note on Integration PRs:, non-URL Requirement PR:, CRLF, trailing spaces, and duplicate Integration lines
+	const annotated = "Intro  \r\nRequirement PR: awaiting product link\r\nIntegration PRs: [PR 10](https://github.com/acme/app/pull/10) — keep QA note\r\nIntegration PRs: https://github.com/acme/app/pull/11\r\n";
+	const annotatedDedup = upsertBugControllerMetadata(annotated, {
+		devBranch: "feat/x",
+		prUrl: "https://github.com/acme/app/pull/11",
+		isFollowUp: true,
+	});
+	expect(annotatedDedup).toBe(annotated);
+	const annotatedAdded = upsertBugControllerMetadata(annotated, {
+		devBranch: "feat/x",
+		prUrl: "https://github.com/acme/app/pull/12",
+		isFollowUp: false,
+	});
+	expect(annotatedAdded).toBe(
+		"Intro  \r\nRequirement PR: awaiting product link\r\nIntegration PRs: [PR 10](https://github.com/acme/app/pull/10) — keep QA note\r\nIntegration PRs: https://github.com/acme/app/pull/11\r\n\r\nDev Branch: feat/x\r\nFeature PR: https://github.com/acme/app/pull/12\r\n",
+	);
+	const integrationAdded = upsertBugControllerMetadata(annotated, {
+		devBranch: "feat/x-followup",
+		prUrl: "https://github.com/acme/app/pull/12",
+		isFollowUp: true,
+		originalBranch: "feat/x",
+		originalPrUrl: "https://github.com/acme/app/pull/10",
+	});
+	expect(integrationAdded).toBe(
+		"Intro  \r\nRequirement PR: awaiting product link\r\nIntegration PRs: [PR 10](https://github.com/acme/app/pull/10) — keep QA note https://github.com/acme/app/pull/12\r\nIntegration PRs: https://github.com/acme/app/pull/11\r\n\r\nDev Branch: feat/x\r\nFeature PR: https://github.com/acme/app/pull/10\r\n",
+	);
+	// Already satisfied CRLF + trailing blank line stays byte-for-byte unchanged
+	const crlfSatisfied = "Body  \r\n\r\nDev Branch: feat/x\r\nFeature PR: https://github.com/acme/app/pull/10\r\n\r\n";
+	expect(upsertBugControllerMetadata(crlfSatisfied, { devBranch: "feat/x", prUrl: "https://github.com/acme/app/pull/10" })).toBe(crlfSatisfied);
+});
+
+test("deliver forwards branch to linear.updateIssue for bug-controller metadata write", async () => {
+	const { worktree, head } = await localRemote();
+	const calls: Array<{ state: string; marker: string; prUrl?: string; branch?: string }> = [];
+	const ports: DeliveryPorts = {
+		git: gitPort(),
+		github: {
+			findPullRequests: async () => [{ number: 15, url: "https://github.com/acme/app/pull/15", headRefOid: head, body: "", base: "staging", state: "OPEN" }],
+			createPullRequest: async () => { throw new Error("must not create"); },
+		},
+		linear: {
+			getIssue: async () => ({ identifier: "DESK-15", state: "In Dev", hasMarker: false }),
+			updateIssue: async (_id, input) => { calls.push(input); },
+		},
+	};
+	const receipt = await deliver({
+		runId: "r15", worktree, remote: "origin", prBase: "staging", branch: "feat/desk-15",
+		head, integrationBase: head, issue: "DESK-15", title: "t", reviewState: "In QA",
+		proofs: [{ ...proof, worktree, head, base: head }], current: { ...current, worktree, head, base: head },
+	}, ports);
+	expect(receipt.outcome).toBe("delivered");
+	expect(calls).toEqual([{
+		state: "In QA",
+		marker: deliveryMarker("r15"),
+		prUrl: "https://github.com/acme/app/pull/15",
+		branch: "feat/desk-15",
+	}]);
+});
+
+test("deliver with skipLinearBackwrite=true leaves linearState/linearComment not-started so MCP wrap-up runs", async () => {
+	const { worktree, head } = await localRemote();
+	const stepSnapshots: Array<{ linearState: string; linearComment: string }> = [];
+	const ports: DeliveryPorts = {
+		git: gitPort(),
+		github: {
+			findPullRequests: async () => [{ number: 16, url: "https://github.com/acme/app/pull/16", headRefOid: head, body: "", base: "staging", state: "OPEN" }],
+			createPullRequest: async () => { throw new Error("must not create"); },
+		},
+		linear: {
+			getIssue: async () => { throw new Error("must not call API"); },
+			updateIssue: async () => { throw new Error("must not call API"); },
+		},
+	};
+	const receipt = await deliver({
+		runId: "r16", worktree, remote: "origin", prBase: "staging", branch: "feat/desk-16",
+		head, integrationBase: head, issue: "DESK-16", title: "t", reviewState: "In QA",
+		skipLinearBackwrite: true,
+		proofs: [{ ...proof, worktree, head, base: head }], current: { ...current, worktree, head, base: head },
+		onStepUpdate: s => { stepSnapshots.push({ linearState: s.linearState, linearComment: s.linearComment }); },
+	}, ports);
+	expect(receipt.outcome).toBe("delivered");
+	expect(stepSnapshots.at(-1)).toEqual({ linearState: "not-started", linearComment: "not-started" });
+});
+
+test("deliver when hasMarker=true invokes reconcileMetadata to backfill v0.4.0 description without calling updateIssue", async () => {
+	const { worktree, head } = await localRemote();
+	let updateCalls = 0;
+	const backfillCalls: Array<{ prUrl?: string; branch?: string }> = [];
+	const ports: DeliveryPorts = {
+		git: gitPort(),
+		github: {
+			findPullRequests: async () => [{ number: 17, url: "https://github.com/acme/app/pull/17", headRefOid: head, body: "", base: "staging", state: "OPEN" }],
+			createPullRequest: async () => { throw new Error("must not create"); },
+		},
+		linear: {
+			getIssue: async () => ({ identifier: "DESK-17", state: "In Review", hasMarker: true }),
+			updateIssue: async () => { updateCalls += 1; },
+			reconcileMetadata: async (_id, input) => { backfillCalls.push(input); },
+		},
+	};
+	const receipt = await deliver({
+		runId: "r17", worktree, remote: "origin", prBase: "staging", branch: "feat/desk-17",
+		head, integrationBase: head, issue: "DESK-17", title: "t", reviewState: "In Review",
+		proofs: [{ ...proof, worktree, head, base: head }], current: { ...current, worktree, head, base: head },
+	}, ports);
+	expect(receipt.outcome).toBe("delivered");
+	expect(updateCalls).toBe(0);
+	expect(backfillCalls).toEqual([{ prUrl: "https://github.com/acme/app/pull/17", branch: "feat/desk-17" }]);
 });

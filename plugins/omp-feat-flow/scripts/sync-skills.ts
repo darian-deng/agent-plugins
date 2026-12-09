@@ -17,6 +17,7 @@ const SKILL_CATALOG: Record<string, { role: "core" | "conditional"; upstream: st
 	"codebase-design": { role: "conditional", upstream: "skills/engineering/codebase-design" },
 	"diagnosing-bugs": { role: "conditional", upstream: "skills/engineering/diagnosing-bugs" },
 	retro: { role: "conditional", upstream: "skills/engineering/retro" },
+	simplify: { role: "core", upstream: "bundled/simplify" },
 };
 
 async function walkFiles(dir: string): Promise<string[]> {

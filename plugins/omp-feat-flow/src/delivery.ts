@@ -33,7 +33,9 @@ export interface DeliveryPorts {
 	linear: {
 		/** Marker presence must be judged against this run's exact marker, never any delivery marker. */
 		getIssue(identifier: string, marker: string): Promise<{ identifier: string; state: string; hasMarker: boolean } | null>;
-		updateIssue(identifier: string, input: { state: string; marker: string; prUrl?: string }): Promise<void>;
+		updateIssue(identifier: string, input: { state: string; marker: string; prUrl?: string; branch?: string; isFollowUp?: boolean }): Promise<void>;
+		reconcileMetadata?(identifier: string, input: { prUrl?: string; branch?: string }): Promise<void>;
+		updateFollowUp?(identifier: string, input: { marker: string; prUrl: string; branch: string; originalBranch?: string; originalPrUrl?: string }): Promise<void>;
 	};
 }
 
@@ -185,11 +187,6 @@ export async function deliver(request: DeliveryRequest, ports: DeliveryPorts): P
 	steps.prUrl = pr.url;
 	await reportSteps();
 	if (!request.issue || request.skipLinearBackwrite) {
-		if (request.skipLinearBackwrite) {
-			steps.linearState = "settled";
-			steps.linearComment = "settled";
-			await reportSteps();
-		}
 		return {
 			outcome: "delivered",
 			blockers: [],
@@ -206,8 +203,24 @@ export async function deliver(request: DeliveryRequest, ports: DeliveryPorts): P
 		return { outcome: "unknown", blockers, pr, linear: null, detail: `PR #${pr.number} opened; issue ${request.issue} was not readable` };
 	}
 	if (issue.hasMarker) {
-		steps.linearState = "settled";
-		steps.linearComment = "settled";
+		if (ports.linear.reconcileMetadata) {
+			try {
+				await ports.linear.reconcileMetadata(request.issue, {
+					prUrl: pr.url,
+					...(request.branch ? { branch: request.branch } : {}),
+				});
+			} catch (error) {
+				return {
+					outcome: "unknown",
+					blockers,
+					pr,
+					linear: { identifier: issue.identifier, state: issue.state, updated: false },
+					detail: `PR #${pr.number} opened; Linear metadata backfill pending: ${error instanceof Error ? error.message : String(error)}`,
+				};
+			}
+			steps.linearState = "settled";
+			steps.linearComment = "settled";
+		}
 		await reportSteps();
 		return {
 			outcome: "delivered",
@@ -221,7 +234,7 @@ export async function deliver(request: DeliveryRequest, ports: DeliveryPorts): P
 	steps.linearComment = "in-flight";
 	await reportSteps();
 	try {
-		await ports.linear.updateIssue(request.issue, { state: request.reviewState, marker, prUrl: pr.url });
+		await ports.linear.updateIssue(request.issue, { state: request.reviewState, marker, prUrl: pr.url, branch: request.branch });
 	} catch (error) {
 		const after = await ports.linear.getIssue(request.issue, marker).catch(() => null);
 		if (after?.hasMarker) {

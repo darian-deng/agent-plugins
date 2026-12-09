@@ -109,7 +109,7 @@
     <tr><th>内部组件</th><th>它具体是什么（存在哪）</th><th>为什么需要它 / 给开发者什么体验</th></tr>
     <tr>
       <td><b>1. 私有内置方法包<br><code>MethodPack</code></b></td>
-      <td>随插件打包在 <code>resources/skills/</code> 下的 9 个策展方法（<code>grilling</code>、<code>tdd</code>、<code>code-review</code>、<code>domain-modeling</code>、<code>research</code>、<code>prototype</code>、<code>codebase-design</code>、<code>diagnosing-bugs</code>、<code>retro</code>），新建需求时按内容 SHA-256 快照进 <code>&lt;commonDir&gt;/omp-feat-flow/packs/&lt;digest&gt;/</code></td>
+      <td>随插件打包在 <code>resources/skills/</code> 下的 10 个策展方法（<code>grilling</code>、<code>tdd</code>、<code>code-review</code>、<code>domain-modeling</code>、<code>research</code>、<code>prototype</code>、<code>codebase-design</code>、<code>diagnosing-bugs</code>、<code>retro</code>、<code>simplify</code>），新建需求时按内容 SHA-256 快照进 <code>&lt;commonDir&gt;/omp-feat-flow/packs/&lt;digest&gt;/</code></td>
       <td><b>零前置安装、零斜杠污染：</b>你装完插件就能直接用，不需要另装外部 skill 仓，你的 <code>/</code> 菜单里也绝不会多出一堆重复的 <code>/skill:grill-me</code> 命令；同时每个进行中的需求严格锁定创建时的 <code>methodDigest</code>，插件升级也不会半路篡改旧需求的规则。</td>
     </tr>
     <tr>
@@ -263,7 +263,7 @@
     </li>
     <li><b>实现期遇到新发现或需要调整计划怎么办？（回归自然对话 + 无阻塞 <code>plan.amend</code>）：</b>
       <ul class="steps">
-        <li><b>实现期按正常方式交互（含交付前架构保养与先审后提交）：</b>只有 Gate 1（方案批准）、Gate 2（远端交付）与对齐期修改知识文档（<code>knowledge</code>）是硬门禁；实现期内遇到预期外 bug、增删辅助/测试文件或需要与用户确认实现细节，直接改代码并用正常对话 / <code>ask</code> 沟通，不再强加中段硬锁或中断要求敲 <code>/feat-flow-approve</code>。所有切片完成后、调用 <code>readyForDelivery</code> 之前，AI 会先做「架构保养」（检查触达模块文档 / ADR / <code>CLAUDE.md</code> / <code>knowledge.entryPaths</code>）：无陈旧则跳过不制造文档噪音；若需要修改，<b>必须先把真实 <code>git diff</code> 展示给你确认后才 <code>git commit</code> 并提交交付确认</b>。</li>
+        <li><b>实现期按正常方式交互（含交付前 Simplify 自检与交付期架构保养）：</b>只有 Gate 1（方案批准）、Gate 2（远端交付）与对齐期修改知识文档（<code>knowledge</code>）是硬门禁；实现期内遇到预期外 bug、增删辅助/测试文件或需要与用户确认实现细节，直接改代码并用正常对话 / <code>ask</code> 沟通，不再强加中段硬锁或中断要求敲 <code>/feat-flow-approve</code>。所有切片完成后、调用 <code>readyForDelivery</code> 之前，AI 会先对照 <code>simplify</code> 规范过一遍全量改动（优先复用已有工具、删减冗余包装与死代码）再跑测提交并触发独立 CR；随后在 <code>/feat-flow-finish</code> 同步基线与 CR 之后执行「方案 A 架构保养」（无陈旧则自动跳过不制造文档噪音；仅在需要修改文档时暂停并把真实 <code>git diff</code> 展示给你确认后提交）。</li>
         <li><b>实现期继续使用只读子代理：</b>主会话仍可派发 <code>scout</code>、<code>adversarial-review-*</code> 等只读子代理探路与局部复核，避免上下文膨胀；</li>
         <li><b>无阻塞路线图与人类确认边界更新（<code>plan.amend</code> / <code>boundaries.amend</code>）：</b>若只需重排剩余切片，<code>plan.amend</code> 立即生效，<b>不锁写入、不弹窗</b>并保留原边界与已完成切片；若开发者明确决定调整先前拍板的边界或决策点，AI 可带 <code>boundaries</code>（+ <code>signals</code>）提交一次原子单步对比确认，在不丢弃已完成切片的前提下同步更新核准边界、设计稿与 Gate 2 CR 溯源记录。</li>
       </ul>
@@ -306,7 +306,7 @@
     <li><b>锁定旧 Tip 的四步幂等交付事务：</b>进入 <code>delivery</code> 后，台账先持久钉死首次观测到的远端分支旧 tip（<code>expectedRemoteTip</code>），再按 <code>push → pr → linearState → linearComment</code> 分步落地回执（任一步持久化失败立即中止而不盲目推进下一外部副作用）：
       <ul class="steps">
         <li><b>开且仅开 1 个同仓 PR：</b>在证明 <code>remoteSha === HEAD</code> 后按同仓（<code>!isCrossRepository</code>）+ 分支 + <code>prBase</code> + <code>OPEN</code> 匹配现有 PR（免受 GitHub <code>headRefOid</code> 短暂索引延迟导致重复建 PR 的坑）；</li>
-        <li><b>回写 Linear（绝不踩坏人工描述）：</b>把单据流转至配置的 <code>reviewState</code>（如 <code>In Review</code> / <code>In QA</code>），并检查最近 50 条评论是否已有本 run 的精确标记，没有才<b>追加一条附带 PR 链接的幂等评论</b>——绝不覆盖人类编辑过的 <code>issue.description</code>！</li>
+        <li><b>回写 Linear（绝不踩坏人工描述，且同步 bug-controller 线索）：</b>在 <code>finish</code> 创建完 PR 当刻即流转状态至配置的 <code>reviewState</code>（如 <code>In Review</code> / <code>In QA</code>），无损读取现有 <code>issue.description</code> 并在末尾维护 <code>Dev Branch:</code> 与 <code>Feature PR:</code>（仅在后续新开跟进/集成 PR 时追加 <code>Integration PRs:</code>，绝不重复覆盖），同时检查最近评论是否已有精确标记后再追加 PR 评论。走 Linear MCP 或待补写队列路径时，AI 核验写入后调用 <code>feat_flow_request({ linearAck: { prNumbers } })</code> 确认结算。</li>
       </ul>
       <span class="toast">delivered desk-1234: PR #7511 (https://github.com/org/repo/pull/7511); Linear DESK-1234 In QA. PR, branch and worktree remain intact.</span>
     </li>
@@ -437,7 +437,7 @@
   </table>
 </section>
 
-<footer>omp-feat-flow v0.4.0 · 严格对照最新源码编写</footer>
+<footer>omp-feat-flow v0.4.1 · 严格对照最新源码编写</footer>
 </div>
 </body>
 </html>

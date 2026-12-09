@@ -26,6 +26,7 @@ test("bundled private methods verify cleanly and expose zero top-level plugin sk
 	expect(check.skills).toContain("grilling");
 	expect(check.skills).toContain("retro");
 	expect(check.skills).toContain("prototype");
+	expect(check.skills).toContain("simplify");
 });
 
 test("materializeMethodPack snapshots content-addressed bundle and tracks user overrides cleanly", async () => {

@@ -275,6 +275,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 				"feat-flow-sync-conflict",
 				"同步变基遇到冲突并已退回可写实施态。请依据系统上下文中的实时冲突现场解决冲突、完成变基与验证后再提交。",
 				{
+					allowDelivered: snap.view?.phase === "delivered",
 					recoveryKind: "sync-conflict",
 					expectedConflictRev: err.expectedConflictRev,
 					expectedDeliveryGateEpoch: err.expectedDeliveryGateEpoch,
@@ -446,6 +447,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 		const afterSnap = activeCtrl.context();
 		const afterView = afterSnap.view;
 		const canResume = afterSnap.located
+			&& afterSnap.isOwner
 			&& afterSnap.readiness === "ready"
 			&& !afterView?.pendingGate
 			&& afterView?.phase !== "delivered";
@@ -527,8 +529,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 		await start(ctx);
 		const ctrl = controller();
 		const view = ctrl.context();
-		if (!view.located) return;
-		if (!appliedAuthorForSession) {
+		if (view.located && !appliedAuthorForSession && (view.isOwner || (view.phase === "delivered" && view.readiness === "ready"))) {
 			appliedAuthorForSession = true;
 			const authorSpec = (ctrl.userConfig() ?? safeUserConfig())?.roles.author;
 			if (authorSpec) {
@@ -583,9 +584,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 		if (agentKindOf(ctx) !== "main") return;
 		context = ctx;
 		await start(ctx);
-		const view = controller().context().view;
-		// Never trap a session whose readiness is not ready: an unsettled external operation must stay reachable.
-		if (view?.readiness !== "ready") return;
+		const snap = controller().context();
+		const view = snap.view;
+		// Never trap an observer tab or a session whose readiness is not ready.
+		if (!snap.isOwner || view?.readiness !== "ready") return;
 		if (!blocksInteractiveInput(view, event.text, event.source)) return;
 		const threshold = Math.round(view.contextWrapUp!.thresholdPct);
 		ctx.ui.notify(
@@ -680,8 +682,9 @@ export default function featFlow(pi: ExtensionAPI): void {
 
 	pi.on("session_stop", (event, ctx) => {
 		if (agentKindOf(ctx) !== "main") return;
-		const view = controller().context().view;
-		if (view?.contextWrapUp && !view.contextWrapUp.checkpointed && !event.stop_hook_active) {
+		const snap = controller().context();
+		const view = snap.view;
+		if (snap.isOwner && view?.contextWrapUp && !view.contextWrapUp.checkpointed && !event.stop_hook_active) {
 			return {
 				continue: true,
 				additionalContext: "Context wrap-up is latched and no checkpoint was saved yet. Call feat_flow_request({ checkpoint }) now before stopping.",
@@ -707,8 +710,13 @@ export default function featFlow(pi: ExtensionAPI): void {
 
 	const scheduleDeliveryAutoResume = (ctx: ExtensionContext): void => {
 		if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
-		const view = controller().context().view;
-		const token = controller().context().gateToken;
+		const snap = controller().context();
+		if (!snap.isOwner) {
+			refreshUI(ctx);
+			return;
+		}
+		const view = snap.view;
+		const token = snap.gateToken;
 		const scheduledSessionId = sessionId;
 		// Never hijack the terminal with unsolicited modals; only silent small-tier auto-deliver or armed finishContinuation runs automatically.
 		const eligibleAutoDeliver = token?.kind === "delivery"
@@ -757,7 +765,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 								activeCtrl,
 								`post-delivery:${afterSnap.runId}:${afterView.revision}`,
 								"feat-flow-post-delivery",
-								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与结果汇总。",
+								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环（先读取现有 description 无损追加 `Dev Branch:` 与 `Feature PR:` 供 bug-controller 接续，再调用 `feat_flow_request({ linearAck: { prNumbers: [...] } })` 确认回执）与结果汇总。",
 								{ allowDelivered: true },
 							);
 						}
@@ -862,7 +870,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 								activeCtrl,
 								`post-delivery:${afterSnap.runId}:${afterView.revision}`,
 								"feat-flow-post-delivery",
-								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与结果汇总。",
+								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环（先读取现有 description 无损追加 `Dev Branch:` 与 `Feature PR:` 供 bug-controller 接续，再调用 `feat_flow_request({ linearAck: { prNumbers: [...] } })` 确认回执）与结果汇总。",
 								{ allowDelivered: true },
 							);
 						} else if (beforeGateKind === "knowledge-approval" && afterView?.phase === "delivered") {
@@ -905,7 +913,42 @@ export default function featFlow(pi: ExtensionAPI): void {
 							activeCtrl,
 							`post-delivery:${afterSnap.runId}:${afterView.revision}`,
 							"feat-flow-post-delivery",
-							"PR 已创建。请按交付收尾清单完成 Linear 单据闭环与结果汇总。",
+							"PR 已创建。请按交付收尾清单完成 Linear 单据闭环（先读取现有 description 无损追加 `Dev Branch:` 与 `Feature PR:` 供 bug-controller 接续，再调用 `feat_flow_request({ linearAck: { prNumbers: [...] } })` 确认回执）与结果汇总。",
+							{ allowDelivered: true },
+						);
+					} else if (
+						name === "finish"
+						&& finishSub !== "close"
+						&& finishSub !== "reopen"
+						&& beforeSnap.phase === "delivered"
+						&& afterSnap.located
+						&& afterSnap.readiness === "ready"
+						&& afterView?.phase === "delivered"
+						&& afterView.deliveryReceipt?.pr?.number !== undefined
+						&& Boolean(afterView.issue)
+						&& afterView.deliveryReceipt.steps.linearState !== "settled"
+						&& (
+							afterView.deliveryReceipt.pr.number !== beforeSnap.view?.deliveryReceipt?.pr?.number
+							|| beforeSnap.view?.deliveryReceipt?.steps.linearState === "settled"
+							|| (afterView.deliveryReceipt.pendingLinearFollowUps?.length ?? 0) > 0
+						)
+					) {
+						const ackNums = [...(afterView.deliveryReceipt.pendingLinearFollowUps?.map(p => p.number) ?? [])];
+						if (afterView.deliveryReceipt.metadataVerified !== true && !ackNums.includes(afterView.deliveryReceipt.pr.number)) {
+							ackNums.push(afterView.deliveryReceipt.pr.number);
+						}
+						const isFollowUpPr = afterView.deliveryReceipt.isFollowUp === true || (afterView.deliveryReceipt.pendingLinearFollowUps?.length ?? 0) > 0;
+						wakingStage = isFollowUpPr
+							? "✓ 跟进 PR 已创建，正在唤醒 AI 补充 Linear Integration PRs…"
+							: "✓ 检测到 Linear 元数据待补齐，正在唤醒 AI 执行 MCP 回写…";
+						scheduleWakeTurn(
+							ctx,
+							activeCtrl,
+							`post-followup:${afterSnap.runId}:${afterView.revision}`,
+							"feat-flow-post-delivery",
+							isFollowUpPr
+								? `跟进 PR #${afterView.deliveryReceipt.pr.number} (${afterView.deliveryReceipt.pr.url}) 待写入 Linear。请读取 ${afterView.issue} 的当前 description，确保原 \`Dev Branch:\` 与 \`Feature PR:\` 存在且不被篡改，在 \`Integration PRs:\` 追加待补写 PR 链接，并在验证后调用 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ackNums)} } })\` 确认完成。`
+								: `请读取 ${afterView.issue} 的当前 description，无损补齐 \`Dev Branch:\` 与 \`Feature PR: ${afterView.deliveryReceipt.pr.url}\`（不篡改已有内容与状态），并在验证后调用 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ackNums)} } })\` 确认完成。`,
 							{ allowDelivered: true },
 						);
 					} else if (
@@ -1132,6 +1175,9 @@ export default function featFlow(pi: ExtensionAPI): void {
 			cancelAmendment: pi.zod.literal(true).optional().describe("Set true during amendment-approval when the user rejects the amendment and wants to restore the original plan."),
 			cancelDelivery: pi.zod.literal(true).optional().describe("Set true while delivery gate is pending when the user requests code or doc changes before PR creation."),
 			cancelKnowledge: pi.zod.literal(true).optional().describe("Set true during knowledge-approval when the user rejects or wants to revise the proposed knowledge diff."),
+			linearAck: pi.zod.object({
+				prNumbers: pi.zod.array(pi.zod.number().int().positive()).min(1),
+			}).strict().optional().describe("Acknowledge after verifying and writing Linear issue metadata/comments via Linear MCP for the listed PR numbers."),
 			knowledgePath: pi.zod.string().min(1).optional(),
 			knowledgeReason: pi.zod.string().min(1).optional(),
 			knowledgeProposed: pi.zod.string().optional(),
@@ -1153,15 +1199,16 @@ export default function featFlow(pi: ExtensionAPI): void {
 				cancelAmendment: params.cancelAmendment,
 				cancelDelivery: params.cancelDelivery,
 				cancelKnowledge: params.cancelKnowledge,
+				linearAck: params.linearAck,
 			});
 			const extraIntents = [params.task !== undefined, hasPropose].filter(Boolean).length;
 
 			if (extraIntents > 0) {
 				if (extraIntents !== 1 || providedIntents.length > 0) {
-					throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, or knowledgePath.");
+					throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, linearAck, or knowledgePath.");
 				}
 			} else if (!isAllowedIntentCombination(providedIntents)) {
-				throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, or knowledgePath.");
+				throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, linearAck, or knowledgePath.");
 			}
 			if ((params.readyForDelivery as unknown) === false) {
 				throw new Error("readyForDelivery cannot be false; pass true or { summary } when ready.");
@@ -1270,6 +1317,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 					intent = { kind: "delivery.cancel" };
 				} else if (params.cancelKnowledge === true) {
 					intent = { kind: "knowledge.cancel" };
+				} else if (params.linearAck !== undefined) {
+					intent = { kind: "linear.ack", prNumbers: params.linearAck.prNumbers };
 				} else if (params.knowledgePath !== undefined) {
 					if (!params.knowledgeReason || params.knowledgeProposed === undefined) {
 						throw new Error("A knowledge correction needs knowledgePath, knowledgeReason and knowledgeProposed together.");

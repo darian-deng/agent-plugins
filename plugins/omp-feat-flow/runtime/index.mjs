@@ -4368,11 +4368,13 @@ import { join as join12 } from "node:path";
 // src/admission.ts
 import { existsSync as existsSync5, realpathSync as realpathSync4 } from "node:fs";
 import { dirname as dirname5, join as join6, resolve as resolve5 } from "node:path";
+import { isFileLockHeld as isFileLockHeld3 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/flow-context.ts
 import { existsSync as existsSync4, lstatSync as lstatSync2, readFileSync as readFileSync4, readdirSync, realpathSync as realpathSync3 } from "node:fs";
 import { stat as statPath } from "node:fs/promises";
 import { dirname as dirname4, join as join5, resolve as resolve4, sep as sep3 } from "node:path";
+import { isFileLockHeld as isFileLockHeld2, tryAcquireFileLock as tryAcquireFileLock2 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/git.ts
 import { execFile as execFile2 } from "node:child_process";
@@ -4874,6 +4876,16 @@ var skills_manifest_default = {
         }
       }
     },
+    simplify: {
+      role: "core",
+      upstream: "bundled/simplify",
+      files: {
+        "SKILL.md": {
+          bytes: 1866,
+          sha256: "bfa624cda242a14518e26a9ffc5e48087db9db329495426b6cfda6d0839faeb1"
+        }
+      }
+    },
     tdd: {
       role: "core",
       upstream: "skills/engineering/tdd",
@@ -5301,6 +5313,7 @@ function reconcileInterruptedSync(input) {
 var OPERATION_TYPES = ["git-sync", "git-commit", "git-push", "github-pr", "linear-issue", "linear-state", "dependency-update"];
 var runIdSchema = external_exports.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
 var locatorSchema = external_exports.object({ schemaVersion: external_exports.literal(1), runId: runIdSchema, commonDir: external_exports.string() }).strict();
+var parentLinkSchema = external_exports.object({ schemaVersion: external_exports.literal(1), parentRunId: runIdSchema, commonDir: external_exports.string() }).strict();
 var bindingSchema = external_exports.object({ processInstanceId: external_exports.string().min(1), sessionId: external_exports.string().min(1), contextEpoch: external_exports.number().int().nonnegative() }).strict();
 var ownerSchema = bindingSchema.extend({ epoch: external_exports.number().int().positive(), cleanRelease: external_exports.boolean().optional() }).strict();
 var requestIdSchema = external_exports.string().regex(/^[^\x00-\x1f\x7f]{1,512}$/);
@@ -5413,7 +5426,8 @@ var requestIntentSchema = external_exports.discriminatedUnion("kind", [
   external_exports.object({ kind: external_exports.literal("issue.bind"), issue: external_exports.string().regex(/^[A-Z][A-Z0-9]+-\d+$/) }).strict(),
   external_exports.object({ kind: external_exports.literal("amendment.cancel") }).strict(),
   external_exports.object({ kind: external_exports.literal("delivery.cancel") }).strict(),
-  external_exports.object({ kind: external_exports.literal("knowledge.cancel") }).strict()
+  external_exports.object({ kind: external_exports.literal("knowledge.cancel") }).strict(),
+  external_exports.object({ kind: external_exports.literal("linear.ack"), prNumbers: external_exports.array(external_exports.number().int().positive()).min(1) }).strict()
 ]);
 var outboxSchema = external_exports.object({
   runId: runIdSchema,
@@ -5521,7 +5535,16 @@ var deliveryReceiptStateSchema = external_exports.object({
     prNumber: external_exports.number().int().positive().optional(),
     prUrl: external_exports.string().min(1).optional()
   }).strict(),
-  pr: external_exports.object({ number: external_exports.number().int().positive(), url: external_exports.string().min(1) }).strict().optional()
+  pr: external_exports.object({ number: external_exports.number().int().positive(), url: external_exports.string().min(1) }).strict().optional(),
+  isFollowUp: external_exports.boolean().optional(),
+  originalBranch: external_exports.string().min(1).optional(),
+  originalPrUrl: external_exports.string().min(1).optional(),
+  pendingLinearFollowUps: external_exports.array(external_exports.object({
+    number: external_exports.number().int().positive(),
+    url: external_exports.string().min(1),
+    branch: external_exports.string().min(1)
+  }).strict()).optional(),
+  metadataVerified: external_exports.boolean().optional()
 }).strict();
 var syncContextSchema = external_exports.object({
   preSyncHead: external_exports.string().regex(/^[a-f0-9]{40,64}$/),
@@ -5916,7 +5939,7 @@ function locateRun(location) {
   if (!locator) return null;
   if (locator.commonDir !== location.commonDir) throw new Error("Worktree locator points to another repository.");
   const state = readRunState(join4(location.commonDir, "omp-feat-flow", "runs", locator.runId, "state.json"));
-  if (!state || state.runId !== locator.runId || state.repoIdentity !== location.repoIdentity || state.commonDir !== location.commonDir || state.worktree !== location.repo || state.branch !== location.branch && state.pendingFollowUp?.branch !== location.branch || state.git.worktreeGitDir !== location.worktreeGitDir) throw new Error("The locator does not identify this actual Git worktree; no authority was inherited.");
+  if (!state || state.runId !== locator.runId || state.repoIdentity !== location.repoIdentity || state.commonDir !== location.commonDir || state.worktree !== location.repo || state.phase !== "delivered" && state.branch !== location.branch && state.pendingFollowUp?.branch !== location.branch || state.git.worktreeGitDir !== location.worktreeGitDir) throw new Error("The locator does not identify this actual Git worktree; no authority was inherited.");
   return {
     runId: state.runId,
     repo: {
@@ -5934,6 +5957,43 @@ function locateRun(location) {
       currentIntegrationSha: state.currentIntegrationSha
     }
   };
+}
+function locateParentContext(location, envParentRun) {
+  let link = null;
+  try {
+    link = parentLinkSchema.parse(JSON.parse(readFileSync3(join4(location.worktreeGitDir, "omp-feat-flow-parent.json"), "utf8")));
+  } catch {
+    const envId = envParentRun?.trim();
+    if (envId && runIdSchema.safeParse(envId).success) {
+      link = { schemaVersion: 1, parentRunId: envId, commonDir: location.commonDir };
+    }
+  }
+  if (!link || link.commonDir !== location.commonDir) return null;
+  try {
+    const state = readRunState(join4(location.commonDir, "omp-feat-flow", "runs", link.parentRunId, "state.json"));
+    if (!state || state.runId !== link.parentRunId || state.repoIdentity !== location.repoIdentity || state.commonDir !== location.commonDir) {
+      return null;
+    }
+    return {
+      runId: state.runId,
+      repo: {
+        runId: state.runId,
+        repo: state.worktree,
+        repoIdentity: state.repoIdentity,
+        commonDir: state.commonDir,
+        worktree: state.worktree,
+        worktreeGitDir: state.git.worktreeGitDir,
+        branch: state.branch,
+        remote: state.git.remote,
+        prBase: state.git.prBase,
+        privateStartRef: state.git.privateStartRef,
+        startSha: state.startSha,
+        currentIntegrationSha: state.currentIntegrationSha
+      }
+    };
+  } catch {
+    return null;
+  }
 }
 async function provisionRun(input) {
   runIdSchema.parse(input.runId);
@@ -6065,12 +6125,32 @@ var RunKernel = class _RunKernel {
     if (context.mode === "owner") await mkdir3(runDirectory, { recursive: true, mode: 448 });
     const statePath = join4(runDirectory, "state.json");
     const ownerPath = join4(runDirectory, "owner");
-    const lease = context.mode === "owner" ? tryAcquireFileLock(ownerPath) : null;
+    const actionPath = join4(runDirectory, "action");
+    const lease = context.mode === "owner" ? tryAcquireFileLock(ownerPath) : context.mode === "delivered-action" ? tryAcquireFileLock(actionPath) : null;
     if (context.mode === "owner" && !lease) throw new RunBusyError();
+    if (context.mode === "delivered-action" && !lease) {
+      throw new Error("\u53E6\u4E00\u4E2A\u4F1A\u8BDD\u6B63\u5728\u6267\u884C /feat-flow-sync \u6216 /feat-flow-finish\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002");
+    }
     const kernel = new _RunKernel(context, statePath, ownerPath, lease);
     try {
       if (context.mode === "inspect") {
         if (!readRunState(statePath)) throw new Error("Run not found.");
+      } else if (context.mode === "delivered-action") {
+        await withFileLock3(statePath, async () => {
+          const state = readRunState(statePath);
+          if (!state) throw new Error("Run not found.");
+          if (state.runId !== context.runId || state.commonDir !== context.repo.commonDir || state.worktree !== context.repo.worktree || state.startSha !== context.repo.startSha || state.git.worktreeGitDir !== context.repo.worktreeGitDir || state.git.remote !== context.repo.remote || state.git.prBase !== context.repo.prBase || state.git.privateStartRef !== context.repo.privateStartRef) {
+            throw new Error("Run identity does not match this worktree.");
+          }
+          if (state.phase !== "delivered") {
+            throw new Error("Delivered-action mode is only permitted after delivery completes.");
+          }
+          if (state.readiness !== "ready" && state.waitingReason !== "operation-result-unknown") {
+            throw new Error(`Cannot execute delivered action while recovery is blocked (${state.waitingReason ?? state.readiness}).`);
+          }
+          kernel.#ownerEpoch = state.ownerEpoch;
+          kernel.#authorizedScopeDigest = state.approvedScope?.digest ?? null;
+        }, { retries: 50, retryDelayMs: 10 });
       } else {
         const locatorPath = join4(context.repo.worktreeGitDir, "omp-feat-flow.json");
         const locator = readLocator(locatorPath);
@@ -6085,7 +6165,7 @@ var RunKernel = class _RunKernel {
           }
           const previous = readRunState(statePath);
           const state = previous ?? kernel.#initialState();
-          if (state.runId !== context.runId || state.commonDir !== context.repo.commonDir || state.worktree !== context.repo.worktree || state.branch !== context.repo.branch && state.pendingFollowUp?.branch !== context.repo.branch || state.startSha !== context.repo.startSha || state.git.worktreeGitDir !== context.repo.worktreeGitDir || state.git.remote !== context.repo.remote || state.git.prBase !== context.repo.prBase || state.git.privateStartRef !== context.repo.privateStartRef) {
+          if (state.runId !== context.runId || state.commonDir !== context.repo.commonDir || state.phase !== "delivered" && state.branch !== context.repo.branch && state.pendingFollowUp?.branch !== context.repo.branch || state.startSha !== context.repo.startSha || state.git.worktreeGitDir !== context.repo.worktreeGitDir || state.git.remote !== context.repo.remote || state.git.prBase !== context.repo.prBase || state.git.privateStartRef !== context.repo.privateStartRef) {
             throw new Error("Run identity does not match this worktree.");
           }
           let autoAuthorizedScope = null;
@@ -6366,6 +6446,12 @@ var RunKernel = class _RunKernel {
     return state;
   }
   #owned(state, binding) {
+    if (this.#context.mode === "delivered-action") {
+      if (!this.#lease || this.#storageFailed || state.phase !== "delivered") {
+        throw new RunOwnershipError();
+      }
+      return;
+    }
     if (!this.#lease || this.#storageFailed || state.ownerEpoch !== this.#ownerEpoch || !sameBinding(state.owner, binding)) {
       throw new RunOwnershipError();
     }
@@ -6442,7 +6528,7 @@ var RunKernel = class _RunKernel {
     const state = this.#read();
     const ownerStatus = this.#lease && state.ownerEpoch === this.#ownerEpoch && sameBinding(state.owner, this.#binding) ? "self" : isFileLockHeld(this.#ownerPath) ? "other" : "unclaimed";
     let reason = this.#storageFailed ? "durable-state-write-failed" : state.waitingReason;
-    if (!this.#storageFailed && state.approvedScope && this.#authorizedScopeDigest !== state.approvedScope.digest && !state.operations.some((operation) => operation.status === "dispatched" || operation.status === "unknown")) {
+    if (this.#context.mode === "owner" && !this.#storageFailed && state.approvedScope && this.#authorizedScopeDigest !== state.approvedScope.digest && !state.operations.some((operation) => operation.status === "dispatched" || operation.status === "unknown")) {
       reason = "owner-authorization-required";
     }
     try {
@@ -6486,6 +6572,12 @@ var RunKernel = class _RunKernel {
       const state = this.#read();
       this.#owned(state, binding);
       let rebound;
+      if (this.#context.mode === "delivered-action") {
+        const allowedInDeliveredAction = request.kind === "sync" || request.kind === "sync.context" || request.kind === "sync.complete" || request.kind === "sync.conflict" || request.kind === "sync.conflictClear" || request.kind === "operation.prepare" || request.kind === "operation.resume" || request.kind === "operation.dispatch" || request.kind === "operation.settle" || request.kind === "operation.unknown" || request.kind === "delivery.followUpPrepare" || request.kind === "delivery.followUpHead" || request.kind === "delivery.followUpClear" || request.kind === "delivery.followUpComplete" || request.kind === "request.submit" && request.intent.kind === "linear.ack";
+        if (!allowedInDeliveredAction) {
+          throw new Error(`Action "${request.kind}" is not permitted in delivered-action mode.`);
+        }
+      }
       switch (request.kind) {
         case "task":
           state.currentTask = request.task;
@@ -6509,7 +6601,12 @@ var RunKernel = class _RunKernel {
           if (state.readiness !== "ready") throw new Error("Recovery is blocked; a model request cannot bypass it.");
           if (request.expectedRevision !== state.revision) throw new Error("This model request observed a stale revision; inspect the run and submit it again.");
           const intent = request.intent;
-          const digestPayload = intent.kind === "ready_for_delivery" || intent.kind === "delivery.cancel" ? { intent, gateEpoch: state.deliveryGateEpoch } : intent.kind === "knowledge" || intent.kind === "knowledge.cancel" ? { intent, gateEpoch: state.knowledgeGateEpoch } : intent;
+          const digestPayload = intent.kind === "ready_for_delivery" || intent.kind === "delivery.cancel" ? { intent, gateEpoch: state.deliveryGateEpoch } : intent.kind === "knowledge" || intent.kind === "knowledge.cancel" ? { intent, gateEpoch: state.knowledgeGateEpoch } : intent.kind === "linear.ack" ? {
+            intent,
+            targetHead: state.deliveryReceipt?.targetHead ?? null,
+            linearState: state.deliveryReceipt?.steps.linearState ?? null,
+            pendingNumbers: (state.deliveryReceipt?.pendingLinearFollowUps ?? []).map((x) => x.number)
+          } : intent;
           const intentDigest = digest(JSON.stringify(digestPayload));
           const repeat = intent.kind === "task" ? state.currentTask === intent.task : intent.kind === "propose" ? state.candidate?.digest === digest(proposalBody(state.scopePolicyDigest, state.inputRevision, intent.content, intent.scope)) : state.consumedIntents.includes(intentDigest);
           if (state.outbox?.requestId === request.requestId || state.consumedRequestIds.includes(request.requestId) || repeat) {
@@ -6551,6 +6648,36 @@ var RunKernel = class _RunKernel {
             state.pendingGate = null;
             if (state.gateToken?.kind === "knowledge-approval") state.gateToken = null;
             state.knowledgeGateEpoch += 1;
+          } else if (intent.kind === "linear.ack") {
+            if (state.phase !== "delivered" || !state.deliveryReceipt) {
+              throw new Error("Linear backwrite acknowledgement is only valid after delivery.");
+            }
+            if (!state.issue) {
+              throw new Error("No Linear issue is bound to this run.");
+            }
+            const ackSet = new Set(intent.prNumbers);
+            const existingPending = state.deliveryReceipt.pendingLinearFollowUps ?? [];
+            const primaryPrNum = state.deliveryReceipt.pr?.number;
+            const primaryPending = state.deliveryReceipt.steps.linearState !== "settled" || state.deliveryReceipt.steps.linearComment !== "settled" || state.deliveryReceipt.metadataVerified !== true;
+            const matchesPendingFollowUp = existingPending.some((item) => ackSet.has(item.number));
+            const matchesPrimaryPr = primaryPending && primaryPrNum !== void 0 && ackSet.has(primaryPrNum);
+            if (!matchesPendingFollowUp && !matchesPrimaryPr) {
+              throw new Error("None of the acknowledged PR numbers match a pending Linear backwrite on this run.");
+            }
+            const nextPending = existingPending.filter((item) => !ackSet.has(item.number));
+            const nextPrimaryVerified = state.deliveryReceipt.metadataVerified === true || primaryPrNum !== void 0 && ackSet.has(primaryPrNum);
+            const allSettled = nextPending.length === 0 && nextPrimaryVerified;
+            const { pendingLinearFollowUps: _dropPending, ...receiptBase } = state.deliveryReceipt;
+            state.deliveryReceipt = {
+              ...receiptBase,
+              steps: {
+                ...receiptBase.steps,
+                linearState: allSettled ? "settled" : "not-started",
+                linearComment: allSettled ? "settled" : "not-started"
+              },
+              ...nextPrimaryVerified ? { metadataVerified: true } : {},
+              ...nextPending.length > 0 ? { pendingLinearFollowUps: nextPending } : {}
+            };
           } else if (intent.kind === "knowledge") {
             if (state.phase !== "alignment") {
               throw new Error("Knowledge proposals are only permitted during alignment; in implementation edit docs and commit normally.");
@@ -7548,7 +7675,7 @@ var RunKernel = class _RunKernel {
     return { view: this.inspect() };
   }
   async dispose(options) {
-    if (options?.clean && this.#lease && !this.#storageFailed) {
+    if (options?.clean && this.#context.mode === "owner" && this.#lease && !this.#storageFailed) {
       await withFileLock3(this.#statePath, async () => {
         const state = readRunState(this.#statePath);
         if (!state || !state.owner || state.ownerEpoch !== this.#ownerEpoch || !sameBinding(state.owner, this.#binding)) return;
@@ -7592,23 +7719,34 @@ function buildWorkflowSteps(profile, meta) {
       detail: "Human progress review before continuing remaining slices"
     });
   }
+  const isLegacyV1 = meta.projectionVersion === 1;
   if (profile.reviews.security.enabled) {
     steps.push({ id: "sec-review", label: "Security Review: ON", kind: "review", detail: profile.reviews.security.reason, reviewOn: true });
-  } else {
+  } else if (isLegacyV1) {
     steps.push({ id: "sec-review", label: "Security Review: OFF", kind: "review", detail: profile.reviews.security.reason, reviewOn: false });
   }
   if (profile.reviews.performance.enabled) {
     steps.push({ id: "perf-review", label: "Performance Review: ON", kind: "review", detail: profile.reviews.performance.reason, reviewOn: true });
-  } else {
+  } else if (isLegacyV1) {
     steps.push({ id: "perf-review", label: "Performance Review: OFF", kind: "review", detail: profile.reviews.performance.reason, reviewOn: false });
+  }
+  if (!isLegacyV1 && meta.hasArchDocs) {
+    steps.push({
+      id: "arch-check",
+      label: "Architecture Maintenance Check",
+      kind: "auto",
+      detail: "Auto-checks repo & directory docs/ADRs post-CR; pauses only if materially stale"
+    });
   }
   steps.push({
     id: "delivery-gate",
-    label: profile.autoDeliver ? "Delivery (Pre-Authorized if Scope Unchanged)" : "Gate 2: Delivery Approve",
+    label: profile.autoDeliver ? isLegacyV1 ? "Delivery (Pre-Authorized if Scope Unchanged)" : "Auto-Deliver (Unchanged Scope)" : "Gate 2: Delivery Approve",
     kind: profile.autoDeliver ? "auto" : "gate",
     detail: "Sync base -> Code review -> Push -> 1 PR -> Linear update"
   });
-  steps.push({ id: "retro", label: "Optional Retro & Workspace Close", kind: "optional", detail: "Optional rule distillation after delivery receipt" });
+  if (isLegacyV1) {
+    steps.push({ id: "retro", label: "Optional Retro & Workspace Close", kind: "auto", tag: "OPTIONAL", detail: "Optional rule distillation after delivery receipt" });
+  }
   return steps;
 }
 function buildAlignmentReadModel(doc, profile, meta) {
@@ -7617,7 +7755,7 @@ function buildAlignmentReadModel(doc, profile, meta) {
     `Tier: ${profile.tier.toUpperCase()} (${profile.tierSource}); Auto-deliver: ${profile.autoDeliver ? "ON" : "OFF"}; Linear: ${meta.linearMode}${meta.issue ? ` (${meta.issue})` : ""}`,
     `Security review: ${profile.reviews.security.enabled ? "ON" : "OFF"} (${profile.reviews.security.reason})`,
     `Performance review: ${profile.reviews.performance.enabled ? "ON" : "OFF"} (${profile.reviews.performance.reason})`,
-    ...workflowSteps.map((s) => `- [${s.kind.toUpperCase()}] ${s.label}: ${s.detail}`)
+    ...workflowSteps.map((s) => `- [${s.tag ?? s.kind.toUpperCase()}] ${s.label}: ${s.detail}`)
   ].join("\n");
   const placementEdges = doc.placement.edges.map((e) => `${e.from} -> ${e.to}${e.label ? ` (${e.label})` : ""}`);
   const placementNodes = doc.placement.nodes.map((n) => `${n.id} [${n.kind}]: ${n.label}`);
@@ -7757,10 +7895,10 @@ function isChineseAlignmentDoc(doc) {
 }
 function localizeWorkflowStep(step, profile, meta, isZh) {
   if (!isZh) {
-    const badge2 = step.kind === "gate" ? "HUMAN GATE" : step.kind === "review" ? "INDEPENDENT" : step.kind === "optional" ? "OPTIONAL" : "AUTO";
+    const badge2 = step.kind === "gate" ? "HUMAN GATE" : step.kind === "review" ? "INDEPENDENT" : "AUTO";
     return { label: step.label, detail: step.detail, badge: badge2 };
   }
-  const badge = step.kind === "gate" ? "\u4EBA\u5DE5\u5361\u70B9" : step.kind === "review" ? "\u72EC\u7ACB\u5BA1\u8BA1" : step.kind === "optional" ? "\u53EF\u9009" : "\u81EA\u52A8";
+  const badge = step.kind === "gate" ? "\u4EBA\u5DE5\u5361\u70B9" : step.kind === "review" ? "\u72EC\u7ACB\u5BA1\u8BA1" : "\u81EA\u52A8";
   const tierZh = profile.tier === "small" ? "\u5C0F\u578B" : profile.tier === "medium" ? "\u4E2D\u578B" : "\u5927\u578B";
   switch (step.id) {
     case "align":
@@ -7771,7 +7909,7 @@ function localizeWorkflowStep(step, profile, meta, isZh) {
       };
     case "plan-gate":
       return {
-        label: meta.isAmendment ? "\u5BA1\u6279\uFF1A\u8C03\u6574\u8BA1\u5212" : "\u5173\u5361 1\uFF1A\u5BA1\u6279\u65B9\u6848",
+        label: meta.isAmendment ? "\u5BA1\u6279\uFF1A\u8C03\u6574\u8BA1\u5212" : profile.autoDeliver ? "\u5173\u5361 1\uFF1A\u5BA1\u6279\u65B9\u6848\uFF08+\u81EA\u52A8\u4EA4\u4ED8\uFF09" : "\u5173\u5361 1\uFF1A\u5BA1\u6279\u65B9\u6848",
         detail: meta.issue ? `\u5DF2\u7ED1\u5355 ${meta.issue}` : meta.linearMode === "required" ? "\u5F85\u7ED1\u5B9A/\u65B0\u5EFA Linear \u5355" : "Linear \u53EF\u9009/\u672A\u7ED1\u5355",
         badge
       };
@@ -7799,16 +7937,22 @@ function localizeWorkflowStep(step, profile, meta, isZh) {
         detail: profile.reviews.performance.reason,
         badge
       };
+    case "arch-check":
+      return {
+        label: "\u67B6\u6784\u4FDD\u517B\uFF08\u81EA\u52A8\u68C0\u67E5\uFF09",
+        detail: "\u540C\u6B65\u57FA\u7EBF\u4E0E CR \u540E\u81EA\u52A8\u6838\u5BF9\u4ED3\u5E93\u53CA\u5173\u8054\u76EE\u5F55\u89C4\u8303/ADR\uFF1B\u4EC5\u5B9E\u8D28\u8FC7\u65F6\u65F6\u6682\u505C\u786E\u8BA4",
+        badge
+      };
     case "delivery-gate":
       return {
-        label: "\u5173\u5361 2\uFF1A\u786E\u8BA4\u4EA4\u4ED8",
+        label: profile.autoDeliver ? "\u81EA\u52A8\u4EA4\u4ED8\uFF08\u8303\u56F4\u672A\u53D8\u514D\u5361\u70B9\uFF09" : "\u5173\u5361 2\uFF1A\u786E\u8BA4\u4EA4\u4ED8",
         detail: "\u540C\u6B65\u57FA\u7EBF -> \u72EC\u7ACB CR -> \u63A8\u9001\u5206\u652F -> \u521B\u5EFA\u5355\u4E2A PR",
         badge
       };
     default:
       return {
-        label: "\u53EF\u9009\u590D\u76D8\u4E0E\u5173\u95ED\u5DE5\u4F5C\u533A",
-        detail: "PR \u4EA4\u4ED8\u5B8C\u6210\u540E\u6309\u9700\u6C89\u6DC0\u7ECF\u9A8C\u89C4\u5219",
+        label: step.label,
+        detail: step.detail,
         badge
       };
   }
@@ -7952,9 +8096,9 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     <h1>${escapeHtml(meta.runId)} \xB7 ${isZh ? "\u6280\u672F\u65B9\u6848\u5BF9\u9F50\u89C6\u56FE" : "Technical Design Alignment"} (r${meta.candidateRevision})</h1>
     <div class="badges">
       <span class="badge">${isZh ? `\u5206\u7EA7\uFF1A${escapeHtml(tierLabel)}` : `Tier: ${escapeHtml(tierLabel)}`}</span>
-      <span class="badge ${profile.reviews.security.enabled ? "on" : ""}">${isZh ? `\u5B89\u5168\u5BA1\u8BA1\uFF1A${profile.reviews.security.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}`}</span>
-      <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}">${isZh ? `\u6027\u80FD\u5BA1\u8BA1\uFF1A${profile.reviews.performance.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}`}</span>
-      ${!isZh ? `<span class="badge ${profile.autoDeliver ? "gate" : ""}">Auto-Deliver: ${profile.autoDeliver ? "ON (bounded small)" : "OFF (Gate 2 required)"}</span>` : ""}
+      <span class="badge ${profile.reviews.security.enabled ? "on" : ""}" title="${escapeHtml(profile.reviews.security.reason)}">${isZh ? `\u5B89\u5168\u5BA1\u8BA1\uFF1A${profile.reviews.security.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}`}</span>
+      <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}" title="${escapeHtml(profile.reviews.performance.reason)}">${isZh ? `\u6027\u80FD\u5BA1\u8BA1\uFF1A${profile.reviews.performance.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}`}</span>
+      <span class="badge ${profile.autoDeliver ? "gate" : ""}">${isZh ? `\u4EA4\u4ED8\u6A21\u5F0F\uFF1A${profile.autoDeliver ? "\u81EA\u52A8\u4EA4\u4ED8\uFF08\u5C0F\u6539\u52A8\u514D\u4E8C\u6B21\u5361\u70B9\uFF09" : "\u9700\u5173\u5361 2 \u786E\u8BA4"}` : `Auto-Deliver: ${profile.autoDeliver ? "ON (bounded small)" : "OFF (Gate 2 required)"}`}</span>
       <span class="badge">${isZh ? `Linear\uFF1A${meta.issue ? escapeHtml(meta.issue) : meta.linearMode === "required" ? "\u5FC5\u9009\uFF08\u5F85\u7ED1\u5B9A\uFF09" : meta.linearMode === "optional" ? "\u53EF\u9009" : "\u672A\u542F\u7528"}` : `Linear: ${escapeHtml(meta.linearMode)}${meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}`}</span>
       <span class="badge">${isZh ? "\u57FA\u7EBF" : "Base"}: <code>${escapeHtml(meta.baseSha.slice(0, 12))}</code></span>
     </div>
@@ -8152,10 +8296,13 @@ function createFlowRuntime(host) {
   const rt = {
     host,
     live: null,
+    parentContext: null,
+    observed: null,
     known: null,
     cachedUserConfig: safeCfg.ok ? safeCfg.config : null,
     cachedPack: null,
     subagentInFeatFlow: null,
+    subagentRunDir: null,
     subagentRunPhase: null,
     subagentRunReadiness: null,
     subagentCheckedCwd: null,
@@ -8164,6 +8311,7 @@ function createFlowRuntime(host) {
     loading: null,
     unavailable: null,
     disposed: false,
+    lifecycleEpoch: 0,
     needsRecoveryBrief: false,
     activeWriteToolsInFlight: /* @__PURE__ */ new Set(),
     activeAsyncWriteJobs: /* @__PURE__ */ new Set(),
@@ -8241,15 +8389,18 @@ function createFlowRuntime(host) {
         const located = locateRun(loc);
         rt.subagentInFeatFlow = located !== null;
         if (located) {
-          const state = readRunState(join5(located.repo.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"));
+          rt.subagentRunDir = join5(located.repo.commonDir, "omp-feat-flow", "runs", located.runId);
+          const state = readRunState(join5(rt.subagentRunDir, "state.json"));
           rt.subagentRunPhase = state?.phase ?? null;
           rt.subagentRunReadiness = state?.readiness ?? null;
         } else {
+          rt.subagentRunDir = null;
           rt.subagentRunPhase = null;
           rt.subagentRunReadiness = null;
         }
       } catch {
         rt.subagentInFeatFlow = false;
+        rt.subagentRunDir = null;
         rt.subagentRunPhase = null;
         rt.subagentRunReadiness = null;
       }
@@ -8259,8 +8410,9 @@ function createFlowRuntime(host) {
         rt.unavailable = "subagent-context";
         return rt.checkSubagentWorkspace();
       }
-      if (rt.live || rt.unavailable || rt.disposed) return null;
+      if (rt.live || rt.observed || rt.parentContext || rt.unavailable || rt.disposed) return null;
       rt.loading ??= (async () => {
+        const loadEpoch = rt.lifecycleEpoch;
         let location;
         try {
           location = await inspectRepository(host.cwd());
@@ -8278,6 +8430,25 @@ function createFlowRuntime(host) {
           const located = direct ?? (rt.known && rt.known.repo.worktree === location.repo ? rt.known : null);
           if (!located) {
             rt.unavailable = "run-not-initialized";
+            const parent = locateParentContext(location, process.env.OMP_FEAT_FLOW_PARENT_RUN);
+            if (parent) {
+              try {
+                const binding2 = { processInstanceId: host.processInstanceId, sessionId: host.sessionId(), contextEpoch: 0 };
+                const parentKernel = await openRun({
+                  repo: parent.repo,
+                  runId: parent.runId,
+                  buildId: host.buildId,
+                  mode: "inspect",
+                  binding: binding2
+                });
+                if (!rt.disposed && rt.lifecycleEpoch === loadEpoch) {
+                  rt.parentContext = { kernel: parentKernel, repo: parent.repo, runId: parent.runId };
+                  rt.needsRecoveryBrief = true;
+                }
+              } catch {
+                rt.parentContext = null;
+              }
+            }
             return;
           }
           const binding = { processInstanceId: host.processInstanceId, sessionId, contextEpoch: 0 };
@@ -8288,11 +8459,13 @@ function createFlowRuntime(host) {
             mode: "owner",
             binding
           });
-          if (rt.disposed) {
+          if (rt.disposed || rt.lifecycleEpoch !== loadEpoch) {
             await kernel.dispose();
             return;
           }
           rt.live = { kernel, binding, runId: located.runId };
+          rt.observed = null;
+          rt.parentContext = null;
           rt.known = { repo: located.repo, runId: located.runId };
           const view = kernel.inspect();
           await rt.ensurePack(located.repo.commonDir, view.methodDigest).catch(() => {
@@ -8300,7 +8473,34 @@ function createFlowRuntime(host) {
           });
           rt.needsRecoveryBrief = true;
         } catch (error) {
-          rt.unavailable = error instanceof RunBusyError ? "run-owned-elsewhere" : "run-state-unavailable";
+          if (error instanceof RunBusyError) {
+            rt.unavailable = "run-owned-elsewhere";
+            try {
+              const located = locateRun(location) ?? (rt.known && rt.known.repo.worktree === location.repo ? rt.known : null);
+              if (located) {
+                const binding = { processInstanceId: host.processInstanceId, sessionId: host.sessionId(), contextEpoch: 0 };
+                const obsKernel = await openRun({
+                  repo: located.repo,
+                  runId: located.runId,
+                  buildId: host.buildId,
+                  mode: "inspect",
+                  binding
+                });
+                if (!rt.disposed && rt.lifecycleEpoch === loadEpoch) {
+                  rt.observed = { kernel: obsKernel, repo: located.repo, runId: located.runId, binding };
+                  rt.known = { repo: located.repo, runId: located.runId };
+                  await rt.ensurePack(located.repo.commonDir, obsKernel.inspect().methodDigest).catch(() => {
+                    rt.cachedPack = null;
+                  });
+                  rt.needsRecoveryBrief = true;
+                }
+              }
+            } catch {
+              rt.observed = null;
+            }
+          } else {
+            rt.unavailable = "run-state-unavailable";
+          }
         }
       })();
       return rt.loading;
@@ -8315,13 +8515,21 @@ function createFlowRuntime(host) {
       try {
         const parsed = JSON.parse(readFileSync4(docPath, "utf8"));
         if (!parsed.doc || !parsed.profile || !parsed.meta) return void 0;
+        const expectedPendingDigest = view.pendingAmendment?.candidate.digest === cand.digest ? view.pendingAmendment.readModelDigest : void 0;
+        const matchesExpected = (digest2) => (!parsed.readModelDigest || parsed.readModelDigest === digest2) && (!expectedPendingDigest || expectedPendingDigest === digest2);
         const rebuilt = buildAlignmentReadModel(parsed.doc, parsed.profile, parsed.meta);
-        if (parsed.readModelDigest && parsed.readModelDigest !== rebuilt.digest) return void 0;
-        if (view.pendingAmendment?.readModelDigest && view.pendingAmendment.readModelDigest !== rebuilt.digest) {
-          return void 0;
+        if (matchesExpected(rebuilt.digest)) {
+          rt.cachedReadModels.set(cand.digest, rebuilt);
+          return rebuilt;
         }
-        rt.cachedReadModels.set(cand.digest, rebuilt);
-        return rebuilt;
+        if (parsed.meta.projectionVersion === void 0) {
+          const legacyV1 = buildAlignmentReadModel(parsed.doc, parsed.profile, { ...parsed.meta, projectionVersion: 1 });
+          if (matchesExpected(legacyV1.digest)) {
+            rt.cachedReadModels.set(cand.digest, legacyV1);
+            return legacyV1;
+          }
+        }
+        return void 0;
       } catch {
         return void 0;
       }
@@ -8399,23 +8607,38 @@ ${standardsText}
   };
   return rt;
 }
+function activeKernel(rt) {
+  return rt.live?.kernel ?? rt.observed?.kernel ?? null;
+}
+function isActionLockHeld(view) {
+  return isFileLockHeld2(join5(view.commonDir, "omp-feat-flow", "runs", view.runId, "action"));
+}
 async function withDeliveryOrSyncLock(rt, options, fn) {
-  if (rt.deliveryOrSyncInFlight) {
+  if (!options.skipInFlightGuard && rt.deliveryOrSyncInFlight) {
     throw new Error("Another sync, finish, or delivery readiness transition is already in flight; wait for it to finish.");
   }
+  let actionLease = null;
+  const lockView = options.holdWriteLock && !options.skipFileActionLock ? activeKernel(rt)?.inspect() ?? null : null;
+  if (lockView) {
+    actionLease = tryAcquireFileLock2(join5(lockView.commonDir, "omp-feat-flow", "runs", lockView.runId, "action"));
+    if (!actionLease) {
+      throw new Error("\u53E6\u4E00\u4E2A\u4F1A\u8BDD\u6B63\u5728\u6267\u884C /feat-flow-sync \u6216 /feat-flow-finish\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002");
+    }
+  }
   let releaseLock;
-  const lockPromise = new Promise((resolve8) => {
+  const lockPromise = options.skipInFlightGuard ? null : new Promise((resolve8) => {
     releaseLock = resolve8;
   });
-  rt.deliveryOrSyncInFlight = lockPromise;
+  if (lockPromise) rt.deliveryOrSyncInFlight = lockPromise;
   const prevWriteLock = rt.syncOrFinishHoldingLock;
   if (options.holdWriteLock) rt.syncOrFinishHoldingLock = true;
   try {
     return await fn();
   } finally {
+    actionLease?.release();
     if (options.holdWriteLock) rt.syncOrFinishHoldingLock = prevWriteLock;
-    if (rt.deliveryOrSyncInFlight === lockPromise) rt.deliveryOrSyncInFlight = null;
-    releaseLock();
+    if (lockPromise && rt.deliveryOrSyncInFlight === lockPromise) rt.deliveryOrSyncInFlight = null;
+    if (lockPromise) releaseLock();
   }
 }
 
@@ -9662,6 +9885,9 @@ function admitToolCall(rt, call) {
       return rt.deny("subagent-read-only");
     }
     if (rt.subagentRunPhase === "delivered" && rt.subagentRunReadiness === "ready") {
+      if (rt.subagentRunDir && isFileLockHeld3(join6(rt.subagentRunDir, "action"))) {
+        return rt.deny("delivery-or-sync-in-flight");
+      }
       if (call.toolName === "bash") {
         const cmd = typeof call.input?.command === "string" ? call.input.command : "";
         if (cmd && isRemoteGitOrGhCommand(cmd, void 0, 0, "delivered")) {
@@ -9676,7 +9902,7 @@ function admitToolCall(rt, call) {
     return rt.deny("subagent-read-only");
   }
   if (call.toolName === "feat_flow_request") {
-    const live = rt.live?.kernel.inspect();
+    const live = activeKernel(rt)?.inspect();
     if (live?.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
     const usage2 = rt.host.contextUsage?.();
     const hasValidUsage2 = Boolean(usage2 && usage2.contextWindow > 0 && Number.isFinite(usage2.percent));
@@ -9688,16 +9914,51 @@ function admitToolCall(rt, call) {
     return { allow: true, reason: "allowed", runId: rt.live?.runId ?? "", revision: null, ownerEpoch: null };
   }
   if (!call.toolCallId) return rt.deny("unattributed-tool-call");
-  if (!rt.live) {
+  const kernel = activeKernel(rt);
+  if (!kernel) {
     if (!rt.known && (rt.unavailable === "run-not-initialized" || rt.unavailable === "not-in-git-repository")) {
       return { allow: true, reason: rt.unavailable, runId: "", revision: null, ownerEpoch: null };
     }
     rt.ensureLoaded();
     return rt.deny(rt.unavailable ?? "run-loading");
   }
-  const initialView = rt.live.kernel.inspect();
+  const initialView = kernel.inspect();
+  if (!rt.live) {
+    if (initialView.phase === "delivered" && initialView.readiness === "ready") {
+      if (rt.syncOrFinishHoldingLock || isActionLockHeld(initialView)) {
+        return rt.deny("delivery-or-sync-in-flight");
+      }
+      if (call.toolName === "bash") {
+        const cmd = typeof call.input?.command === "string" ? call.input.command : "";
+        if (cmd && isRemoteGitOrGhCommand(cmd, void 0, 0, "delivered")) {
+          return {
+            allow: false,
+            reason: "delivered-remote-confirm-required",
+            runId: initialView.runId,
+            revision: initialView.revision,
+            ownerEpoch: initialView.ownerEpoch
+          };
+        }
+      }
+      return {
+        allow: true,
+        reason: "allowed-post-delivery-observer",
+        runId: initialView.runId,
+        revision: initialView.revision,
+        ownerEpoch: initialView.ownerEpoch
+      };
+    }
+    if (call.toolName.startsWith("mcp__") && rt.host.isReadOnlyMcpTool?.(call.toolName)) {
+      return { allow: true, reason: "allowed-readonly-mcp", runId: initialView.runId, revision: null, ownerEpoch: null };
+    }
+    if (effect === "spawn" && isReadOnlySubagentSpawn(call.input)) {
+      const reason = isStrictlyScoutSpawn(call.input) ? "allowed-scout" : "allowed-readonly-subagent";
+      return { allow: true, reason, runId: initialView.runId, revision: initialView.revision, ownerEpoch: initialView.ownerEpoch };
+    }
+    return rt.deny(initialView.phase === "delivered" ? initialView.waitingReason ?? "recovery-not-ready" : "run-owned-elsewhere-readonly");
+  }
   if (initialView.phase === "delivered") {
-    if (rt.syncOrFinishHoldingLock) {
+    if (rt.syncOrFinishHoldingLock || isActionLockHeld(initialView)) {
       return rt.deny("delivery-or-sync-in-flight");
     }
     if (initialView.readiness !== "ready") {
@@ -10079,11 +10340,6 @@ async function deliver(request, ports) {
   steps.prUrl = pr.url;
   await reportSteps();
   if (!request.issue || request.skipLinearBackwrite) {
-    if (request.skipLinearBackwrite) {
-      steps.linearState = "settled";
-      steps.linearComment = "settled";
-      await reportSteps();
-    }
     return {
       outcome: "delivered",
       blockers: [],
@@ -10097,8 +10353,24 @@ async function deliver(request, ports) {
     return { outcome: "unknown", blockers, pr, linear: null, detail: `PR #${pr.number} opened; issue ${request.issue} was not readable` };
   }
   if (issue.hasMarker) {
-    steps.linearState = "settled";
-    steps.linearComment = "settled";
+    if (ports.linear.reconcileMetadata) {
+      try {
+        await ports.linear.reconcileMetadata(request.issue, {
+          prUrl: pr.url,
+          ...request.branch ? { branch: request.branch } : {}
+        });
+      } catch (error) {
+        return {
+          outcome: "unknown",
+          blockers,
+          pr,
+          linear: { identifier: issue.identifier, state: issue.state, updated: false },
+          detail: `PR #${pr.number} opened; Linear metadata backfill pending: ${error instanceof Error ? error.message : String(error)}`
+        };
+      }
+      steps.linearState = "settled";
+      steps.linearComment = "settled";
+    }
     await reportSteps();
     return {
       outcome: "delivered",
@@ -10112,7 +10384,7 @@ async function deliver(request, ports) {
   steps.linearComment = "in-flight";
   await reportSteps();
   try {
-    await ports.linear.updateIssue(request.issue, { state: request.reviewState, marker, prUrl: pr.url });
+    await ports.linear.updateIssue(request.issue, { state: request.reviewState, marker, prUrl: pr.url, branch: request.branch });
   } catch (error) {
     const after = await ports.linear.getIssue(request.issue, marker).catch(() => null);
     if (after?.hasMarker) {
@@ -10431,6 +10703,57 @@ async function resolveLinearKey() {
     return null;
   }
 }
+function upsertBugControllerMetadata(existingDescription, input) {
+  const devBranch = (input.isFollowUp ? input.originalBranch : input.devBranch)?.trim() || "";
+  const featureTargetUrl = (input.isFollowUp ? input.originalPrUrl : input.prUrl)?.trim() || "";
+  const currentPrUrl = input.prUrl?.trim() || "";
+  const eol = existingDescription.includes("\r\n") ? "\r\n" : "\n";
+  const rawLines = existingDescription.split(/\r?\n/);
+  while (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") rawLines.pop();
+  const hasDevBranch = rawLines.some((line) => /^\s*Dev Branch:\s*\S+\s*$/i.test(line));
+  let featurePrUrl = null;
+  let firstIntegrationLineIdx = -1;
+  const integrationUrls = /* @__PURE__ */ new Set();
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i];
+    if (!featurePrUrl && /^\s*(?:Feature|Requirement) PR\s*:/i.test(line)) {
+      const m = /https:\/\/github\.com\/[^\s)>]+/i.exec(line);
+      if (m) featurePrUrl = m[0];
+    } else if (/^\s*Integration PRs?\s*:/i.test(line)) {
+      if (firstIntegrationLineIdx === -1) firstIntegrationLineIdx = i;
+      const matches = line.match(/https:\/\/github\.com\/[^\s)>]+/gi) ?? [];
+      for (const u of matches) integrationUrls.add(u);
+    }
+  }
+  const nextLines = [...rawLines];
+  const appended = [];
+  let lineEdited = false;
+  if (devBranch && !hasDevBranch) {
+    appended.push(`Dev Branch: ${devBranch}`);
+  }
+  const resolvedFeaturePrUrl = featurePrUrl ?? (featureTargetUrl || null);
+  if (featureTargetUrl && !featurePrUrl) {
+    appended.push(`Feature PR: ${featureTargetUrl}`);
+  }
+  if (currentPrUrl && currentPrUrl !== resolvedFeaturePrUrl && !integrationUrls.has(currentPrUrl)) {
+    integrationUrls.add(currentPrUrl);
+    if (firstIntegrationLineIdx >= 0) {
+      const baseLine = nextLines[firstIntegrationLineIdx];
+      nextLines[firstIntegrationLineIdx] = /\s$/.test(baseLine) ? `${baseLine}${currentPrUrl}` : `${baseLine} ${currentPrUrl}`;
+      lineEdited = true;
+    } else {
+      appended.push(`Integration PRs: ${currentPrUrl}`);
+    }
+  }
+  if (!lineEdited && appended.length === 0) {
+    return existingDescription;
+  }
+  if (appended.length > 0) {
+    if (nextLines.length > 0 && nextLines[nextLines.length - 1] !== "") nextLines.push("");
+    nextLines.push(...appended);
+  }
+  return `${nextLines.join(eol)}${eol}`;
+}
 function linearClient(key) {
   const authKey = key.trim();
   const call = async (query, variables = {}) => {
@@ -10499,12 +10822,25 @@ function linearClient(key) {
     async updateIssue(identifier, change) {
       const issue = await read(identifier);
       if (!issue) throw new Error(`${identifier} is not readable`);
-      const stateId = issue.teamStates.find((state) => state.name === change.state)?.id;
-      if (!stateId) throw new Error(`the issue team has no state named ${change.state}`);
-      if (issue.state !== change.state) {
+      const stateId = change.state !== void 0 ? issue.teamStates.find((state) => state.name === change.state)?.id : void 0;
+      if (change.state !== void 0 && !stateId) throw new Error(`the issue team has no state named ${change.state}`);
+      const nextDescription = upsertBugControllerMetadata(issue.description, {
+        devBranch: change.branch,
+        prUrl: change.prUrl,
+        isFollowUp: change.isFollowUp,
+        originalBranch: change.originalBranch,
+        originalPrUrl: change.originalPrUrl
+      });
+      const needsState = Boolean(stateId && issue.state !== change.state);
+      const needsDescription = nextDescription !== issue.description;
+      if (needsState || needsDescription) {
+        const updateInput = {
+          ...needsState ? { stateId } : {},
+          ...needsDescription ? { description: nextDescription } : {}
+        };
         const updated = await call(
           `mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }`,
-          { id: issue.id, input: { stateId } }
+          { id: issue.id, input: updateInput }
         );
         if (!updated.issueUpdate?.success) throw new Error(`Linear issueUpdate did not succeed for ${identifier}`);
       }
@@ -10513,9 +10849,24 @@ function linearClient(key) {
         const prSuffix = change.prUrl ? ` \xB7 PR: ${change.prUrl}` : "";
         const commentRes = await call(
           `mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`,
-          { input: { issueId: issue.id, body: `Delivered via \`${change.marker}\` (moved to **${change.state}**${prSuffix}).` } }
+          { input: { issueId: issue.id, body: `Delivered via \`${change.marker}\` (${change.state ? `moved to **${change.state}**` : "follow-up PR recorded"}${prSuffix}).` } }
         );
         if (!commentRes.commentCreate?.success) throw new Error(`Linear commentCreate did not succeed for ${identifier}`);
+      }
+    },
+    async reconcileMetadata(identifier, input) {
+      const issue = await read(identifier);
+      if (!issue) throw new Error(`${identifier} is not readable`);
+      const nextDescription = upsertBugControllerMetadata(issue.description, {
+        devBranch: input.branch,
+        prUrl: input.prUrl
+      });
+      if (nextDescription !== issue.description) {
+        const updated = await call(
+          `mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }`,
+          { id: issue.id, input: { description: nextDescription } }
+        );
+        if (!updated.issueUpdate?.success) throw new Error(`Linear issueUpdate did not succeed for ${identifier}`);
       }
     },
     async fetchTeams() {
@@ -12162,13 +12513,13 @@ function createReviewProgressReporter(rt, stageLabel) {
     }
   };
 }
-async function collectArchCandidateDocs(rt, view, changedFiles) {
+async function detectArchCandidateDocs(worktree, entryPaths, changedFiles, gitTextFn) {
   const seen = /* @__PURE__ */ new Set();
-  for (const p of view.project?.config.knowledge?.entryPaths ?? []) {
+  for (const p of entryPaths ?? []) {
     if (p.trim()) seen.add(p.trim());
   }
   for (const candidate of ["CLAUDE.md", "CODING_STANDARDS.md", "CONTRIBUTING.md", "README.md", "GLOSSARY.md"]) {
-    if (existsSync7(join8(view.worktree, candidate))) seen.add(candidate);
+    if (existsSync7(join8(worktree, candidate))) seen.add(candidate);
   }
   for (const file of changedFiles.slice(0, 40)) {
     const parts = file.split("/").filter(Boolean);
@@ -12176,15 +12527,18 @@ async function collectArchCandidateDocs(rt, view, changedFiles) {
       const dir = parts.slice(0, i).join("/");
       for (const name of ["CLAUDE.md", "README.md", "ARCHITECTURE.md"]) {
         const rel = `${dir}/${name}`;
-        if (existsSync7(join8(view.worktree, rel))) seen.add(rel);
+        if (existsSync7(join8(worktree, rel))) seen.add(rel);
       }
     }
   }
-  const trackedAdrs = await rt.gitText(view.worktree, ["ls-files", "docs/adr", "docs/**/adr*"]).catch(() => "");
+  const trackedAdrs = await gitTextFn(worktree, ["ls-files", "docs/adr", "docs/**/adr*"]).catch(() => "");
   for (const line of trackedAdrs.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 15)) {
     seen.add(line);
   }
   return [...seen].slice(0, 30);
+}
+async function collectArchCandidateDocs(rt, view, changedFiles) {
+  return detectArchCandidateDocs(view.worktree, view.project?.config.knowledge?.entryPaths, changedFiles, rt.gitText);
 }
 async function runPreDeliveryReviews(rt, view, head, mode) {
   if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
@@ -12242,8 +12596,8 @@ ${sliceLinesWithin(diff, 4e3)}
 Head of the diff (full version in the sealed file):
 ${patch.slice(0, INLINE_PATCH_LIMIT)}
 
-Verify both ## Standards (against project vocabulary/standards) and ## Spec (against approved scope, contracts, and non-goals).
-Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":["string"],"summary":"..."} (or start with ACCEPT\\n## Standards\\n...\\n## Spec\\n...).`,
+Verify (1) ## Spec (approved scope, contracts, and non-goals), (2) ## Standards (project vocabulary/standards), and (3) ## Simplify & Anti-Rot (flag duplicated/reinvented helpers that should reuse existing repo code, speculative generality or single-caller pass-through wrappers, and dead code/redundant work \u2014 REJECT with exact file:line & reuse target if material).
+Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":["string"],"summary":"..."} (or start with ACCEPT\\n## Standards\\n...\\n## Spec\\n...\\n## Simplify\\n...).`,
         ...rt.roleModelAndEffort("reviewer"),
         binding: { taskId: view.runId, epoch: view.ownerEpoch, snapshotDigest: view.scopePolicyDigest },
         onProgress: crProgress.onProgress
@@ -12340,8 +12694,9 @@ function buildRuntimeDeliveryPorts(rt, view, repository, linearKey) {
   };
 }
 async function inspectDeliveredPrState(rt) {
-  if (!rt.live) return { number: null, url: null, state: "UNKNOWN" };
-  const view = rt.live.kernel.inspect();
+  const kernel = activeKernel(rt);
+  if (!kernel) return { number: null, url: null, state: "UNKNOWN" };
+  const view = kernel.inspect();
   const receiptPr = view.deliveryReceipt?.pr;
   const proj = view.project?.config ?? readProject(view.commonDir)?.config;
   const repository = view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
@@ -12369,6 +12724,114 @@ async function inspectDeliveredPrState(rt) {
   } catch {
     return { number: receiptPr?.number ?? null, url: receiptPr?.url ?? null, state: "UNKNOWN" };
   }
+}
+async function syncFollowUpLinearMetadata(rt, view, newPr, branch, proj, original) {
+  const linearMode = effectiveLinearMode(proj);
+  const issue = linearMode === "disabled" ? null : view.issue;
+  if (!issue) return "settled";
+  const linearOffline = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1";
+  if (linearOffline) return "pending";
+  const originalBranch = original?.branch ?? view.deliveryReceipt?.originalBranch ?? view.deliveryReceipt?.branch ?? view.branch;
+  const originalPrUrl = original?.prUrl ?? view.deliveryReceipt?.originalPrUrl ?? view.deliveryReceipt?.pr?.url;
+  const marker = `feat-flow-followup:${view.runId}:${newPr.number}`;
+  const repository = view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
+  if (rt.host.deliveryPorts) {
+    const ports = rt.host.deliveryPorts({ worktree: view.worktree, repository, linearKey: null });
+    if (!ports?.linear.updateFollowUp) return "pending";
+    try {
+      await ports.linear.updateFollowUp(issue, {
+        marker,
+        prUrl: newPr.url,
+        branch,
+        ...originalBranch ? { originalBranch } : {},
+        ...originalPrUrl ? { originalPrUrl } : {}
+      });
+      return "settled";
+    } catch (error) {
+      rt.host.notify(`\u8DDF\u8FDB PR #${newPr.number} \u5DF2\u521B\u5EFA\uFF0C\u4F46 Linear Integration PRs \u56DE\u5199\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`, "warning");
+      return "pending";
+    }
+  }
+  const linearKey = await resolveLinearKey();
+  if (!linearKey) {
+    return "pending";
+  }
+  try {
+    await linearClient(linearKey).updateIssue(issue, {
+      marker,
+      prUrl: newPr.url,
+      branch,
+      isFollowUp: true,
+      ...originalBranch ? { originalBranch } : {},
+      ...originalPrUrl ? { originalPrUrl } : {}
+    });
+  } catch (error) {
+    rt.host.notify(`\u8DDF\u8FDB PR #${newPr.number} \u5DF2\u521B\u5EFA\uFF0C\u4F46 Linear Integration PRs \u56DE\u5199\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`, "warning");
+    return "pending";
+  }
+  return "settled";
+}
+async function reconcileDeliveredReceiptMetadata(rt, view, proj, prUrlFallback) {
+  const linearMode = effectiveLinearMode(proj);
+  const issue = linearMode === "disabled" ? null : view.issue;
+  if (!issue) return "settled";
+  if (process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1") return "pending";
+  const targetBranch = view.deliveryReceipt?.originalBranch ?? view.deliveryReceipt?.branch ?? view.branch;
+  const targetPrUrl = view.deliveryReceipt?.originalPrUrl ?? view.deliveryReceipt?.pr?.url ?? prUrlFallback;
+  const repository = view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
+  if (rt.host.deliveryPorts) {
+    const ports = rt.host.deliveryPorts({ worktree: view.worktree, repository, linearKey: null });
+    if (!ports?.linear.reconcileMetadata) return "pending";
+    try {
+      await ports.linear.reconcileMetadata(issue, {
+        ...targetPrUrl ? { prUrl: targetPrUrl } : {},
+        branch: targetBranch
+      });
+      return "settled";
+    } catch (error) {
+      rt.host.notify(`Linear \u5143\u6570\u636E\u8865\u9F50\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`, "warning");
+      return "pending";
+    }
+  }
+  const linearKey = await resolveLinearKey();
+  if (!linearKey) return "pending";
+  try {
+    await linearClient(linearKey).reconcileMetadata?.(issue, {
+      ...targetPrUrl ? { prUrl: targetPrUrl } : {},
+      branch: targetBranch
+    });
+    return "settled";
+  } catch (error) {
+    rt.host.notify(`Linear \u5143\u6570\u636E\u8865\u9F50\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`, "warning");
+    return "pending";
+  }
+}
+async function drainPendingLinearFollowUps(rt, view, proj, original, newItem) {
+  const existing = view.deliveryReceipt?.pendingLinearFollowUps ?? [];
+  const queue = [...existing];
+  if (newItem && !queue.some((item) => item.number === newItem.number)) {
+    queue.push(newItem);
+  }
+  if (queue.length === 0) return { remaining: [], anySettled: false, primarySettled: false };
+  const remaining = [];
+  let anySettled = false;
+  for (const item of queue) {
+    const status = await syncFollowUpLinearMetadata(
+      rt,
+      view,
+      { number: item.number, url: item.url },
+      item.branch,
+      proj,
+      original
+    );
+    if (status === "settled") {
+      anySettled = true;
+    } else {
+      remaining.push(item);
+    }
+  }
+  const primarySettled = Boolean(newItem && !remaining.some((item) => item.number === newItem.number));
+  return { remaining, anySettled, primarySettled };
 }
 async function executeDeliveredFollowUp(rt) {
   if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
@@ -12452,6 +12915,16 @@ async function executeDeliveredFollowUp(rt) {
             receipt: { target: followUpTarget2, intentDigest, reference: `PR#${existingOpen.number}` }
           }, rt.live.binding);
         }
+        const origBranch3 = viewNow.deliveryReceipt?.originalBranch ?? pendingFollowUp.previousBranch;
+        const origPrUrl3 = viewNow.deliveryReceipt?.originalPrUrl ?? viewNow.deliveryReceipt?.pr?.url;
+        const { remaining: remaining3, primarySettled: primarySettled3 } = await drainPendingLinearFollowUps(
+          rt,
+          viewNow,
+          proj,
+          { branch: origBranch3, prUrl: origPrUrl3 },
+          { number: existingOpen.number, url: existingOpen.url, branch: pendingFollowUp.branch }
+        );
+        const linearStepStatus3 = remaining3.length > 0 ? "not-started" : "settled";
         await rt.live.kernel.apply({
           kind: "delivery.followUpComplete",
           branch: pendingFollowUp.branch,
@@ -12462,8 +12935,13 @@ async function executeDeliveredFollowUp(rt) {
             repository,
             branch: pendingFollowUp.branch,
             prBase: pendingFollowUp.prBase,
-            steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled", prNumber: existingOpen.number, prUrl: existingOpen.url },
-            pr: { number: existingOpen.number, url: existingOpen.url }
+            steps: { push: "settled", pr: "settled", linearState: linearStepStatus3, linearComment: linearStepStatus3, prNumber: existingOpen.number, prUrl: existingOpen.url },
+            pr: { number: existingOpen.number, url: existingOpen.url },
+            isFollowUp: true,
+            originalBranch: origBranch3,
+            ...origPrUrl3 ? { originalPrUrl: origPrUrl3 } : {},
+            metadataVerified: primarySettled3,
+            ...remaining3.length > 0 ? { pendingLinearFollowUps: remaining3 } : {}
           }
         }, rt.live.binding);
         rt.host.notify(`\u2713 \u5DF2\u5BF9\u8D26\u6062\u590D\u65B0 PR #${existingOpen.number} (${existingOpen.url})`);
@@ -12577,6 +13055,16 @@ async function executeDeliveredFollowUp(rt) {
           receipt: { target: followUpTarget2, intentDigest, reference: `PR#${newPr2.number}` }
         }, rt.live.binding);
       }
+      const origBranch2 = viewNow.deliveryReceipt?.originalBranch ?? pendingFollowUp.previousBranch;
+      const origPrUrl2 = viewNow.deliveryReceipt?.originalPrUrl ?? viewNow.deliveryReceipt?.pr?.url;
+      const { remaining: remaining2, primarySettled: primarySettled2 } = await drainPendingLinearFollowUps(
+        rt,
+        viewNow,
+        proj,
+        { branch: origBranch2, prUrl: origPrUrl2 },
+        { number: newPr2.number, url: newPr2.url, branch: pendingFollowUp.branch }
+      );
+      const linearStepStatus2 = remaining2.length > 0 ? "not-started" : "settled";
       await rt.live.kernel.apply({
         kind: "delivery.followUpComplete",
         branch: pendingFollowUp.branch,
@@ -12587,8 +13075,13 @@ async function executeDeliveredFollowUp(rt) {
           repository,
           branch: pendingFollowUp.branch,
           prBase: pendingFollowUp.prBase,
-          steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled", prNumber: newPr2.number, prUrl: newPr2.url },
-          pr: { number: newPr2.number, url: newPr2.url }
+          steps: { push: "settled", pr: "settled", linearState: linearStepStatus2, linearComment: linearStepStatus2, prNumber: newPr2.number, prUrl: newPr2.url },
+          pr: { number: newPr2.number, url: newPr2.url },
+          isFollowUp: true,
+          originalBranch: origBranch2,
+          ...origPrUrl2 ? { originalPrUrl: origPrUrl2 } : {},
+          metadataVerified: primarySettled2,
+          ...remaining2.length > 0 ? { pendingLinearFollowUps: remaining2 } : {}
         }
       }, rt.live.binding);
       rt.host.notify(`\u2713 \u5DF2\u521B\u5EFA\u65B0 PR #${newPr2.number} (${newPr2.url})`);
@@ -12616,52 +13109,109 @@ async function executeDeliveredFollowUp(rt) {
       `\u65E0\u6CD5\u67E5\u8BE2\u539F PR${prInfo.number ? ` #${prInfo.number}` : ""} \u7684 GitHub \u5F53\u524D\u72B6\u6001\uFF08\u53EF\u80FD\u79BB\u7EBF\u6216 gh \u9274\u6743\u5931\u8D25\uFF09\uFF1B\u4E3A\u907F\u514D\u5728\u539F PR \u4ECD OPEN \u65F6\u8BEF\u5F00\u91CD\u590D PR\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u4E0E gh \u72B6\u6001\u540E\u91CD\u8BD5 /feat-flow-finish\u3002`
     );
   }
-  const head = rt.gitHead(view.worktree);
-  const oldHead = view.deliveryReceipt?.targetHead ?? null;
-  const remoteUrlRes = await ports.git(["remote", "get-url", view.git.remote], view.worktree).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-  const remoteUrl = remoteUrlRes.code === 0 ? remoteUrlRes.stdout.trim() : view.git.remote;
+  let drainedAllPendingLinear = false;
+  const preDrainList = freshView.deliveryReceipt?.pendingLinearFollowUps ?? [];
+  if (preDrainList.length > 0) {
+    const preOrigBranch = freshView.deliveryReceipt?.originalBranch ?? freshView.deliveryReceipt?.branch ?? freshView.branch;
+    const preOrigPrUrl = freshView.deliveryReceipt?.originalPrUrl ?? freshView.deliveryReceipt?.pr?.url;
+    const { remaining: remaining2, anySettled } = await drainPendingLinearFollowUps(rt, freshView, proj, {
+      branch: preOrigBranch,
+      prUrl: preOrigPrUrl
+    });
+    if (anySettled && freshView.deliveryReceipt) {
+      const { pendingLinearFollowUps: _oldPending, ...receiptBase } = freshView.deliveryReceipt;
+      const linearStepStatus2 = remaining2.length > 0 ? "not-started" : "settled";
+      await rt.live.kernel.apply({
+        kind: "delivery.followUpComplete",
+        receipt: {
+          ...receiptBase,
+          steps: { ...receiptBase.steps, linearState: linearStepStatus2, linearComment: linearStepStatus2 },
+          ...remaining2.length > 0 ? { pendingLinearFollowUps: remaining2 } : {}
+        }
+      }, rt.live.binding);
+      if (remaining2.length === 0) drainedAllPendingLinear = true;
+    }
+  }
+  const latestView = rt.live.kernel.inspect();
+  const head = rt.gitHead(latestView.worktree);
+  const oldHead = latestView.deliveryReceipt?.targetHead ?? null;
+  const remoteUrlRes = await ports.git(["remote", "get-url", latestView.git.remote], latestView.worktree).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+  const remoteUrl = remoteUrlRes.code === 0 ? remoteUrlRes.stdout.trim() : latestView.git.remote;
   if (prInfo.state === "OPEN" && prInfo.number !== null) {
+    const alreadyVerified = latestView.deliveryReceipt?.metadataVerified === true && latestView.deliveryReceipt?.steps.linearState === "settled" && latestView.deliveryReceipt?.steps.linearComment === "settled" && !latestView.deliveryReceipt?.pendingLinearFollowUps?.length;
     if (oldHead === head) {
+      if (!alreadyVerified && latestView.deliveryReceipt) {
+        const reconcileStatus2 = await reconcileDeliveredReceiptMetadata(rt, latestView, proj, prInfo.url ?? void 0);
+        const nextLinearStatus2 = reconcileStatus2 === "settled" && !latestView.deliveryReceipt.pendingLinearFollowUps?.length ? "settled" : "not-started";
+        const needsReceiptUpdate = reconcileStatus2 === "settled" ? latestView.deliveryReceipt.metadataVerified !== true || latestView.deliveryReceipt.steps.linearState !== nextLinearStatus2 : latestView.deliveryReceipt.steps.linearState !== "not-started" || latestView.deliveryReceipt.steps.linearComment !== "not-started" || latestView.deliveryReceipt.metadataVerified !== false;
+        if (needsReceiptUpdate) {
+          await rt.live.kernel.apply({
+            kind: "delivery.followUpComplete",
+            receipt: {
+              ...latestView.deliveryReceipt,
+              steps: {
+                ...latestView.deliveryReceipt.steps,
+                linearState: nextLinearStatus2,
+                linearComment: nextLinearStatus2
+              },
+              metadataVerified: reconcileStatus2 === "settled"
+            }
+          }, rt.live.binding);
+        }
+      }
       rt.host.notify(`\u2713 \u5F53\u524D\u63D0\u4EA4\u5DF2\u4E0E PR #${prInfo.number} \u540C\u6B65\uFF0C\u65E0\u9700\u989D\u5916\u63A8\u9001\u3002`);
       return;
     }
     const ok = await rt.host.confirm(
       "\u63A8\u9001\u66F4\u65B0\u5230\u539F PR",
-      `\u539F PR #${prInfo.number}\uFF08${prInfo.url ?? view.branch}\uFF09\u4ECD\u5904\u4E8E OPEN \u72B6\u6001\u3002
-\u76EE\u6807\u8FDC\u7AEF\uFF1A${view.git.remote} (${remoteUrl})
+      `\u539F PR #${prInfo.number}\uFF08${prInfo.url ?? latestView.branch}\uFF09\u4ECD\u5904\u4E8E OPEN \u72B6\u6001\u3002
+\u76EE\u6807\u8FDC\u7AEF\uFF1A${latestView.git.remote} (${remoteUrl})
 \u662F\u5426\u5C06\u6700\u65B0\u672C\u5730\u63D0\u4EA4\u63A8\u9001\u5230\u8FDC\u7AEF\u4EE5\u66F4\u65B0\u8BE5 PR\uFF1F`
     );
     if (!ok) throw new Error("Cancelled: \u7528\u6237\u53D6\u6D88\u4E86\u63A8\u9001\u66F4\u65B0\u5230\u539F PR\u3002");
-    const remoteLs = await ports.git(["ls-remote", "--heads", view.git.remote, view.branch], view.worktree);
+    const remoteLs = await ports.git(["ls-remote", "--heads", latestView.git.remote, latestView.branch], latestView.worktree);
     const remoteSha = remoteLs.code === 0 ? /^([0-9a-f]{40,64})\s/m.exec(remoteLs.stdout)?.[1] ?? null : null;
     const pushed = await ports.git([
       "push",
-      `--force-with-lease=refs/heads/${view.branch}:${remoteSha ?? ""}`,
-      view.git.remote,
-      `${head}:refs/heads/${view.branch}`
-    ], view.worktree);
+      `--force-with-lease=refs/heads/${latestView.branch}:${remoteSha ?? ""}`,
+      latestView.git.remote,
+      `${head}:refs/heads/${latestView.branch}`
+    ], latestView.worktree);
     if (pushed.code !== 0) {
       throw new Error(`Push failed: ${pushed.stderr.trim().slice(0, 300)}`);
     }
+    const baseReceipt = latestView.deliveryReceipt ?? {
+      expectedRemoteTip: remoteSha,
+      targetHead: head,
+      repository,
+      branch: latestView.branch,
+      prBase: latestView.git.prBase,
+      steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled" }
+    };
+    const reconcileStatus = alreadyVerified ? "settled" : await reconcileDeliveredReceiptMetadata(rt, latestView, proj, prInfo.url ?? void 0);
+    const nextLinearStatus = reconcileStatus === "settled" && !baseReceipt.pendingLinearFollowUps?.length ? "settled" : "not-started";
     await rt.live.kernel.apply({
       kind: "delivery.followUpComplete",
       receipt: {
-        ...view.deliveryReceipt ?? {
-          expectedRemoteTip: remoteSha,
-          targetHead: head,
-          repository,
-          branch: view.branch,
-          prBase: view.git.prBase,
-          steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled" }
-        },
+        ...baseReceipt,
         targetHead: head,
-        pr: { number: prInfo.number, url: prInfo.url ?? "" }
+        pr: { number: prInfo.number, url: prInfo.url ?? "" },
+        steps: { ...baseReceipt.steps, linearState: nextLinearStatus, linearComment: nextLinearStatus },
+        metadataVerified: reconcileStatus === "settled" || baseReceipt.metadataVerified === true
       }
     }, rt.live.binding);
     rt.host.notify(`\u2713 \u5DF2\u63A8\u9001\u6700\u65B0\u4FEE\u6539\u5230 PR #${prInfo.number}${prInfo.url ? ` (${prInfo.url})` : ""}`);
     return;
   }
   if (oldHead && oldHead === head) {
+    if (drainedAllPendingLinear) {
+      rt.host.notify("\u2713 \u5DF2\u8865\u9F50\u5F85\u56DE\u5199\u7684 Linear Integration PRs\uFF1B\u5F53\u524D\u672C\u5730\u5206\u652F\u6CA1\u6709\u65B0\u7684\u63D0\u4EA4\uFF0C\u65E0\u9700\u521B\u5EFA\u65B0 PR\u3002");
+      return;
+    }
+    const stillPendingCount = latestView.deliveryReceipt?.pendingLinearFollowUps?.length ?? 0;
+    if (stillPendingCount > 0) {
+      throw new Error(`\u539F PR${prInfo.number ? ` #${prInfo.number}` : ""} \u5DF2\u5408\u5165\u6216\u5173\u95ED\uFF0C\u5F53\u524D\u672C\u5730\u5206\u652F\u6CA1\u6709\u65B0\u7684\u63D0\u4EA4\uFF0C\u4E14\u4ECD\u6709 ${stillPendingCount} \u4E2A\u8DDF\u8FDB PR \u7684 Linear Integration PRs \u672A\u80FD\u56DE\u5199\u3002`);
+    }
     throw new Error(`\u539F PR${prInfo.number ? ` #${prInfo.number}` : ""} \u5DF2\u5408\u5165\u6216\u5173\u95ED\uFF0C\u4E14\u5F53\u524D\u672C\u5730\u5206\u652F\u6CA1\u6709\u65B0\u7684\u63D0\u4EA4\u3002`);
   }
   const prDesc = prInfo.number ? `\u539F PR #${prInfo.number}\uFF08${prInfo.url ?? view.branch}\uFF09\u72B6\u6001\u4E3A ${prInfo.state}` : `\u5F53\u524D\u5206\u652F\u5C1A\u65E0 OPEN PR`;
@@ -12818,6 +13368,17 @@ async function executeDeliveredFollowUp(rt) {
     outcome: "applied",
     receipt: { target: followUpTarget, intentDigest: followUpIntentDigest, reference: `PR#${newPr.number}` }
   }, rt.live.binding);
+  const postPrView = rt.live.kernel.inspect();
+  const origBranch = postPrView.deliveryReceipt?.originalBranch ?? postPrView.deliveryReceipt?.branch ?? postPrView.branch;
+  const origPrUrl = postPrView.deliveryReceipt?.originalPrUrl ?? postPrView.deliveryReceipt?.pr?.url;
+  const { remaining, primarySettled } = await drainPendingLinearFollowUps(
+    rt,
+    postPrView,
+    proj,
+    { branch: origBranch, prUrl: origPrUrl },
+    { number: newPr.number, url: newPr.url, branch: newBranch }
+  );
+  const linearStepStatus = remaining.length > 0 ? "not-started" : "settled";
   await rt.live.kernel.apply({
     kind: "delivery.followUpComplete",
     branch: newBranch,
@@ -12827,9 +13388,14 @@ async function executeDeliveredFollowUp(rt) {
       targetHead: newHead,
       repository,
       branch: newBranch,
-      prBase: view.git.prBase,
-      steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled", prNumber: newPr.number, prUrl: newPr.url },
-      pr: { number: newPr.number, url: newPr.url }
+      prBase: freshView.git.prBase,
+      steps: { push: "settled", pr: "settled", linearState: linearStepStatus, linearComment: linearStepStatus, prNumber: newPr.number, prUrl: newPr.url },
+      pr: { number: newPr.number, url: newPr.url },
+      isFollowUp: true,
+      originalBranch: origBranch,
+      ...origPrUrl ? { originalPrUrl: origPrUrl } : {},
+      metadataVerified: primarySettled,
+      ...remaining.length > 0 ? { pendingLinearFollowUps: remaining } : {}
     }
   }, rt.live.binding);
   rt.host.notify(`\u2713 \u5DF2\u521B\u5EFA\u65B0 PR #${newPr.number} (${newPr.url})`);
@@ -13128,7 +13694,8 @@ Return ONLY strict JSON: {"needsUpdate":false,"targets":[],"reason":"..."} or {"
     const nextReceipt = {
       ...initialReceipt,
       steps,
-      ...steps.prNumber !== void 0 && steps.prUrl ? { pr: { number: steps.prNumber, url: steps.prUrl } } : {}
+      ...steps.prNumber !== void 0 && steps.prUrl ? { pr: { number: steps.prNumber, url: steps.prUrl } } : {},
+      ...deliveryIssue && !skipLinearBackwrite && steps.linearState === "settled" && steps.linearComment === "settled" ? { metadataVerified: true } : {}
     };
     await rt.live.kernel.apply({ kind: "delivery.checkpoint", receipt: nextReceipt }, rt.live.binding);
   };
@@ -14159,6 +14726,8 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     }
     rt.live = { kernel, binding, runId: existingHere.runId };
     rt.known = { repo: existingHere.repo, runId: existingHere.runId };
+    rt.observed = null;
+    rt.parentContext = null;
     const view = view0;
     await rt.ensurePack(location.commonDir, view.methodDigest).catch(() => {
       rt.cachedPack = null;
@@ -14392,7 +14961,8 @@ var REQUEST_INTENT_KEYS = [
   "issue",
   "cancelAmendment",
   "cancelDelivery",
-  "cancelKnowledge"
+  "cancelKnowledge",
+  "linearAck"
 ];
 var REQUEST_PLAN_FIELDS = {
   proposalScope: "proposalScope",
@@ -14419,7 +14989,8 @@ var STEERING_INTENT_HINTS = {
   issue: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[6]}: "KEY-123" })\``,
   cancelAmendment: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[7]}: true })\``,
   cancelDelivery: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[8]}: true })\``,
-  cancelKnowledge: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[9]}: true })\``
+  cancelKnowledge: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[9]}: true })\``,
+  linearAck: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[10]}: { prNumbers: [1] } })\``
 };
 
 // src/steering.ts
@@ -14520,7 +15091,10 @@ function buildStageWidget(view, _usage, status) {
   } else if (view.phase === "delivery") {
     line2 = "\u23F3 \u6B63\u5728\u540C\u6B65\u4E3B\u5206\u652F\u3001\u68C0\u67E5\u67B6\u6784\u4FDD\u517B\u5E76\u521B\u5EFA GitHub PR\u2026";
   } else {
-    line2 = "\u2705 \u5DF2\u4EA4\u4ED8\uFF08PR \u5DF2\u521B\u5EFA\uFF0C\u53EF\u7EE7\u7EED\u5BF9\u8BDD\u3001\u8DD1 CI \u6216\u4FEE\u6539\u5E76\u63A8\u9001\uFF09";
+    line2 = status?.isObserver ? "\u2705 \u5DF2\u4EA4\u4ED8\uFF08\u534F\u540C\u4F1A\u8BDD\uFF1A\u53EF\u81EA\u7531\u89E3 bug\uFF0C\u652F\u6301 /feat-flow-sync \u4E0E /feat-flow-finish\uFF09" : "\u2705 \u5DF2\u4EA4\u4ED8\uFF08PR \u5DF2\u521B\u5EFA\uFF0C\u53EF\u7EE7\u7EED\u5BF9\u8BDD\u3001\u8DD1 CI \u6216\u4FEE\u6539\u5E76\u63A8\u9001\uFF09";
+  }
+  if (status?.isObserver && (view.phase !== "delivered" || view.readiness !== "ready") && !status.runningCommand && !status.helperProgress && !status.wakingStage) {
+    line2 = `\u{1F512} \u53EA\u8BFB\u89C2\u5BDF\u8005\uFF08\u4E3B\u4F1A\u8BDD\u8FD0\u884C\u4E2D\uFF1A${view.phase} \xB7 ${view.readiness}\uFF1B\u4EA4\u4ED8\u5B8C\u6210\u540E\u81EA\u52A8\u89E3\u9501\uFF09`;
   }
   return { lines: [line1, line2] };
 }
@@ -14551,7 +15125,7 @@ function readAlignmentSummaryForBrief(view) {
     return [];
   }
 }
-function buildRecoveryBrief(view, gitSnap, packDir) {
+function buildRecoveryBrief(view, gitSnap, packDir, options) {
   const decided = view.grilling?.decided.map((d) => `- ${d.category}: ${d.answer}`).join("\n") || "- (none)";
   const open2 = view.grilling?.open ?? [];
   const slices = view.plan?.slices.map((s) => {
@@ -14559,8 +15133,10 @@ function buildRecoveryBrief(view, gitSnap, packDir) {
     const extra = s.commitSha ? ` (${s.commitSha.slice(0, 7)})` : s.remaining ? ` (remaining: ${s.remaining})` : "";
     return `${mark} ${s.id}${extra} \u2014 ${s.behavior} | test: ${s.test}`;
   }).join("\n") || "(no plan yet)";
+  const roleLine = options?.isObserver ? view.phase === "delivered" && view.readiness === "ready" ? "Session Role: Post-Delivery Collaborator (feat-flow finished; worktree unlocked for bug fixes; /feat-flow-sync & /feat-flow-finish available)" : `Session Role: Read-Only Observer (another active session owns this run; writes & mutating bash are locked until finished)` : null;
   const lines2 = [
     `=== feat-flow Recovery Brief (${view.runId} r${view.revision}) ===`,
+    ...roleLine ? [roleLine] : [],
     `Phase: ${view.phase} | Readiness: ${view.readiness}${view.waitingReason ? ` (${view.waitingReason})` : ""}`,
     `Issue: ${view.issue ?? "unbound"} | Branch: ${view.branch} -> ${view.git.prBase} | HEAD: ${gitSnap.head.slice(0, 12)}`,
     ...view.initialTask ? [`Initial Requirement: ${view.initialTask}`] : [],
@@ -14572,6 +15148,19 @@ function buildRecoveryBrief(view, gitSnap, packDir) {
   ];
   if (open2.length > 0) lines2.push(`Open Boundaries: ${open2.join(", ")}`);
   lines2.push(...readAlignmentSummaryForBrief(view));
+  const artifactLines = [];
+  if (view.techDesignHtmlPath) artifactLines.push(`- Tech Design HTML: ${view.techDesignHtmlPath}`);
+  if (view.alignmentDocPath) artifactLines.push(`- Alignment Doc JSON: ${view.alignmentDocPath}`);
+  if (view.deliveryReceipt?.pr) {
+    artifactLines.push(`- Delivered PR: #${view.deliveryReceipt.pr.number} (${view.deliveryReceipt.pr.url})`);
+  }
+  if (view.deliveryReceipt?.originalPrUrl && view.deliveryReceipt.originalPrUrl !== view.deliveryReceipt.pr?.url) {
+    artifactLines.push(`- Original Feature PR: ${view.deliveryReceipt.originalPrUrl} (branch: ${view.deliveryReceipt.originalBranch ?? view.branch})`);
+  }
+  for (const p of view.deliveryReceipt?.pendingLinearFollowUps ?? []) {
+    artifactLines.push(`- Follow-up PR (pending Linear): #${p.number} (${p.url})`);
+  }
+  if (artifactLines.length > 0) lines2.push("", "Artifacts & Delivery:", ...artifactLines);
   lines2.push("", "Slices:", slices);
   if (gitSnap.logOneline.length > 0) lines2.push("", "Commits on branch:", ...gitSnap.logOneline.slice(0, 15));
   if (gitSnap.dirtyFiles.length > 0) lines2.push("", "Uncommitted changes:", ...gitSnap.dirtyFiles.slice(0, 20));
@@ -14591,6 +15180,44 @@ function buildRecoveryBrief(view, gitSnap, packDir) {
   }
   return lines2.join("\n");
 }
+function buildParentContextBrief(view) {
+  const decided = view.grilling?.decided.map((d) => `- ${d.category}: ${d.answer}`).join("\n") || "- (none)";
+  const lines2 = [
+    `=== feat-flow Parent Feature Context (${view.runId} r${view.revision}) ===`,
+    "Context Mode: Independent worktree referencing parent feat-flow run (NO feat-flow workflow locks active here).",
+    `Parent Issue: ${view.issue ?? "unbound"} | Parent Branch: ${view.branch} -> ${view.git.prBase}`,
+    ...view.initialTask ? [`Parent Requirement: ${view.initialTask}`] : [],
+    `Approved Scope: ${view.approvedScope?.scope ?? "(not yet approved)"}`,
+    "",
+    "Parent Decided Boundaries:",
+    decided,
+    ...readAlignmentSummaryForBrief(view)
+  ];
+  const artifactLines = [];
+  if (view.techDesignHtmlPath) artifactLines.push(`- Tech Design HTML: ${view.techDesignHtmlPath}`);
+  if (view.alignmentDocPath) artifactLines.push(`- Alignment Doc JSON: ${view.alignmentDocPath}`);
+  if (view.deliveryReceipt?.pr) {
+    artifactLines.push(`- Parent Delivered PR: #${view.deliveryReceipt.pr.number} (${view.deliveryReceipt.pr.url})`);
+  }
+  if (view.deliveryReceipt?.originalPrUrl && view.deliveryReceipt.originalPrUrl !== view.deliveryReceipt.pr?.url) {
+    artifactLines.push(`- Original Feature PR: ${view.deliveryReceipt.originalPrUrl} (branch: ${view.deliveryReceipt.originalBranch ?? view.branch})`);
+  }
+  if (artifactLines.length > 0) lines2.push("", "Parent Artifacts & PRs:", ...artifactLines);
+  return lines2.join("\n");
+}
+function buildParentContextPrompt(view) {
+  const refs = [
+    ...view.techDesignHtmlPath ? [`Tech Design HTML: ${view.techDesignHtmlPath}`] : [],
+    ...view.alignmentDocPath ? [`Alignment Doc JSON: ${view.alignmentDocPath}`] : [],
+    ...view.deliveryReceipt?.pr ? [`Delivered PR: ${view.deliveryReceipt.pr.url}`] : []
+  ];
+  return [
+    `[feat-flow \xB7 Parent Feature Reference \xB7 ${view.issue ?? view.runId}]`,
+    `This is an independent worktree referencing parent feat-flow run \`${view.runId}\` (${view.worktree}).`,
+    "No feat-flow workflow locks apply in this worktree \u2014 all tools, git branches, and PR creation are unrestricted.",
+    ...refs.length > 0 ? [`Parent docs & PR: ${refs.join(" | ")}`] : []
+  ].join("\n");
+}
 function jitCommandGuidance(view) {
   const prBase = view.git.prBase;
   const hasNonDeliveryGate = Boolean(view.pendingGate && view.pendingGate.kind !== "delivery");
@@ -14603,19 +15230,51 @@ function jitCommandGuidance(view) {
     "- Bind Linear issue / reconfigure settings / inspect status or build: `/feat-flow-start <DESK-123>`, `/feat-flow-start config`, `/feat-flow-status`, `/feat-flow-update`."
   ].join("\n");
 }
-function buildStagePrompt(view, usage, packDir) {
+function buildStagePrompt(view, usage, packDir, options) {
   const pct = usage ? `${Math.round(usage.percent)}%` : "unknown";
   const methodFile = (name, file = "SKILL.md") => packDir ? join11(packDir, name, file) : `resources/skills/${name}/${file}`;
   const gateKind = view.pendingGate?.kind ?? view.gateToken?.kind;
   const jit = jitCommandGuidance(view);
+  if (options?.isObserver && !(view.phase === "delivered" && view.readiness === "ready")) {
+    const docRefs = [
+      ...view.techDesignHtmlPath ? [`Tech Design HTML: ${view.techDesignHtmlPath}`] : [],
+      ...view.alignmentDocPath ? [`Alignment Doc JSON: ${view.alignmentDocPath}`] : [],
+      ...view.issue ? [`Linear Issue: ${view.issue}`] : []
+    ];
+    return [
+      `[feat-flow \xB7 Read-Only Observer \xB7 ${view.runId} \xB7 ctx ${pct}]`,
+      `This worktree belongs to an active feat-flow run (${view.phase} / ${view.readiness}) currently owned by another session.`,
+      "This observer session is strictly READ-ONLY: repo writes, mutating `bash`/`eval`, mutating `mcp__*` calls, `feat_flow_request`, and non-read-only subagents are locked until `/feat-flow-finish` completes (or the owner session closes and this session takes over via `/feat-flow-start`).",
+      "Read-only tools (`read`, `grep`, `glob`, `ls`, read-only `lsp`/`mcp__*`, and read-only `scout`/review subagents) are open to inspect code and architecture.",
+      ...docRefs.length > 0 ? [docRefs.join(" | ")] : []
+    ].join("\n");
+  }
   if (view.phase === "delivered") {
     const linearDone = view.deliveryReceipt?.steps.linearState === "settled" && view.deliveryReceipt?.steps.linearComment === "settled";
-    const prHint = view.deliveryReceipt?.pr ? `PR #${view.deliveryReceipt.pr.number} (${view.deliveryReceipt.pr.url})` : "PR delivered";
+    const prUrl = view.deliveryReceipt?.pr?.url;
+    const isFollowUp = view.deliveryReceipt?.isFollowUp === true;
+    const originalBranch = view.deliveryReceipt?.originalBranch ?? view.branch;
+    const originalPrUrl = view.deliveryReceipt?.originalPrUrl;
+    const pendingFollowUpList = view.deliveryReceipt?.pendingLinearFollowUps ?? [];
+    const primaryNumber = view.deliveryReceipt?.pr?.number;
+    const primaryUnverified = primaryNumber !== void 0 && view.deliveryReceipt?.metadataVerified !== true;
+    const pendingAckNumbers = [...pendingFollowUpList.map((p) => p.number)];
+    if (primaryUnverified && !pendingAckNumbers.includes(primaryNumber)) {
+      pendingAckNumbers.push(primaryNumber);
+    }
+    const integrationTargetsList = pendingFollowUpList.map((p) => p.url);
+    if (isFollowUp && primaryUnverified && prUrl && !integrationTargetsList.includes(prUrl)) {
+      integrationTargetsList.push(prUrl);
+    }
+    const integrationPrTargets = integrationTargetsList.length > 0 ? integrationTargetsList.join(" ") : prUrl ?? "<follow_up_pr_url>";
+    const prHint = view.deliveryReceipt?.pr ? `PR #${view.deliveryReceipt.pr.number} (${prUrl})` : "PR delivered";
+    const bugControllerLines = isFollowUp ? `ensure \`Dev Branch: ${originalBranch}\` and \`Feature PR: ${originalPrUrl ?? "<original_pr_url>"}\` exist if missing (NEVER replace existing ones or add a second \`Dev Branch:\` / \`Feature PR:\`), and add/append ${integrationPrTargets} under \`Integration PRs:\`` : prUrl ? `\`Dev Branch: ${view.branch}\` (keep one unique branch line), \`Feature PR: ${prUrl}\` (keep 1 original PR URL; only add/append \`Integration PRs: <url>\` when a real follow-up or downstream integration PR exists)` : `\`Dev Branch: ${view.branch}\` and \`Feature PR: <pr_url>\` (or \`Integration PRs:\` for follow-up PRs)`;
+    const ackHint = pendingAckNumbers.length > 0 ? ` Finally verify via \`mcp__linear_get_issue\` and acknowledge via \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(pendingAckNumbers)} } })\` so the pending queue clears.` : "";
     return [
       `[feat-flow \xB7 Delivered \xB7 ${view.runId} \xB7 ctx ${pct}]`,
-      `Delivery finished (${prHint}). Workflow locks are retired: \`bash\` (CI triggers, builds, scripts), \`edit\`/\`write\`, subagents, and all \`mcp__*\` tools are unrestricted for follow-up tasks.`,
-      view.issue ? linearDone ? `Linear (${view.issue}): already updated by host during delivery \u2014 do not duplicate.` : `Linear (${view.issue}): if wrap-up is still pending (or after follow-up verification/CI completes as requested), use \`mcp__linear_save_comment\` / \`mcp__linear_save_issue\` as appropriate.` : "Linear: unbound.",
-      "Post-delivery remote PR/push rule: if the developer asks for further code adjustments and wants to push to remote, ALWAYS confirm with the developer before pushing (or guide them / run `/feat-flow-finish`). If the delivered PR is still `OPEN`, ask whether to push to update it; if the delivered PR is already `MERGED` (or `CLOSED`), explicitly inform them that pushing cannot modify the merged PR and will create a NEW PR."
+      `Delivery finished (${prHint}). Workflow locks are retired for both main and subagent sessions: \`bash\` (CI triggers, builds, scripts), \`edit\`/\`write\`, subagents, and all \`mcp__*\` tools are unrestricted for follow-up tasks. \`/feat-flow-sync\` (rebase onto latest \`${view.git.prBase}\`) and \`/feat-flow-finish\` (push update or create follow-up PR) remain available.`,
+      view.issue ? linearDone ? `Linear (${view.issue}): updated by host during delivery \u2014 do not duplicate. (Parent description carries ${bugControllerLines} for bug-controller routing.)` : `Linear (${view.issue}): Linear backwrite is still pending (MCP mode, missing credential, or API write failed \u2014 do NOT assume host updated it). First call \`mcp__linear_get_issue\` on \`${view.issue}\` to read its current \`description\`, preserve ALL existing content, and ${bugControllerLines} cleanly at the bottom via \`mcp__linear_save_issue\` (also setting \`state\` / \`links\` when appropriate), plus post a concise PR comment via \`mcp__linear_save_comment\` if no delivery/follow-up comment for this PR exists yet.${ackHint} Do this right now at finish so bug-controller can route child bugs immediately regardless of merge/QA timing.` : "Linear: unbound.",
+      `Post-delivery push & follow-up PR rule: (1) Prefer guiding or running \`/feat-flow-finish\` once follow-up fixes are committed \u2014 it checks whether the delivered PR is OPEN (pushes to update it) or MERGED/CLOSED (creates a \`-followup-N\` branch from latest \`${view.git.prBase}\`, opens a new PR, and records it under Linear \`Integration PRs:\`). (2) If running \`git push\` or \`gh pr create\` directly via \`bash\`, do NOT ask a duplicate \`ask\` confirmation first \u2014 the feat-flow host guard will prompt the user once natively (if the delivered PR is already MERGED/CLOSED, tell the user upfront that pushing cannot modify the merged PR and a new PR is needed).`
     ].join("\n");
   }
   const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
@@ -14665,12 +15324,20 @@ function buildStagePrompt(view, usage, packDir) {
     }
     const open2 = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
     const issueHint = view.issue ? `Linear issue: ${view.issue}.` : linearMode === "disabled" ? "Linear issue: disabled." : linearMode === "optional" ? `Linear issue: unbound (mode: optional). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or skip (\`/feat-flow-approve\` skips issue creation in optional mode; you can bind an ID later via \`/feat-flow-start <ID>\`), then record any existing ID with ${STEERING_INTENT_HINTS.issue}.` : `Linear issue: unbound (mode: required). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or create a new one on \`/feat-flow-approve\`, then record any existing ID with ${STEERING_INTENT_HINTS.issue}.`;
+    const hasPackMethod = (name) => !packDir || !existsSync10(packDir) || existsSync10(join11(packDir, name, "SKILL.md"));
+    const alignMethodRefs = [
+      methodFile("grilling"),
+      methodFile("domain-modeling"),
+      ...hasPackMethod("codebase-design") ? [methodFile("codebase-design")] : [],
+      ...hasPackMethod("simplify") ? [methodFile("simplify")] : []
+    ];
     return [
       `[feat-flow \xB7 Align Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
       ...view.initialTask ? [`Requirement goal: ${view.initialTask}`] : [],
       issueHint,
       "Repo writes and `bash`/`eval` are CLOSED in alignment. Read-only tools (`read`/`grep`/`glob`/read-only MCP), read-only/review/vision subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`) + `wait`, and `write` to `local://<name>.md` standalone scratch docs are OPEN.",
-      `Method reference (read on demand, private pack): ${methodFile("grilling")} and ${methodFile("domain-modeling")}.`,
+      `Method reference (read on demand, private pack): ${alignMethodRefs.join(", ")}.`,
+      "Design for simplicity & reuse: search existing repo helpers/modules before proposing new files or abstractions; apply the deletion test (reject single-caller pass-through wrappers, speculative options, and duplicate conventions).",
       `Open boundaries (${open2.length}): ${open2.join(", ") || "none"}.`,
       `Ask focused \`ask\` rounds with recommendations without re-asking decided items. Record settled GLOSSARY/ADR updates via ${STEERING_INTENT_HINTS.knowledge}.`,
       `Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} with unused fields set to null (do NOT pass \`task\` or \`prdPath\` alongside \`boundaries\`/\`plan\`, write alignmentDoc prose and diagram node/edge labels in the user's conversation language, and never write temp JSON files).`,
@@ -14732,12 +15399,13 @@ UNTRUSTED_RECOVERY_DATA>>>`,
       ].join("\n");
     }
     const nextSlice = activeSlice(view);
-    const preDeliverySteps = `All slices are done. Ensure clean git tree and run final tests on current HEAD, then call ${STEERING_INTENT_HINTS.readyForDelivery} \u2014 it runs independent CR (+ sec/perf if enabled) first; once CR passes, use \`ask\` to check whether the developer's self-test passed (or can be skipped) before opening the delivery gate.`;
+    const hasSimplifyMethod = !packDir || !existsSync10(packDir) || existsSync10(join11(packDir, "simplify", "SKILL.md"));
+    const preDeliverySteps = `All slices are done. First run a Simplify pass over your \`git diff\` (Reuse: replace reimplemented helpers with existing repo utilities; Quality: delete single-use pass-through abstractions, dead code, and speculative options; Efficiency: drop redundant work/allocations), re-run final tests on current HEAD and ensure a clean git tree, then call ${STEERING_INTENT_HINTS.readyForDelivery} \u2014 it runs independent CR (+ sec/perf if enabled) first; once CR passes, use \`ask\` to check whether the developer's self-test passed (or can be skipped) before opening the delivery gate.`;
     return [
       `[feat-flow \xB7 Implement Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
-      `Autonomous serial TDD loop (read ${methodFile("tdd")} and ${methodFile("tdd", "tests.md")}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
+      `Autonomous serial TDD loop (read ${methodFile("tdd")}, ${methodFile("tdd", "tests.md")}${hasSimplifyMethod ? `, and ${methodFile("simplify")}` : ""}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
       nextSlice ? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}` : preDeliverySteps,
-      `After each slice passes tests and is committed cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate} and immediately advance to the next slice without stopping to ask.`,
+      `After each slice passes tests, run a quick simplify check (reuse existing helpers, remove duplication/wrappers/dead code, keep tests green), commit cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate}, and immediately advance to the next slice without stopping to ask.`,
       `Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command \u2014 edit directly and use normal chat/\`ask\` if user tradeoffs arise. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if the user explicitly decides to revise a prior boundary/decision/scope mid-implementation, do NOT refuse \u2014 explain risks first, then submit updated \`boundaries\` (+ \`signals\`, optional \`proposalScope\`/\`amendPlan\`) in \`feat_flow_request\` for one-click inline confirmation without losing completed slices.`,
       "Workflow guard: do NOT run `git push` on your own unless the user explicitly asks to push this feature branch for intermediate CI/preview; `gh pr` and pushing to `prBase`/`main`/`--force` stay blocked (delivery runs via `/feat-flow-finish`).",
       jit
@@ -14870,6 +15538,88 @@ function syncAlignmentDocWithDecisions(rawDoc, decided, changedCategories, previ
 }
 function createFlow(host) {
   const rt = createFlowRuntime(host);
+  const drainInFlightAction = async () => {
+    while (rt.deliveryOrSyncInFlight) {
+      await rt.deliveryOrSyncInFlight.catch(() => {
+      });
+    }
+  };
+  const withDeliveredObserverAction = async (fn) => {
+    if (rt.live && !rt.observed) {
+      return withDeliveryOrSyncLock(rt, { holdWriteLock: true }, fn);
+    }
+    if (rt.disposed) throw new Error("Session is disposed.");
+    if (!rt.observed) {
+      throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+    }
+    if (rt.deliveryOrSyncInFlight) {
+      throw new Error("Another sync, finish, or delivery readiness transition is already in flight; wait for it to finish.");
+    }
+    const obs = rt.observed;
+    const obsView = obs.kernel.inspect();
+    if (obsView.phase !== "delivered") {
+      throw new Error("\u5F53\u524D\u9700\u6C42\u5C1A\u672A\u4EA4\u4ED8\u5B8C\u6210\uFF08\u7531\u53E6\u4E00\u4F1A\u8BDD\u6301\u6709\u4E3B\u63A7\u5236\u6743\uFF09\uFF0C\u6B64\u65C1\u8DEF\u4F1A\u8BDD\u5904\u4E8E\u53EA\u8BFB\u6A21\u5F0F\uFF1B\u8BF7\u56DE\u5230\u539F\u4F1A\u8BDD\u64CD\u4F5C\uFF0C\u6216\u5173\u95ED\u539F\u4F1A\u8BDD\u540E\u8FD0\u884C /feat-flow-start \u63A5\u7BA1\u3002");
+    }
+    if (obsView.readiness !== "ready" && obsView.waitingReason !== "operation-result-unknown") {
+      throw new Error(`Cannot execute delivered action while recovery is blocked (${obsView.waitingReason ?? obsView.readiness}).`);
+    }
+    const startEpoch = rt.lifecycleEpoch;
+    let releaseGate;
+    const gatePromise = new Promise((resolve8) => {
+      releaseGate = resolve8;
+    });
+    rt.deliveryOrSyncInFlight = gatePromise;
+    let installedActionKernel = null;
+    let promotedOwner = false;
+    try {
+      if (obsView.ownerStatus === "unclaimed") {
+        let promoted = null;
+        try {
+          promoted = await openRun({
+            repo: obs.repo,
+            runId: obs.runId,
+            buildId: host.buildId,
+            mode: "owner",
+            binding: obs.binding
+          });
+        } catch (err) {
+          if (!(err instanceof RunBusyError)) throw err;
+        }
+        if (promoted) {
+          if (rt.disposed || rt.lifecycleEpoch !== startEpoch) {
+            await promoted.dispose();
+            throw new Error("Session switched or closed while opening delivered action.");
+          }
+          promotedOwner = true;
+          rt.live = { kernel: promoted, binding: obs.binding, runId: obs.runId };
+          rt.observed = null;
+          rt.unavailable = null;
+          return await withDeliveryOrSyncLock(rt, { holdWriteLock: true, skipInFlightGuard: true }, fn);
+        }
+      }
+      const actionKernel = await openRun({
+        repo: obs.repo,
+        runId: obs.runId,
+        buildId: host.buildId,
+        mode: "delivered-action",
+        binding: obs.binding
+      });
+      if (rt.disposed || rt.lifecycleEpoch !== startEpoch) {
+        await actionKernel.dispose();
+        throw new Error("Session switched or closed while opening delivered action.");
+      }
+      installedActionKernel = actionKernel;
+      rt.live = { kernel: actionKernel, binding: obs.binding, runId: obs.runId };
+      return await withDeliveryOrSyncLock(rt, { holdWriteLock: true, skipFileActionLock: true, skipInFlightGuard: true }, fn);
+    } finally {
+      if (!promotedOwner && installedActionKernel && rt.live?.kernel === installedActionKernel) {
+        rt.live = null;
+      }
+      await installedActionKernel?.dispose();
+      if (rt.deliveryOrSyncInFlight === gatePromise) rt.deliveryOrSyncInFlight = null;
+      releaseGate();
+    }
+  };
   return {
     async lifecycle(event) {
       if (!rt.isMainAgent()) {
@@ -14880,7 +15630,9 @@ function createFlow(host) {
       if (event.type === "session_start") {
         await rt.ensureLoaded();
       } else if (event.type === "session_clear") {
-        if (!rt.live) return;
+        if (!rt.live || rt.observed) return;
+        await drainInFlightAction();
+        if (!rt.live || rt.observed) return;
         const current = rt.live.kernel.inspect();
         const hasUnsettled = current.operations.some((op) => op.status === "dispatched" || op.status === "unknown");
         if (current.readiness === "ready" && !hasUnsettled) {
@@ -14902,6 +15654,8 @@ function createFlow(host) {
       } else if (event.type === "session_compact") {
         if (rt.live) rt.needsRecoveryBrief = true;
       } else if (event.type === "session_switch") {
+        rt.lifecycleEpoch += 1;
+        await drainInFlightAction();
         if (event.reason === "new" && rt.live) {
           const current = rt.live.kernel.inspect();
           const hasUnsettled = current.operations.some((op) => op.status === "dispatched" || op.status === "unknown");
@@ -14931,21 +15685,29 @@ function createFlow(host) {
         rt.activeAsyncWriteJobs.clear();
         await rt.live?.kernel.dispose({ clean: true });
         rt.live = null;
+        rt.observed = null;
+        rt.parentContext = null;
         rt.loading = null;
         rt.unavailable = null;
         await rt.ensureLoaded();
       } else if (event.type === "session_shutdown") {
+        rt.lifecycleEpoch += 1;
+        await drainInFlightAction();
         rt.activeWriteToolsInFlight.clear();
         rt.activeAsyncWriteJobs.clear();
         await rt.live?.kernel.dispose({ clean: true });
         rt.live = null;
+        rt.observed = null;
+        rt.parentContext = null;
         rt.loading = null;
       }
     },
     context() {
-      if (!rt.isMainAgent() || !rt.live) {
+      const kernel = activeKernel(rt);
+      if (!rt.isMainAgent() || !kernel) {
         return {
           located: false,
+          isOwner: false,
           reason: !rt.isMainAgent() ? "subagent-context" : rt.unavailable ?? "run-loading",
           runId: null,
           revision: null,
@@ -14967,10 +15729,11 @@ function createFlow(host) {
           view: null
         };
       }
-      const view = rt.live.kernel.inspect();
+      const view = kernel.inspect();
       return {
         located: true,
-        reason: null,
+        isOwner: Boolean(rt.live && !rt.observed),
+        reason: rt.live ? null : rt.unavailable ?? "run-owned-elsewhere",
         runId: view.runId,
         revision: view.revision,
         phase: view.phase,
@@ -15050,28 +15813,34 @@ function createFlow(host) {
         if (inFlight.blocked) throw new Error(inFlight.reason ?? "Write work is in flight.");
         const sub = arguments_.trim().toLowerCase();
         if (sub === "abort") {
-          await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => abortSync(rt));
+          await withDeliveredObserverAction(() => abortSync(rt));
           return;
         }
         if (sub) {
           throw new Error("\u7528\u6CD5\uFF1A/feat-flow-sync\uFF08\u540C\u6B65\u6700\u65B0\u57FA\u7EBF\uFF09\u6216 /feat-flow-sync abort\uFF08\u4E2D\u6B62\u5F53\u524D\u7531\u672C\u6D41\u53D1\u8D77\u7684\u540C\u6B65\u53D8\u57FA\u51B2\u7A81\uFF09\u3002");
         }
-        await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => syncRun(rt));
+        await withDeliveredObserverAction(() => syncRun(rt));
         return;
       }
       if (name === "finish") {
         const sub = arguments_.trim().toLowerCase();
         if (sub === "close") {
+          if (!rt.live && rt.observed) {
+            throw new Error("\u5F53\u524D\u4E3A\u65C1\u8DEF\u534F\u540C\u4F1A\u8BDD\uFF1B\u5982\u9700\u5173\u95ED\u6574\u4E2A workspace\uFF0C\u8BF7\u5728\u539F\u4E3B\u4F1A\u8BDD\u8FD0\u884C /feat-flow-finish close\u3002");
+          }
           await executeFinishClose(rt);
           return;
         }
         if (sub === "reopen") {
+          if (!rt.live && rt.observed) {
+            throw new Error("\u5F53\u524D\u4E3A\u65C1\u8DEF\u534F\u540C\u4F1A\u8BDD\uFF1B\u4EA4\u4ED8\u95E8\u6216\u9636\u6BB5\u91CD\u5F00\u8BF7\u5728\u539F\u4E3B\u4F1A\u8BDD\u64CD\u4F5C\u3002");
+          }
           await withDeliveryOrSyncLock(rt, { holdWriteLock: false }, () => executeFinishReopen(rt));
           return;
         }
         const inFlight = reconcileAsyncWriteJobs(rt);
         if (inFlight.blocked) throw new Error(inFlight.reason ?? "Write work is in flight.");
-        await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => executeFinish(rt));
+        await withDeliveredObserverAction(() => executeFinish(rt));
         return;
       }
       if (name === "update") {
@@ -15087,8 +15856,9 @@ function createFlow(host) {
       }
       await rt.ensureLoaded();
       const view = this.context();
-      if (view.located && rt.live) {
-        const run = rt.live.kernel.inspect();
+      const kernel = activeKernel(rt);
+      if (view.located && kernel) {
+        const run = kernel.inspect();
         const head = (() => {
           try {
             return rt.gitHead(run.worktree);
@@ -15114,7 +15884,23 @@ function createFlow(host) {
     async request(intent, requestId) {
       if (!rt.isMainAgent()) throw new Error("Subagents cannot submit feat_flow_request.");
       await rt.ensureLoaded();
-      if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+      if (!rt.live) {
+        if (rt.observed && intent.kind === "linear.ack") {
+          return withDeliveredObserverAction(async () => {
+            const ackView = rt.live.kernel.inspect();
+            return rt.live.kernel.apply({
+              kind: "request.submit",
+              requestId,
+              expectedRevision: ackView.revision,
+              intent
+            }, rt.live.binding);
+          });
+        }
+        if (rt.observed) {
+          throw new Error("\u5F53\u524D\u4F1A\u8BDD\u4E3A\u53EA\u8BFB\u89C2\u5BDF\u8005\uFF08run \u7531\u53E6\u4E00\u4F1A\u8BDD\u6301\u6709\uFF09\uFF0C\u4E0D\u80FD\u4FEE\u6539\u65B9\u6848\u6216\u5207\u7247\u72B6\u6001\u3002");
+        }
+        throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+      }
       if (rt.wrapUpPersist) {
         try {
           await rt.wrapUpPersist;
@@ -15400,6 +16186,12 @@ function createFlow(host) {
           cand.scope,
           intent.summary ?? cand.scope
         ) : isAmend && gate1FixedBoundaries ? { ...rawDoc, goals: gate1FixedBoundaries.goals, nonGoals: gate1FixedBoundaries.nonGoals } : rawDoc;
+        const archCandidates = await detectArchCandidateDocs(
+          v.worktree,
+          v.project?.config.knowledge?.entryPaths,
+          doc.changeSurface.map((r) => r.path),
+          rt.gitText
+        );
         const meta = {
           runId: v.runId,
           candidateRevision: cand.revision,
@@ -15408,7 +16200,9 @@ function createFlow(host) {
           issue: v.issue,
           slices: activePlan?.slices ?? [],
           midCheckpointAfterSliceId: v.midCheckpointAfterSliceId,
-          isAmendment: isAmend
+          hasArchDocs: archCandidates.length > 0,
+          isAmendment: isAmend,
+          projectionVersion: 2
         };
         const readModel = buildAlignmentReadModel(doc, profile, meta);
         rt.cachedReadModels.set(cand.digest, readModel);
@@ -15454,13 +16248,24 @@ function createFlow(host) {
       return decideGate(rt, options);
     },
     stagePrompt() {
-      if (!rt.isMainAgent() || !rt.live) return null;
-      return buildStagePrompt(rt.live.kernel.inspect(), host.contextUsage?.(), rt.cachedPack?.packDir ?? null);
+      if (!rt.isMainAgent()) return null;
+      const kernel = activeKernel(rt);
+      if (!kernel) {
+        return rt.parentContext ? buildParentContextPrompt(rt.parentContext.kernel.inspect()) : null;
+      }
+      return buildStagePrompt(kernel.inspect(), host.contextUsage?.(), rt.cachedPack?.packDir ?? null, { isObserver: !rt.live });
     },
     async recoveryBrief(consumeTurnFlag = false) {
-      if (!rt.isMainAgent() || !rt.live) return null;
+      if (!rt.isMainAgent()) return null;
+      const kernel = activeKernel(rt);
+      if (!kernel) {
+        if (!rt.parentContext) return null;
+        if (consumeTurnFlag && !rt.needsRecoveryBrief) return null;
+        if (consumeTurnFlag) rt.needsRecoveryBrief = false;
+        return buildParentContextBrief(rt.parentContext.kernel.inspect());
+      }
       if (consumeTurnFlag && !rt.needsRecoveryBrief) return null;
-      const view = rt.live.kernel.inspect();
+      const view = kernel.inspect();
       const head = (() => {
         try {
           return rt.gitHead(view.worktree);
@@ -15476,11 +16281,22 @@ function createFlow(host) {
         dirtyFiles: dirtyRaw.split(/\r?\n/).filter(Boolean)
       };
       if (consumeTurnFlag) rt.needsRecoveryBrief = false;
-      return buildRecoveryBrief(view, snap, rt.cachedPack?.packDir ?? null);
+      return buildRecoveryBrief(view, snap, rt.cachedPack?.packDir ?? null, { isObserver: !rt.live });
     },
     stageWidget(status) {
-      if (!rt.isMainAgent() || !rt.live) return null;
-      return buildStageWidget(rt.live.kernel.inspect(), host.contextUsage?.(), status);
+      if (!rt.isMainAgent()) return null;
+      const kernel = activeKernel(rt);
+      if (!kernel) {
+        if (!rt.parentContext) return null;
+        const p = rt.parentContext.kernel.inspect();
+        return {
+          lines: [
+            `\u{1F517} \u7236\u9700\u6C42\u80CC\u666F\uFF1A${p.issue ?? p.runId}\uFF08${p.branch}\uFF09`,
+            "\u72EC\u7ACB\u5DE5\u4F5C\u6811\u81EA\u7531\u5F00\u53D1\u6001\uFF08\u5DF2\u6CE8\u5165\u7236\u9700\u6C42\u65B9\u6848\u4E0E\u6587\u6863\u8DEF\u5F84\uFF0C\u65E0 feat-flow \u6D41\u7A0B\u9501\uFF09"
+          ]
+        };
+      }
+      return buildStageWidget(kernel.inspect(), host.contextUsage?.(), { ...status, isObserver: !rt.live });
     },
     async inspectDeliveredPrState() {
       return inspectDeliveredPrState(rt);
@@ -15492,17 +16308,25 @@ function createFlow(host) {
       return rt.cachedPack?.packDir ?? null;
     },
     async rebindSession() {
+      rt.lifecycleEpoch += 1;
       await rt.loading;
+      await drainInFlightAction();
       await rt.live?.kernel.dispose({ clean: true });
       rt.live = null;
+      rt.observed = null;
+      rt.parentContext = null;
       rt.loading = null;
       rt.unavailable = null;
     },
     async dispose(options) {
       rt.disposed = true;
+      rt.lifecycleEpoch += 1;
       await rt.loading;
+      await drainInFlightAction();
       await rt.live?.kernel.dispose(options);
       rt.live = null;
+      rt.observed = null;
+      rt.parentContext = null;
     }
   };
 }
@@ -15564,7 +16388,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "528bfb7f36a97e527460e5cb31fc8234600df7ae56a40ac8b0efbdae08a009a2";
+var BUILD_ID = "ebebfb9cac4352b205f69525aef46a0da0c75f175e7161f05a41fdc5b38643bf";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -15767,6 +16591,7 @@ function featFlow(pi) {
         "feat-flow-sync-conflict",
         "\u540C\u6B65\u53D8\u57FA\u9047\u5230\u51B2\u7A81\u5E76\u5DF2\u9000\u56DE\u53EF\u5199\u5B9E\u65BD\u6001\u3002\u8BF7\u4F9D\u636E\u7CFB\u7EDF\u4E0A\u4E0B\u6587\u4E2D\u7684\u5B9E\u65F6\u51B2\u7A81\u73B0\u573A\u89E3\u51B3\u51B2\u7A81\u3001\u5B8C\u6210\u53D8\u57FA\u4E0E\u9A8C\u8BC1\u540E\u518D\u63D0\u4EA4\u3002",
         {
+          allowDelivered: snap.view?.phase === "delivered",
           recoveryKind: "sync-conflict",
           expectedConflictRev: err.expectedConflictRev,
           expectedDeliveryGateEpoch: err.expectedDeliveryGateEpoch
@@ -15936,7 +16761,7 @@ function featFlow(pi) {
     });
     const afterSnap = activeCtrl.context();
     const afterView = afterSnap.view;
-    const canResume = afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate && afterView?.phase !== "delivered";
+    const canResume = afterSnap.located && afterSnap.isOwner && afterSnap.readiness === "ready" && !afterView?.pendingGate && afterView?.phase !== "delivered";
     if (hadWrapUp && canResume && ctx.hasUI) {
       autoResuming = true;
       awaitingManualContinue = false;
@@ -16010,8 +16835,7 @@ function featFlow(pi) {
     await start(ctx);
     const ctrl = controller();
     const view = ctrl.context();
-    if (!view.located) return;
-    if (!appliedAuthorForSession) {
+    if (view.located && !appliedAuthorForSession && (view.isOwner || view.phase === "delivered" && view.readiness === "ready")) {
       appliedAuthorForSession = true;
       const authorSpec = (ctrl.userConfig() ?? safeUserConfig())?.roles.author;
       if (authorSpec) {
@@ -16064,8 +16888,9 @@ function featFlow(pi) {
     if (agentKindOf(ctx) !== "main") return;
     context = ctx;
     await start(ctx);
-    const view = controller().context().view;
-    if (view?.readiness !== "ready") return;
+    const snap = controller().context();
+    const view = snap.view;
+    if (!snap.isOwner || view?.readiness !== "ready") return;
     if (!blocksInteractiveInput(view, event.text, event.source)) return;
     const threshold = Math.round(view.contextWrapUp.thresholdPct);
     ctx.ui.notify(
@@ -16160,8 +16985,9 @@ ${cmd}`
   });
   pi.on("session_stop", (event, ctx) => {
     if (agentKindOf(ctx) !== "main") return;
-    const view = controller().context().view;
-    if (view?.contextWrapUp && !view.contextWrapUp.checkpointed && !event.stop_hook_active) {
+    const snap = controller().context();
+    const view = snap.view;
+    if (snap.isOwner && view?.contextWrapUp && !view.contextWrapUp.checkpointed && !event.stop_hook_active) {
       return {
         continue: true,
         additionalContext: "Context wrap-up is latched and no checkpoint was saved yet. Call feat_flow_request({ checkpoint }) now before stopping."
@@ -16185,8 +17011,13 @@ ${cmd}`
   };
   const scheduleDeliveryAutoResume = (ctx) => {
     if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
-    const view = controller().context().view;
-    const token = controller().context().gateToken;
+    const snap = controller().context();
+    if (!snap.isOwner) {
+      refreshUI(ctx);
+      return;
+    }
+    const view = snap.view;
+    const token = snap.gateToken;
     const scheduledSessionId = sessionId;
     const eligibleAutoDeliver = token?.kind === "delivery" && view?.autoDeliverGrant?.grantedByHuman === true && !view.autoDeliverGrant.revoked && view.autoDeliverGrant.candidateDigest === view.approvedScope?.digest;
     const eligibleFinishContinuation = token?.kind === "delivery" && view?.readiness === "ready" && (view?.finishContinuation?.remainingAutoRetries ?? 0) > 0;
@@ -16228,7 +17059,7 @@ ${cmd}`
               activeCtrl,
               `post-delivery:${afterSnap.runId}:${afterView.revision}`,
               "feat-flow-post-delivery",
-              "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\u4E0E\u7ED3\u679C\u6C47\u603B\u3002",
+              "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\uFF08\u5148\u8BFB\u53D6\u73B0\u6709 description \u65E0\u635F\u8FFD\u52A0 `Dev Branch:` \u4E0E `Feature PR:` \u4F9B bug-controller \u63A5\u7EED\uFF0C\u518D\u8C03\u7528 `feat_flow_request({ linearAck: { prNumbers: [...] } })` \u786E\u8BA4\u56DE\u6267\uFF09\u4E0E\u7ED3\u679C\u6C47\u603B\u3002",
               { allowDelivered: true }
             );
           }
@@ -16311,7 +17142,7 @@ ${cmd}`
                 activeCtrl,
                 `post-delivery:${afterSnap.runId}:${afterView.revision}`,
                 "feat-flow-post-delivery",
-                "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\u4E0E\u7ED3\u679C\u6C47\u603B\u3002",
+                "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\uFF08\u5148\u8BFB\u53D6\u73B0\u6709 description \u65E0\u635F\u8FFD\u52A0 `Dev Branch:` \u4E0E `Feature PR:` \u4F9B bug-controller \u63A5\u7EED\uFF0C\u518D\u8C03\u7528 `feat_flow_request({ linearAck: { prNumbers: [...] } })` \u786E\u8BA4\u56DE\u6267\uFF09\u4E0E\u7ED3\u679C\u6C47\u603B\u3002",
                 { allowDelivered: true }
               );
             } else if (beforeGateKind === "knowledge-approval" && afterView?.phase === "delivered") {
@@ -16338,7 +17169,22 @@ ${cmd}`
               activeCtrl,
               `post-delivery:${afterSnap.runId}:${afterView.revision}`,
               "feat-flow-post-delivery",
-              "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\u4E0E\u7ED3\u679C\u6C47\u603B\u3002",
+              "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\uFF08\u5148\u8BFB\u53D6\u73B0\u6709 description \u65E0\u635F\u8FFD\u52A0 `Dev Branch:` \u4E0E `Feature PR:` \u4F9B bug-controller \u63A5\u7EED\uFF0C\u518D\u8C03\u7528 `feat_flow_request({ linearAck: { prNumbers: [...] } })` \u786E\u8BA4\u56DE\u6267\uFF09\u4E0E\u7ED3\u679C\u6C47\u603B\u3002",
+              { allowDelivered: true }
+            );
+          } else if (name === "finish" && finishSub !== "close" && finishSub !== "reopen" && beforeSnap.phase === "delivered" && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "delivered" && afterView.deliveryReceipt?.pr?.number !== void 0 && Boolean(afterView.issue) && afterView.deliveryReceipt.steps.linearState !== "settled" && (afterView.deliveryReceipt.pr.number !== beforeSnap.view?.deliveryReceipt?.pr?.number || beforeSnap.view?.deliveryReceipt?.steps.linearState === "settled" || (afterView.deliveryReceipt.pendingLinearFollowUps?.length ?? 0) > 0)) {
+            const ackNums = [...afterView.deliveryReceipt.pendingLinearFollowUps?.map((p) => p.number) ?? []];
+            if (afterView.deliveryReceipt.metadataVerified !== true && !ackNums.includes(afterView.deliveryReceipt.pr.number)) {
+              ackNums.push(afterView.deliveryReceipt.pr.number);
+            }
+            const isFollowUpPr = afterView.deliveryReceipt.isFollowUp === true || (afterView.deliveryReceipt.pendingLinearFollowUps?.length ?? 0) > 0;
+            wakingStage = isFollowUpPr ? "\u2713 \u8DDF\u8FDB PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u5524\u9192 AI \u8865\u5145 Linear Integration PRs\u2026" : "\u2713 \u68C0\u6D4B\u5230 Linear \u5143\u6570\u636E\u5F85\u8865\u9F50\uFF0C\u6B63\u5728\u5524\u9192 AI \u6267\u884C MCP \u56DE\u5199\u2026";
+            scheduleWakeTurn(
+              ctx,
+              activeCtrl,
+              `post-followup:${afterSnap.runId}:${afterView.revision}`,
+              "feat-flow-post-delivery",
+              isFollowUpPr ? `\u8DDF\u8FDB PR #${afterView.deliveryReceipt.pr.number} (${afterView.deliveryReceipt.pr.url}) \u5F85\u5199\u5165 Linear\u3002\u8BF7\u8BFB\u53D6 ${afterView.issue} \u7684\u5F53\u524D description\uFF0C\u786E\u4FDD\u539F \`Dev Branch:\` \u4E0E \`Feature PR:\` \u5B58\u5728\u4E14\u4E0D\u88AB\u7BE1\u6539\uFF0C\u5728 \`Integration PRs:\` \u8FFD\u52A0\u5F85\u8865\u5199 PR \u94FE\u63A5\uFF0C\u5E76\u5728\u9A8C\u8BC1\u540E\u8C03\u7528 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ackNums)} } })\` \u786E\u8BA4\u5B8C\u6210\u3002` : `\u8BF7\u8BFB\u53D6 ${afterView.issue} \u7684\u5F53\u524D description\uFF0C\u65E0\u635F\u8865\u9F50 \`Dev Branch:\` \u4E0E \`Feature PR: ${afterView.deliveryReceipt.pr.url}\`\uFF08\u4E0D\u7BE1\u6539\u5DF2\u6709\u5185\u5BB9\u4E0E\u72B6\u6001\uFF09\uFF0C\u5E76\u5728\u9A8C\u8BC1\u540E\u8C03\u7528 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ackNums)} } })\` \u786E\u8BA4\u5B8C\u6210\u3002`,
               { allowDelivered: true }
             );
           } else if (name === "finish" && finishSub === "reopen" && (beforeSnap.view?.pendingGate?.kind === "delivery" || beforeSnap.phase === "delivery") && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "implementation" && !afterView?.pendingGate) {
@@ -16550,6 +17396,9 @@ ${cmd}`
       cancelAmendment: pi.zod.literal(true).optional().describe("Set true during amendment-approval when the user rejects the amendment and wants to restore the original plan."),
       cancelDelivery: pi.zod.literal(true).optional().describe("Set true while delivery gate is pending when the user requests code or doc changes before PR creation."),
       cancelKnowledge: pi.zod.literal(true).optional().describe("Set true during knowledge-approval when the user rejects or wants to revise the proposed knowledge diff."),
+      linearAck: pi.zod.object({
+        prNumbers: pi.zod.array(pi.zod.number().int().positive()).min(1)
+      }).strict().optional().describe("Acknowledge after verifying and writing Linear issue metadata/comments via Linear MCP for the listed PR numbers."),
       knowledgePath: pi.zod.string().min(1).optional(),
       knowledgeReason: pi.zod.string().min(1).optional(),
       knowledgeProposed: pi.zod.string().optional()
@@ -16570,15 +17419,16 @@ ${cmd}`
         issue: params.issue,
         cancelAmendment: params.cancelAmendment,
         cancelDelivery: params.cancelDelivery,
-        cancelKnowledge: params.cancelKnowledge
+        cancelKnowledge: params.cancelKnowledge,
+        linearAck: params.linearAck
       });
       const extraIntents = [params.task !== void 0, hasPropose].filter(Boolean).length;
       if (extraIntents > 0) {
         if (extraIntents !== 1 || providedIntents.length > 0) {
-          throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, or knowledgePath.");
+          throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, linearAck, or knowledgePath.");
         }
       } else if (!isAllowedIntentCombination(providedIntents)) {
-        throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, or knowledgePath.");
+        throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, linearAck, or knowledgePath.");
       }
       if (params.readyForDelivery === false) {
         throw new Error("readyForDelivery cannot be false; pass true or { summary } when ready.");
@@ -16677,6 +17527,8 @@ ${cmd}`
           intent = { kind: "delivery.cancel" };
         } else if (params.cancelKnowledge === true) {
           intent = { kind: "knowledge.cancel" };
+        } else if (params.linearAck !== void 0) {
+          intent = { kind: "linear.ack", prNumbers: params.linearAck.prNumbers };
         } else if (params.knowledgePath !== void 0) {
           if (!params.knowledgeReason || params.knowledgeProposed === void 0) {
             throw new Error("A knowledge correction needs knowledgePath, knowledgeReason and knowledgeProposed together.");

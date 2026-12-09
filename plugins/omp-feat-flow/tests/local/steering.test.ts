@@ -261,6 +261,9 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	expect(alignPrompt).toContain("goals, acceptance");
 	expect(alignPrompt).toContain("/feat-flow-sync");
 	expect(alignPrompt).toContain("/feat-flow-start reopen stash");
+	expect(alignPrompt).toContain("/packs/m/codebase-design/SKILL.md");
+	expect(alignPrompt).toContain("/packs/m/simplify/SKILL.md");
+	expect(alignPrompt).toContain("deletion test");
 	expect(alignPrompt).not.toContain("/skill:");
 	const optionalAlignPrompt = buildStagePrompt(baseView({
 		phase: "alignment",
@@ -351,6 +354,8 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 		},
 	}), undefined, "/packs/m");
 	expect(allDoneImplPrompt).toContain("readyForDelivery");
+	expect(allDoneImplPrompt).toContain("Simplify pass");
+	expect(implPrompt).toContain("/packs/m/simplify/SKILL.md");
 	expect(allDoneImplPrompt).toContain("independent CR");
 	expect(allDoneImplPrompt).toContain("self-test");
 
@@ -391,6 +396,10 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	expect(hardCutoffPrompt).toContain("HARD CONTEXT CUTOFF");
 	expect(hardCutoffPrompt).toContain("Do NOT attempt tests or git commits");
 	expect(deliveredPrompt).toContain("mcp__linear_save_comment");
+	expect(deliveredPrompt).toContain("mcp__linear_get_issue");
+	expect(deliveredPrompt).toContain("Dev Branch:");
+	expect(deliveredPrompt).toContain("Feature PR:");
+	expect(deliveredPrompt).toContain("Integration PRs:");
 	expect(deliveredPrompt).toContain("DESK-1328");
 	expect(deliveredPrompt).not.toContain("Architecture maintenance");
 	expect(deliveredPrompt).not.toContain("/feat-flow-finish close");
@@ -399,4 +408,30 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	const deliveredHighCtxPrompt = buildStagePrompt(baseView({ phase: "delivered", issue: "DESK-1328" }), { tokens: 80_000, contextWindow: 100_000, percent: 80 }, "/packs/m");
 	expect(deliveredHighCtxPrompt).toContain("[feat-flow · Delivered ·");
 	expect(deliveredHighCtxPrompt).not.toContain("HARD CONTEXT CUTOFF");
+	const followUpDeliveredPrompt = buildStagePrompt(baseView({
+		phase: "delivered",
+		issue: "DESK-1328",
+		branch: "feat/desk-1328-followup-1",
+		deliveryReceipt: {
+			expectedRemoteTip: null,
+			targetHead: "b".repeat(40),
+			repository: "acme/app",
+			branch: "feat/desk-1328-followup-1",
+			prBase: "staging",
+			steps: { push: "settled", pr: "settled", linearState: "not-started", linearComment: "not-started", prNumber: 20, prUrl: "https://github.com/acme/app/pull/20" },
+			pr: { number: 20, url: "https://github.com/acme/app/pull/20" },
+			isFollowUp: true,
+			originalBranch: "feat/desk-1328",
+			originalPrUrl: "https://github.com/acme/app/pull/10",
+		},
+	}), undefined, "/packs/m");
+	expect(followUpDeliveredPrompt).not.toContain("Dev Branch: feat/desk-1328-followup-1");
+	expect(followUpDeliveredPrompt).not.toContain("Feature PR: https://github.com/acme/app/pull/20");
+	expect(followUpDeliveredPrompt).toContain("feat/desk-1328");
+	expect(followUpDeliveredPrompt).toContain("https://github.com/acme/app/pull/10");
+	expect(followUpDeliveredPrompt).toContain("https://github.com/acme/app/pull/20");
+	expect(followUpDeliveredPrompt).toContain("Integration PRs:");
+	expect(followUpDeliveredPrompt).toContain("still pending");
+	expect(followUpDeliveredPrompt).toContain("if missing");
+	expect(followUpDeliveredPrompt).toContain("linearAck");
 });

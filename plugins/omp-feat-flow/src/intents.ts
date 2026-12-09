@@ -14,6 +14,7 @@ export const REQUEST_INTENT_KEYS = [
 	"cancelAmendment",
 	"cancelDelivery",
 	"cancelKnowledge",
+	"linearAck",
 ] as const;
 export type RequestIntentKey = typeof REQUEST_INTENT_KEYS[number];
 
@@ -49,4 +50,5 @@ export const STEERING_INTENT_HINTS = {
 	cancelAmendment: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[7]}: true })\``,
 	cancelDelivery: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[8]}: true })\``,
 	cancelKnowledge: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[9]}: true })\``,
+	linearAck: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[10]}: { prNumbers: [1] } })\``,
 } as const;

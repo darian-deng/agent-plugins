@@ -1,7 +1,10 @@
 import { existsSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { isFileLockHeld } from "@oh-my-pi/pi-utils/file-lock";
 import {
+	activeKernel,
 	effectOf,
+	isActionLockHeld,
 	READ_ONLY_SUBAGENTS,
 	resolveContainedWorktreePath,
 	type FlowRuntime,
@@ -1135,6 +1138,9 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			return rt.deny("subagent-read-only");
 		}
 		if (rt.subagentRunPhase === "delivered" && rt.subagentRunReadiness === "ready") {
+			if (rt.subagentRunDir && isFileLockHeld(join(rt.subagentRunDir, "action"))) {
+				return rt.deny("delivery-or-sync-in-flight");
+			}
 			if (call.toolName === "bash") {
 				const cmd = typeof call.input?.command === "string" ? call.input.command : "";
 				if (cmd && isRemoteGitOrGhCommand(cmd, undefined, 0, "delivered")) {
@@ -1150,7 +1156,7 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	}
 
 	if (call.toolName === "feat_flow_request") {
-		const live = rt.live?.kernel.inspect();
+		const live = activeKernel(rt)?.inspect();
 		if (live?.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
 		const usage = rt.host.contextUsage?.();
 		const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
@@ -1162,7 +1168,8 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		return { allow: true, reason: "allowed", runId: rt.live?.runId ?? "", revision: null, ownerEpoch: null };
 	}
 	if (!call.toolCallId) return rt.deny("unattributed-tool-call");
-	if (!rt.live) {
+	const kernel = activeKernel(rt);
+	if (!kernel) {
 		if (!rt.known && (rt.unavailable === "run-not-initialized" || rt.unavailable === "not-in-git-repository")) {
 			return { allow: true, reason: rt.unavailable, runId: "", revision: null, ownerEpoch: null };
 		}
@@ -1170,9 +1177,44 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		return rt.deny(rt.unavailable ?? "run-loading");
 	}
 
-	const initialView = rt.live.kernel.inspect();
+	const initialView = kernel.inspect();
+	if (!rt.live) {
+		if (initialView.phase === "delivered" && initialView.readiness === "ready") {
+			if (rt.syncOrFinishHoldingLock || isActionLockHeld(initialView)) {
+				return rt.deny("delivery-or-sync-in-flight");
+			}
+			if (call.toolName === "bash") {
+				const cmd = typeof call.input?.command === "string" ? call.input.command : "";
+				if (cmd && isRemoteGitOrGhCommand(cmd, undefined, 0, "delivered")) {
+					return {
+						allow: false,
+						reason: "delivered-remote-confirm-required",
+						runId: initialView.runId,
+						revision: initialView.revision,
+						ownerEpoch: initialView.ownerEpoch,
+					};
+				}
+			}
+			return {
+				allow: true,
+				reason: "allowed-post-delivery-observer",
+				runId: initialView.runId,
+				revision: initialView.revision,
+				ownerEpoch: initialView.ownerEpoch,
+			};
+		}
+		if (call.toolName.startsWith("mcp__") && rt.host.isReadOnlyMcpTool?.(call.toolName)) {
+			return { allow: true, reason: "allowed-readonly-mcp", runId: initialView.runId, revision: null, ownerEpoch: null };
+		}
+		if (effect === "spawn" && isReadOnlySubagentSpawn(call.input)) {
+			const reason = isStrictlyScoutSpawn(call.input) ? "allowed-scout" : "allowed-readonly-subagent";
+			return { allow: true, reason, runId: initialView.runId, revision: initialView.revision, ownerEpoch: initialView.ownerEpoch };
+		}
+		return rt.deny(initialView.phase === "delivered" ? (initialView.waitingReason ?? "recovery-not-ready") : "run-owned-elsewhere-readonly");
+	}
+
 	if (initialView.phase === "delivered") {
-		if (rt.syncOrFinishHoldingLock) {
+		if (rt.syncOrFinishHoldingLock || isActionLockHeld(initialView)) {
 			return rt.deny("delivery-or-sync-in-flight");
 		}
 		if (initialView.readiness !== "ready") {

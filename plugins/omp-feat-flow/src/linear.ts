@@ -33,7 +33,8 @@ export interface LinearCreateIssueInput {
 export interface LinearClient {
 	getIssue(identifier: string, marker: string): Promise<LinearIssue | null>;
 	describe(identifier: string): Promise<{ identifier: string; state: string; teamId: string; title?: string; description?: string } | null>;
-	updateIssue(identifier: string, change: { state: string; marker: string; prUrl?: string }): Promise<void>;
+	updateIssue(identifier: string, change: { state?: string; marker: string; prUrl?: string; branch?: string; isFollowUp?: boolean; originalBranch?: string; originalPrUrl?: string }): Promise<void>;
+	reconcileMetadata?(identifier: string, input: { prUrl?: string; branch?: string }): Promise<void>;
 	fetchTeams?(): Promise<{ viewerId: string; teams: LinearTeamSummary[] }>;
 	fetchTeamMetadata?(teamId: string): Promise<LinearTeamMetadata>;
 	findByOriginMarker?(teamId: string, originMarker: string): Promise<Array<{ id: string; identifier: string; url: string }>>;
@@ -54,6 +55,75 @@ export async function resolveLinearKey(): Promise<string | null> {
 	}
 }
 
+export function upsertBugControllerMetadata(
+	existingDescription: string,
+	input: {
+		devBranch?: string | undefined;
+		prUrl?: string | undefined;
+		isFollowUp?: boolean | undefined;
+		originalBranch?: string | undefined;
+		originalPrUrl?: string | undefined;
+	},
+): string {
+	const devBranch = (input.isFollowUp ? input.originalBranch : input.devBranch)?.trim() || "";
+	const featureTargetUrl = (input.isFollowUp ? input.originalPrUrl : input.prUrl)?.trim() || "";
+	const currentPrUrl = input.prUrl?.trim() || "";
+	const eol = existingDescription.includes("\r\n") ? "\r\n" : "\n";
+	const rawLines = existingDescription.split(/\r?\n/);
+	while (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") rawLines.pop();
+
+	const hasDevBranch = rawLines.some(line => /^\s*Dev Branch:\s*\S+\s*$/i.test(line));
+	let featurePrUrl: string | null = null;
+	let firstIntegrationLineIdx = -1;
+	const integrationUrls = new Set<string>();
+
+	for (let i = 0; i < rawLines.length; i += 1) {
+		const line = rawLines[i]!;
+		if (!featurePrUrl && /^\s*(?:Feature|Requirement) PR\s*:/i.test(line)) {
+			const m = /https:\/\/github\.com\/[^\s)>]+/i.exec(line);
+			if (m) featurePrUrl = m[0];
+		} else if (/^\s*Integration PRs?\s*:/i.test(line)) {
+			if (firstIntegrationLineIdx === -1) firstIntegrationLineIdx = i;
+			const matches = line.match(/https:\/\/github\.com\/[^\s)>]+/gi) ?? [];
+			for (const u of matches) integrationUrls.add(u);
+		}
+	}
+
+	const nextLines = [...rawLines];
+	const appended: string[] = [];
+	let lineEdited = false;
+
+	if (devBranch && !hasDevBranch) {
+		appended.push(`Dev Branch: ${devBranch}`);
+	}
+
+	const resolvedFeaturePrUrl = featurePrUrl ?? (featureTargetUrl || null);
+	if (featureTargetUrl && !featurePrUrl) {
+		appended.push(`Feature PR: ${featureTargetUrl}`);
+	}
+
+	if (currentPrUrl && currentPrUrl !== resolvedFeaturePrUrl && !integrationUrls.has(currentPrUrl)) {
+		integrationUrls.add(currentPrUrl);
+		if (firstIntegrationLineIdx >= 0) {
+			const baseLine = nextLines[firstIntegrationLineIdx]!;
+			nextLines[firstIntegrationLineIdx] = /\s$/.test(baseLine)
+				? `${baseLine}${currentPrUrl}`
+				: `${baseLine} ${currentPrUrl}`;
+			lineEdited = true;
+		} else {
+			appended.push(`Integration PRs: ${currentPrUrl}`);
+		}
+	}
+
+	if (!lineEdited && appended.length === 0) {
+		return existingDescription;
+	}
+	if (appended.length > 0) {
+		if (nextLines.length > 0 && nextLines[nextLines.length - 1] !== "") nextLines.push("");
+		nextLines.push(...appended);
+	}
+	return `${nextLines.join(eol)}${eol}`;
+}
 export function linearClient(key: string): LinearClient {
 	const authKey = key.trim();
 	const call = async (query: string, variables: Record<string, unknown> = {}): Promise<Record<string, unknown>> => {
@@ -138,24 +208,54 @@ export function linearClient(key: string): LinearClient {
 		async updateIssue(identifier, change) {
 			const issue = await read(identifier);
 			if (!issue) throw new Error(`${identifier} is not readable`);
-			const stateId = issue.teamStates.find(state => state.name === change.state)?.id;
-			if (!stateId) throw new Error(`the issue team has no state named ${change.state}`);
-			if (issue.state !== change.state) {
+			const stateId = change.state !== undefined
+				? issue.teamStates.find(state => state.name === change.state)?.id
+				: undefined;
+			if (change.state !== undefined && !stateId) throw new Error(`the issue team has no state named ${change.state}`);
+			const nextDescription = upsertBugControllerMetadata(issue.description, {
+				devBranch: change.branch,
+				prUrl: change.prUrl,
+				isFollowUp: change.isFollowUp,
+				originalBranch: change.originalBranch,
+				originalPrUrl: change.originalPrUrl,
+			});
+			const needsState = Boolean(stateId && issue.state !== change.state);
+			const needsDescription = nextDescription !== issue.description;
+			if (needsState || needsDescription) {
+				const updateInput: Record<string, unknown> = {
+					...(needsState ? { stateId } : {}),
+					...(needsDescription ? { description: nextDescription } : {}),
+				};
 				const updated = await call(
 					`mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }`,
-					{ id: issue.id, input: { stateId } },
+					{ id: issue.id, input: updateInput },
 				) as { issueUpdate?: { success?: boolean } };
 				if (!updated.issueUpdate?.success) throw new Error(`Linear issueUpdate did not succeed for ${identifier}`);
 			}
-			// Append delivery marker as an idempotent comment so concurrent human edits to issue.description are never clobbered.
+			// Append delivery marker as an idempotent comment while keeping human description intact above metadata lines.
 			const alreadyCommented = issue.comments.some(body => hasDeliveryMarker(body, change.marker));
 			if (!alreadyCommented) {
 				const prSuffix = change.prUrl ? ` · PR: ${change.prUrl}` : "";
 				const commentRes = await call(
 					`mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`,
-					{ input: { issueId: issue.id, body: `Delivered via \`${change.marker}\` (moved to **${change.state}**${prSuffix}).` } },
+					{ input: { issueId: issue.id, body: `Delivered via \`${change.marker}\` (${change.state ? `moved to **${change.state}**` : "follow-up PR recorded"}${prSuffix}).` } },
 				) as { commentCreate?: { success?: boolean } };
 				if (!commentRes.commentCreate?.success) throw new Error(`Linear commentCreate did not succeed for ${identifier}`);
+			}
+		},
+		async reconcileMetadata(identifier, input) {
+			const issue = await read(identifier);
+			if (!issue) throw new Error(`${identifier} is not readable`);
+			const nextDescription = upsertBugControllerMetadata(issue.description, {
+				devBranch: input.branch,
+				prUrl: input.prUrl,
+			});
+			if (nextDescription !== issue.description) {
+				const updated = await call(
+					`mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }`,
+					{ id: issue.id, input: { description: nextDescription } },
+				) as { issueUpdate?: { success?: boolean } };
+				if (!updated.issueUpdate?.success) throw new Error(`Linear issueUpdate did not succeed for ${identifier}`);
 			}
 		},
 		async fetchTeams() {

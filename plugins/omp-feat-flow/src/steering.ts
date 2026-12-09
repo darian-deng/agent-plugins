@@ -18,6 +18,7 @@ export interface StageWidgetStatus {
 	runningCommand?: "approve" | "finish" | "finishReopen" | "sync" | "reopen" | null;
 	wakingStage?: string | null;
 	helperProgress?: string | null;
+	isObserver?: boolean;
 }
 
 export interface StageWidgetView {
@@ -148,7 +149,12 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 	} else if (view.phase === "delivery") {
 		line2 = "⏳ 正在同步主分支、检查架构保养并创建 GitHub PR…";
 	} else {
-		line2 = "✅ 已交付（PR 已创建，可继续对话、跑 CI 或修改并推送）";
+		line2 = status?.isObserver
+			? "✅ 已交付（协同会话：可自由解 bug，支持 /feat-flow-sync 与 /feat-flow-finish）"
+			: "✅ 已交付（PR 已创建，可继续对话、跑 CI 或修改并推送）";
+	}
+	if (status?.isObserver && (view.phase !== "delivered" || view.readiness !== "ready") && !status.runningCommand && !status.helperProgress && !status.wakingStage) {
+		line2 = `🔒 只读观察者（主会话运行中：${view.phase} · ${view.readiness}；交付完成后自动解锁）`;
 	}
 
 	return { lines: [line1, line2] };
@@ -182,7 +188,12 @@ function readAlignmentSummaryForBrief(view: RunView): string[] {
 	}
 }
 
-export function buildRecoveryBrief(view: RunView, gitSnap: GitRecoverySnapshot, packDir: string | null): string {
+export function buildRecoveryBrief(
+	view: RunView,
+	gitSnap: GitRecoverySnapshot,
+	packDir: string | null,
+	options?: { isObserver?: boolean },
+): string {
 	const decided = view.grilling?.decided.map(d => `- ${d.category}: ${d.answer}`).join("\n") || "- (none)";
 	const open = view.grilling?.open ?? [];
 	const slices = view.plan?.slices.map(s => {
@@ -191,8 +202,14 @@ export function buildRecoveryBrief(view: RunView, gitSnap: GitRecoverySnapshot, 
 		return `${mark} ${s.id}${extra} — ${s.behavior} | test: ${s.test}`;
 	}).join("\n") || "(no plan yet)";
 
+	const roleLine = options?.isObserver
+		? (view.phase === "delivered" && view.readiness === "ready"
+			? "Session Role: Post-Delivery Collaborator (feat-flow finished; worktree unlocked for bug fixes; /feat-flow-sync & /feat-flow-finish available)"
+			: `Session Role: Read-Only Observer (another active session owns this run; writes & mutating bash are locked until finished)`)
+		: null;
 	const lines = [
 		`=== feat-flow Recovery Brief (${view.runId} r${view.revision}) ===`,
+		...(roleLine ? [roleLine] : []),
 		`Phase: ${view.phase} | Readiness: ${view.readiness}${view.waitingReason ? ` (${view.waitingReason})` : ""}`,
 		`Issue: ${view.issue ?? "unbound"} | Branch: ${view.branch} -> ${view.git.prBase} | HEAD: ${gitSnap.head.slice(0, 12)}`,
 		...(view.initialTask ? [`Initial Requirement: ${view.initialTask}`] : []),
@@ -204,6 +221,19 @@ export function buildRecoveryBrief(view: RunView, gitSnap: GitRecoverySnapshot, 
 	];
 	if (open.length > 0) lines.push(`Open Boundaries: ${open.join(", ")}`);
 	lines.push(...readAlignmentSummaryForBrief(view));
+	const artifactLines: string[] = [];
+	if (view.techDesignHtmlPath) artifactLines.push(`- Tech Design HTML: ${view.techDesignHtmlPath}`);
+	if (view.alignmentDocPath) artifactLines.push(`- Alignment Doc JSON: ${view.alignmentDocPath}`);
+	if (view.deliveryReceipt?.pr) {
+		artifactLines.push(`- Delivered PR: #${view.deliveryReceipt.pr.number} (${view.deliveryReceipt.pr.url})`);
+	}
+	if (view.deliveryReceipt?.originalPrUrl && view.deliveryReceipt.originalPrUrl !== view.deliveryReceipt.pr?.url) {
+		artifactLines.push(`- Original Feature PR: ${view.deliveryReceipt.originalPrUrl} (branch: ${view.deliveryReceipt.originalBranch ?? view.branch})`);
+	}
+	for (const p of view.deliveryReceipt?.pendingLinearFollowUps ?? []) {
+		artifactLines.push(`- Follow-up PR (pending Linear): #${p.number} (${p.url})`);
+	}
+	if (artifactLines.length > 0) lines.push("", "Artifacts & Delivery:", ...artifactLines);
 	lines.push("", "Slices:", slices);
 	if (gitSnap.logOneline.length > 0) lines.push("", "Commits on branch:", ...gitSnap.logOneline.slice(0, 15));
 	if (gitSnap.dirtyFiles.length > 0) lines.push("", "Uncommitted changes:", ...gitSnap.dirtyFiles.slice(0, 20));
@@ -224,6 +254,46 @@ export function buildRecoveryBrief(view: RunView, gitSnap: GitRecoverySnapshot, 
 	return lines.join("\n");
 }
 
+export function buildParentContextBrief(view: RunView): string {
+	const decided = view.grilling?.decided.map(d => `- ${d.category}: ${d.answer}`).join("\n") || "- (none)";
+	const lines = [
+		`=== feat-flow Parent Feature Context (${view.runId} r${view.revision}) ===`,
+		"Context Mode: Independent worktree referencing parent feat-flow run (NO feat-flow workflow locks active here).",
+		`Parent Issue: ${view.issue ?? "unbound"} | Parent Branch: ${view.branch} -> ${view.git.prBase}`,
+		...(view.initialTask ? [`Parent Requirement: ${view.initialTask}`] : []),
+		`Approved Scope: ${view.approvedScope?.scope ?? "(not yet approved)"}`,
+		"",
+		"Parent Decided Boundaries:",
+		decided,
+		...readAlignmentSummaryForBrief(view),
+	];
+	const artifactLines: string[] = [];
+	if (view.techDesignHtmlPath) artifactLines.push(`- Tech Design HTML: ${view.techDesignHtmlPath}`);
+	if (view.alignmentDocPath) artifactLines.push(`- Alignment Doc JSON: ${view.alignmentDocPath}`);
+	if (view.deliveryReceipt?.pr) {
+		artifactLines.push(`- Parent Delivered PR: #${view.deliveryReceipt.pr.number} (${view.deliveryReceipt.pr.url})`);
+	}
+	if (view.deliveryReceipt?.originalPrUrl && view.deliveryReceipt.originalPrUrl !== view.deliveryReceipt.pr?.url) {
+		artifactLines.push(`- Original Feature PR: ${view.deliveryReceipt.originalPrUrl} (branch: ${view.deliveryReceipt.originalBranch ?? view.branch})`);
+	}
+	if (artifactLines.length > 0) lines.push("", "Parent Artifacts & PRs:", ...artifactLines);
+	return lines.join("\n");
+}
+
+export function buildParentContextPrompt(view: RunView): string {
+	const refs = [
+		...(view.techDesignHtmlPath ? [`Tech Design HTML: ${view.techDesignHtmlPath}`] : []),
+		...(view.alignmentDocPath ? [`Alignment Doc JSON: ${view.alignmentDocPath}`] : []),
+		...(view.deliveryReceipt?.pr ? [`Delivered PR: ${view.deliveryReceipt.pr.url}`] : []),
+	];
+	return [
+		`[feat-flow · Parent Feature Reference · ${view.issue ?? view.runId}]`,
+		`This is an independent worktree referencing parent feat-flow run \`${view.runId}\` (${view.worktree}).`,
+		"No feat-flow workflow locks apply in this worktree — all tools, git branches, and PR creation are unrestricted.",
+		...(refs.length > 0 ? [`Parent docs & PR: ${refs.join(" | ")}`] : []),
+	].join("\n");
+}
+
 function jitCommandGuidance(view: RunView): string {
 	const prBase = view.git.prBase;
 	const hasNonDeliveryGate = Boolean(view.pendingGate && view.pendingGate.kind !== "delivery");
@@ -239,24 +309,69 @@ function jitCommandGuidance(view: RunView): string {
 	].join("\n");
 }
 
-export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined, packDir: string | null): string {
+export function buildStagePrompt(
+	view: RunView,
+	usage: ContextUsage | undefined,
+	packDir: string | null,
+	options?: { isObserver?: boolean },
+): string {
 	const pct = usage ? `${Math.round(usage.percent)}%` : "unknown";
 	const methodFile = (name: string, file = "SKILL.md") => (packDir ? join(packDir, name, file) : `resources/skills/${name}/${file}`);
 	const gateKind = view.pendingGate?.kind ?? view.gateToken?.kind;
 	const jit = jitCommandGuidance(view);
+	if (options?.isObserver && !(view.phase === "delivered" && view.readiness === "ready")) {
+		const docRefs = [
+			...(view.techDesignHtmlPath ? [`Tech Design HTML: ${view.techDesignHtmlPath}`] : []),
+			...(view.alignmentDocPath ? [`Alignment Doc JSON: ${view.alignmentDocPath}`] : []),
+			...(view.issue ? [`Linear Issue: ${view.issue}`] : []),
+		];
+		return [
+			`[feat-flow · Read-Only Observer · ${view.runId} · ctx ${pct}]`,
+			`This worktree belongs to an active feat-flow run (${view.phase} / ${view.readiness}) currently owned by another session.`,
+			"This observer session is strictly READ-ONLY: repo writes, mutating `bash`/`eval`, mutating `mcp__*` calls, `feat_flow_request`, and non-read-only subagents are locked until `/feat-flow-finish` completes (or the owner session closes and this session takes over via `/feat-flow-start`).",
+			"Read-only tools (`read`, `grep`, `glob`, `ls`, read-only `lsp`/`mcp__*`, and read-only `scout`/review subagents) are open to inspect code and architecture.",
+			...(docRefs.length > 0 ? [docRefs.join(" | ")] : []),
+		].join("\n");
+	}
 
 	if (view.phase === "delivered") {
 		const linearDone = view.deliveryReceipt?.steps.linearState === "settled" && view.deliveryReceipt?.steps.linearComment === "settled";
-		const prHint = view.deliveryReceipt?.pr ? `PR #${view.deliveryReceipt.pr.number} (${view.deliveryReceipt.pr.url})` : "PR delivered";
+		const prUrl = view.deliveryReceipt?.pr?.url;
+		const isFollowUp = view.deliveryReceipt?.isFollowUp === true;
+		const originalBranch = view.deliveryReceipt?.originalBranch ?? view.branch;
+		const originalPrUrl = view.deliveryReceipt?.originalPrUrl;
+		const pendingFollowUpList = view.deliveryReceipt?.pendingLinearFollowUps ?? [];
+		const primaryNumber = view.deliveryReceipt?.pr?.number;
+		const primaryUnverified = primaryNumber !== undefined && view.deliveryReceipt?.metadataVerified !== true;
+		const pendingAckNumbers = [...pendingFollowUpList.map(p => p.number)];
+		if (primaryUnverified && !pendingAckNumbers.includes(primaryNumber)) {
+			pendingAckNumbers.push(primaryNumber);
+		}
+		const integrationTargetsList = pendingFollowUpList.map(p => p.url);
+		if (isFollowUp && primaryUnverified && prUrl && !integrationTargetsList.includes(prUrl)) {
+			integrationTargetsList.push(prUrl);
+		}
+		const integrationPrTargets = integrationTargetsList.length > 0
+			? integrationTargetsList.join(" ")
+			: (prUrl ?? "<follow_up_pr_url>");
+		const prHint = view.deliveryReceipt?.pr ? `PR #${view.deliveryReceipt.pr.number} (${prUrl})` : "PR delivered";
+		const bugControllerLines = isFollowUp
+			? `ensure \`Dev Branch: ${originalBranch}\` and \`Feature PR: ${originalPrUrl ?? "<original_pr_url>"}\` exist if missing (NEVER replace existing ones or add a second \`Dev Branch:\` / \`Feature PR:\`), and add/append ${integrationPrTargets} under \`Integration PRs:\``
+			: prUrl
+				? `\`Dev Branch: ${view.branch}\` (keep one unique branch line), \`Feature PR: ${prUrl}\` (keep 1 original PR URL; only add/append \`Integration PRs: <url>\` when a real follow-up or downstream integration PR exists)`
+				: `\`Dev Branch: ${view.branch}\` and \`Feature PR: <pr_url>\` (or \`Integration PRs:\` for follow-up PRs)`;
+		const ackHint = pendingAckNumbers.length > 0
+			? ` Finally verify via \`mcp__linear_get_issue\` and acknowledge via \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(pendingAckNumbers)} } })\` so the pending queue clears.`
+			: "";
 		return [
 			`[feat-flow · Delivered · ${view.runId} · ctx ${pct}]`,
-			`Delivery finished (${prHint}). Workflow locks are retired: \`bash\` (CI triggers, builds, scripts), \`edit\`/\`write\`, subagents, and all \`mcp__*\` tools are unrestricted for follow-up tasks.`,
+			`Delivery finished (${prHint}). Workflow locks are retired for both main and subagent sessions: \`bash\` (CI triggers, builds, scripts), \`edit\`/\`write\`, subagents, and all \`mcp__*\` tools are unrestricted for follow-up tasks. \`/feat-flow-sync\` (rebase onto latest \`${view.git.prBase}\`) and \`/feat-flow-finish\` (push update or create follow-up PR) remain available.`,
 			view.issue
 				? (linearDone
-					? `Linear (${view.issue}): already updated by host during delivery — do not duplicate.`
-					: `Linear (${view.issue}): if wrap-up is still pending (or after follow-up verification/CI completes as requested), use \`mcp__linear_save_comment\` / \`mcp__linear_save_issue\` as appropriate.`)
+					? `Linear (${view.issue}): updated by host during delivery — do not duplicate. (Parent description carries ${bugControllerLines} for bug-controller routing.)`
+					: `Linear (${view.issue}): Linear backwrite is still pending (MCP mode, missing credential, or API write failed — do NOT assume host updated it). First call \`mcp__linear_get_issue\` on \`${view.issue}\` to read its current \`description\`, preserve ALL existing content, and ${bugControllerLines} cleanly at the bottom via \`mcp__linear_save_issue\` (also setting \`state\` / \`links\` when appropriate), plus post a concise PR comment via \`mcp__linear_save_comment\` if no delivery/follow-up comment for this PR exists yet.${ackHint} Do this right now at finish so bug-controller can route child bugs immediately regardless of merge/QA timing.`)
 				: "Linear: unbound.",
-			"Post-delivery remote PR/push rule: if the developer asks for further code adjustments and wants to push to remote, ALWAYS confirm with the developer before pushing (or guide them / run `/feat-flow-finish`). If the delivered PR is still `OPEN`, ask whether to push to update it; if the delivered PR is already `MERGED` (or `CLOSED`), explicitly inform them that pushing cannot modify the merged PR and will create a NEW PR.",
+			`Post-delivery push & follow-up PR rule: (1) Prefer guiding or running \`/feat-flow-finish\` once follow-up fixes are committed — it checks whether the delivered PR is OPEN (pushes to update it) or MERGED/CLOSED (creates a \`-followup-N\` branch from latest \`${view.git.prBase}\`, opens a new PR, and records it under Linear \`Integration PRs:\`). (2) If running \`git push\` or \`gh pr create\` directly via \`bash\`, do NOT ask a duplicate \`ask\` confirmation first — the feat-flow host guard will prompt the user once natively (if the delivered PR is already MERGED/CLOSED, tell the user upfront that pushing cannot modify the merged PR and a new PR is needed).`,
 		].join("\n");
 	}
 
@@ -316,12 +431,20 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 				: linearMode === "optional"
 					? `Linear issue: unbound (mode: optional). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or skip (\`/feat-flow-approve\` skips issue creation in optional mode; you can bind an ID later via \`/feat-flow-start <ID>\`), then record any existing ID with ${STEERING_INTENT_HINTS.issue}.`
 					: `Linear issue: unbound (mode: required). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or create a new one on \`/feat-flow-approve\`, then record any existing ID with ${STEERING_INTENT_HINTS.issue}.`;
+		const hasPackMethod = (name: string) => !packDir || !existsSync(packDir) || existsSync(join(packDir, name, "SKILL.md"));
+		const alignMethodRefs = [
+			methodFile("grilling"),
+			methodFile("domain-modeling"),
+			...(hasPackMethod("codebase-design") ? [methodFile("codebase-design")] : []),
+			...(hasPackMethod("simplify") ? [methodFile("simplify")] : []),
+		];
 		return [
 			`[feat-flow · Align Stage · ${view.runId} · ctx ${pct}]`,
 			...(view.initialTask ? [`Requirement goal: ${view.initialTask}`] : []),
 			issueHint,
 			"Repo writes and `bash`/`eval` are CLOSED in alignment. Read-only tools (`read`/`grep`/`glob`/read-only MCP), read-only/review/vision subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`) + `wait`, and `write` to `local://<name>.md` standalone scratch docs are OPEN.",
-			`Method reference (read on demand, private pack): ${methodFile("grilling")} and ${methodFile("domain-modeling")}.`,
+			`Method reference (read on demand, private pack): ${alignMethodRefs.join(", ")}.`,
+			"Design for simplicity & reuse: search existing repo helpers/modules before proposing new files or abstractions; apply the deletion test (reject single-caller pass-through wrappers, speculative options, and duplicate conventions).",
 			`Open boundaries (${open.length}): ${open.join(", ") || "none"}.`,
 			`Ask focused \`ask\` rounds with recommendations without re-asking decided items. Record settled GLOSSARY/ADR updates via ${STEERING_INTENT_HINTS.knowledge}.`,
 			`Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} with unused fields set to null (do NOT pass \`task\` or \`prdPath\` alongside \`boundaries\`/\`plan\`, write alignmentDoc prose and diagram node/edge labels in the user's conversation language, and never write temp JSON files).`,
@@ -389,14 +512,15 @@ export function buildStagePrompt(view: RunView, usage: ContextUsage | undefined,
 			].join("\n");
 		}
 		const nextSlice = activeSlice(view);
-		const preDeliverySteps = `All slices are done. Ensure clean git tree and run final tests on current HEAD, then call ${STEERING_INTENT_HINTS.readyForDelivery} — it runs independent CR (+ sec/perf if enabled) first; once CR passes, use \`ask\` to check whether the developer's self-test passed (or can be skipped) before opening the delivery gate.`;
+		const hasSimplifyMethod = !packDir || !existsSync(packDir) || existsSync(join(packDir, "simplify", "SKILL.md"));
+		const preDeliverySteps = `All slices are done. First run a Simplify pass over your \`git diff\` (Reuse: replace reimplemented helpers with existing repo utilities; Quality: delete single-use pass-through abstractions, dead code, and speculative options; Efficiency: drop redundant work/allocations), re-run final tests on current HEAD and ensure a clean git tree, then call ${STEERING_INTENT_HINTS.readyForDelivery} — it runs independent CR (+ sec/perf if enabled) first; once CR passes, use \`ask\` to check whether the developer's self-test passed (or can be skipped) before opening the delivery gate.`;
 		return [
 			`[feat-flow · Implement Stage · ${view.runId} · ctx ${pct}]`,
-			`Autonomous serial TDD loop (read ${methodFile("tdd")} and ${methodFile("tdd", "tests.md")}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
+			`Autonomous serial TDD loop (read ${methodFile("tdd")}, ${methodFile("tdd", "tests.md")}${hasSimplifyMethod ? `, and ${methodFile("simplify")}` : ""}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
 			nextSlice
 				? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}`
 				: preDeliverySteps,
-			`After each slice passes tests and is committed cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate} and immediately advance to the next slice without stopping to ask.`,
+			`After each slice passes tests, run a quick simplify check (reuse existing helpers, remove duplication/wrappers/dead code, keep tests green), commit cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate}, and immediately advance to the next slice without stopping to ask.`,
 			`Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command — edit directly and use normal chat/\`ask\` if user tradeoffs arise. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if the user explicitly decides to revise a prior boundary/decision/scope mid-implementation, do NOT refuse — explain risks first, then submit updated \`boundaries\` (+ \`signals\`, optional \`proposalScope\`/\`amendPlan\`) in \`feat_flow_request\` for one-click inline confirmation without losing completed slices.`,
 			"Workflow guard: do NOT run `git push` on your own unless the user explicitly asks to push this feature branch for intermediate CI/preview; `gh pr` and pushing to `prBase`/`main`/`--force` stay blocked (delivery runs via `/feat-flow-finish`).",
 			jit,

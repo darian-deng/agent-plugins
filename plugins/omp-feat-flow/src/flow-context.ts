@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { stat as statPath } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
+import { isFileLockHeld, tryAcquireFileLock, type FileLockHandle } from "@oh-my-pi/pi-utils/file-lock";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ContextUsage, ModelRegistry } from "@oh-my-pi/pi-coding-agent";
 import {
@@ -20,6 +21,7 @@ import {
 import type { AvailableModelChoice, OnboardingUI } from "./onboarding";
 import type { AlignmentDocument, RequirementProfile } from "./profile";
 import {
+	locateParentContext,
 	locateRun,
 	openRun,
 	readRunState,
@@ -69,6 +71,7 @@ export interface NativeLifecycleEvent {
 
 export interface RecoveryProjection {
 	located: boolean;
+	isOwner: boolean;
 	reason: string | null;
 	runId: string | null;
 	revision: number | null;
@@ -257,11 +260,14 @@ export function resolveContainedWorktreePath(worktree: string, candidatePath: st
 export interface FlowRuntime {
 	readonly host: NativeHost;
 	live: { kernel: RunKernel; binding: HostBinding; runId: string } | null;
+	observed: { kernel: RunKernel; repo: PreparedWorktree; runId: string; binding: HostBinding } | null;
+	parentContext: { kernel: RunKernel; repo: PreparedWorktree; runId: string } | null;
 	known: { repo: PreparedWorktree; runId: string } | null;
 	cachedUserConfig: UserConfigV1 | null;
 	cachedPack: MaterializedMethodPack | null;
 	subagentInFeatFlow: boolean | null;
-	subagentRunPhase: "alignment" | "implementation" | "delivery" | "delivered" | null;
+	subagentRunDir: string | null;
+	subagentRunPhase: string | null;
 	subagentRunReadiness: "ready" | "blocked" | null;
 	subagentCheckedCwd: string | null;
 	cachedReadModels: Map<string, AlignmentReadModel>;
@@ -269,6 +275,7 @@ export interface FlowRuntime {
 	loading: Promise<void> | null;
 	unavailable: string | null;
 	disposed: boolean;
+	lifecycleEpoch: number;
 	needsRecoveryBrief: boolean;
 	activeWriteToolsInFlight: Set<string>;
 	activeAsyncWriteJobs: Set<string>;
@@ -296,10 +303,13 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 	const rt: FlowRuntime = {
 		host,
 		live: null,
+		parentContext: null,
+		observed: null,
 		known: null,
 		cachedUserConfig: safeCfg.ok ? safeCfg.config : null,
 		cachedPack: null,
 		subagentInFeatFlow: null,
+		subagentRunDir: null,
 		subagentRunPhase: null,
 		subagentRunReadiness: null,
 		subagentCheckedCwd: null,
@@ -308,6 +318,7 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 		loading: null,
 		unavailable: null,
 		disposed: false,
+		lifecycleEpoch: 0,
 		needsRecoveryBrief: false,
 		activeWriteToolsInFlight: new Set<string>(),
 		activeAsyncWriteJobs: new Set<string>(),
@@ -391,15 +402,18 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 				const located = locateRun(loc);
 				rt.subagentInFeatFlow = located !== null;
 				if (located) {
-					const state = readRunState(join(located.repo.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"));
+					rt.subagentRunDir = join(located.repo.commonDir, "omp-feat-flow", "runs", located.runId);
+					const state = readRunState(join(rt.subagentRunDir, "state.json"));
 					rt.subagentRunPhase = state?.phase ?? null;
 					rt.subagentRunReadiness = state?.readiness ?? null;
 				} else {
+					rt.subagentRunDir = null;
 					rt.subagentRunPhase = null;
 					rt.subagentRunReadiness = null;
 				}
 			} catch {
 				rt.subagentInFeatFlow = false;
+				rt.subagentRunDir = null;
 				rt.subagentRunPhase = null;
 				rt.subagentRunReadiness = null;
 			}
@@ -410,8 +424,9 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 				rt.unavailable = "subagent-context";
 				return rt.checkSubagentWorkspace();
 			}
-			if (rt.live || rt.unavailable || rt.disposed) return null;
+			if (rt.live || rt.observed || rt.parentContext || rt.unavailable || rt.disposed) return null;
 			rt.loading ??= (async () => {
+				const loadEpoch = rt.lifecycleEpoch;
 				let location: RepositoryLocation;
 				try {
 					location = await inspectRepository(host.cwd());
@@ -429,17 +444,34 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 					const located = direct ?? (rt.known && rt.known.repo.worktree === location.repo ? rt.known : null);
 					if (!located) {
 						rt.unavailable = "run-not-initialized";
+						const parent = locateParentContext(location, process.env.OMP_FEAT_FLOW_PARENT_RUN);
+						if (parent) {
+							try {
+								const binding: HostBinding = { processInstanceId: host.processInstanceId, sessionId: host.sessionId(), contextEpoch: 0 };
+								const parentKernel = await openRun({
+									repo: parent.repo, runId: parent.runId, buildId: host.buildId, mode: "inspect", binding,
+								});
+								if (!rt.disposed && rt.lifecycleEpoch === loadEpoch) {
+									rt.parentContext = { kernel: parentKernel, repo: parent.repo, runId: parent.runId };
+									rt.needsRecoveryBrief = true;
+								}
+							} catch {
+								rt.parentContext = null;
+							}
+						}
 						return;
 					}
 					const binding: HostBinding = { processInstanceId: host.processInstanceId, sessionId, contextEpoch: 0 };
 					const kernel = await openRun({
 						repo: located.repo, runId: located.runId, buildId: host.buildId, mode: "owner", binding,
 					});
-					if (rt.disposed) {
+					if (rt.disposed || rt.lifecycleEpoch !== loadEpoch) {
 						await kernel.dispose();
 						return;
 					}
 					rt.live = { kernel, binding, runId: located.runId };
+					rt.observed = null;
+					rt.parentContext = null;
 					rt.known = { repo: located.repo, runId: located.runId };
 					const view = kernel.inspect();
 					await rt.ensurePack(located.repo.commonDir, view.methodDigest).catch(() => {
@@ -447,7 +479,30 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 					});
 					rt.needsRecoveryBrief = true;
 				} catch (error) {
-					rt.unavailable = error instanceof RunBusyError ? "run-owned-elsewhere" : "run-state-unavailable";
+					if (error instanceof RunBusyError) {
+						rt.unavailable = "run-owned-elsewhere";
+						try {
+							const located = locateRun(location) ?? (rt.known && rt.known.repo.worktree === location.repo ? rt.known : null);
+							if (located) {
+								const binding: HostBinding = { processInstanceId: host.processInstanceId, sessionId: host.sessionId(), contextEpoch: 0 };
+								const obsKernel = await openRun({
+									repo: located.repo, runId: located.runId, buildId: host.buildId, mode: "inspect", binding,
+								});
+								if (!rt.disposed && rt.lifecycleEpoch === loadEpoch) {
+									rt.observed = { kernel: obsKernel, repo: located.repo, runId: located.runId, binding };
+									rt.known = { repo: located.repo, runId: located.runId };
+									await rt.ensurePack(located.repo.commonDir, obsKernel.inspect().methodDigest).catch(() => {
+										rt.cachedPack = null;
+									});
+									rt.needsRecoveryBrief = true;
+								}
+							}
+						} catch {
+							rt.observed = null;
+						}
+					} else {
+						rt.unavailable = "run-state-unavailable";
+					}
 				}
 			})();
 			return rt.loading;
@@ -470,13 +525,25 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 					readModelDigest?: string;
 				};
 				if (!parsed.doc || !parsed.profile || !parsed.meta) return undefined;
+				const expectedPendingDigest = view.pendingAmendment?.candidate.digest === cand.digest
+					? view.pendingAmendment.readModelDigest
+					: undefined;
+				const matchesExpected = (digest: string) =>
+					(!parsed.readModelDigest || parsed.readModelDigest === digest)
+					&& (!expectedPendingDigest || expectedPendingDigest === digest);
 				const rebuilt = buildAlignmentReadModel(parsed.doc, parsed.profile, parsed.meta);
-				if (parsed.readModelDigest && parsed.readModelDigest !== rebuilt.digest) return undefined;
-				if (view.pendingAmendment?.readModelDigest && view.pendingAmendment.readModelDigest !== rebuilt.digest) {
-					return undefined;
+				if (matchesExpected(rebuilt.digest)) {
+					rt.cachedReadModels.set(cand.digest, rebuilt);
+					return rebuilt;
 				}
-				rt.cachedReadModels.set(cand.digest, rebuilt);
-				return rebuilt;
+				if (parsed.meta.projectionVersion === undefined) {
+					const legacyV1 = buildAlignmentReadModel(parsed.doc, parsed.profile, { ...parsed.meta, projectionVersion: 1 });
+					if (matchesExpected(legacyV1.digest)) {
+						rt.cachedReadModels.set(cand.digest, legacyV1);
+						return legacyV1;
+					}
+				}
+				return undefined;
 			} catch {
 				return undefined;
 			}
@@ -545,24 +612,41 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 	return rt;
 }
 
+export function activeKernel(rt: FlowRuntime): RunKernel | null {
+	return rt.live?.kernel ?? rt.observed?.kernel ?? null;
+}
+
+export function isActionLockHeld(view: Pick<RunView, "commonDir" | "runId">): boolean {
+	return isFileLockHeld(join(view.commonDir, "omp-feat-flow", "runs", view.runId, "action"));
+}
+
 export async function withDeliveryOrSyncLock<T>(
 	rt: FlowRuntime,
-	options: { holdWriteLock: boolean },
+	options: { holdWriteLock: boolean; skipFileActionLock?: boolean; skipInFlightGuard?: boolean },
 	fn: () => Promise<T>,
 ): Promise<T> {
-	if (rt.deliveryOrSyncInFlight) {
+	if (!options.skipInFlightGuard && rt.deliveryOrSyncInFlight) {
 		throw new Error("Another sync, finish, or delivery readiness transition is already in flight; wait for it to finish.");
 	}
+	let actionLease: FileLockHandle | null = null;
+	const lockView = options.holdWriteLock && !options.skipFileActionLock ? activeKernel(rt)?.inspect() ?? null : null;
+	if (lockView) {
+		actionLease = tryAcquireFileLock(join(lockView.commonDir, "omp-feat-flow", "runs", lockView.runId, "action"));
+		if (!actionLease) {
+			throw new Error("另一个会话正在执行 /feat-flow-sync 或 /feat-flow-finish，请稍后再试。");
+		}
+	}
 	let releaseLock!: () => void;
-	const lockPromise = new Promise<void>(resolve => { releaseLock = resolve; });
-	rt.deliveryOrSyncInFlight = lockPromise;
+	const lockPromise = options.skipInFlightGuard ? null : new Promise<void>(resolve => { releaseLock = resolve; });
+	if (lockPromise) rt.deliveryOrSyncInFlight = lockPromise;
 	const prevWriteLock = rt.syncOrFinishHoldingLock;
 	if (options.holdWriteLock) rt.syncOrFinishHoldingLock = true;
 	try {
 		return await fn();
 	} finally {
+		actionLease?.release();
 		if (options.holdWriteLock) rt.syncOrFinishHoldingLock = prevWriteLock;
-		if (rt.deliveryOrSyncInFlight === lockPromise) rt.deliveryOrSyncInFlight = null;
-		releaseLock();
+		if (lockPromise && rt.deliveryOrSyncInFlight === lockPromise) rt.deliveryOrSyncInFlight = null;
+		if (lockPromise) releaseLock();
 	}
 }

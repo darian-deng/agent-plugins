@@ -122,6 +122,17 @@ test("renderTechDesignHtml produces offline self-contained HTML with workflow ma
 	expect(html).toContain("Gate 1: Plan Approve");
 	expect(html).toContain("src/webhook/limiter.ts");
 	expect(html).toContain("<svg");
+	// Workflow map section omits disabled Performance Review & Optional Retro, and omits arch-check when hasArchDocs is false
+	const enWorkflowSection = html.slice(html.indexOf("1. Workflow Map"), html.indexOf("2. Goals"));
+	expect(readModel.workflowSteps.map(s => s.id)).toEqual(["align", "plan-gate", "implement", "sec-review", "delivery-gate"]);
+	expect(enWorkflowSection).not.toContain("Performance Review: OFF");
+	expect(html).not.toContain("Optional Retro");
+	expect(html).not.toContain("Architecture Maintenance Check");
+	// When hasArchDocs is true, Architecture Maintenance Check renders in both readModel and HTML
+	const htmlWithArch = renderTechDesignHtml(baseDoc, profile, { ...meta, hasArchDocs: true });
+	const rmWithArch = buildAlignmentReadModel(baseDoc, profile, { ...meta, hasArchDocs: true });
+	expect(rmWithArch.workflowSteps.map(s => s.id)).toEqual(["align", "plan-gate", "implement", "sec-review", "arch-check", "delivery-gate"]);
+	expect(htmlWithArch).toContain("Architecture Maintenance Check");
 });
 
 test("wrapSvgLabel and clipSvgLabel account for CJK double-width glyphs without box overflow", async () => {
@@ -164,4 +175,29 @@ test("renderTechDesignHtml auto-localizes Chinese content while preserving revie
 	expect(html).toContain('stroke="#2563eb"');
 	expect(html).toContain("关卡 1：审批方案");
 	expect(html).toContain("Linear：DESK-1328");
+	const zhWorkflowSection = html.slice(html.indexOf("1. 本需求交付流程图"), html.indexOf("2. 目标与非目标"));
+	expect(zhWorkflowSection).not.toContain("性能审计：关闭");
+	expect(html).not.toContain("可选复盘");
+	expect(html).not.toContain("架构保养（自动检查）");
+	const zhWithArch = renderTechDesignHtml(zhDoc, { ...profile, autoDeliver: true }, { ...meta, hasArchDocs: true });
+	expect(zhWithArch).toContain("架构保养（自动检查）");
+	expect(zhWithArch).toContain("自动交付（范围未变免卡点）");
+});
+
+test("detectArchCandidateDocs returns empty on docless repo and finds root/subdir docs otherwise", async () => {
+	const { mkdtemp, mkdir, rm, writeFile } = await import("node:fs/promises");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { detectArchCandidateDocs } = await import("../../src/delivery-saga");
+	const dir = await mkdtemp(join(tmpdir(), "omp-ff-archdocs-"));
+	try {
+		expect(await detectArchCandidateDocs(dir, undefined, ["src/index.ts"], async () => "")).toEqual([]);
+		await mkdir(join(dir, "packages", "core"), { recursive: true });
+		await writeFile(join(dir, "README.md"), "# Root\n");
+		await writeFile(join(dir, "packages", "core", "CLAUDE.md"), "# Core\n");
+		const found = await detectArchCandidateDocs(dir, ["docs/ADR.md"], ["packages/core/src/a.ts"], async () => "docs/adr/001.md\n");
+		expect(found).toEqual(["docs/ADR.md", "README.md", "packages/core/CLAUDE.md", "docs/adr/001.md"]);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
 });

@@ -384,6 +384,8 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		}
 		rt.live = { kernel, binding, runId: existingHere.runId };
 		rt.known = { repo: existingHere.repo, runId: existingHere.runId };
+		rt.observed = null;
+		rt.parentContext = null;
 		const view = view0;
 		await rt.ensurePack(location.commonDir, view.methodDigest).catch(() => { rt.cachedPack = null; });
 		const scope = view.approvedScope;

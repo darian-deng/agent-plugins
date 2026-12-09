@@ -10,7 +10,9 @@ export interface AlignmentMeta {
 	issue: string | null;
 	slices: PlanSlice[];
 	midCheckpointAfterSliceId?: string | null;
+	hasArchDocs?: boolean;
 	isAmendment?: boolean;
+	projectionVersion?: 1 | 2 | undefined;
 }
 export interface ReadModelSection {
 	sectionId: string;
@@ -28,9 +30,10 @@ export interface AlignmentReadModel {
 	workflowSteps: Array<{
 		id: string;
 		label: string;
-		kind: "auto" | "gate" | "review" | "optional";
+		kind: "auto" | "gate" | "review";
 		detail: string;
 		reviewOn?: boolean;
+		tag?: string;
 	}>;
 }
 
@@ -69,23 +72,36 @@ function buildWorkflowSteps(profile: RequirementProfile, meta: AlignmentMeta): A
 			detail: "Human progress review before continuing remaining slices",
 		});
 	}
+	const isLegacyV1 = meta.projectionVersion === 1;
 	if (profile.reviews.security.enabled) {
 		steps.push({ id: "sec-review", label: "Security Review: ON", kind: "review", detail: profile.reviews.security.reason, reviewOn: true });
-	} else {
+	} else if (isLegacyV1) {
 		steps.push({ id: "sec-review", label: "Security Review: OFF", kind: "review", detail: profile.reviews.security.reason, reviewOn: false });
 	}
 	if (profile.reviews.performance.enabled) {
 		steps.push({ id: "perf-review", label: "Performance Review: ON", kind: "review", detail: profile.reviews.performance.reason, reviewOn: true });
-	} else {
+	} else if (isLegacyV1) {
 		steps.push({ id: "perf-review", label: "Performance Review: OFF", kind: "review", detail: profile.reviews.performance.reason, reviewOn: false });
+	}
+	if (!isLegacyV1 && meta.hasArchDocs) {
+		steps.push({
+			id: "arch-check",
+			label: "Architecture Maintenance Check",
+			kind: "auto",
+			detail: "Auto-checks repo & directory docs/ADRs post-CR; pauses only if materially stale",
+		});
 	}
 	steps.push({
 		id: "delivery-gate",
-		label: profile.autoDeliver ? "Delivery (Pre-Authorized if Scope Unchanged)" : "Gate 2: Delivery Approve",
+		label: profile.autoDeliver
+			? (isLegacyV1 ? "Delivery (Pre-Authorized if Scope Unchanged)" : "Auto-Deliver (Unchanged Scope)")
+			: "Gate 2: Delivery Approve",
 		kind: profile.autoDeliver ? "auto" : "gate",
 		detail: "Sync base -> Code review -> Push -> 1 PR -> Linear update",
 	});
-	steps.push({ id: "retro", label: "Optional Retro & Workspace Close", kind: "optional", detail: "Optional rule distillation after delivery receipt" });
+	if (isLegacyV1) {
+		steps.push({ id: "retro", label: "Optional Retro & Workspace Close", kind: "auto", tag: "OPTIONAL", detail: "Optional rule distillation after delivery receipt" });
+	}
 	return steps;
 }
 
@@ -95,7 +111,7 @@ export function buildAlignmentReadModel(doc: AlignmentDocument, profile: Require
 		`Tier: ${profile.tier.toUpperCase()} (${profile.tierSource}); Auto-deliver: ${profile.autoDeliver ? "ON" : "OFF"}; Linear: ${meta.linearMode}${meta.issue ? ` (${meta.issue})` : ""}`,
 		`Security review: ${profile.reviews.security.enabled ? "ON" : "OFF"} (${profile.reviews.security.reason})`,
 		`Performance review: ${profile.reviews.performance.enabled ? "ON" : "OFF"} (${profile.reviews.performance.reason})`,
-		...workflowSteps.map(s => `- [${s.kind.toUpperCase()}] ${s.label}: ${s.detail}`),
+		...workflowSteps.map(s => `- [${s.tag ?? s.kind.toUpperCase()}] ${s.label}: ${s.detail}`),
 	].join("\n");
 
 	const placementEdges = doc.placement.edges.map(e => `${e.from} -> ${e.to}${e.label ? ` (${e.label})` : ""}`);
@@ -261,10 +277,10 @@ function localizeWorkflowStep(
 	isZh: boolean,
 ): { label: string; detail: string; badge: string } {
 	if (!isZh) {
-		const badge = step.kind === "gate" ? "HUMAN GATE" : step.kind === "review" ? "INDEPENDENT" : step.kind === "optional" ? "OPTIONAL" : "AUTO";
+		const badge = step.kind === "gate" ? "HUMAN GATE" : step.kind === "review" ? "INDEPENDENT" : "AUTO";
 		return { label: step.label, detail: step.detail, badge };
 	}
-	const badge = step.kind === "gate" ? "人工卡点" : step.kind === "review" ? "独立审计" : step.kind === "optional" ? "可选" : "自动";
+	const badge = step.kind === "gate" ? "人工卡点" : step.kind === "review" ? "独立审计" : "自动";
 	const tierZh = profile.tier === "small" ? "小型" : profile.tier === "medium" ? "中型" : "大型";
 	switch (step.id) {
 		case "align":
@@ -275,7 +291,7 @@ function localizeWorkflowStep(
 			};
 		case "plan-gate":
 			return {
-				label: meta.isAmendment ? "审批：调整计划" : "关卡 1：审批方案",
+				label: meta.isAmendment ? "审批：调整计划" : (profile.autoDeliver ? "关卡 1：审批方案（+自动交付）" : "关卡 1：审批方案"),
 				detail: meta.issue ? `已绑单 ${meta.issue}` : meta.linearMode === "required" ? "待绑定/新建 Linear 单" : "Linear 可选/未绑单",
 				badge,
 			};
@@ -303,16 +319,22 @@ function localizeWorkflowStep(
 				detail: profile.reviews.performance.reason,
 				badge,
 			};
+		case "arch-check":
+			return {
+				label: "架构保养（自动检查）",
+				detail: "同步基线与 CR 后自动核对仓库及关联目录规范/ADR；仅实质过时时暂停确认",
+				badge,
+			};
 		case "delivery-gate":
 			return {
-				label: "关卡 2：确认交付",
+				label: profile.autoDeliver ? "自动交付（范围未变免卡点）" : "关卡 2：确认交付",
 				detail: "同步基线 -> 独立 CR -> 推送分支 -> 创建单个 PR",
 				badge,
 			};
 		default:
 			return {
-				label: "可选复盘与关闭工作区",
-				detail: "PR 交付完成后按需沉淀经验规则",
+				label: step.label,
+				detail: step.detail,
 				badge,
 			};
 	}
@@ -468,9 +490,9 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     <h1>${escapeHtml(meta.runId)} · ${isZh ? "技术方案对齐视图" : "Technical Design Alignment"} (r${meta.candidateRevision})</h1>
     <div class="badges">
       <span class="badge">${isZh ? `分级：${escapeHtml(tierLabel)}` : `Tier: ${escapeHtml(tierLabel)}`}</span>
-      <span class="badge ${profile.reviews.security.enabled ? "on" : ""}">${isZh ? `安全审计：${profile.reviews.security.enabled ? "开启" : "关闭"}` : `Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}`}</span>
-      <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}">${isZh ? `性能审计：${profile.reviews.performance.enabled ? "开启" : "关闭"}` : `Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}`}</span>
-      ${!isZh ? `<span class="badge ${profile.autoDeliver ? "gate" : ""}">Auto-Deliver: ${profile.autoDeliver ? "ON (bounded small)" : "OFF (Gate 2 required)"}</span>` : ""}
+      <span class="badge ${profile.reviews.security.enabled ? "on" : ""}" title="${escapeHtml(profile.reviews.security.reason)}">${isZh ? `安全审计：${profile.reviews.security.enabled ? "开启" : "关闭"}` : `Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}`}</span>
+      <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}" title="${escapeHtml(profile.reviews.performance.reason)}">${isZh ? `性能审计：${profile.reviews.performance.enabled ? "开启" : "关闭"}` : `Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}`}</span>
+      <span class="badge ${profile.autoDeliver ? "gate" : ""}">${isZh ? `交付模式：${profile.autoDeliver ? "自动交付（小改动免二次卡点）" : "需关卡 2 确认"}` : `Auto-Deliver: ${profile.autoDeliver ? "ON (bounded small)" : "OFF (Gate 2 required)"}`}</span>
       <span class="badge">${isZh ? `Linear：${meta.issue ? escapeHtml(meta.issue) : meta.linearMode === "required" ? "必选（待绑定）" : meta.linearMode === "optional" ? "可选" : "未启用"}` : `Linear: ${escapeHtml(meta.linearMode)}${meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}`}</span>
       <span class="badge">${isZh ? "基线" : "Base"}: <code>${escapeHtml(meta.baseSha.slice(0, 12))}</code></span>
     </div>

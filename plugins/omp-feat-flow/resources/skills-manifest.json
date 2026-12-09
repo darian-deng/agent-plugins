@@ -111,6 +111,16 @@
         }
       }
     },
+    "simplify": {
+      "role": "core",
+      "upstream": "bundled/simplify",
+      "files": {
+        "SKILL.md": {
+          "bytes": 1866,
+          "sha256": "bfa624cda242a14518e26a9ffc5e48087db9db329495426b6cfda6d0839faeb1"
+        }
+      }
+    },
     "tdd": {
       "role": "core",
       "upstream": "skills/engineering/tdd",

@@ -46,7 +46,7 @@ export interface RunContext {
 	runId: string;
 	buildId: string;
 	methodDigest?: string | null;
-	mode: "owner" | "inspect";
+	mode: "owner" | "inspect" | "delivered-action";
 	binding: HostBinding;
 }
 export interface RunOwner extends HostBinding {
@@ -140,6 +140,11 @@ export interface DeliveryReceiptState {
 	prBase: string;
 	steps: DeliveryStepStates;
 	pr?: { number: number; url: string } | undefined;
+	isFollowUp?: boolean | undefined;
+	originalBranch?: string | undefined;
+	originalPrUrl?: string | undefined;
+	pendingLinearFollowUps?: Array<{ number: number; url: string; branch: string }> | undefined;
+	metadataVerified?: boolean | undefined;
 }
 export interface SyncContextState {
 	preSyncHead: string;
@@ -224,7 +229,8 @@ export type RequestIntent =
 	| { kind: "issue.bind"; issue: string }
 	| { kind: "amendment.cancel" }
 	| { kind: "delivery.cancel" }
-	| { kind: "knowledge.cancel" };
+	| { kind: "knowledge.cancel" }
+	| { kind: "linear.ack"; prNumbers: number[] };
 export type FlowRequestIntent =
 	| Exclude<RequestIntent, { kind: "boundaries.amend" }>
 	| Omit<Extract<RequestIntent, { kind: "boundaries.amend" }>, "humanConfirmed">;
@@ -418,6 +424,7 @@ export interface RunOutcome { view: Readonly<RunView> }
 
 const runIdSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
 const locatorSchema = z.object({ schemaVersion: z.literal(1), runId: runIdSchema, commonDir: z.string() }).strict();
+const parentLinkSchema = z.object({ schemaVersion: z.literal(1), parentRunId: runIdSchema, commonDir: z.string() }).strict();
 const bindingSchema = z.object({ processInstanceId: z.string().min(1), sessionId: z.string().min(1), contextEpoch: z.number().int().nonnegative() }).strict();
 const ownerSchema = bindingSchema.extend({ epoch: z.number().int().positive(), cleanRelease: z.boolean().optional() }).strict();
 const requestIdSchema = z.string().regex(/^[^\x00-\x1f\x7f]{1,512}$/);
@@ -532,6 +539,7 @@ const requestIntentSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("amendment.cancel") }).strict(),
 	z.object({ kind: z.literal("delivery.cancel") }).strict(),
 	z.object({ kind: z.literal("knowledge.cancel") }).strict(),
+	z.object({ kind: z.literal("linear.ack"), prNumbers: z.array(z.number().int().positive()).min(1) }).strict(),
 ]);
 const outboxSchema = z.object({
 	runId: runIdSchema, requestId: requestIdSchema, role: z.literal("executor"),
@@ -638,6 +646,15 @@ const deliveryReceiptStateSchema: z.ZodType<DeliveryReceiptState> = z.object({
 		prUrl: z.string().min(1).optional(),
 	}).strict(),
 	pr: z.object({ number: z.number().int().positive(), url: z.string().min(1) }).strict().optional(),
+	isFollowUp: z.boolean().optional(),
+	originalBranch: z.string().min(1).optional(),
+	originalPrUrl: z.string().min(1).optional(),
+	pendingLinearFollowUps: z.array(z.object({
+		number: z.number().int().positive(),
+		url: z.string().min(1),
+		branch: z.string().min(1),
+	}).strict()).optional(),
+	metadataVerified: z.boolean().optional(),
 }).strict();
 
 const syncContextSchema: z.ZodType<SyncContextState> = z.object({
@@ -1042,7 +1059,7 @@ export function locateRun(location: RepositoryLocation): { runId: string; repo: 
 	const state = readRunState(join(location.commonDir, "omp-feat-flow", "runs", locator.runId, "state.json"));
 	if (!state || state.runId !== locator.runId || state.repoIdentity !== location.repoIdentity
 		|| state.commonDir !== location.commonDir || state.worktree !== location.repo
-		|| (state.branch !== location.branch && state.pendingFollowUp?.branch !== location.branch)
+		|| (state.phase !== "delivered" && state.branch !== location.branch && state.pendingFollowUp?.branch !== location.branch)
 		|| state.git.worktreeGitDir !== location.worktreeGitDir) throw new Error("The locator does not identify this actual Git worktree; no authority was inherited.");
 	return {
 		runId: state.runId,
@@ -1053,6 +1070,36 @@ export function locateRun(location: RepositoryLocation): { runId: string; repo: 
 			startSha: state.startSha, currentIntegrationSha: state.currentIntegrationSha,
 		},
 	};
+}
+
+export function locateParentContext(location: RepositoryLocation, envParentRun?: string | null): { runId: string; repo: PreparedWorktree } | null {
+	let link: z.infer<typeof parentLinkSchema> | null = null;
+	try {
+		link = parentLinkSchema.parse(JSON.parse(readFileSync(join(location.worktreeGitDir, "omp-feat-flow-parent.json"), "utf8")));
+	} catch {
+		const envId = envParentRun?.trim();
+		if (envId && runIdSchema.safeParse(envId).success) {
+			link = { schemaVersion: 1, parentRunId: envId, commonDir: location.commonDir };
+		}
+	}
+	if (!link || link.commonDir !== location.commonDir) return null;
+	try {
+		const state = readRunState(join(location.commonDir, "omp-feat-flow", "runs", link.parentRunId, "state.json"));
+		if (!state || state.runId !== link.parentRunId || state.repoIdentity !== location.repoIdentity || state.commonDir !== location.commonDir) {
+			return null;
+		}
+		return {
+			runId: state.runId,
+			repo: {
+				runId: state.runId, repo: state.worktree, repoIdentity: state.repoIdentity, commonDir: state.commonDir,
+				worktree: state.worktree, worktreeGitDir: state.git.worktreeGitDir, branch: state.branch,
+				remote: state.git.remote, prBase: state.git.prBase, privateStartRef: state.git.privateStartRef,
+				startSha: state.startSha, currentIntegrationSha: state.currentIntegrationSha,
+			},
+		};
+	} catch {
+		return null;
+	}
 }
 
 export interface ProvisionInput {
@@ -1204,12 +1251,40 @@ export class RunKernel {
 		if (context.mode === "owner") await mkdir(runDirectory, { recursive: true, mode: 0o700 });
 		const statePath = join(runDirectory, "state.json");
 		const ownerPath = join(runDirectory, "owner");
-		const lease = context.mode === "owner" ? tryAcquireFileLock(ownerPath) : null;
+		const actionPath = join(runDirectory, "action");
+		const lease = context.mode === "owner"
+			? tryAcquireFileLock(ownerPath)
+			: context.mode === "delivered-action"
+				? tryAcquireFileLock(actionPath)
+				: null;
 		if (context.mode === "owner" && !lease) throw new RunBusyError();
+		if (context.mode === "delivered-action" && !lease) {
+			throw new Error("另一个会话正在执行 /feat-flow-sync 或 /feat-flow-finish，请稍后再试。");
+		}
 		const kernel = new RunKernel(context, statePath, ownerPath, lease);
 		try {
 			if (context.mode === "inspect") {
 				if (!readRunState(statePath)) throw new Error("Run not found.");
+			} else if (context.mode === "delivered-action") {
+				await withFileLock(statePath, async () => {
+					const state = readRunState(statePath);
+					if (!state) throw new Error("Run not found.");
+					if (state.runId !== context.runId || state.commonDir !== context.repo.commonDir
+						|| state.worktree !== context.repo.worktree
+						|| state.startSha !== context.repo.startSha || state.git.worktreeGitDir !== context.repo.worktreeGitDir
+						|| state.git.remote !== context.repo.remote || state.git.prBase !== context.repo.prBase
+						|| state.git.privateStartRef !== context.repo.privateStartRef) {
+						throw new Error("Run identity does not match this worktree.");
+					}
+					if (state.phase !== "delivered") {
+						throw new Error("Delivered-action mode is only permitted after delivery completes.");
+					}
+					if (state.readiness !== "ready" && state.waitingReason !== "operation-result-unknown") {
+						throw new Error(`Cannot execute delivered action while recovery is blocked (${state.waitingReason ?? state.readiness}).`);
+					}
+					kernel.#ownerEpoch = state.ownerEpoch;
+					kernel.#authorizedScopeDigest = state.approvedScope?.digest ?? null;
+				}, { retries: 50, retryDelayMs: 10 });
 			} else {
 				const locatorPath = join(context.repo.worktreeGitDir, "omp-feat-flow.json");
 				const locator = readLocator(locatorPath);
@@ -1225,7 +1300,7 @@ export class RunKernel {
 					const previous = readRunState(statePath);
 					const state = previous ?? kernel.#initialState();
 					if (state.runId !== context.runId || state.commonDir !== context.repo.commonDir
-						|| state.worktree !== context.repo.worktree || (state.branch !== context.repo.branch && state.pendingFollowUp?.branch !== context.repo.branch)
+						|| (state.phase !== "delivered" && state.branch !== context.repo.branch && state.pendingFollowUp?.branch !== context.repo.branch)
 						|| state.startSha !== context.repo.startSha || state.git.worktreeGitDir !== context.repo.worktreeGitDir
 						|| state.git.remote !== context.repo.remote || state.git.prBase !== context.repo.prBase
 						|| state.git.privateStartRef !== context.repo.privateStartRef) {
@@ -1520,6 +1595,12 @@ export class RunKernel {
 	}
 
 	#owned(state: RunState, binding: HostBinding): void {
+		if (this.#context.mode === "delivered-action") {
+			if (!this.#lease || this.#storageFailed || state.phase !== "delivered") {
+				throw new RunOwnershipError();
+			}
+			return;
+		}
 		if (!this.#lease || this.#storageFailed || state.ownerEpoch !== this.#ownerEpoch || !sameBinding(state.owner, binding)) {
 			throw new RunOwnershipError();
 		}
@@ -1600,7 +1681,7 @@ export class RunKernel {
 		const ownerStatus = this.#lease && state.ownerEpoch === this.#ownerEpoch && sameBinding(state.owner, this.#binding)
 			? "self" : isFileLockHeld(this.#ownerPath) ? "other" : "unclaimed";
 		let reason = this.#storageFailed ? "durable-state-write-failed" : state.waitingReason;
-		if (!this.#storageFailed && state.approvedScope && this.#authorizedScopeDigest !== state.approvedScope.digest
+		if (this.#context.mode === "owner" && !this.#storageFailed && state.approvedScope && this.#authorizedScopeDigest !== state.approvedScope.digest
 			&& !state.operations.some(operation => operation.status === "dispatched" || operation.status === "unknown")) {
 			reason = "owner-authorization-required";
 		}
@@ -1657,6 +1738,27 @@ export class RunKernel {
 			const state = this.#read();
 			this.#owned(state, binding);
 			let rebound: HostBinding | undefined;
+			if (this.#context.mode === "delivered-action") {
+				const allowedInDeliveredAction =
+					request.kind === "sync"
+					|| request.kind === "sync.context"
+					|| request.kind === "sync.complete"
+					|| request.kind === "sync.conflict"
+					|| request.kind === "sync.conflictClear"
+					|| request.kind === "operation.prepare"
+					|| request.kind === "operation.resume"
+					|| request.kind === "operation.dispatch"
+					|| request.kind === "operation.settle"
+					|| request.kind === "operation.unknown"
+					|| request.kind === "delivery.followUpPrepare"
+					|| request.kind === "delivery.followUpHead"
+					|| request.kind === "delivery.followUpClear"
+					|| request.kind === "delivery.followUpComplete"
+					|| (request.kind === "request.submit" && request.intent.kind === "linear.ack");
+				if (!allowedInDeliveredAction) {
+					throw new Error(`Action "${request.kind}" is not permitted in delivered-action mode.`);
+				}
+			}
 			switch (request.kind) {
 				case "task": state.currentTask = request.task; break;
 				case "propose": {
@@ -1678,7 +1780,14 @@ export class RunKernel {
 						? { intent, gateEpoch: state.deliveryGateEpoch }
 						: intent.kind === "knowledge" || intent.kind === "knowledge.cancel"
 							? { intent, gateEpoch: state.knowledgeGateEpoch }
-							: intent;
+							: intent.kind === "linear.ack"
+								? {
+									intent,
+									targetHead: state.deliveryReceipt?.targetHead ?? null,
+									linearState: state.deliveryReceipt?.steps.linearState ?? null,
+									pendingNumbers: (state.deliveryReceipt?.pendingLinearFollowUps ?? []).map(x => x.number),
+								}
+								: intent;
 					const intentDigest = digest(JSON.stringify(digestPayload));
 					const repeat = intent.kind === "task" ? state.currentTask === intent.task
 						: intent.kind === "propose"
@@ -1723,6 +1832,39 @@ export class RunKernel {
 						state.pendingGate = null;
 						if (state.gateToken?.kind === "knowledge-approval") state.gateToken = null;
 						state.knowledgeGateEpoch += 1;
+					} else if (intent.kind === "linear.ack") {
+						if (state.phase !== "delivered" || !state.deliveryReceipt) {
+							throw new Error("Linear backwrite acknowledgement is only valid after delivery.");
+						}
+						if (!state.issue) {
+							throw new Error("No Linear issue is bound to this run.");
+						}
+						const ackSet = new Set(intent.prNumbers);
+						const existingPending = state.deliveryReceipt.pendingLinearFollowUps ?? [];
+						const primaryPrNum = state.deliveryReceipt.pr?.number;
+						const primaryPending = state.deliveryReceipt.steps.linearState !== "settled"
+							|| state.deliveryReceipt.steps.linearComment !== "settled"
+							|| state.deliveryReceipt.metadataVerified !== true;
+						const matchesPendingFollowUp = existingPending.some(item => ackSet.has(item.number));
+						const matchesPrimaryPr = primaryPending && primaryPrNum !== undefined && ackSet.has(primaryPrNum);
+						if (!matchesPendingFollowUp && !matchesPrimaryPr) {
+							throw new Error("None of the acknowledged PR numbers match a pending Linear backwrite on this run.");
+						}
+						const nextPending = existingPending.filter(item => !ackSet.has(item.number));
+						const nextPrimaryVerified = state.deliveryReceipt.metadataVerified === true
+							|| (primaryPrNum !== undefined && ackSet.has(primaryPrNum));
+						const allSettled = nextPending.length === 0 && nextPrimaryVerified;
+						const { pendingLinearFollowUps: _dropPending, ...receiptBase } = state.deliveryReceipt;
+						state.deliveryReceipt = {
+							...receiptBase,
+							steps: {
+								...receiptBase.steps,
+								linearState: allSettled ? "settled" : "not-started",
+								linearComment: allSettled ? "settled" : "not-started",
+							},
+							...(nextPrimaryVerified ? { metadataVerified: true } : {}),
+							...(nextPending.length > 0 ? { pendingLinearFollowUps: nextPending } : {}),
+						};
 					} else if (intent.kind === "knowledge") {
 						if (state.phase !== "alignment") {
 							throw new Error("Knowledge proposals are only permitted during alignment; in implementation edit docs and commit normally.");
@@ -2731,7 +2873,7 @@ export class RunKernel {
 	}
 
 	async dispose(options?: { clean?: boolean }): Promise<void> {
-		if (options?.clean && this.#lease && !this.#storageFailed) {
+		if (options?.clean && this.#context.mode === "owner" && this.#lease && !this.#storageFailed) {
 			await withFileLock(this.#statePath, async () => {
 				const state = readRunState(this.#statePath);
 				if (!state || !state.owner || state.ownerEpoch !== this.#ownerEpoch || !sameBinding(state.owner, this.#binding)) return;

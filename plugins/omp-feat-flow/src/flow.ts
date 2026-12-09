@@ -3,13 +3,14 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { admitToolCall, reconcileAsyncWriteJobs, recordToolOutcome as recordOutcome, verifySliceDone } from "./admission";
 import { sha256Hex } from "./config";
-import { abortSync, classifyLocalSyncState, executeFinish, executeFinishClose, executeFinishReopen, inspectDeliveredPrState, runPreDeliveryReviews, syncRun } from "./delivery-saga";
+import { abortSync, classifyLocalSyncState, detectArchCandidateDocs, executeFinish, executeFinishClose, executeFinishReopen, inspectDeliveredPrState, runPreDeliveryReviews, syncRun } from "./delivery-saga";
 import { deliveryBlockers } from "./evidence";
 import {
+	activeKernel,
 	createFlowRuntime,
 	defaultUiFromHost,
-	effectiveLinearMode,
 	effectOf,
+	effectiveLinearMode,
 	FeatFlowRecoveryError,
 	flowCommandDescription,
 	READ_ONLY_SUBAGENTS,
@@ -29,9 +30,9 @@ import {
 import { decideGate, executeApprove, runColdReadForCandidate } from "./gates";
 import { verifyBundledMethods } from "./methods";
 import { alignmentDocumentSchema, deriveRequirementProfile, preserveAmendedReviewOverrides, type AlignmentDocument } from "./profile";
-import type { RequestIntent, RunOutcome } from "./run";
+import { openRun, RunBusyError, type RequestIntent, type RunKernel, type RunOutcome } from "./run";
 import { executeStart } from "./start";
-import { buildRecoveryBrief, buildStagePrompt, buildStageWidget, type GitRecoverySnapshot } from "./steering";
+import { buildParentContextBrief, buildParentContextPrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget, type GitRecoverySnapshot } from "./steering";
 import { buildAlignmentReadModel, renderTechDesignHtml } from "./tech-design";
 import { inspectUpdate } from "./update";
 export {
@@ -150,6 +151,77 @@ function syncAlignmentDocWithDecisions(
 
 export function createFlow(host: NativeHost): FlowController {
 	const rt = createFlowRuntime(host);
+	const drainInFlightAction = async (): Promise<void> => {
+		while (rt.deliveryOrSyncInFlight) {
+			await rt.deliveryOrSyncInFlight.catch(() => {});
+		}
+	};
+	const withDeliveredObserverAction = async <T>(fn: () => Promise<T>): Promise<T> => {
+		if (rt.live && !rt.observed) {
+			return withDeliveryOrSyncLock(rt, { holdWriteLock: true }, fn);
+		}
+		if (rt.disposed) throw new Error("Session is disposed.");
+		if (!rt.observed) {
+			throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+		}
+		if (rt.deliveryOrSyncInFlight) {
+			throw new Error("Another sync, finish, or delivery readiness transition is already in flight; wait for it to finish.");
+		}
+		const obs = rt.observed;
+		const obsView = obs.kernel.inspect();
+		if (obsView.phase !== "delivered") {
+			throw new Error("当前需求尚未交付完成（由另一会话持有主控制权），此旁路会话处于只读模式；请回到原会话操作，或关闭原会话后运行 /feat-flow-start 接管。");
+		}
+		if (obsView.readiness !== "ready" && obsView.waitingReason !== "operation-result-unknown") {
+			throw new Error(`Cannot execute delivered action while recovery is blocked (${obsView.waitingReason ?? obsView.readiness}).`);
+		}
+		const startEpoch = rt.lifecycleEpoch;
+		let releaseGate!: () => void;
+		const gatePromise = new Promise<void>(resolve => { releaseGate = resolve; });
+		rt.deliveryOrSyncInFlight = gatePromise;
+		let installedActionKernel: RunKernel | null = null;
+		let promotedOwner = false;
+		try {
+			if (obsView.ownerStatus === "unclaimed") {
+				let promoted: RunKernel | null = null;
+				try {
+					promoted = await openRun({
+						repo: obs.repo, runId: obs.runId, buildId: host.buildId, mode: "owner", binding: obs.binding,
+					});
+				} catch (err) {
+					if (!(err instanceof RunBusyError)) throw err;
+				}
+				if (promoted) {
+					if (rt.disposed || rt.lifecycleEpoch !== startEpoch) {
+						await promoted.dispose();
+						throw new Error("Session switched or closed while opening delivered action.");
+					}
+					promotedOwner = true;
+					rt.live = { kernel: promoted, binding: obs.binding, runId: obs.runId };
+					rt.observed = null;
+					rt.unavailable = null;
+					return await withDeliveryOrSyncLock(rt, { holdWriteLock: true, skipInFlightGuard: true }, fn);
+				}
+			}
+			const actionKernel = await openRun({
+				repo: obs.repo, runId: obs.runId, buildId: host.buildId, mode: "delivered-action", binding: obs.binding,
+			});
+			if (rt.disposed || rt.lifecycleEpoch !== startEpoch) {
+				await actionKernel.dispose();
+				throw new Error("Session switched or closed while opening delivered action.");
+			}
+			installedActionKernel = actionKernel;
+			rt.live = { kernel: actionKernel, binding: obs.binding, runId: obs.runId };
+			return await withDeliveryOrSyncLock(rt, { holdWriteLock: true, skipFileActionLock: true, skipInFlightGuard: true }, fn);
+		} finally {
+			if (!promotedOwner && installedActionKernel && rt.live?.kernel === installedActionKernel) {
+				rt.live = null;
+			}
+			await installedActionKernel?.dispose();
+			if (rt.deliveryOrSyncInFlight === gatePromise) rt.deliveryOrSyncInFlight = null;
+			releaseGate();
+		}
+	};
 
 	return {
 		async lifecycle(event) {
@@ -161,7 +233,9 @@ export function createFlow(host: NativeHost): FlowController {
 			if (event.type === "session_start") {
 				await rt.ensureLoaded();
 			} else if (event.type === "session_clear") {
-				if (!rt.live) return;
+				if (!rt.live || rt.observed) return;
+				await drainInFlightAction();
+				if (!rt.live || rt.observed) return;
 				const current = rt.live.kernel.inspect();
 				const hasUnsettled = current.operations.some(op => op.status === "dispatched" || op.status === "unknown");
 				if (current.readiness === "ready" && !hasUnsettled) {
@@ -179,6 +253,8 @@ export function createFlow(host: NativeHost): FlowController {
 			} else if (event.type === "session_compact") {
 				if (rt.live) rt.needsRecoveryBrief = true;
 			} else if (event.type === "session_switch") {
+				rt.lifecycleEpoch += 1;
+				await drainInFlightAction();
 				if (event.reason === "new" && rt.live) {
 					const current = rt.live.kernel.inspect();
 					const hasUnsettled = current.operations.some(op => op.status === "dispatched" || op.status === "unknown");
@@ -205,31 +281,38 @@ export function createFlow(host: NativeHost): FlowController {
 				rt.activeAsyncWriteJobs.clear();
 				await rt.live?.kernel.dispose({ clean: true });
 				rt.live = null;
+				rt.observed = null;
+				rt.parentContext = null;
 				rt.loading = null;
 				rt.unavailable = null;
 				await rt.ensureLoaded();
 			} else if (event.type === "session_shutdown") {
+				rt.lifecycleEpoch += 1;
+				await drainInFlightAction();
 				rt.activeWriteToolsInFlight.clear();
 				rt.activeAsyncWriteJobs.clear();
 				await rt.live?.kernel.dispose({ clean: true });
 				rt.live = null;
+				rt.observed = null;
+				rt.parentContext = null;
 				rt.loading = null;
 			}
 		},
 
 		context(): RecoveryProjection {
-			if (!rt.isMainAgent() || !rt.live) {
+			const kernel = activeKernel(rt);
+			if (!rt.isMainAgent() || !kernel) {
 				return {
-					located: false, reason: !rt.isMainAgent() ? "subagent-context" : (rt.unavailable ?? "run-loading"),
+					located: false, isOwner: false, reason: !rt.isMainAgent() ? "subagent-context" : (rt.unavailable ?? "run-loading"),
 					runId: null, revision: null, phase: null, readiness: null, waitingReason: null,
 					ownerStatus: null, initialTask: null, currentTask: null, approvedScopeDigest: null, issue: null, worktree: null,
 					unresolvedOperations: 0, unknownOperations: 0, openBoundaries: [], planSlices: 0,
 					gateToken: null, techDesignHtmlPath: null, view: null,
 				};
 			}
-			const view = rt.live.kernel.inspect();
+			const view = kernel.inspect();
 			return {
-				located: true, reason: null, runId: view.runId, revision: view.revision, phase: view.phase, issue: view.issue,
+				located: true, isOwner: Boolean(rt.live && !rt.observed), reason: rt.live ? null : (rt.unavailable ?? "run-owned-elsewhere"), runId: view.runId, revision: view.revision, phase: view.phase, issue: view.issue,
 				worktree: view.worktree, readiness: view.readiness, waitingReason: view.waitingReason, ownerStatus: view.ownerStatus,
 				initialTask: view.initialTask, currentTask: view.currentTask, approvedScopeDigest: view.approvedScope?.digest ?? null,
 				unresolvedOperations: view.operations.filter(operation => operation.status === "dispatched").length,
@@ -319,28 +402,34 @@ export function createFlow(host: NativeHost): FlowController {
 				if (inFlight.blocked) throw new Error(inFlight.reason ?? "Write work is in flight.");
 				const sub = arguments_.trim().toLowerCase();
 				if (sub === "abort") {
-					await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => abortSync(rt));
+					await withDeliveredObserverAction(() => abortSync(rt));
 					return;
 				}
 				if (sub) {
 					throw new Error("用法：/feat-flow-sync（同步最新基线）或 /feat-flow-sync abort（中止当前由本流发起的同步变基冲突）。");
 				}
-				await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => syncRun(rt));
+				await withDeliveredObserverAction(() => syncRun(rt));
 				return;
 			}
 			if (name === "finish") {
 				const sub = arguments_.trim().toLowerCase();
 				if (sub === "close") {
+					if (!rt.live && rt.observed) {
+						throw new Error("当前为旁路协同会话；如需关闭整个 workspace，请在原主会话运行 /feat-flow-finish close。");
+					}
 					await executeFinishClose(rt);
 					return;
 				}
 				if (sub === "reopen") {
+					if (!rt.live && rt.observed) {
+						throw new Error("当前为旁路协同会话；交付门或阶段重开请在原主会话操作。");
+					}
 					await withDeliveryOrSyncLock(rt, { holdWriteLock: false }, () => executeFinishReopen(rt));
 					return;
 				}
 				const inFlight = reconcileAsyncWriteJobs(rt);
 				if (inFlight.blocked) throw new Error(inFlight.reason ?? "Write work is in flight.");
-				await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => executeFinish(rt));
+				await withDeliveredObserverAction(() => executeFinish(rt));
 				return;
 			}
 			if (name === "update") {
@@ -359,8 +448,9 @@ export function createFlow(host: NativeHost): FlowController {
 
 			await rt.ensureLoaded();
 			const view = this.context();
-			if (view.located && rt.live) {
-				const run = rt.live.kernel.inspect();
+			const kernel = activeKernel(rt);
+			if (view.located && kernel) {
+				const run = kernel.inspect();
 				const head = (() => { try { return rt.gitHead(run.worktree); } catch { return run.currentIntegrationSha; } })();
 				const stale = deliveryBlockers(run.proofs, {
 					worktree: run.worktree, base: run.currentIntegrationSha, head,
@@ -381,7 +471,23 @@ export function createFlow(host: NativeHost): FlowController {
 		async request(intent, requestId): Promise<RunOutcome & { advisory?: string | null }> {
 			if (!rt.isMainAgent()) throw new Error("Subagents cannot submit feat_flow_request.");
 			await rt.ensureLoaded();
-			if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+			if (!rt.live) {
+				if (rt.observed && intent.kind === "linear.ack") {
+					return withDeliveredObserverAction(async () => {
+						const ackView = rt.live!.kernel.inspect();
+						return rt.live!.kernel.apply({
+							kind: "request.submit",
+							requestId,
+							expectedRevision: ackView.revision,
+							intent: intent as RequestIntent,
+						}, rt.live!.binding);
+					});
+				}
+				if (rt.observed) {
+					throw new Error("当前会话为只读观察者（run 由另一会话持有），不能修改方案或切片状态。");
+				}
+				throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+			}
 			if (rt.wrapUpPersist) {
 				try { await rt.wrapUpPersist; } finally { rt.wrapUpPersist = null; }
 			}
@@ -685,6 +791,12 @@ export function createFlow(host: NativeHost): FlowController {
 					: (isAmend && gate1FixedBoundaries
 						? { ...rawDoc, goals: gate1FixedBoundaries.goals, nonGoals: gate1FixedBoundaries.nonGoals }
 						: rawDoc);
+				const archCandidates = await detectArchCandidateDocs(
+					v.worktree,
+					v.project?.config.knowledge?.entryPaths,
+					doc.changeSurface.map(r => r.path),
+					rt.gitText,
+				);
 				const meta = {
 					runId: v.runId,
 					candidateRevision: cand.revision,
@@ -693,7 +805,9 @@ export function createFlow(host: NativeHost): FlowController {
 					issue: v.issue,
 					slices: activePlan?.slices ?? [],
 					midCheckpointAfterSliceId: v.midCheckpointAfterSliceId,
+					hasArchDocs: archCandidates.length > 0,
 					isAmendment: isAmend,
+					projectionVersion: 2 as const,
 				};
 				const readModel = buildAlignmentReadModel(doc, profile, meta);
 				rt.cachedReadModels.set(cand.digest, readModel);
@@ -745,14 +859,25 @@ export function createFlow(host: NativeHost): FlowController {
 		},
 
 		stagePrompt() {
-			if (!rt.isMainAgent() || !rt.live) return null;
-			return buildStagePrompt(rt.live.kernel.inspect(), host.contextUsage?.(), rt.cachedPack?.packDir ?? null);
+			if (!rt.isMainAgent()) return null;
+			const kernel = activeKernel(rt);
+			if (!kernel) {
+				return rt.parentContext ? buildParentContextPrompt(rt.parentContext.kernel.inspect()) : null;
+			}
+			return buildStagePrompt(kernel.inspect(), host.contextUsage?.(), rt.cachedPack?.packDir ?? null, { isObserver: !rt.live });
 		},
 
 		async recoveryBrief(consumeTurnFlag = false) {
-			if (!rt.isMainAgent() || !rt.live) return null;
+			if (!rt.isMainAgent()) return null;
+			const kernel = activeKernel(rt);
+			if (!kernel) {
+				if (!rt.parentContext) return null;
+				if (consumeTurnFlag && !rt.needsRecoveryBrief) return null;
+				if (consumeTurnFlag) rt.needsRecoveryBrief = false;
+				return buildParentContextBrief(rt.parentContext.kernel.inspect());
+			}
 			if (consumeTurnFlag && !rt.needsRecoveryBrief) return null;
-			const view = rt.live.kernel.inspect();
+			const view = kernel.inspect();
 			const head = (() => { try { return rt.gitHead(view.worktree); } catch { return view.currentIntegrationSha; } })();
 			const logRaw = await rt.gitText(view.worktree, ["log", "--oneline", `${view.currentIntegrationSha}..${head}`]).catch(() => "");
 			const dirtyRaw = await rt.gitText(view.worktree, ["status", "--porcelain"]).catch(() => "");
@@ -762,12 +887,23 @@ export function createFlow(host: NativeHost): FlowController {
 				dirtyFiles: dirtyRaw.split(/\r?\n/).filter(Boolean),
 			};
 			if (consumeTurnFlag) rt.needsRecoveryBrief = false;
-			return buildRecoveryBrief(view, snap, rt.cachedPack?.packDir ?? null);
+			return buildRecoveryBrief(view, snap, rt.cachedPack?.packDir ?? null, { isObserver: !rt.live });
 		},
 
 		stageWidget(status) {
-			if (!rt.isMainAgent() || !rt.live) return null;
-			return buildStageWidget(rt.live.kernel.inspect(), host.contextUsage?.(), status);
+			if (!rt.isMainAgent()) return null;
+			const kernel = activeKernel(rt);
+			if (!kernel) {
+				if (!rt.parentContext) return null;
+				const p = rt.parentContext.kernel.inspect();
+				return {
+					lines: [
+						`🔗 父需求背景：${p.issue ?? p.runId}（${p.branch}）`,
+						"独立工作树自由开发态（已注入父需求方案与文档路径，无 feat-flow 流程锁）",
+					],
+				};
+			}
+			return buildStageWidget(kernel.inspect(), host.contextUsage?.(), { ...status, isObserver: !rt.live });
 		},
 		async inspectDeliveredPrState() {
 			return inspectDeliveredPrState(rt);
@@ -782,18 +918,26 @@ export function createFlow(host: NativeHost): FlowController {
 		},
 
 		async rebindSession() {
+			rt.lifecycleEpoch += 1;
 			await rt.loading;
+			await drainInFlightAction();
 			await rt.live?.kernel.dispose({ clean: true });
 			rt.live = null;
+			rt.observed = null;
+			rt.parentContext = null;
 			rt.loading = null;
 			rt.unavailable = null;
 		},
 
 		async dispose(options) {
 			rt.disposed = true;
+			rt.lifecycleEpoch += 1;
 			await rt.loading;
+			await drainInFlightAction();
 			await rt.live?.kernel.dispose(options);
 			rt.live = null;
+			rt.observed = null;
+			rt.parentContext = null;
 		},
 	};
 }

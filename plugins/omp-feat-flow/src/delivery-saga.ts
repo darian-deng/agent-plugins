@@ -4,6 +4,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { readProject, sha256Hex } from "./config";
 import { deliver, type DeliveryPorts, type DeliveryStepStates } from "./delivery";
+import { activeKernel } from "./flow-context";
 import { effectiveLinearMode, FeatFlowRecoveryError, type FlowRuntime } from "./flow-context";
 import { ensureLinearIssueForApproval } from "./gates";
 import { boundConflictedFiles, boundSchemaText, probeAncestry, readConflictGitSnapshot, sync, type ConflictGitSnapshot } from "./git";
@@ -383,13 +384,18 @@ function createReviewProgressReporter(rt: FlowRuntime, stageLabel: string): {
 	};
 }
 
-async function collectArchCandidateDocs(rt: FlowRuntime, view: RunView, changedFiles: readonly string[]): Promise<string[]> {
+export async function detectArchCandidateDocs(
+	worktree: string,
+	entryPaths: readonly string[] | undefined,
+	changedFiles: readonly string[],
+	gitTextFn: (worktree: string, command: string[]) => Promise<string>,
+): Promise<string[]> {
 	const seen = new Set<string>();
-	for (const p of view.project?.config.knowledge?.entryPaths ?? []) {
+	for (const p of entryPaths ?? []) {
 		if (p.trim()) seen.add(p.trim());
 	}
 	for (const candidate of ["CLAUDE.md", "CODING_STANDARDS.md", "CONTRIBUTING.md", "README.md", "GLOSSARY.md"]) {
-		if (existsSync(join(view.worktree, candidate))) seen.add(candidate);
+		if (existsSync(join(worktree, candidate))) seen.add(candidate);
 	}
 	for (const file of changedFiles.slice(0, 40)) {
 		const parts = file.split("/").filter(Boolean);
@@ -397,15 +403,19 @@ async function collectArchCandidateDocs(rt: FlowRuntime, view: RunView, changedF
 			const dir = parts.slice(0, i).join("/");
 			for (const name of ["CLAUDE.md", "README.md", "ARCHITECTURE.md"]) {
 				const rel = `${dir}/${name}`;
-				if (existsSync(join(view.worktree, rel))) seen.add(rel);
+				if (existsSync(join(worktree, rel))) seen.add(rel);
 			}
 		}
 	}
-	const trackedAdrs = await rt.gitText(view.worktree, ["ls-files", "docs/adr", "docs/**/adr*"]).catch(() => "");
+	const trackedAdrs = await gitTextFn(worktree, ["ls-files", "docs/adr", "docs/**/adr*"]).catch(() => "");
 	for (const line of trackedAdrs.split(/\r?\n/).map(s => s.trim()).filter(Boolean).slice(0, 15)) {
 		seen.add(line);
 	}
 	return [...seen].slice(0, 30);
+}
+
+async function collectArchCandidateDocs(rt: FlowRuntime, view: RunView, changedFiles: readonly string[]): Promise<string[]> {
+	return detectArchCandidateDocs(view.worktree, view.project?.config.knowledge?.entryPaths, changedFiles, rt.gitText);
 }
 
 export async function runPreDeliveryReviews(
@@ -464,8 +474,8 @@ export async function runPreDeliveryReviews(
 					+ `${vocabulary}${specContext ? `Approved Spec & Contracts:\n${specContext}\n\n` : ""}`
 					+ `The full diff is sealed at ${patchPath}; read it with the read tool to inspect every file.\n`
 					+ `Changed files:\n${safeChangedFiles}${truncatedNote}\n\nDiff stat:\n${sliceLinesWithin(diff, 4000)}\n\nHead of the diff (full version in the sealed file):\n${patch.slice(0, INLINE_PATCH_LIMIT)}\n\n`
-					+ "Verify both ## Standards (against project vocabulary/standards) and ## Spec (against approved scope, contracts, and non-goals).\n"
-					+ 'Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":["string"],"summary":"..."} (or start with ACCEPT\\n## Standards\\n...\\n## Spec\\n...).',
+					+ "Verify (1) ## Spec (approved scope, contracts, and non-goals), (2) ## Standards (project vocabulary/standards), and (3) ## Simplify & Anti-Rot (flag duplicated/reinvented helpers that should reuse existing repo code, speculative generality or single-caller pass-through wrappers, and dead code/redundant work — REJECT with exact file:line & reuse target if material).\n"
+					+ 'Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":["string"],"summary":"..."} (or start with ACCEPT\\n## Standards\\n...\\n## Spec\\n...\\n## Simplify\\n...).',
 				...rt.roleModelAndEffort("reviewer"),
 				binding: { taskId: view.runId, epoch: view.ownerEpoch, snapshotDigest: view.scopePolicyDigest },
 				onProgress: crProgress.onProgress,
@@ -559,8 +569,9 @@ function buildRuntimeDeliveryPorts(rt: FlowRuntime, view: RunView, repository: s
 }
 
 export async function inspectDeliveredPrState(rt: FlowRuntime): Promise<{ number: number | null; url: string | null; state: "OPEN" | "MERGED" | "CLOSED" | "NOT_FOUND" | "UNKNOWN" }> {
-	if (!rt.live) return { number: null, url: null, state: "UNKNOWN" };
-	const view = rt.live.kernel.inspect();
+	const kernel = activeKernel(rt);
+	if (!kernel) return { number: null, url: null, state: "UNKNOWN" };
+	const view = kernel.inspect();
 	const receiptPr = view.deliveryReceipt?.pr;
 	const proj = view.project?.config ?? readProject(view.commonDir)?.config;
 	const repository = view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
@@ -590,6 +601,133 @@ export async function inspectDeliveredPrState(rt: FlowRuntime): Promise<{ number
 	} catch {
 		return { number: receiptPr?.number ?? null, url: receiptPr?.url ?? null, state: "UNKNOWN" };
 	}
+}
+async function syncFollowUpLinearMetadata(
+	rt: FlowRuntime,
+	view: RunView,
+	newPr: { number: number; url: string },
+	branch: string,
+	proj: NonNullable<ReturnType<typeof readProject>>["config"] | undefined,
+	original?: { branch?: string | undefined; prUrl?: string | undefined },
+): Promise<"settled" | "pending"> {
+	const linearMode = effectiveLinearMode(proj);
+	const issue = linearMode === "disabled" ? null : view.issue;
+	if (!issue) return "settled";
+	const linearOffline = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1";
+	if (linearOffline) return "pending";
+	const originalBranch = original?.branch ?? view.deliveryReceipt?.originalBranch ?? view.deliveryReceipt?.branch ?? view.branch;
+	const originalPrUrl = original?.prUrl ?? view.deliveryReceipt?.originalPrUrl ?? view.deliveryReceipt?.pr?.url;
+	const marker = `feat-flow-followup:${view.runId}:${newPr.number}`;
+	const repository = view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
+	if (rt.host.deliveryPorts) {
+		const ports = rt.host.deliveryPorts({ worktree: view.worktree, repository, linearKey: null });
+		if (!ports?.linear.updateFollowUp) return "pending";
+		try {
+			await ports.linear.updateFollowUp(issue, {
+				marker,
+				prUrl: newPr.url,
+				branch,
+				...(originalBranch ? { originalBranch } : {}),
+				...(originalPrUrl ? { originalPrUrl } : {}),
+			});
+			return "settled";
+		} catch (error) {
+			rt.host.notify(`跟进 PR #${newPr.number} 已创建，但 Linear Integration PRs 回写失败：${error instanceof Error ? error.message : String(error)}`, "warning");
+			return "pending";
+		}
+	}
+	const linearKey = await resolveLinearKey();
+	if (!linearKey) {
+		return "pending";
+	}
+	try {
+		await linearClient(linearKey).updateIssue(issue, {
+			marker,
+			prUrl: newPr.url,
+			branch,
+			isFollowUp: true,
+			...(originalBranch ? { originalBranch } : {}),
+			...(originalPrUrl ? { originalPrUrl } : {}),
+		});
+	} catch (error) {
+		rt.host.notify(`跟进 PR #${newPr.number} 已创建，但 Linear Integration PRs 回写失败：${error instanceof Error ? error.message : String(error)}`, "warning");
+		return "pending";
+	}
+	return "settled";
+}
+async function reconcileDeliveredReceiptMetadata(
+	rt: FlowRuntime,
+	view: RunView,
+	proj: NonNullable<ReturnType<typeof readProject>>["config"] | undefined,
+	prUrlFallback?: string,
+): Promise<"settled" | "pending"> {
+	const linearMode = effectiveLinearMode(proj);
+	const issue = linearMode === "disabled" ? null : view.issue;
+	if (!issue) return "settled";
+	if (process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1") return "pending";
+	const targetBranch = view.deliveryReceipt?.originalBranch ?? view.deliveryReceipt?.branch ?? view.branch;
+	const targetPrUrl = view.deliveryReceipt?.originalPrUrl ?? view.deliveryReceipt?.pr?.url ?? prUrlFallback;
+	const repository = view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
+	if (rt.host.deliveryPorts) {
+		const ports = rt.host.deliveryPorts({ worktree: view.worktree, repository, linearKey: null });
+		if (!ports?.linear.reconcileMetadata) return "pending";
+		try {
+			await ports.linear.reconcileMetadata(issue, {
+				...(targetPrUrl ? { prUrl: targetPrUrl } : {}),
+				branch: targetBranch,
+			});
+			return "settled";
+		} catch (error) {
+			rt.host.notify(`Linear 元数据补齐失败：${error instanceof Error ? error.message : String(error)}`, "warning");
+			return "pending";
+		}
+	}
+	const linearKey = await resolveLinearKey();
+	if (!linearKey) return "pending";
+	try {
+		await linearClient(linearKey).reconcileMetadata?.(issue, {
+			...(targetPrUrl ? { prUrl: targetPrUrl } : {}),
+			branch: targetBranch,
+		});
+		return "settled";
+	} catch (error) {
+		rt.host.notify(`Linear 元数据补齐失败：${error instanceof Error ? error.message : String(error)}`, "warning");
+		return "pending";
+	}
+}
+
+async function drainPendingLinearFollowUps(
+	rt: FlowRuntime,
+	view: RunView,
+	proj: NonNullable<ReturnType<typeof readProject>>["config"] | undefined,
+	original?: { branch?: string | undefined; prUrl?: string | undefined },
+	newItem?: { number: number; url: string; branch: string },
+): Promise<{ remaining: Array<{ number: number; url: string; branch: string }>; anySettled: boolean; primarySettled: boolean }> {
+	const existing = view.deliveryReceipt?.pendingLinearFollowUps ?? [];
+	const queue: Array<{ number: number; url: string; branch: string }> = [...existing];
+	if (newItem && !queue.some(item => item.number === newItem.number)) {
+		queue.push(newItem);
+	}
+	if (queue.length === 0) return { remaining: [], anySettled: false, primarySettled: false };
+	const remaining: Array<{ number: number; url: string; branch: string }> = [];
+	let anySettled = false;
+	for (const item of queue) {
+		const status = await syncFollowUpLinearMetadata(
+			rt,
+			view,
+			{ number: item.number, url: item.url },
+			item.branch,
+			proj,
+			original,
+		);
+		if (status === "settled") {
+			anySettled = true;
+		} else {
+			remaining.push(item);
+		}
+	}
+	const primarySettled = Boolean(newItem && !remaining.some(item => item.number === newItem.number));
+	return { remaining, anySettled, primarySettled };
 }
 
 async function executeDeliveredFollowUp(rt: FlowRuntime): Promise<void> {
@@ -684,6 +822,16 @@ async function executeDeliveredFollowUp(rt: FlowRuntime): Promise<void> {
 						receipt: { target: followUpTarget, intentDigest, reference: `PR#${existingOpen.number}` },
 					}, rt.live.binding);
 				}
+				const origBranch = viewNow.deliveryReceipt?.originalBranch ?? pendingFollowUp.previousBranch;
+				const origPrUrl = viewNow.deliveryReceipt?.originalPrUrl ?? viewNow.deliveryReceipt?.pr?.url;
+				const { remaining, primarySettled } = await drainPendingLinearFollowUps(
+					rt,
+					viewNow,
+					proj,
+					{ branch: origBranch, prUrl: origPrUrl },
+					{ number: existingOpen.number, url: existingOpen.url, branch: pendingFollowUp.branch },
+				);
+				const linearStepStatus = remaining.length > 0 ? "not-started" : "settled";
 				await rt.live.kernel.apply({
 					kind: "delivery.followUpComplete",
 					branch: pendingFollowUp.branch,
@@ -694,8 +842,13 @@ async function executeDeliveredFollowUp(rt: FlowRuntime): Promise<void> {
 						repository,
 						branch: pendingFollowUp.branch,
 						prBase: pendingFollowUp.prBase,
-						steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled", prNumber: existingOpen.number, prUrl: existingOpen.url },
+						steps: { push: "settled", pr: "settled", linearState: linearStepStatus, linearComment: linearStepStatus, prNumber: existingOpen.number, prUrl: existingOpen.url },
 						pr: { number: existingOpen.number, url: existingOpen.url },
+						isFollowUp: true,
+						originalBranch: origBranch,
+						...(origPrUrl ? { originalPrUrl: origPrUrl } : {}),
+						metadataVerified: primarySettled,
+						...(remaining.length > 0 ? { pendingLinearFollowUps: remaining } : {}),
 					},
 				}, rt.live.binding);
 				rt.host.notify(`✓ 已对账恢复新 PR #${existingOpen.number} (${existingOpen.url})`);
@@ -809,6 +962,16 @@ async function executeDeliveredFollowUp(rt: FlowRuntime): Promise<void> {
 					receipt: { target: followUpTarget, intentDigest, reference: `PR#${newPr.number}` },
 				}, rt.live.binding);
 			}
+			const origBranch = viewNow.deliveryReceipt?.originalBranch ?? pendingFollowUp.previousBranch;
+			const origPrUrl = viewNow.deliveryReceipt?.originalPrUrl ?? viewNow.deliveryReceipt?.pr?.url;
+			const { remaining, primarySettled } = await drainPendingLinearFollowUps(
+				rt,
+				viewNow,
+				proj,
+				{ branch: origBranch, prUrl: origPrUrl },
+				{ number: newPr.number, url: newPr.url, branch: pendingFollowUp.branch },
+			);
+			const linearStepStatus = remaining.length > 0 ? "not-started" : "settled";
 			await rt.live.kernel.apply({
 				kind: "delivery.followUpComplete",
 				branch: pendingFollowUp.branch,
@@ -819,8 +982,13 @@ async function executeDeliveredFollowUp(rt: FlowRuntime): Promise<void> {
 					repository,
 					branch: pendingFollowUp.branch,
 					prBase: pendingFollowUp.prBase,
-					steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled", prNumber: newPr.number, prUrl: newPr.url },
+					steps: { push: "settled", pr: "settled", linearState: linearStepStatus, linearComment: linearStepStatus, prNumber: newPr.number, prUrl: newPr.url },
 					pr: { number: newPr.number, url: newPr.url },
+					isFollowUp: true,
+					originalBranch: origBranch,
+					...(origPrUrl ? { originalPrUrl: origPrUrl } : {}),
+					metadataVerified: primarySettled,
+					...(remaining.length > 0 ? { pendingLinearFollowUps: remaining } : {}),
 				},
 			}, rt.live.binding);
 			rt.host.notify(`✓ 已创建新 PR #${newPr.number} (${newPr.url})`);
@@ -850,45 +1018,107 @@ async function executeDeliveredFollowUp(rt: FlowRuntime): Promise<void> {
 		);
 	}
 
-	const head = rt.gitHead(view.worktree);
-	const oldHead = view.deliveryReceipt?.targetHead ?? null;
-	const remoteUrlRes = await ports.git(["remote", "get-url", view.git.remote], view.worktree).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-	const remoteUrl = remoteUrlRes.code === 0 ? remoteUrlRes.stdout.trim() : view.git.remote;
+	let drainedAllPendingLinear = false;
+	const preDrainList = freshView.deliveryReceipt?.pendingLinearFollowUps ?? [];
+	if (preDrainList.length > 0) {
+		const preOrigBranch = freshView.deliveryReceipt?.originalBranch ?? freshView.deliveryReceipt?.branch ?? freshView.branch;
+		const preOrigPrUrl = freshView.deliveryReceipt?.originalPrUrl ?? freshView.deliveryReceipt?.pr?.url;
+		const { remaining, anySettled } = await drainPendingLinearFollowUps(rt, freshView, proj, {
+			branch: preOrigBranch,
+			prUrl: preOrigPrUrl,
+		});
+		if (anySettled && freshView.deliveryReceipt) {
+			const { pendingLinearFollowUps: _oldPending, ...receiptBase } = freshView.deliveryReceipt;
+			const linearStepStatus = remaining.length > 0 ? "not-started" : "settled";
+			await rt.live.kernel.apply({
+				kind: "delivery.followUpComplete",
+				receipt: {
+					...receiptBase,
+					steps: { ...receiptBase.steps, linearState: linearStepStatus, linearComment: linearStepStatus },
+					...(remaining.length > 0 ? { pendingLinearFollowUps: remaining } : {}),
+				},
+			}, rt.live.binding);
+			if (remaining.length === 0) drainedAllPendingLinear = true;
+		}
+	}
+
+	const latestView = rt.live.kernel.inspect();
+	const head = rt.gitHead(latestView.worktree);
+	const oldHead = latestView.deliveryReceipt?.targetHead ?? null;
+	const remoteUrlRes = await ports.git(["remote", "get-url", latestView.git.remote], latestView.worktree).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+	const remoteUrl = remoteUrlRes.code === 0 ? remoteUrlRes.stdout.trim() : latestView.git.remote;
 
 	if (prInfo.state === "OPEN" && prInfo.number !== null) {
+		const alreadyVerified = latestView.deliveryReceipt?.metadataVerified === true
+			&& latestView.deliveryReceipt?.steps.linearState === "settled"
+			&& latestView.deliveryReceipt?.steps.linearComment === "settled"
+			&& !(latestView.deliveryReceipt?.pendingLinearFollowUps?.length);
 		if (oldHead === head) {
+			if (!alreadyVerified && latestView.deliveryReceipt) {
+				const reconcileStatus = await reconcileDeliveredReceiptMetadata(rt, latestView, proj, prInfo.url ?? undefined);
+				const nextLinearStatus = reconcileStatus === "settled"
+					&& !(latestView.deliveryReceipt.pendingLinearFollowUps?.length)
+					? "settled"
+					: "not-started";
+				const needsReceiptUpdate = reconcileStatus === "settled"
+					? (latestView.deliveryReceipt.metadataVerified !== true || latestView.deliveryReceipt.steps.linearState !== nextLinearStatus)
+					: (latestView.deliveryReceipt.steps.linearState !== "not-started" || latestView.deliveryReceipt.steps.linearComment !== "not-started" || latestView.deliveryReceipt.metadataVerified !== false);
+				if (needsReceiptUpdate) {
+					await rt.live.kernel.apply({
+						kind: "delivery.followUpComplete",
+						receipt: {
+							...latestView.deliveryReceipt,
+							steps: {
+								...latestView.deliveryReceipt.steps,
+								linearState: nextLinearStatus,
+								linearComment: nextLinearStatus,
+							},
+							metadataVerified: reconcileStatus === "settled",
+						},
+					}, rt.live.binding);
+				}
+			}
 			rt.host.notify(`✓ 当前提交已与 PR #${prInfo.number} 同步，无需额外推送。`);
 			return;
 		}
 		const ok = await rt.host.confirm(
 			"推送更新到原 PR",
-			`原 PR #${prInfo.number}（${prInfo.url ?? view.branch}）仍处于 OPEN 状态。\n目标远端：${view.git.remote} (${remoteUrl})\n是否将最新本地提交推送到远端以更新该 PR？`,
+			`原 PR #${prInfo.number}（${prInfo.url ?? latestView.branch}）仍处于 OPEN 状态。\n目标远端：${latestView.git.remote} (${remoteUrl})\n是否将最新本地提交推送到远端以更新该 PR？`,
 		);
 		if (!ok) throw new Error("Cancelled: 用户取消了推送更新到原 PR。");
-		const remoteLs = await ports.git(["ls-remote", "--heads", view.git.remote, view.branch], view.worktree);
+		const remoteLs = await ports.git(["ls-remote", "--heads", latestView.git.remote, latestView.branch], latestView.worktree);
 		const remoteSha = remoteLs.code === 0 ? /^([0-9a-f]{40,64})\s/m.exec(remoteLs.stdout)?.[1] ?? null : null;
 		const pushed = await ports.git([
 			"push",
-			`--force-with-lease=refs/heads/${view.branch}:${remoteSha ?? ""}`,
-			view.git.remote,
-			`${head}:refs/heads/${view.branch}`,
-		], view.worktree);
+			`--force-with-lease=refs/heads/${latestView.branch}:${remoteSha ?? ""}`,
+			latestView.git.remote,
+			`${head}:refs/heads/${latestView.branch}`,
+		], latestView.worktree);
 		if (pushed.code !== 0) {
 			throw new Error(`Push failed: ${pushed.stderr.trim().slice(0, 300)}`);
 		}
+		const baseReceipt: DeliveryReceiptState = latestView.deliveryReceipt ?? {
+			expectedRemoteTip: remoteSha,
+			targetHead: head,
+			repository,
+			branch: latestView.branch,
+			prBase: latestView.git.prBase,
+			steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled" },
+		};
+		const reconcileStatus = alreadyVerified
+			? "settled"
+			: await reconcileDeliveredReceiptMetadata(rt, latestView, proj, prInfo.url ?? undefined);
+		const nextLinearStatus = reconcileStatus === "settled" && !(baseReceipt.pendingLinearFollowUps?.length)
+			? "settled"
+			: "not-started";
 		await rt.live.kernel.apply({
 			kind: "delivery.followUpComplete",
 			receipt: {
-				...(view.deliveryReceipt ?? {
-					expectedRemoteTip: remoteSha,
-					targetHead: head,
-					repository,
-					branch: view.branch,
-					prBase: view.git.prBase,
-					steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled" },
-				}),
+				...baseReceipt,
 				targetHead: head,
 				pr: { number: prInfo.number, url: prInfo.url ?? "" },
+				steps: { ...baseReceipt.steps, linearState: nextLinearStatus, linearComment: nextLinearStatus },
+				metadataVerified: reconcileStatus === "settled" || baseReceipt.metadataVerified === true,
 			},
 		}, rt.live.binding);
 		rt.host.notify(`✓ 已推送最新修改到 PR #${prInfo.number}${prInfo.url ? ` (${prInfo.url})` : ""}`);
@@ -896,6 +1126,14 @@ async function executeDeliveredFollowUp(rt: FlowRuntime): Promise<void> {
 	}
 
 	if (oldHead && oldHead === head) {
+		if (drainedAllPendingLinear) {
+			rt.host.notify("✓ 已补齐待回写的 Linear Integration PRs；当前本地分支没有新的提交，无需创建新 PR。");
+			return;
+		}
+		const stillPendingCount = latestView.deliveryReceipt?.pendingLinearFollowUps?.length ?? 0;
+		if (stillPendingCount > 0) {
+			throw new Error(`原 PR${prInfo.number ? ` #${prInfo.number}` : ""} 已合入或关闭，当前本地分支没有新的提交，且仍有 ${stillPendingCount} 个跟进 PR 的 Linear Integration PRs 未能回写。`);
+		}
 		throw new Error(`原 PR${prInfo.number ? ` #${prInfo.number}` : ""} 已合入或关闭，且当前本地分支没有新的提交。`);
 	}
 	const prDesc = prInfo.number ? `原 PR #${prInfo.number}（${prInfo.url ?? view.branch}）状态为 ${prInfo.state}` : `当前分支尚无 OPEN PR`;
@@ -1054,6 +1292,17 @@ async function executeDeliveredFollowUp(rt: FlowRuntime): Promise<void> {
 		outcome: "applied",
 		receipt: { target: followUpTarget, intentDigest: followUpIntentDigest, reference: `PR#${newPr.number}` },
 	}, rt.live.binding);
+	const postPrView = rt.live.kernel.inspect();
+	const origBranch = postPrView.deliveryReceipt?.originalBranch ?? postPrView.deliveryReceipt?.branch ?? postPrView.branch;
+	const origPrUrl = postPrView.deliveryReceipt?.originalPrUrl ?? postPrView.deliveryReceipt?.pr?.url;
+	const { remaining, primarySettled } = await drainPendingLinearFollowUps(
+		rt,
+		postPrView,
+		proj,
+		{ branch: origBranch, prUrl: origPrUrl },
+		{ number: newPr.number, url: newPr.url, branch: newBranch },
+	);
+	const linearStepStatus = remaining.length > 0 ? "not-started" : "settled";
 	await rt.live.kernel.apply({
 		kind: "delivery.followUpComplete",
 		branch: newBranch,
@@ -1063,9 +1312,14 @@ async function executeDeliveredFollowUp(rt: FlowRuntime): Promise<void> {
 			targetHead: newHead,
 			repository,
 			branch: newBranch,
-			prBase: view.git.prBase,
-			steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled", prNumber: newPr.number, prUrl: newPr.url },
+			prBase: freshView.git.prBase,
+			steps: { push: "settled", pr: "settled", linearState: linearStepStatus, linearComment: linearStepStatus, prNumber: newPr.number, prUrl: newPr.url },
 			pr: { number: newPr.number, url: newPr.url },
+			isFollowUp: true,
+			originalBranch: origBranch,
+			...(origPrUrl ? { originalPrUrl: origPrUrl } : {}),
+			metadataVerified: primarySettled,
+			...(remaining.length > 0 ? { pendingLinearFollowUps: remaining } : {}),
 		},
 	}, rt.live.binding);
 	rt.host.notify(`✓ 已创建新 PR #${newPr.number} (${newPr.url})`);
@@ -1405,6 +1659,9 @@ async function executeFinishCore(rt: FlowRuntime, options?: { skipAutoDeliverCon
 			...initialReceipt,
 			steps,
 			...(steps.prNumber !== undefined && steps.prUrl ? { pr: { number: steps.prNumber, url: steps.prUrl } } : {}),
+			...(deliveryIssue && !skipLinearBackwrite && steps.linearState === "settled" && steps.linearComment === "settled"
+				? { metadataVerified: true }
+				: {}),
 		};
 		await rt.live.kernel.apply({ kind: "delivery.checkpoint", receipt: nextReceipt }, rt.live.binding);
 	};

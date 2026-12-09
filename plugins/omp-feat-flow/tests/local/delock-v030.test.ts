@@ -67,7 +67,7 @@ function makeHelperSdk(onPrompt?: (opts: { prompt: string }) => Promise<string>)
 	};
 }
 
-async function setupRepoAndStartRun(fixture: GitFixture, runName = "conflict-run") {
+async function setupRepoAndStartRun(fixture: GitFixture, runName = "conflict-run", linearMode: "required" | "optional" | "disabled" = "disabled") {
 	await git(fixture.seed, ["push", "origin", "main:staging"]);
 	await git(fixture.source, ["fetch", "origin"]);
 	const loc = await inspectRepository(fixture.source);
@@ -75,7 +75,7 @@ async function setupRepoAndStartRun(fixture: GitFixture, runName = "conflict-run
 		schemaVersion: 2,
 		git: { prBase: "staging", remote: "origin", startRef: "origin/staging", worktreeRoot: "../wts" },
 		github: { repository: "acme/app" },
-		linear: { mode: "disabled" },
+		linear: { mode: linearMode },
 	}, 0);
 	const launcher = createFlow(makeHost(fixture.source));
 	flows.push(launcher);
@@ -1684,4 +1684,1042 @@ test("v0.4.0: pendingFollowUp recovers across unclean crash before dispatch (ope
 	expect(reopened.context().view?.branch).toBe(newBranch);
 	expect(reopened.context().view?.pendingFollowUp).toBeNull();
 	expect(reopened.context().view?.deliveryReceipt?.pr?.number).toBe(2);
+});
+
+test("v0.4.1: follow-up Linear backwrite passes originalBranch/originalPrUrl, drains pending queue on same-PR or later-PR retry, handles missing updateFollowUp as pending, and backfills OPEN PRs", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	const { wt } = await setupRepoAndStartRun(fixture, "v041-followup-linear", "optional");
+	const prs: Array<{ number: number; url: string; headRefOid: string; body: string; base: string; state: string; head: string }> = [];
+	const followUpInputs: Array<{ marker: string; prUrl: string; branch: string; originalBranch?: string; originalPrUrl?: string }> = [];
+	const reconcileInputs: Array<{ prUrl?: string; branch?: string }> = [];
+	let failFollowUp = true;
+	let exposeFollowUpPort = true;
+	const wtFlow = createFlow(makeHost(wt, {
+		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined },
+		confirm: async () => true,
+		helperSdk: () => makeHelperSdk(async ({ prompt }) => prompt.includes("Architecture Maintenance Check")
+			? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean" })
+			: JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean" })),
+		deliveryPorts: ({ worktree }: { worktree: string }) => ({
+			git: async (command: string[], cwdArg?: string) => {
+				const p = Bun.spawn(["git", "-C", cwdArg || worktree, ...command], { stdout: "pipe", stderr: "pipe" });
+				const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+				return { code, stdout, stderr };
+			},
+			github: {
+				findPullRequests: async (headBranch: string) => prs.filter(p => p.head === headBranch),
+				createPullRequest: async (inp: { head: string; base: string; title: string; body: string }) => {
+					const h = (await git(worktree, ["rev-parse", "HEAD"])).trim();
+					const pr = { number: prs.length + 1, url: `https://example.invalid/pr/${prs.length + 1}`, headRefOid: h, body: inp.body, base: inp.base, state: "OPEN", head: inp.head };
+					prs.push(pr);
+					return pr;
+				},
+			},
+			linear: {
+				getIssue: async () => ({ identifier: "DESK-401", state: "In Dev", hasMarker: false }),
+				updateIssue: async () => {},
+				reconcileMetadata: async (_id: string, input: { prUrl?: string; branch?: string }) => {
+					reconcileInputs.push(input);
+				},
+				...(exposeFollowUpPort ? {
+					updateFollowUp: async (_id: string, input: { marker: string; prUrl: string; branch: string; originalBranch?: string; originalPrUrl?: string }) => {
+						followUpInputs.push(input);
+						if (failFollowUp) throw new Error("simulated Linear GraphQL 500");
+					},
+				} : {}),
+			},
+		}),
+	}));
+	flows.push(wtFlow);
+	await wtFlow.lifecycle({ type: "session_start" });
+	await wtFlow.request({ kind: "issue.bind", issue: "DESK-401" }, "ib-1");
+	await alignAndApproveSingleSlice(wtFlow, "feature.txt");
+	await writeFile(join(wt, "feature.txt"), "feature v1\n");
+	await git(wt, ["add", "feature.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: v1"]);
+	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-1");
+	await wtFlow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-1");
+	await wtFlow.command("finish", "");
+	expect(prs).toHaveLength(1);
+
+	// Kimi B3: new v0.4.1 API delivery already sets metadataVerified=true, so rerunning OPEN PR doesn't needlessly hit Linear again;
+	// whereas a v0.4.0 receipt (metadataVerified undefined, steps settled) WITHOUT reconcileMetadata / API key flips to not-started and clears via linear.ack!
+	expect(wtFlow.context().view?.deliveryReceipt?.metadataVerified).toBe(true);
+	await wtFlow.command("finish", "");
+	expect(reconcileInputs).toEqual([]);
+
+	// Simulate an upgraded v0.4.0 receipt (metadataVerified omitted) with NO reconcileMetadata writer -> marks pending for MCP, then settles via linear.ack
+	await wtFlow.lifecycle({ type: "session_shutdown" });
+	const repoLoc = await inspectRepository(wt);
+	const stateFile = join(repoLoc.commonDir, "omp-feat-flow", "runs", "v041-followup-linear", "state.json");
+	const savedRaw = JSON.parse(await Bun.file(stateFile).text());
+	delete savedRaw.deliveryReceipt.metadataVerified;
+	await writeFile(stateFile, JSON.stringify(savedRaw, null, 2));
+	let exposeReconcilePort = false;
+	const wtFlowUpgraded = createFlow(makeHost(wt, {
+		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined },
+		confirm: async () => true,
+		helperSdk: () => makeHelperSdk(async ({ prompt }) => prompt.includes("Architecture Maintenance Check")
+			? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean" })
+			: JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean" })),
+		deliveryPorts: ({ worktree }: { worktree: string }) => ({
+			git: async (command: string[], cwdArg?: string) => {
+				const p = Bun.spawn(["git", "-C", cwdArg || worktree, ...command], { stdout: "pipe", stderr: "pipe" });
+				const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+				return { code, stdout, stderr };
+			},
+			github: {
+				findPullRequests: async (headBranch: string) => prs.filter(p => p.head === headBranch),
+				createPullRequest: async (inp: { head: string; base: string; title: string; body: string }) => {
+					const h = (await git(worktree, ["rev-parse", "HEAD"])).trim();
+					const pr = { number: prs.length + 1, url: `https://example.invalid/pr/${prs.length + 1}`, headRefOid: h, body: inp.body, base: inp.base, state: "OPEN", head: inp.head };
+					prs.push(pr);
+					return pr;
+				},
+			},
+			linear: {
+				getIssue: async () => ({ identifier: "DESK-401", state: "In Dev", hasMarker: false }),
+				updateIssue: async () => {},
+				...(exposeReconcilePort ? {
+					reconcileMetadata: async (_id: string, input: { prUrl?: string; branch?: string }) => {
+						reconcileInputs.push(input);
+					},
+				} : {}),
+				...(exposeFollowUpPort ? {
+					updateFollowUp: async (_id: string, input: { marker: string; prUrl: string; branch: string; originalBranch?: string; originalPrUrl?: string }) => {
+						followUpInputs.push(input);
+						if (failFollowUp) throw new Error("simulated Linear GraphQL 500");
+					},
+				} : {}),
+			},
+		}),
+	}));
+	flows.push(wtFlowUpgraded);
+	await wtFlowUpgraded.lifecycle({ type: "session_start" });
+	await wtFlowUpgraded.command("finish", "");
+	expect(wtFlowUpgraded.context().view?.deliveryReceipt?.steps.linearState).toBe("not-started");
+	expect(wtFlowUpgraded.context().view?.deliveryReceipt?.metadataVerified).toBe(false);
+	// Acknowledge PR #1 via linear.ack -> becomes settled & verified; subsequent finish stays settled!
+	await wtFlowUpgraded.request({ kind: "linear.ack", prNumbers: [1] }, "ack-1");
+	expect(wtFlowUpgraded.context().view?.deliveryReceipt?.steps.linearState).toBe("settled");
+	expect(wtFlowUpgraded.context().view?.deliveryReceipt?.metadataVerified).toBe(true);
+	await wtFlowUpgraded.command("finish", "");
+	expect(wtFlowUpgraded.context().view?.deliveryReceipt?.steps.linearState).toBe("settled");
+	// Also verify reconcileMetadata port runs once when metadataVerified is unset and port is available
+	await wtFlowUpgraded.lifecycle({ type: "session_shutdown" });
+	const savedRaw2 = JSON.parse(await Bun.file(stateFile).text());
+	delete savedRaw2.deliveryReceipt.metadataVerified;
+	await writeFile(stateFile, JSON.stringify(savedRaw2, null, 2));
+	exposeReconcilePort = true;
+	await wtFlowUpgraded.lifecycle({ type: "session_start" });
+	await wtFlowUpgraded.command("finish", "");
+	expect(reconcileInputs).toEqual([{ prUrl: "https://example.invalid/pr/1", branch: "feat/v041-followup-linear" }]);
+	expect(wtFlowUpgraded.context().view?.deliveryReceipt?.metadataVerified).toBe(true);
+	const activeFlow = wtFlowUpgraded;
+
+	// Kimi B2 (case A): PR #2 Linear backwrite fails -> recorded in pendingLinearFollowUps -> same-PR retry with NO new commit drains PR #2!
+	prs[0]!.state = "MERGED";
+	await writeFile(join(fixture.seed, "feature.txt"), "merged pr1\n");
+	await git(fixture.seed, ["add", "feature.txt"]);
+	await git(fixture.seed, ["-c", "user.name=U", "-c", "user.email=u@e.invalid", "commit", "-m", "merge PR #1"]);
+	await git(fixture.seed, ["push", "origin", "HEAD:staging"]);
+	await writeFile(join(wt, "followup.txt"), "followup\n");
+	await git(wt, ["add", "followup.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "fix: followup"]);
+	await activeFlow.command("finish", "");
+	expect(followUpInputs).toHaveLength(1);
+	expect(followUpInputs[0]).toMatchObject({
+		prUrl: "https://example.invalid/pr/2",
+		branch: "feat/v041-followup-linear-followup-1",
+		originalBranch: "feat/v041-followup-linear",
+		originalPrUrl: "https://example.invalid/pr/1",
+	});
+	expect(activeFlow.context().view?.deliveryReceipt?.steps.linearState).toBe("not-started");
+	expect(activeFlow.context().view?.deliveryReceipt?.pendingLinearFollowUps).toEqual([
+		{ number: 2, url: "https://example.invalid/pr/2", branch: "feat/v041-followup-linear-followup-1" },
+	]);
+	expect(activeFlow.context().view?.deliveryReceipt?.isFollowUp).toBe(true);
+	expect(activeFlow.context().view?.deliveryReceipt?.originalBranch).toBe("feat/v041-followup-linear");
+	expect(activeFlow.context().view?.deliveryReceipt?.originalPrUrl).toBe("https://example.invalid/pr/1");
+
+	// Merge PR #2 (still NO new local commit) -> retry finish -> drains PR #2 cleanly without throwing "no new commits"!
+	prs[1]!.state = "MERGED";
+	failFollowUp = false;
+	await activeFlow.command("finish", "");
+	expect(prs).toHaveLength(2);
+	expect(followUpInputs).toHaveLength(2);
+	expect(followUpInputs[1]).toMatchObject({
+		prUrl: "https://example.invalid/pr/2",
+		branch: "feat/v041-followup-linear-followup-1",
+		originalBranch: "feat/v041-followup-linear",
+		originalPrUrl: "https://example.invalid/pr/1",
+	});
+	expect(activeFlow.context().view?.deliveryReceipt?.pendingLinearFollowUps).toBeUndefined();
+	expect(activeFlow.context().view?.deliveryReceipt?.steps.linearState).toBe("settled");
+	expect(activeFlow.context().view?.deliveryReceipt?.steps.linearComment).toBe("settled");
+
+	// Kimi B1 + B2 (case B): injected ports WITHOUT updateFollowUp mark PR #3 pending; then restoring updateFollowUp + PR #4 drains BOTH PR #3 & PR #4!
+	await writeFile(join(fixture.seed, "followup.txt"), "merged pr2\n");
+	await git(fixture.seed, ["add", "followup.txt"]);
+	await git(fixture.seed, ["-c", "user.name=U", "-c", "user.email=u@e.invalid", "commit", "-m", "merge PR #2"]);
+	await git(fixture.seed, ["push", "origin", "HEAD:staging"]);
+	await writeFile(join(wt, "followup2.txt"), "followup2\n");
+	await git(wt, ["add", "followup2.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "fix: followup 2"]);
+	exposeFollowUpPort = false;
+	await activeFlow.command("finish", "");
+	expect(prs).toHaveLength(3);
+	expect(activeFlow.context().view?.deliveryReceipt?.steps.linearState).toBe("not-started");
+	expect(activeFlow.context().view?.deliveryReceipt?.pendingLinearFollowUps).toEqual([
+		{ number: 3, url: "https://example.invalid/pr/3", branch: "feat/v041-followup-linear-followup-2" },
+	]);
+
+	prs[2]!.state = "MERGED";
+	await writeFile(join(fixture.seed, "followup2.txt"), "merged pr3\n");
+	await git(fixture.seed, ["add", "followup2.txt"]);
+	await git(fixture.seed, ["-c", "user.name=U", "-c", "user.email=u@e.invalid", "commit", "-m", "merge PR #3"]);
+	await git(fixture.seed, ["push", "origin", "HEAD:staging"]);
+	await writeFile(join(wt, "followup3.txt"), "followup3\n");
+	await git(wt, ["add", "followup3.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "fix: followup 3"]);
+	exposeFollowUpPort = true;
+	failFollowUp = false;
+	await activeFlow.command("finish", "");
+	expect(prs).toHaveLength(4);
+	expect(followUpInputs.slice(-2).map(x => x.prUrl)).toEqual([
+		"https://example.invalid/pr/3",
+		"https://example.invalid/pr/4",
+	]);
+	expect(activeFlow.context().view?.deliveryReceipt?.pendingLinearFollowUps).toBeUndefined();
+	expect(activeFlow.context().view?.deliveryReceipt?.steps.linearState).toBe("settled");
+	expect(activeFlow.context().view?.deliveryReceipt?.steps.linearComment).toBe("settled");
+	// Kimi MCP-ack test: PR #5 lacks updateFollowUp (MCP mode) -> linear.ack clears pendingLinearFollowUps & settles!
+	prs[3]!.state = "MERGED";
+	await writeFile(join(fixture.seed, "followup3.txt"), "merged pr4\n");
+	await git(fixture.seed, ["add", "followup3.txt"]);
+	await git(fixture.seed, ["-c", "user.name=U", "-c", "user.email=u@e.invalid", "commit", "-m", "merge PR #4"]);
+	await git(fixture.seed, ["push", "origin", "HEAD:staging"]);
+	await writeFile(join(wt, "followup4.txt"), "followup4\n");
+	await git(wt, ["add", "followup4.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "fix: followup 4"]);
+	exposeFollowUpPort = false;
+	await activeFlow.command("finish", "");
+	expect(prs).toHaveLength(5);
+	expect(activeFlow.context().view?.deliveryReceipt?.pendingLinearFollowUps).toEqual([
+		{ number: 5, url: "https://example.invalid/pr/5", branch: "feat/v041-followup-linear-followup-4" },
+	]);
+	await activeFlow.request({ kind: "linear.ack", prNumbers: [5] }, "ack-5");
+	expect(activeFlow.context().view?.deliveryReceipt?.pendingLinearFollowUps).toBeUndefined();
+	expect(activeFlow.context().view?.deliveryReceipt?.steps.linearState).toBe("settled");
+	expect(activeFlow.context().view?.deliveryReceipt?.steps.linearComment).toBe("settled");
+	prs[4]!.state = "MERGED";
+	await expect(activeFlow.command("finish", "")).rejects.toThrow(/没有新的提交/);
+	// Kimi mixed-queue test: PR #6 fails/pending in queue, then PR #7 succeeds via API -> metadataVerified=true preserved,
+	// so acknowledging ONLY PR #6 settles the entire receipt without requiring a second ack for PR #7!
+	await writeFile(join(fixture.seed, "followup4.txt"), "merged pr5\n");
+	await git(fixture.seed, ["add", "followup4.txt"]);
+	await git(fixture.seed, ["-c", "user.name=U", "-c", "user.email=u@e.invalid", "commit", "-m", "merge PR #5"]);
+	await git(fixture.seed, ["push", "origin", "HEAD:staging"]);
+	await writeFile(join(wt, "followup5.txt"), "followup5\n");
+	await git(wt, ["add", "followup5.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "fix: followup 5"]);
+	exposeFollowUpPort = true;
+	failFollowUp = true;
+	await activeFlow.command("finish", "");
+	expect(prs).toHaveLength(6);
+	expect(activeFlow.context().view?.deliveryReceipt?.pendingLinearFollowUps).toEqual([
+		{ number: 6, url: "https://example.invalid/pr/6", branch: "feat/v041-followup-linear-followup-5" },
+	]);
+	expect(activeFlow.context().view?.deliveryReceipt?.metadataVerified).toBe(false);
+
+	// Now create PR #7 where PR #6 still fails first, then PR #7 succeeds via API!
+	prs[5]!.state = "MERGED";
+	await writeFile(join(fixture.seed, "followup5.txt"), "merged pr6\n");
+	await git(fixture.seed, ["add", "followup5.txt"]);
+	await git(fixture.seed, ["-c", "user.name=U", "-c", "user.email=u@e.invalid", "commit", "-m", "merge PR #6"]);
+	await git(fixture.seed, ["push", "origin", "HEAD:staging"]);
+	await writeFile(join(wt, "followup6.txt"), "followup6\n");
+	await git(wt, ["add", "followup6.txt"]);
+	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "fix: followup 6"]);
+	let failOnlyPr6 = true;
+	const activeFlowMixed = createFlow(makeHost(wt, {
+		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined },
+		confirm: async () => true,
+		helperSdk: () => makeHelperSdk(async ({ prompt }) => prompt.includes("Architecture Maintenance Check")
+			? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean" })
+			: JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean" })),
+		deliveryPorts: ({ worktree }: { worktree: string }) => ({
+			git: async (command: string[], cwdArg?: string) => {
+				const p = Bun.spawn(["git", "-C", cwdArg || worktree, ...command], { stdout: "pipe", stderr: "pipe" });
+				const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+				return { code, stdout, stderr };
+			},
+			github: {
+				findPullRequests: async (headBranch: string) => prs.filter(p => p.head === headBranch),
+				createPullRequest: async (inp: { head: string; base: string; title: string; body: string }) => {
+					const h = (await git(worktree, ["rev-parse", "HEAD"])).trim();
+					const pr = { number: prs.length + 1, url: `https://example.invalid/pr/${prs.length + 1}`, headRefOid: h, body: inp.body, base: inp.base, state: "OPEN", head: inp.head };
+					prs.push(pr);
+					return pr;
+				},
+			},
+			linear: {
+				getIssue: async () => ({ identifier: "DESK-401", state: "In Dev", hasMarker: false }),
+				updateIssue: async () => {},
+				reconcileMetadata: async () => {},
+				updateFollowUp: async (_id: string, input: { marker: string; prUrl: string; branch: string; originalBranch?: string; originalPrUrl?: string }) => {
+					followUpInputs.push(input);
+					if (failOnlyPr6 && input.prUrl.endsWith("/6")) throw new Error("PR #6 still transient 500");
+				},
+			},
+		}),
+	}));
+	flows.push(activeFlowMixed);
+	await activeFlow.lifecycle({ type: "session_shutdown" });
+	await activeFlowMixed.lifecycle({ type: "session_start" });
+	await activeFlowMixed.command("finish", "");
+	expect(prs).toHaveLength(7);
+	expect(activeFlowMixed.context().view?.deliveryReceipt?.pr?.number).toBe(7);
+	expect(activeFlowMixed.context().view?.deliveryReceipt?.metadataVerified).toBe(true);
+	expect(activeFlowMixed.context().view?.deliveryReceipt?.steps.linearState).toBe("not-started");
+	expect(activeFlowMixed.context().view?.deliveryReceipt?.pendingLinearFollowUps).toEqual([
+		{ number: 6, url: "https://example.invalid/pr/6", branch: "feat/v041-followup-linear-followup-5" },
+	]);
+	// Acknowledge ONLY PR #6 -> PR #7 was already metadataVerified=true via API, so receipt immediately settles!
+	await activeFlowMixed.request({ kind: "linear.ack", prNumbers: [6] }, "ack-6-only");
+	expect(activeFlowMixed.context().view?.deliveryReceipt?.pendingLinearFollowUps).toBeUndefined();
+	expect(activeFlowMixed.context().view?.deliveryReceipt?.steps.linearState).toBe("settled");
+	expect(activeFlowMixed.context().view?.deliveryReceipt?.steps.linearComment).toBe("settled");
+	expect(activeFlowMixed.context().view?.deliveryReceipt?.metadataVerified).toBe(true);
+});
+
+test("v0.4.1: loadAlignmentReadModel validates legacy v0.4.0 artifacts without coldReadProof across Plan Gate and Amendment Gate restarts", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	const { wt } = await setupRepoAndStartRun(fixture, "v040-legacy-rm");
+	const { buildAlignmentReadModel } = await import("../../src/tech-design");
+	const { deriveRequirementProfile } = await import("../../src/profile");
+	const { createFlowRuntime } = await import("../../src/flow-context");
+	const { readRunState } = await import("../../src/run");
+	const repoInfo = await inspectRepository(wt);
+	const runDir = join(repoInfo.commonDir, "omp-feat-flow", "runs", "v040-legacy-rm");
+	const materials = join(runDir, "materials");
+	const doc = {
+		tldr: "Legacy v0.4.0 alignment doc",
+		problem: "Needs restart compatibility",
+		goals: ["Keep Plan Gate approvable after upgrade"],
+		nonGoals: ["No rewrite"],
+		placement: { summary: "Module A", upstreamDownstream: [], constraints: [], nodes: [], edges: [] },
+		mechanism: { overview: "Mechanism overview", contracts: [], failureModes: [], persistenceOrMigration: "none" },
+		changeSurface: [{ path: "src/a.ts", action: "modify" as const, summary: "update a" }],
+		decisions: [],
+		risksAndAssumptions: [],
+		verification: "bun test",
+	};
+	const profile = deriveRequirementProfile({
+		signals: { expectedFiles: 3, distinctModules: 2, riskFlags: [], externalEffects: false, estimatedSlices: 2 },
+	});
+	const legacyMeta = {
+		runId: "v040-legacy-rm",
+		candidateRevision: 1,
+		baseSha: "a".repeat(40),
+		linearMode: "disabled" as const,
+		issue: null,
+		slices: [{ id: "s1", behavior: "Slice 1", test: "a.test.ts", dependsOn: [] }],
+	};
+	// Build with v0.4.0 projectionVersion: 1 digest, persisted WITHOUT projectionVersion field (matching v0.4.0 on-disk schema)
+	const legacyRm = buildAlignmentReadModel(doc, profile, { ...legacyMeta, projectionVersion: 1 });
+	const planFlow = createFlow(makeHost(wt));
+	flows.push(planFlow);
+	await planFlow.lifecycle({ type: "session_start" });
+	await planFlow.request({
+		kind: "boundaries",
+		decided: [
+			{ category: "goals", answer: "Keep Plan Gate approvable" },
+			{ category: "non-goals", answer: "No rewrite" },
+			{ category: "business-boundary", answer: "Worktree only" },
+			{ category: "error-path", answer: "Fail closed" },
+			{ category: "acceptance", answer: "Tests pass" },
+		],
+		open: [],
+	}, "b-leg");
+	await planFlow.request({
+		kind: "plan",
+		plan: { activities: [], slices: legacyMeta.slices, invariant: "legacy v0.4.0 plan invariant" },
+		scope: "src/a.ts",
+		summary: "Legacy plan",
+		profile,
+		alignmentDoc: doc,
+	}, "p-leg");
+	await planFlow.lifecycle({ type: "session_shutdown" });
+
+	// Overwrite alignment json + state.json readModelDigest with v0.4.0 legacy projection digest & strip projectionVersion
+	const statePath = join(runDir, "state.json");
+	const st1 = readRunState(statePath)!;
+	const docPath1 = st1.alignmentDocPath!;
+	await writeFile(docPath1, JSON.stringify({ doc, profile, meta: legacyMeta, readModelDigest: legacyRm.digest }, null, 2) + "\n");
+	st1.coldReadProof = null;
+	await writeFile(statePath, JSON.stringify(st1, null, 2) + "\n");
+
+	const rt1 = createFlowRuntime(makeHost(wt));
+	await rt1.ensureLoaded();
+	const loadedPlan = rt1.loadAlignmentReadModel(rt1.live!.kernel.inspect());
+	expect(loadedPlan?.digest).toBe(legacyRm.digest);
+	await rt1.live!.kernel.dispose({ clean: true });
+
+	// Tampered artifact must STILL fail closed (returns undefined)
+	await writeFile(docPath1, JSON.stringify({ doc: { ...doc, tldr: "Tampered" }, profile, meta: legacyMeta, readModelDigest: legacyRm.digest }, null, 2) + "\n");
+	const rtTampered = createFlowRuntime(makeHost(wt));
+	await rtTampered.ensureLoaded();
+	expect(rtTampered.loadAlignmentReadModel(rtTampered.live!.kernel.inspect())).toBeUndefined();
+	await rtTampered.live!.kernel.dispose({ clean: true });
+	await writeFile(docPath1, JSON.stringify({ doc, profile, meta: legacyMeta, readModelDigest: legacyRm.digest }, null, 2) + "\n");
+	const flowReopen = createFlow(makeHost(wt, {
+		helperSdk: () => makeHelperSdk(async () => JSON.stringify({
+			verdict: "PASS",
+			questionResults: [
+				{ questionId: "tldr", status: "ANSWERED", sectionId: "tldr", quote: "Legacy v0.4.0 alignment doc" },
+				{ questionId: "workflow", status: "ANSWERED", sectionId: "workflow", quote: "Gate 1: Plan Approve" },
+				{ questionId: "goals", status: "ANSWERED", sectionId: "goals", quote: "Keep Plan Gate approvable after upgrade" },
+				{ questionId: "placement", status: "ANSWERED", sectionId: "placement", quote: "Module A" },
+				{ questionId: "mechanism", status: "ANSWERED", sectionId: "mechanism", quote: "Mechanism overview" },
+				{ questionId: "change-surface", status: "ANSWERED", sectionId: "change-surface", quote: "src/a.ts" },
+				{ questionId: "verification", status: "ANSWERED", sectionId: "verification", quote: "bun test" },
+			],
+			missing: [], contradictions: [], bloat: [], summary: "Clear",
+		})),
+	}));
+	flows.push(flowReopen);
+	await flowReopen.lifecycle({ type: "session_start" });
+	await flowReopen.command("approve", "");
+	expect(flowReopen.context().phase).toBe("implementation");
+
+	// Now verify pendingAmendment v0.4.0 artifact without coldReadProof loads cleanly too!
+	await flowReopen.lifecycle({ type: "session_shutdown" });
+	const { sha256Hex } = await import("../../src/config");
+	const st2 = readRunState(statePath)!;
+	const amendDocPath = join(materials, "alignment-legacy-amend.json");
+	const amendCandBody = JSON.stringify({ kind: "amend", scope: "src/a.ts" }) + "\n";
+	const amendCandDigest = sha256Hex(amendCandBody);
+	const amendCandPath = join(materials, `${amendCandDigest}.json`);
+	await writeFile(amendCandPath, amendCandBody);
+	const amendMeta = { ...legacyMeta, candidateRevision: 2, isAmendment: true };
+	const amendLegacyRm = buildAlignmentReadModel(doc, profile, { ...amendMeta, projectionVersion: 1 });
+	await writeFile(amendDocPath, JSON.stringify({ doc, profile, meta: amendMeta, readModelDigest: amendLegacyRm.digest }, null, 2) + "\n");
+	st2.pendingGate = { kind: "amendment-approval", candidateDigest: amendCandDigest };
+	st2.coldReadProof = null;
+	st2.pendingAmendment = {
+		candidate: {
+			digest: amendCandDigest,
+			revision: 2,
+			scope: "src/a.ts",
+			contentPath: amendCandPath,
+			configDigest: st2.scopePolicyDigest,
+			inputRevision: st2.inputRevision,
+		},
+		plan: { activities: [], slices: legacyMeta.slices, invariant: "legacy v0.4.0 plan invariant" },
+		summary: "Legacy amendment",
+		profile,
+		alignmentDocPath: amendDocPath,
+		techDesignHtmlPath: null,
+		readModelDigest: amendLegacyRm.digest,
+	};
+	await writeFile(statePath, JSON.stringify(st2, null, 2) + "\n");
+	const flowAmend = createFlow(makeHost(wt, {
+		helperSdk: () => makeHelperSdk(async () => JSON.stringify({
+			verdict: "PASS",
+			questionResults: [
+				{ questionId: "tldr", status: "ANSWERED", sectionId: "tldr", quote: "Legacy v0.4.0 alignment doc" },
+				{ questionId: "workflow", status: "ANSWERED", sectionId: "workflow", quote: "Gate: Amendment Approve" },
+				{ questionId: "goals", status: "ANSWERED", sectionId: "goals", quote: "Keep Plan Gate approvable after upgrade" },
+				{ questionId: "placement", status: "ANSWERED", sectionId: "placement", quote: "Module A" },
+				{ questionId: "mechanism", status: "ANSWERED", sectionId: "mechanism", quote: "Mechanism overview" },
+				{ questionId: "change-surface", status: "ANSWERED", sectionId: "change-surface", quote: "src/a.ts" },
+				{ questionId: "verification", status: "ANSWERED", sectionId: "verification", quote: "bun test" },
+			],
+			missing: [], contradictions: [], bloat: [], summary: "Clear",
+		})),
+	}));
+	flows.push(flowAmend);
+	await flowAmend.lifecycle({ type: "session_start" });
+	await flowAmend.command("approve", "");
+	expect(flowAmend.context().view?.pendingAmendment).toBeNull();
+	expect(flowAmend.context().view?.pendingGate).toBeNull();
+	expect(flowAmend.context().view?.approvedScope?.digest).toBe(amendCandDigest);
+});
+
+test("v0.4.1+: unfinished 2nd tab is read-only observer with full docs/brief; finished 2nd tab unlocks writes, sync, follow-up finish & linearAck under action.lock", async () => {
+	const fx = await gitFixture();
+	fixtures.push(fx);
+	const { prepare } = await import("../../src/git");
+	const repo = await prepare({
+		repo: fx.source,
+		remote: "origin",
+		startRef: "main",
+		prBase: "main",
+		runId: "multi-tab",
+		branch: "feat/multi-tab",
+		worktree: join(fx.root, "wt-multi-tab"),
+	});
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2,
+		linear: { mode: "optional" },
+		git: { remote: "origin", prBase: "main", startRef: "main", worktreeRoot: join(fx.root, "wts") },
+		github: { repository: "acme/app" },
+	}, 0);
+	const kSeed = await openRun({
+		repo,
+		runId: "multi-tab",
+		buildId: "v030-build",
+		mode: "owner",
+		binding: { processInstanceId: "p-seed", sessionId: "s-seed", contextEpoch: 0 },
+	});
+	await kSeed.apply({ kind: "task", task: "Multi-tab collaboration feature" }, { processInstanceId: "p-seed", sessionId: "s-seed", contextEpoch: 0 });
+	await kSeed.apply({ kind: "bindIssue", issue: "DESK-901" }, { processInstanceId: "p-seed", sessionId: "s-seed", contextEpoch: 0 });
+	await kSeed.apply({
+		kind: "request.submit",
+		requestId: "req-b",
+		expectedRevision: kSeed.inspect().revision,
+		intent: {
+			kind: "boundaries",
+			decided: [
+				{ category: "goals", answer: "Build multi-tab collaboration" },
+				{ category: "non-goals", answer: "No breaking single-writer before finish" },
+				{ category: "business-boundary", answer: "Keep linear sync" },
+				{ category: "error-path", answer: "Fail closed on lock contention" },
+				{ category: "acceptance", answer: "All tests green" },
+			],
+			open: [],
+		},
+	}, { processInstanceId: "p-seed", sessionId: "s-seed", contextEpoch: 0 });
+	const { deriveRequirementProfile: derive } = await import("../../src/profile");
+	const profile = derive({
+		signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+		actualSlices: 1,
+	});
+	await kSeed.apply({
+		kind: "request.submit",
+		requestId: "req-p",
+		expectedRevision: kSeed.inspect().revision,
+		intent: {
+			kind: "plan",
+			scope: "src/app.ts",
+			summary: "Add feature",
+			plan: { activities: [], slices: [{ id: "s1", behavior: "implement", test: "bun test", dependsOn: [] }], invariant: "keep clean" },
+			profile,
+			alignmentDoc: {
+				tldr: "Multi-tab safe workflow",
+				problem: "Second tab was blind",
+				goals: ["Observer read-only before finish", "Full collaboration after finish"],
+				nonGoals: ["No concurrent pre-finish edits"],
+				placement: { summary: "src/app.ts", upstreamDownstream: [], constraints: [], nodes: [{ id: "n1", label: "Flow", kind: "focal" }], edges: [] },
+				mechanism: { overview: "Inspect mode + action.lock", contracts: ["Single writer before finish"], failureModes: ["Lock contention"], persistenceOrMigration: "None" },
+				changeSurface: [{ path: "src/app.ts", action: "modify", summary: "feature" }],
+				decisions: [],
+				risksAndAssumptions: [],
+				verification: "bun test",
+			},
+		},
+	}, { processInstanceId: "p-seed", sessionId: "s-seed", contextEpoch: 0 });
+	const materials = join(repo.commonDir, "omp-feat-flow", "runs", "multi-tab", "materials");
+	const docPath = join(materials, "alignment-multi.json");
+	const htmlPath = join(materials, "tech-design-multi.html");
+	await writeFile(docPath, JSON.stringify({ doc: { tldr: "Multi-tab safe workflow", problem: "p", goals: ["g"], nonGoals: ["n"], placement: { summary: "s", upstreamDownstream: [], constraints: [], nodes: [], edges: [] }, mechanism: { overview: "m", contracts: ["Single writer before finish"], failureModes: ["Lock contention"], persistenceOrMigration: "None" }, changeSurface: [{ path: "src/app.ts", action: "modify", summary: "f" }], decisions: [], risksAndAssumptions: [], verification: "bun test" } }) + "\n");
+	await writeFile(htmlPath, "<html></html>\n");
+	const cand = kSeed.inspect().candidate!;
+	await kSeed.apply({
+		kind: "techDesign.record",
+		alignmentDocPath: docPath,
+		techDesignHtmlPath: htmlPath,
+		candidateDigest: cand.digest,
+		readModelDigest: "a".repeat(64),
+	}, { processInstanceId: "p-seed", sessionId: "s-seed", contextEpoch: 0 });
+	await kSeed.apply({
+		kind: "approve",
+		source: "native-ui",
+		approved: true,
+		runId: "multi-tab",
+		digest: cand.digest,
+		candidateRevision: cand.revision,
+		ownerEpoch: kSeed.inspect().ownerEpoch,
+	}, { processInstanceId: "p-seed", sessionId: "s-seed", contextEpoch: 0 });
+	await kSeed.dispose({ clean: true });
+
+	// Tab 1 holds owner lock while still in implementation (unfinished).
+	const tab1 = createFlow(makeHost(repo.worktree, {
+		processInstanceId: "proc-tab-1",
+		sessionId: () => "sess-tab-1",
+		isReadOnlyMcpTool: (name: string) => name === "mcp__linear_get_issue",
+	}));
+	flows.push(tab1);
+	await tab1.lifecycle({ type: "session_start" });
+	expect(tab1.context().located).toBe(true);
+	expect(tab1.context().phase).toBe("implementation");
+
+	// Tab 2 opens in the SAME worktree while Tab 1 is open -> read-only observer WITH full context!
+	const tab2 = createFlow(makeHost(repo.worktree, {
+		processInstanceId: "proc-tab-2",
+		sessionId: () => "sess-tab-2",
+		isReadOnlyMcpTool: (name: string) => name === "mcp__linear_get_issue",
+	}));
+	flows.push(tab2);
+	await tab2.lifecycle({ type: "session_start" });
+	expect(tab2.context().located).toBe(true);
+	expect(tab2.context().reason).toBe("run-owned-elsewhere");
+	expect(tab2.context().phase).toBe("implementation");
+	const tab2Brief = await tab2.recoveryBrief(true);
+	expect(tab2Brief).toContain("Session Role: Read-Only Observer");
+	expect(tab2Brief).toContain(htmlPath);
+	expect(tab2Brief).toContain(docPath);
+	expect(tab2.stagePrompt()).toContain("Read-Only Observer");
+	expect(tab2.stageWidget()?.lines[1]).toContain("只读观察者");
+	expect(tab2.beforeTool({ toolCallId: "t-read", toolName: "read", input: { path: "src/app.ts" } }).allow).toBe(true);
+	expect(tab2.beforeTool({ toolCallId: "t-mcp-ro", toolName: "mcp__linear_get_issue", input: { id: "DESK-901" } }).allow).toBe(true);
+	expect(tab2.beforeTool({ toolCallId: "t-scout", toolName: "task", input: { context: "c", tasks: [{ agent: "scout", task: "inspect", solutionSpace: "read" }] } }).allow).toBe(true);
+	expect(tab2.beforeTool({ toolCallId: "t-write", toolName: "write", input: { path: "x.ts", content: "1" } })).toMatchObject({ allow: false, reason: "run-owned-elsewhere-readonly" });
+	expect(tab2.beforeTool({ toolCallId: "t-bash", toolName: "bash", input: { command: "git status" } })).toMatchObject({ allow: false, reason: "run-owned-elsewhere-readonly" });
+	expect(tab2.beforeTool({ toolCallId: "t-task-mut", toolName: "task", input: { context: "c", tasks: [{ agent: "task", task: "edit", solutionSpace: "write" }] } })).toMatchObject({ allow: false, reason: "run-owned-elsewhere-readonly" });
+	await expect(tab2.command("sync", "")).rejects.toThrow("只读模式");
+	await expect(tab2.command("finish", "")).rejects.toThrow("只读模式");
+	await expect(tab2.request({ kind: "task", task: "illegal" }, "req-obs-fail")).rejects.toThrow("只读观察者");
+
+	// Now transition Tab 1 to delivered!
+	await writeFile(join(repo.worktree, "src-file.txt"), "v1\n");
+	await git(repo.worktree, ["add", "."]);
+	await git(repo.worktree, ["commit", "-m", "feat: slice 1"]);
+	const head1 = (await git(repo.worktree, ["rev-parse", "HEAD"])).trim();
+	await tab1.request({ kind: "slice.update", sliceId: "s1", status: "done", commitSha: head1, testProof: "bun test" }, "req-s1");
+	await tab1.lifecycle({ type: "session_shutdown" });
+	// Re-open Tab 1 with deliveryPorts to deliver PR #50
+	let prState: "OPEN" | "MERGED" = "OPEN";
+	let prCount = 0;
+	const sharedPorts = {
+		git: async (cmd: string[], cwdArg: string) => {
+			try {
+				const out = await git(cwdArg, cmd);
+				return { code: 0, stdout: out, stderr: "" };
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				return { code: 1, stdout: "", stderr: msg };
+			}
+		},
+		github: {
+			findPullRequests: async () => {
+				if (prCount === 0) return [];
+				return prCount === 1
+					? [{ number: 50, url: "https://github.com/acme/app/pull/50", state: prState }]
+					: [{ number: 51, url: "https://github.com/acme/app/pull/51", state: "OPEN" }];
+			},
+			createPullRequest: async () => {
+				prCount += 1;
+				return prCount === 1
+					? { number: 50, url: "https://github.com/acme/app/pull/50" }
+					: { number: 51, url: "https://github.com/acme/app/pull/51" };
+			},
+		},
+		linear: {
+			getIssue: async () => ({ identifier: "DESK-901", state: "In Dev", hasMarker: false }),
+			updateIssue: async () => {},
+		},
+	};
+	const tab1Delivered = createFlow(makeHost(repo.worktree, {
+		processInstanceId: "proc-tab-1",
+		sessionId: () => "sess-tab-1",
+		deliveryPorts: () => sharedPorts,
+		helperSdk: () => makeHelperSdk(),
+	}));
+	flows.push(tab1Delivered);
+	await tab1Delivered.lifecycle({ type: "session_start" });
+	await tab1Delivered.request({ kind: "ready_for_delivery", selfTest: "passed" }, "req-rfd");
+	await tab1Delivered.command("finish", "");
+	expect(tab1Delivered.context().phase).toBe("delivered");
+	expect(tab1Delivered.context().readiness).toBe("ready");
+
+	// Tab 2 (fresh observer while Tab 1 stays open!) now sees Post-Delivery Collaborator AND full unlocked local tools!
+	const tab2After = createFlow(makeHost(repo.worktree, {
+		processInstanceId: "proc-tab-2",
+		sessionId: () => "sess-tab-2",
+		deliveryPorts: () => sharedPorts,
+		helperSdk: () => makeHelperSdk(),
+	}));
+	flows.push(tab2After);
+	await tab2After.lifecycle({ type: "session_start" });
+	const briefAfter = await tab2After.recoveryBrief(true);
+	expect(briefAfter).toContain("Session Role: Post-Delivery Collaborator");
+	expect(briefAfter).toContain("https://github.com/acme/app/pull/50");
+	expect(tab2After.stagePrompt()).toContain("/feat-flow-sync");
+	expect(tab2After.stagePrompt()).toContain("do NOT ask a duplicate `ask` confirmation");
+	expect(tab2After.stageWidget()?.lines[1]).toContain("协同会话");
+	expect(tab2After.beforeTool({ toolCallId: "t2-write", toolName: "write", input: { path: "bugfix.ts", content: "1" } }).reason).toBe("allowed-post-delivery-observer");
+	expect(tab2After.beforeTool({ toolCallId: "t2-bash", toolName: "bash", input: { command: "git status" } }).reason).toBe("allowed-post-delivery-observer");
+	expect(tab2After.beforeTool({ toolCallId: "t2-task", toolName: "task", input: { context: "c", tasks: [{ agent: "task", task: "fix", solutionSpace: "bug" }] } }).reason).toBe("allowed-post-delivery-observer");
+	expect(tab2After.beforeTool({ toolCallId: "t2-push", toolName: "bash", input: { command: "git push origin feat/multi-tab" } })).toMatchObject({ allow: false, reason: "delivered-remote-confirm-required" });
+
+	// Tab 2 cannot call /feat-flow-finish close or reopen as observer
+	await expect(tab2After.command("finish", "close")).rejects.toThrow("旁路协同会话");
+	await expect(tab2After.command("finish", "reopen")).rejects.toThrow("旁路协同会话");
+
+	// Cross-tab action.lock blocks Tab 2 writes while Tab 1 holds action.lock!
+	const { tryAcquireFileLock } = await import("@oh-my-pi/pi-utils/file-lock");
+	const heldAction = tryAcquireFileLock(join(repo.commonDir, "omp-feat-flow", "runs", "multi-tab", "action"));
+	expect(heldAction).not.toBeNull();
+	expect(tab2After.beforeTool({ toolCallId: "t2-blocked", toolName: "write", input: { path: "x.ts", content: "1" } })).toMatchObject({ allow: false, reason: "delivery-or-sync-in-flight" });
+	await expect(tab2After.command("sync", "")).rejects.toThrow("正在执行 /feat-flow-sync");
+	heldAction!.release();
+
+	// Simulate PR #50 merged + new commit in Tab 2 -> Tab 2 runs /feat-flow-finish (follow-up PR #51) + linearAck!
+	prState = "MERGED";
+	await writeFile(join(repo.worktree, "bugfix-2.txt"), "v2-bugfix\n");
+	await git(repo.worktree, ["add", "."]);
+	await git(repo.worktree, ["commit", "-m", "fix: qa bug from tab 2"]);
+	await tab2After.command("finish", "");
+	expect(tab2After.context().view?.deliveryReceipt?.pr?.number).toBe(51);
+	expect(tab2After.context().view?.branch).toBe("feat/multi-tab-followup-1");
+	await tab2After.request({ kind: "linear.ack", prNumbers: [50, 51] }, "req-ack-tab2");
+	expect(tab2After.context().view?.deliveryReceipt?.steps.linearState).toBe("settled");
+	// Tab 1's owner kernel is STILL valid and can run /feat-flow-sync afterwards!
+	await tab1Delivered.command("sync", "");
+	expect(tab1Delivered.context().view?.deliveryReceipt?.pr?.number).toBe(51);
+
+	// Manual branch switch in delivered worktree STILL locates the run!
+	await git(repo.worktree, ["checkout", "-b", "fix/manual-branch"]);
+	const locAfterBranch = locateRun(await inspectRepository(repo.worktree));
+	expect(locAfterBranch?.runId).toBe("multi-tab");
+
+	// Independent bug worktree with omp-feat-flow-parent.json injects parent context with ZERO locks!
+	const bugWt = join(fx.root, "wt-bug-1554");
+	await git(fx.source, ["worktree", "add", "-b", "fix/desk-1554", bugWt, "main"]);
+	const bugRepoLoc = await inspectRepository(bugWt);
+	await writeFile(
+		join(bugRepoLoc.worktreeGitDir, "omp-feat-flow-parent.json"),
+		JSON.stringify({ schemaVersion: 1, parentRunId: "multi-tab", commonDir: bugRepoLoc.commonDir }) + "\n",
+	);
+	const bugFlow = createFlow(makeHost(bugWt, {
+		processInstanceId: "proc-bug",
+		sessionId: () => "sess-bug",
+	}));
+	flows.push(bugFlow);
+	await bugFlow.lifecycle({ type: "session_start" });
+	expect(bugFlow.context().located).toBe(false);
+	const bugBrief = await bugFlow.recoveryBrief(true);
+	expect(bugBrief).toContain("feat-flow Parent Feature Context (multi-tab");
+	expect(bugBrief).toContain("DESK-901");
+	expect(bugBrief).toContain(htmlPath);
+	expect(bugBrief).toContain("https://github.com/acme/app/pull/51");
+	expect(bugFlow.stagePrompt()).toContain("Parent Feature Reference");
+	expect(bugFlow.stagePrompt()).toContain("No feat-flow workflow locks apply");
+	expect(bugFlow.stageWidget()?.lines[0]).toContain("DESK-901");
+	expect(bugFlow.beforeTool({ toolCallId: "bug-push", toolName: "bash", input: { command: "git push origin fix/desk-1554" } })).toMatchObject({ allow: true, reason: "run-not-initialized" });
+});
+
+test("v0.4.1+: feat_flow_request tool accepts linearAck end-to-end", async () => {
+	const fx = await gitFixture();
+	fixtures.push(fx);
+	const { prepare } = await import("../../src/git");
+	const repo = await prepare({
+		repo: fx.source,
+		remote: "origin",
+		startRef: "main",
+		prBase: "main",
+		runId: "tool-ack",
+		branch: "feat/tool-ack",
+		worktree: join(fx.root, "wt-tool-ack"),
+	});
+	const k = await openRun({
+		repo,
+		runId: "tool-ack",
+		buildId: "v030-build",
+		mode: "owner",
+		binding: { processInstanceId: "p-tool", sessionId: "s-tool", contextEpoch: 0 },
+	});
+	await k.apply({ kind: "bindIssue", issue: "DESK-777" }, { processInstanceId: "p-tool", sessionId: "s-tool", contextEpoch: 0 });
+	await k.apply({ kind: "propose", content: "c", scope: "s" }, { processInstanceId: "p-tool", sessionId: "s-tool", contextEpoch: 0 });
+	const cand = k.inspect().candidate!;
+	await k.apply({ kind: "approve", source: "native-ui", approved: true, runId: "tool-ack", digest: cand.digest, candidateRevision: cand.revision, ownerEpoch: k.inspect().ownerEpoch }, { processInstanceId: "p-tool", sessionId: "s-tool", contextEpoch: 0 });
+	await k.apply({
+		kind: "proof.record",
+		proof: {
+			kind: "review",
+			name: "cr",
+			worktree: repo.worktree,
+			base: repo.startSha,
+			head: repo.startSha,
+			candidateDigest: cand.digest,
+			configDigest: k.inspect().scopePolicyDigest,
+			inputRevision: k.inspect().inputRevision,
+			detail: "ok",
+		},
+	}, { processInstanceId: "p-tool", sessionId: "s-tool", contextEpoch: 0 });
+	await k.apply({ kind: "beginDelivery" }, { processInstanceId: "p-tool", sessionId: "s-tool", contextEpoch: 0 });
+	await k.apply({ kind: "completeDelivery" }, { processInstanceId: "p-tool", sessionId: "s-tool", contextEpoch: 0 });
+	await k.apply({
+		kind: "delivery.followUpComplete",
+		receipt: {
+			branch: "feat/tool-ack",
+			repository: "acme/app",
+			prBase: "main",
+			targetHead: repo.startSha,
+			expectedRemoteTip: null,
+			pr: { number: 88, url: "https://github.com/acme/app/pull/88" },
+			metadataVerified: false,
+			steps: { push: "settled", pr: "settled", linearState: "not-started", linearComment: "not-started" },
+		},
+	}, { processInstanceId: "p-tool", sessionId: "s-tool", contextEpoch: 0 });
+	await k.dispose({ clean: true });
+
+	const prevCwd = process.cwd();
+	process.chdir(repo.worktree);
+	const registeredTools = new Map<string, { execute: (id: string, params: Record<string, unknown>) => Promise<unknown> }>();
+	const handlers = new Map<string, (e: unknown, c: unknown) => Promise<void>>();
+	const { z } = await import("zod");
+	try {
+		featFlow({
+			on: (ev: string, fn: (e: unknown, c: unknown) => Promise<void>) => handlers.set(ev, fn),
+			registerCommand: () => {},
+			registerTool: (t: { name: string; execute: (id: string, params: Record<string, unknown>) => Promise<unknown> }) => registeredTools.set(t.name, t),
+			sendMessage: () => {},
+			logger: { info: () => {} },
+			setModel: async () => true,
+			setThinkingLevel: () => {},
+			zod: z,
+		} as never);
+		const mockCtx = {
+			hasUI: false,
+			cwd: repo.worktree,
+			sessionManager: { getSessionId: () => "s-tool-ext" },
+			modelRegistry: { getApiKeyForProvider: async () => "key" },
+			models: { resolve: () => undefined },
+			ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {}, confirm: async () => true },
+			isIdle: () => true,
+		};
+		await handlers.get("session_start")!({}, mockCtx);
+		const tool = registeredTools.get("feat_flow_request")!;
+		await tool.execute("call-ack-1", { linearAck: { prNumbers: [88] } });
+		const after = await openRun({
+			repo, runId: "tool-ack", buildId: "v030-build", mode: "inspect",
+			binding: { processInstanceId: "p-chk", sessionId: "s-chk", contextEpoch: 0 },
+		});
+		expect(after.inspect().deliveryReceipt?.metadataVerified).toBe(true);
+		expect(after.inspect().deliveryReceipt?.steps.linearState).toBe("settled");
+		await handlers.get("session_shutdown")!({}, mockCtx);
+	} finally {
+		process.chdir(prevCwd);
+	}
+});
+
+test("v0.4.1+: observer ignores owner contextWrapUp/auto-deliver traps", async () => {
+	const fx = await gitFixture();
+	fixtures.push(fx);
+	const { prepare } = await import("../../src/git");
+	const repo = await prepare({
+		repo: fx.source,
+		remote: "origin",
+		startRef: "main",
+		prBase: "main",
+		runId: "obs-traps",
+		branch: "feat/obs-traps",
+		worktree: join(fx.root, "wt-obs-traps"),
+	});
+	const owner = await openRun({
+		repo,
+		runId: "obs-traps",
+		buildId: "v030-build",
+		mode: "owner",
+		binding: { processInstanceId: "p-owner", sessionId: "s-owner", contextEpoch: 0 },
+	});
+	kernels.push(owner);
+	await owner.apply({ kind: "propose", content: "c", scope: "s" }, { processInstanceId: "p-owner", sessionId: "s-owner", contextEpoch: 0 });
+	const cand = owner.inspect().candidate!;
+	await owner.apply({ kind: "approve", source: "native-ui", approved: true, runId: "obs-traps", digest: cand.digest, candidateRevision: cand.revision, ownerEpoch: owner.inspect().ownerEpoch }, { processInstanceId: "p-owner", sessionId: "s-owner", contextEpoch: 0 });
+	// Owner latches contextWrapUp (uncheckpointed) while remaining open!
+	await owner.apply({ kind: "context.wrapUp", mode: "wrap_up", atPct: 60, thresholdPct: 55 }, { processInstanceId: "p-owner", sessionId: "s-owner", contextEpoch: 0 });
+
+	const prevCwd = process.cwd();
+	process.chdir(repo.worktree);
+	const handlers = new Map<string, (e: unknown, c: unknown) => Promise<unknown>>();
+	const notifications: string[] = [];
+	const { z } = await import("zod");
+	try {
+		featFlow({
+			on: (ev: string, fn: (e: unknown, c: unknown) => Promise<unknown>) => handlers.set(ev, fn),
+			registerCommand: () => {},
+			registerTool: () => {},
+			sendMessage: () => {},
+			logger: { info: () => {} },
+			setModel: async () => true,
+			setThinkingLevel: () => {},
+			zod: z,
+		} as never);
+		const mockCtx = {
+			hasUI: true,
+			cwd: repo.worktree,
+			sessionManager: { getSessionId: () => "s-obs-ext" },
+			modelRegistry: { getApiKeyForProvider: async () => "key" },
+			models: { resolve: () => undefined },
+			ui: {
+				notify: (msg: string) => notifications.push(msg),
+				setStatus: () => {},
+				setWidget: () => {},
+				confirm: async () => true,
+			},
+			isIdle: () => true,
+			getContextUsage: () => undefined,
+		};
+		await handlers.get("session_start")!({}, mockCtx);
+		// Unfinished observer MUST NOT be trapped by owner's contextWrapUp in session_stop or input!
+		const stopRes = await handlers.get("session_stop")!({ stop_hook_active: false }, mockCtx);
+		expect(stopRes).toBeUndefined();
+		await owner.apply({ kind: "request.submit", requestId: "chk-obs-1", expectedRevision: owner.inspect().revision, intent: { kind: "checkpoint", reason: "context-wrap-up", activeSliceId: null, currentState: "paused" } }, { processInstanceId: "p-owner", sessionId: "s-owner", contextEpoch: 0 });
+		// Checkpoint saved on disk by owner -> observer's input must STILL not hijack interactive prompt!
+		const inputRes = await handlers.get("input")!({ text: "hello", source: "interactive" }, mockCtx);
+		expect(inputRes).toBeUndefined();
+		await handlers.get("session_shutdown")!({}, mockCtx);
+	} finally {
+		process.chdir(prevCwd);
+	}
+});
+
+test("v0.4.1+: session_switch, session_clear, rebindSession, and dispose drain in-flight delivered observer action before releasing action.lock", async () => {
+	const fx = await gitFixture();
+	fixtures.push(fx);
+	const { prepare } = await import("../../src/git");
+	const { isFileLockHeld } = await import("@oh-my-pi/pi-utils/file-lock");
+	const repo = await prepare({
+		repo: fx.source,
+		remote: "origin",
+		startRef: "main",
+		prBase: "main",
+		runId: "drain-race",
+		branch: "feat/drain-race",
+		worktree: join(fx.root, "wt-drain-race"),
+	});
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2,
+		linear: { mode: "disabled" },
+		git: { remote: "origin", prBase: "main", startRef: "main", worktreeRoot: join(fx.root, "wts") },
+		github: { repository: "acme/app" },
+	}, 0);
+	const owner = await openRun({
+		repo,
+		runId: "drain-race",
+		buildId: "v030-build",
+		mode: "owner",
+		binding: { processInstanceId: "p-o", sessionId: "s-o", contextEpoch: 0 },
+	});
+	await owner.apply({ kind: "propose", content: "c", scope: "s" }, { processInstanceId: "p-o", sessionId: "s-o", contextEpoch: 0 });
+	const cand = owner.inspect().candidate!;
+	await owner.apply({ kind: "approve", source: "native-ui", approved: true, runId: "drain-race", digest: cand.digest, candidateRevision: cand.revision, ownerEpoch: owner.inspect().ownerEpoch }, { processInstanceId: "p-o", sessionId: "s-o", contextEpoch: 0 });
+	await owner.apply({
+		kind: "proof.record",
+		proof: { kind: "review", name: "cr", worktree: repo.worktree, base: repo.startSha, head: repo.startSha, candidateDigest: cand.digest, configDigest: owner.inspect().scopePolicyDigest, inputRevision: owner.inspect().inputRevision, detail: "ok" },
+	}, { processInstanceId: "p-o", sessionId: "s-o", contextEpoch: 0 });
+	await owner.apply({ kind: "beginDelivery" }, { processInstanceId: "p-o", sessionId: "s-o", contextEpoch: 0 });
+	await owner.apply({ kind: "completeDelivery" }, { processInstanceId: "p-o", sessionId: "s-o", contextEpoch: 0 });
+	await owner.apply({
+		kind: "delivery.followUpComplete",
+		receipt: { branch: "feat/drain-race", repository: "acme/app", prBase: "main", targetHead: repo.startSha, expectedRemoteTip: null, pr: { number: 10, url: "https://github.com/acme/app/pull/10" }, metadataVerified: true, steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled" } },
+	}, { processInstanceId: "p-o", sessionId: "s-o", contextEpoch: 0 });
+	await owner.dispose({ clean: true });
+
+	const tab1 = createFlow(makeHost(repo.worktree, { processInstanceId: "p-tab1", sessionId: () => "s-tab1" }));
+	flows.push(tab1);
+	await tab1.lifecycle({ type: "session_start" });
+	expect(tab1.context().isOwner).toBe(true);
+
+	await writeFile(join(repo.worktree, "fix-drain.txt"), "fix\n");
+	await git(repo.worktree, ["add", "."]);
+	await git(repo.worktree, ["commit", "-m", "fix: drain race"]);
+
+	const actionLockPath = join(repo.commonDir, "omp-feat-flow", "runs", "drain-race", "action");
+	const makeDeferredPorts = () => {
+		let entered!: () => void;
+		let release!: () => void;
+		const enteredPromise = new Promise<void>(r => { entered = r; });
+		const pausedPromise = new Promise<void>(r => { release = r; });
+		const ports = {
+			git: async (cmd: string[], cwdArg: string) => {
+				try { return { code: 0, stdout: await git(cwdArg, cmd), stderr: "" }; }
+				catch (err) { return { code: 1, stdout: "", stderr: err instanceof Error ? err.message : String(err) }; }
+			},
+			github: {
+				findPullRequests: async () => {
+					entered();
+					await pausedPromise;
+					return [{ number: 10, url: "https://github.com/acme/app/pull/10", state: "OPEN" }];
+				},
+				createPullRequest: async () => ({ number: 10, url: "https://github.com/acme/app/pull/10" }),
+			},
+			linear: { getIssue: async () => null, updateIssue: async () => {} },
+		};
+		return { enteredPromise, release, ports };
+	};
+
+	// Race 1: session_clear & session_switch against paused observer /feat-flow-finish
+	const d1 = makeDeferredPorts();
+	const tab2Switch = createFlow(makeHost(repo.worktree, {
+		processInstanceId: "p-tab2",
+		sessionId: () => "s-tab2",
+		deliveryPorts: () => d1.ports,
+	}));
+	flows.push(tab2Switch);
+	await tab2Switch.lifecycle({ type: "session_start" });
+	expect(tab2Switch.context().isOwner).toBe(false);
+	const fin1 = tab2Switch.command("finish", "");
+	await d1.enteredPromise;
+	expect(isFileLockHeld(actionLockPath)).toBe(true);
+	await tab2Switch.lifecycle({ type: "session_clear" });
+	let switched = false;
+	const swPromise = tab2Switch.lifecycle({ type: "session_switch", reason: "new" }).then(() => { switched = true; });
+	await new Promise(r => setTimeout(r, 20));
+	expect(switched).toBe(false);
+	expect(isFileLockHeld(actionLockPath)).toBe(true);
+	d1.release();
+	await Promise.all([fin1, swPromise]);
+	expect(switched).toBe(true);
+	expect(isFileLockHeld(actionLockPath)).toBe(false);
+	expect(tab2Switch.context().isOwner).toBe(false);
+
+	// Race 2: rebindSession() awaits in-flight delivered observer action
+	const d2 = makeDeferredPorts();
+	const tab2Rebind = createFlow(makeHost(repo.worktree, {
+		processInstanceId: "p-tab2b",
+		sessionId: () => "s-tab2b",
+		deliveryPorts: () => d2.ports,
+	}));
+	flows.push(tab2Rebind);
+	await tab2Rebind.lifecycle({ type: "session_start" });
+	const fin2 = tab2Rebind.command("finish", "");
+	await d2.enteredPromise;
+	let rebound = false;
+	const rebindPromise = tab2Rebind.rebindSession().then(() => { rebound = true; });
+	await new Promise(r => setTimeout(r, 20));
+	expect(rebound).toBe(false);
+	expect(isFileLockHeld(actionLockPath)).toBe(true);
+	d2.release();
+	await Promise.all([fin2, rebindPromise]);
+	expect(rebound).toBe(true);
+	expect(isFileLockHeld(actionLockPath)).toBe(false);
+
+	// Race 3: dispose() (extension session_shutdown) awaits in-flight delivered observer action
+	const d3 = makeDeferredPorts();
+	const tab2Dispose = createFlow(makeHost(repo.worktree, {
+		processInstanceId: "p-tab2c",
+		sessionId: () => "s-tab2c",
+		deliveryPorts: () => d3.ports,
+	}));
+	flows.push(tab2Dispose);
+	await tab2Dispose.lifecycle({ type: "session_start" });
+	const fin3 = tab2Dispose.command("finish", "");
+	await d3.enteredPromise;
+	let disposedDone = false;
+	const disposePromise = tab2Dispose.dispose({ clean: true }).then(() => { disposedDone = true; });
+	await new Promise(r => setTimeout(r, 20));
+	expect(disposedDone).toBe(false);
+	expect(isFileLockHeld(actionLockPath)).toBe(true);
+	d3.release();
+	await Promise.all([fin3, disposePromise]);
+	expect(disposedDone).toBe(true);
+	expect(isFileLockHeld(actionLockPath)).toBe(false);
+	expect(tab1.context().isOwner).toBe(true);
 });
