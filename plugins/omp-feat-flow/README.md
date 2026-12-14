@@ -1,4 +1,4 @@
-# omp-feat-flow (v0.5.1)
+# omp-feat-flow (v0.6.0)
 
 An oh-my-pi requirement-delivery extension: one owned run per requirement worktree,
 with optional Linear integration, conditional product/design alignment, isolated
@@ -33,15 +33,65 @@ Configuration and run discovery use the shared Git common directory.
   continue the conversation or use `/feat-flow-status`.
 - A symlink into a checkout resolves to its real Git location. A nested independent
   repository belongs to that inner repository, not to the enclosing project.
-- An empty non-Git directory, a bare repository, and a newly initialized repository
-  with no published starting branch are not new-run entry points. First create or
-  clone a working checkout and publish its initial branch.
+- From an empty/non-Git folder, an unborn checkout, or a project missing its remote
+  or project configuration, start enters **AI-led project preparation**. It reports
+  the missing local prerequisites and wakes the assistant to discuss the smallest
+  setup with you. The preparation handler itself does not initialize Git, create a
+  GitHub repository, commit, push, or start implementation. The assistant uses
+  ordinary tools under their normal permissions after asking for the required
+  consent; preparation is not an operating-system sandbox. A bare repository is not a checkout.
+- Preparation is not a local-only run mode. If you decline remote setup, you can
+  discuss the requirement, but the formal run stays unstarted. GitHub PR delivery
+  and its identity/approval gates remain mandatory.
 
 New runs fetch the configured remote starting branch. The remote must be reachable,
 the branch must exist there, and the configured GitHub repository and PR base must
 be correct. Use the GitHub identity that can read and push that repository; `gh`
 must be authenticated to create PRs. First-time setup needs an interactive session
-and usable models. Linear and cmux are optional.
+and usable models. Linear and terminal-host integrations are optional.
+
+During preparation the assistant can submit the standalone
+`feat_flow_request({ setup: { projectJson } })` helper. It validates the JSON against
+the existing project schema, shows the proposed local configuration for native
+confirmation, and saves only that checkout's configuration. Existing runs and
+read-only parent contexts cannot use it to replace pinned policy. The assistant
+then retries with `feat_flow_request({ start: "the original requirement" })`.
+Neither intent bypasses the formal start, worktree, credential, or approval checks.
+
+## Orca host
+
+Orca is detected before inherited cmux variables. The plugin keeps its pinned
+Git baseline and configured worktree directory, provisions the run with no owner,
+then attaches that exact checkout to Orca and launches **OMP**, respecting your
+Orca Chat/CLI preference. It does not adopt or close the invoking session and does
+not create a second checkout. All selections use verified paths and full workspace
+IDs, not the active workspace inferred from the current directory.
+
+If needed, attachment asks before registering the source repository in Orca or
+persistently showing that repository's external worktrees. It does not silently
+change global visibility or restore the per-repo setting afterward. A declined
+confirmation leaves the prepared checkout intact.
+
+Launch attempts are recorded before starting an agent. Unknown delivery or launch
+results require reconciliation rather than another fresh launch. A verified
+pre-launch refusal can be retried after checking the exact workspace inventories.
+A genuine saved operation ID can replay the same launch from its original
+directory and prompt. If replay cannot establish the result, locate the original
+session in Orca and run `/feat-flow-start` there to resume the existing run; do not
+edit the journal or open another owner. A located session is not a claim that its
+task is currently executing. Existing live or
+ambiguous sessions block another owner. Legacy cmux handoff requires an explicit
+post-start confirmation; startup never opens a confirmation before Orca is ready.
+
+`/feat-flow-finish close` never deletes an Orca checkout or closes all its terminals.
+It can close only a verified recorded non-caller terminal; native Chat and shared
+or unverified sessions are retained for Orca's own session management. Failed close
+keeps the saved record. Close/release an old owner before resuming in another UI.
+
+Orca native Chat uses OMP's native form protocol; it is not the terminal TUI.
+Hosts without form capability fail closed, never treat chat text as approval.
+Set `OMP_FEAT_FLOW_WORKSPACE_HOST=none` to disable automatic host integration.
+The legacy `OMP_FEAT_FLOW_CMUX=0` escape also disables automatic host integration.
 
 `/feat-flow-start config user` changes machine configuration. Project configuration
 and new requirements need a Git checkout. No command argument selects an unrelated
@@ -116,7 +166,7 @@ packs; a plugin update doesn't silently replace their methods.
 
 | Command | What it does |
 |---|---|
-| `/feat-flow-start [需求描述 \| Linear ID/URL \| config]` | Accepts any natural-language requirement description or Linear ID/URL (no manual slug needed), searches repo-wide runs & branches first (switches cmux workspace via `cmux workspace select` if already open, or recreates), otherwise provisions a worktree and run (`owner: null`, persisted `initialTask`), or opens user/repo reconfiguration when passed `config`. |
+| `/feat-flow-start [需求描述 \| Linear ID/URL \| config]` | Starts AI-led preparation when local prerequisites are missing. Otherwise discovers/resumes a requirement or provisions its worktree and unclaimed run, then attaches OMP through Orca/cmux or reports the plain-terminal continuation. `config` keeps the explicit legacy reconfiguration entry. |
 | `/feat-flow-status` | Reports real phase, readiness, wait reason, owner, baseline/HEAD, proof freshness, and build identity. |
 | `/feat-flow-approve` | Plan Gate / Knowledge Gate (and legacy mid-checkpoint/amendment recovery): runs calibrated cold-read on Medium/Large docs or knowledge diffs, enforces Linear issue creation/binding when `linear.mode === "required"`, and unlocks implementation. |
 | `/feat-flow-sync [abort]` | Rebases the owned worktree onto the latest `prBase` (atomically handing conflicts to AI via `syncConflict` without locking repo writes, or use `abort` for a flow-started rebase). |
@@ -172,6 +222,6 @@ states, interaction/accessibility rules, component reuse, and remaining unknowns
 
 ```bash
 npm run typecheck
-npm test                 # local tests across 23 files
+npm test                 # isolated local cases; never inherits a live Orca/cmux identity
 npm run build:runtime    # writes runtime/index.mjs and runtime/release.json
 ```

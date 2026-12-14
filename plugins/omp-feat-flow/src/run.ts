@@ -22,6 +22,7 @@ import { validatePlan, type ImplementationPlan, type SliceStatus } from "./plan"
 import { alignmentDocumentSchema, parseSealedAlignmentDoc, preserveAmendedReviewOverrides, requirementProfileSchema, type AlignmentDocument, type RequirementProfile } from "./profile";
 import { inspectPrototype, verifyPrototypeReference, type PrototypeAction, type PrototypeReference } from "./prototype";
 import { reconcileInterruptedSync } from "./reconcile";
+import type { OrcaWorkspaceState } from "./workspace-orca";
 export { readProject, saveProject, type ProjectConfigV2, type ResolvedProject };
 const OPERATION_TYPES = ["git-sync", "git-commit", "git-push", "github-pr", "linear-issue", "linear-state", "dependency-update"] as const;
 export interface OperationDefinition { id: string; type: typeof OPERATION_TYPES[number]; target: string; intentDigest: string }
@@ -271,6 +272,8 @@ export interface ToolAttempt { toolCallId: string; effect: "read" | "write" | "s
 export interface Admission { allow: boolean; reason: string; runId: string; revision: number | null; ownerEpoch: number | null }
 
 export interface WorkspaceState {
+	host?: "cmux" | "orca" | undefined;
+	orca?: OrcaWorkspaceState | undefined;
 	workspaceId: string | null;
 	ownedByRun: boolean;
 	launchNonce: string | null;
@@ -640,6 +643,18 @@ const operationSchema: z.ZodType<RunOperation> = operationDefinitionSchema.exten
 }).strict();
 
 const workspaceSchema: z.ZodType<WorkspaceState> = z.object({
+	host: z.enum(["cmux", "orca"]).optional(),
+	orca: z.object({
+		workspaceId: z.string().min(1),
+		launchState: z.enum(["pending", "started", "unknown", "refused"]),
+		sessionId: z.string().optional(),
+		handle: z.string().optional(),
+		kind: z.enum(["chat", "terminal"]).optional(),
+		operationId: z.string().optional(),
+		prompt: z.string().optional(),
+		callerCwd: z.string().optional(),
+		replayAttempted: z.boolean().optional(),
+	}).strict().optional(),
 	workspaceId: z.string().nullable(),
 	ownedByRun: z.boolean(),
 	launchNonce: z.string().nullable(),

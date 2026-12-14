@@ -17,6 +17,8 @@ import { inspectGitRemoteTarget, resolveGhHost, runGitCommand, verifyGithubIdent
 import { linearClient, resolveLinearKey } from "./linear";
 import { verifyBundledMethods } from "./methods";
 import { ensureProjectOnboarding, ensureUserOnboarding } from "./onboarding";
+import { requirePreparedProject } from "./preparation";
+import { assertOrcaOwnerAvailable, attachOrcaWorkspace, ensureOrcaWorkspace } from "./workspace-orca";
 import { locateRun, openRun, provisionRun, readRunState, recordProvisionedWorkspace, type HostBinding } from "./run";
 import {
 	closeWorkspace,
@@ -24,7 +26,6 @@ import {
 	defaultRun,
 	ensureWorkspace,
 	findWorkspace,
-	isCmuxEnabled,
 	selectWorkspace,
 	shellQuote,
 	type Run,
@@ -155,6 +156,48 @@ async function cleanupFailedProvision(repoPath: string, slug: string, worktreePa
 	await rm(join(commonDir, "omp-feat-flow", "runs", slug), { recursive: true, force: true }).catch(() => {});
 }
 
+async function launchOrcaRun(
+	rt: FlowRuntime,
+	target: { runId: string; commonDir: string; repoIdentity: string; worktree: string; workSubdir?: string | null },
+): Promise<void> {
+	const path = join(target.commonDir, "omp-feat-flow", "runs", target.runId, "state.json");
+	const saved = readRunState(path);
+	if (!saved) throw new Error(`Cannot launch ${target.runId}: its run state is unavailable.`);
+	if (saved.workspace?.host !== "orca") {
+		const located = locateRun(await inspectRepository(target.worktree));
+		if (!located) throw new Error("Cannot verify the saved run locator; no new session was launched.");
+		const probe = await openRun({
+			repo: located.repo, runId: located.runId, buildId: rt.host.buildId, mode: "inspect",
+			binding: { processInstanceId: rt.host.processInstanceId, sessionId: rt.host.sessionId(), contextEpoch: 0 },
+		});
+		try {
+			if (probe.inspect().ownerStatus !== "unclaimed") throw new Error("The existing run still has an owner. Continue in its session; no Orca session was launched.");
+		} finally {
+			await probe.dispose();
+		}
+		if (saved.workspace?.workspaceId && !await rt.host.confirm("迁移旧需求到 Orca？", "请先确认旧 cmux／终端会话已结束。不会关闭旧窗口或复制其临时状态；代码基线和审批记录保持原样。")) {
+			throw new Error("Cancelled legacy host handoff; no Orca session was launched.");
+		}
+	}
+	const subdir = target.workSubdir && existsSync(join(target.worktree, target.workSubdir))
+		? join(target.worktree, target.workSubdir) : target.worktree;
+	const launched = await ensureOrcaWorkspace({
+		runId: target.runId,
+		repoIdentity: target.repoIdentity,
+		worktree: target.worktree,
+		launchDir: subdir,
+		saved: saved.workspace?.host === "orca" ? saved.workspace.orca ?? null : null,
+		confirm: (title, message) => rt.host.confirm(title, message),
+		persist: state => recordProvisionedWorkspace(target.commonDir, target.runId, {
+			host: "orca", orca: state, workspaceId: state.workspaceId,
+			ownedByRun: true, launchNonce: null, verified: state.launchState === "started",
+			continuation: continuationCommand(subdir, target.runId), handoff: state.launchState,
+		}),
+		prompt: `请恢复 feat-flow run ${target.runId}，读取恢复摘要并继续；不要新建 run 或嵌套工作树。`,
+	}, rt.host.workspace.run ?? defaultRun);
+	rt.host.notify(`已记录／定位 Orca 会话：${target.runId} (${launched.workspaceId})。这不代表任务正在执行；请在原会话继续，未切换当前视图。`);
+}
+
 function fallbackUserConfig(): UserConfigV1 {
 	return {
 		schemaVersion: 1,
@@ -268,6 +311,9 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 				: `已将 ${view.runId} 退回对齐阶段（alignment）；可继续调研并重提方案。`,
 		);
 		return;
+	}
+	if (!rt.live && rt.host.onboarding?.enabled) {
+		await requirePreparedProject(rt.host.cwd(), trimmedArg);
 	}
 	let preInspectedLocation: RepositoryLocation | null = null;
 	if (rt.host.onboarding?.enabled) {
@@ -433,6 +479,26 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 	}
 
 	if (existingHere) {
+		let attachedOrcaId: string | undefined;
+		if (rt.host.workspace.kind === "orca") {
+			const state = readRunState(join(existingHere.repo.commonDir, "omp-feat-flow", "runs", existingHere.runId, "state.json"));
+			if (state?.workspace?.workspaceId && state.workspace.host !== "orca" && !rt.authorizedLegacyWorktrees.has(existingHere.repo.worktree)) {
+				if (!await rt.host.confirm("接续旧宿主中的需求？", "请先确认原 cmux／终端会话已结束。本操作不会关闭旧会话、删除工作树或继承旧批准；仍需获取唯一 owner。")) {
+					throw new Error("Cancelled legacy host handoff; no owner was acquired.");
+				}
+				rt.authorizedLegacyWorktrees.add(existingHere.repo.worktree);
+			}
+			attachedOrcaId = await attachOrcaWorkspace({
+				worktree: existingHere.repo.worktree,
+				repoIdentity: existingHere.repo.repoIdentity,
+				confirm: (title, message) => rt.host.confirm(title, message),
+			}, rt.host.workspace.run ?? defaultRun);
+			await assertOrcaOwnerAvailable({
+				worktree: existingHere.repo.worktree,
+				...(process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {}),
+				...(process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}),
+			}, rt.host.workspace.run ?? defaultRun);
+		}
 		const binding: HostBinding = { processInstanceId: rt.host.processInstanceId, sessionId: rt.host.sessionId(), contextEpoch: 0 };
 		const kernel = await openRun({ repo: existingHere.repo, runId: existingHere.runId, buildId: rt.host.buildId, mode: "owner", binding });
 		const view0 = kernel.inspect();
@@ -477,6 +543,23 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 			&& !view.operations.some(operation => operation.status === "dispatched" || operation.status === "unknown")) {
 			await kernel.apply({ kind: "restore" }, binding);
 		}
+		if (attachedOrcaId && (process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE)) {
+			const sessionId = process.env.ORCA_AGENT_SESSION_ID;
+			const handle = process.env.ORCA_TERMINAL_HANDLE;
+			await kernel.apply({
+				kind: "workspace.record",
+				workspace: {
+					host: "orca",
+					orca: {
+						workspaceId: attachedOrcaId, launchState: "started",
+						...(sessionId ? { sessionId } : {}),
+						...(handle ? { handle, kind: "terminal" as const } : { kind: "chat" as const }),
+					},
+					workspaceId: attachedOrcaId, ownedByRun: true, verified: true,
+					launchNonce: null, handoff: "located", continuation: continuationCommand(existingHere.repo.worktree, existingHere.runId),
+				},
+			}, binding);
+		}
 		rt.needsRecoveryBrief = true;
 		rt.unavailable = null;
 		rt.host.notify(`resumed ${existingHere.runId}; nothing was created.`);
@@ -511,7 +594,7 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 				continue;
 			}
 			if (match.kind === "orphan-branch" || match.kind === "path-exists") {
-				if (!boundIssue && attempt < 20) {
+				if (!boundIssue && attempt < 20 && rt.host.workspace.kind !== "orca") {
 					candidateSlug = `${slug}-${attempt + 2}`;
 					continue;
 				}
@@ -579,14 +662,22 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 			});
 			return { kind: "provisioned", repo, slug };
 		} catch (error) {
-			if (repo) {
+			if (repo && rt.host.workspace.kind !== "orca") {
 				await cleanupFailedProvision(location.repo, slug, repo.worktree, location.commonDir);
 			}
 			throw error;
 		}
 	}, { retries: 50, retryDelayMs: 10 });
 
-	const cmuxOn = rt.host.workspace.enabled && isCmuxEnabled(rt.cachedUserConfig?.integrations.cmuxPreference ?? "auto");
+	if (rt.host.workspace.kind === "orca") {
+		const target = launchResult.kind === "existing"
+			? { ...launchResult.run, repoIdentity: location.repoIdentity, commonDir: location.commonDir }
+			: { ...launchResult.repo, workSubdir: readRunState(join(location.commonDir, "omp-feat-flow", "runs", launchResult.slug, "state.json"))?.workSubdir ?? null };
+		const lock = join(location.commonDir, "omp-feat-flow", `launch-${target.runId}.lock`);
+		await withFileLock(lock, () => launchOrcaRun(rt, target), { retries: 30, retryDelayMs: 10 });
+		return;
+	}
+	const cmuxOn = rt.host.workspace.enabled && (rt.host.workspace.kind ?? "cmux") === "cmux";
 	const runCmd = cmuxOn ? rt.host.workspace.run ?? defaultRun : async () => ({ code: 127, stdout: "", stderr: "cmux disabled" });
 	const activeSlug = launchResult.kind === "existing" ? launchResult.run.runId : launchResult.slug;
 	const launchLockPath = join(location.commonDir, "omp-feat-flow", `launch-${activeSlug}.lock`);

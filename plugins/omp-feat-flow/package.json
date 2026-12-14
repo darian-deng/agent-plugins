@@ -1,6 +1,6 @@
 {
   "name": "omp-feat-flow",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -9,7 +9,7 @@
   "scripts": {
     "build:runtime": "bun scripts/build.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun test tests/local",
+    "test": "bun test --preload ./tests/support/unit-environment.ts tests/local",
     "test:live": "bun scripts/live.ts"
   },
   "omp": {

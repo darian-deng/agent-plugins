@@ -6,8 +6,8 @@ var __export = (target, all) => {
 
 // src/index.ts
 import { randomUUID as randomUUID5 } from "node:crypto";
-import { readFile as readFile3 } from "node:fs/promises";
-import { join as join15 } from "node:path";
+import { readFile as readFile4 } from "node:fs/promises";
+import { join as join16 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ThinkingLevel as ThinkingLevel2 } from "@oh-my-pi/pi-agent-core";
 import { resolveActiveProjectRegistryPath } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
@@ -4261,8 +4261,8 @@ async function detectUserDrift(config, probe) {
     linearMissing
   };
 }
-function projectConfigPath(commonDir) {
-  return join(commonDir, "omp-feat-flow", "project.json");
+function projectConfigPath(commonDir2) {
+  return join(commonDir2, "omp-feat-flow", "project.json");
 }
 function policyDigestFor(config) {
   const { revision: _rev, github, ...rest } = config;
@@ -4273,8 +4273,8 @@ function policyDigestFor(config) {
   const policy = sanitizedGithub !== void 0 ? { ...rest, github: sanitizedGithub } : rest;
   return sha256Hex(canonicalJson(policy));
 }
-function readProject(commonDir) {
-  const path = projectConfigPath(commonDir);
+function readProject(commonDir2) {
+  const path = projectConfigPath(commonDir2);
   let raw;
   try {
     raw = JSON.parse(readFileSync(path, "utf8"));
@@ -4309,15 +4309,15 @@ function readProject(commonDir) {
   const parsed = projectConfigSchemaV2.parse(raw);
   return { config: parsed, revision: parsed.revision, policyDigest: policyDigestFor(parsed), legacyV1: false };
 }
-async function saveProject(commonDir, config, expectedRevision) {
+async function saveProject(commonDir2, config, expectedRevision) {
   if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
     throw new Error("A valid expected project revision is required.");
   }
-  const directory = join(await realpath(commonDir), "omp-feat-flow");
+  const directory = join(await realpath(commonDir2), "omp-feat-flow");
   await mkdir(directory, { recursive: true, mode: 448 });
   const path = join(directory, "project.json");
   return withFileLock(path, async () => {
-    const current = readProject(commonDir);
+    const current = readProject(commonDir2);
     if ((current?.revision ?? 0) !== expectedRevision) {
       throw new Error("Project defaults changed while this choice was pending; reload before saving.");
     }
@@ -4370,20 +4370,9 @@ async function detectProjectDrift(_cwd, config, probe) {
   };
 }
 
-// src/flow.ts
-import { existsSync as existsSync12, readFileSync as readFileSync9 } from "node:fs";
-import { mkdir as mkdir7 } from "node:fs/promises";
-import { join as join14 } from "node:path";
-
-// src/admission.ts
-import { join as join7 } from "node:path";
-import { isFileLockHeld as isFileLockHeld3 } from "@oh-my-pi/pi-utils/file-lock";
-
-// src/flow-context.ts
-import { existsSync as existsSync6, lstatSync as lstatSync3, readFileSync as readFileSync5, readdirSync, realpathSync as realpathSync4 } from "node:fs";
-import { stat as statPath } from "node:fs/promises";
-import { dirname as dirname5, join as join6, resolve as resolve6, sep as sep4 } from "node:path";
-import { isFileLockHeld as isFileLockHeld2, tryAcquireFileLock as tryAcquireFileLock2 } from "@oh-my-pi/pi-utils/file-lock";
+// src/preparation.ts
+import { lstat as lstat2, readFile } from "node:fs/promises";
+import { dirname as dirname4, join as join5, resolve as resolve6 } from "node:path";
 
 // src/git.ts
 import { execFile as execFile2 } from "node:child_process";
@@ -4720,8 +4709,8 @@ function buildSecretVariants(token, login) {
   }
   return [...forms].filter((s) => s.length > 0).sort((a, b) => b.length - a.length);
 }
-function sanitizeText(text, token, login, extraSecrets) {
-  let out = text.replace(/(Authorization:\s*(?:Basic|Bearer|token)\s+)\S+/gi, "$1[REDACTED]").replace(/(Proxy-Authorization:\s*(?:Basic|Bearer)\s+)\S+/gi, "$1[REDACTED]").replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^:@/\s]+:[^@/\s]+@/gi, "$1[REDACTED]@");
+function sanitizeText(text2, token, login, extraSecrets) {
+  let out = text2.replace(/(Authorization:\s*(?:Basic|Bearer|token)\s+)\S+/gi, "$1[REDACTED]").replace(/(Proxy-Authorization:\s*(?:Basic|Bearer)\s+)\S+/gi, "$1[REDACTED]").replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^:@/\s]+:[^@/\s]+@/gi, "$1[REDACTED]@");
   if (token) {
     for (const variant of buildSecretVariants(token, login)) {
       if (out.includes(variant)) {
@@ -5846,10 +5835,10 @@ function boundConflictedFiles(files) {
   }
   return bounded;
 }
-function boundSchemaText(text, max = 4e3) {
-  if (text.length <= max) return text;
+function boundSchemaText(text2, max = 4e3) {
+  if (text2.length <= max) return text2;
   const suffix = "\u2026 [truncated]";
-  return `${text.slice(0, Math.max(0, max - suffix.length))}${suffix}`;
+  return `${text2.slice(0, Math.max(0, max - suffix.length))}${suffix}`;
 }
 function readTrimmedFile(path) {
   try {
@@ -5918,7 +5907,7 @@ async function readConflictGitSnapshot(worktree, worktreeGitDir, timeoutMs = 5e3
 }
 async function prepare(input) {
   const repo = await realpath2(await git(input.repo, ["rev-parse", "--show-toplevel"]));
-  const commonDir = await realpath2(await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
+  const commonDir2 = await realpath2(await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
   const worktree = resolve3(repo, input.worktree);
   const existing = await lstat(worktree).catch((error) => {
     if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
@@ -5949,8 +5938,8 @@ async function prepare(input) {
     return {
       runId: input.runId,
       repo,
-      repoIdentity: commonDir,
-      commonDir,
+      repoIdentity: commonDir2,
+      commonDir: commonDir2,
       worktree: await realpath2(worktree),
       worktreeGitDir,
       branch: input.branch,
@@ -5978,7 +5967,7 @@ async function prepare(input) {
 }
 async function inspectRepository(cwd) {
   const repo = await realpath2(await git(cwd, ["rev-parse", "--show-toplevel"]));
-  const commonDir = await realpath2(await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
+  const commonDir2 = await realpath2(await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
   const worktreeGitDir = await realpath2(await git(repo, ["rev-parse", "--absolute-git-dir"]));
   let branch = await git(repo, ["branch", "--show-current"]);
   if (!branch) {
@@ -5993,7 +5982,7 @@ async function inspectRepository(cwd) {
       }
     }
   }
-  return { repo, repoIdentity: commonDir, commonDir, worktreeGitDir, branch: branch || null };
+  return { repo, repoIdentity: commonDir2, commonDir: commonDir2, worktreeGitDir, branch: branch || null };
 }
 async function sync(input) {
   const { repo } = input;
@@ -6080,8 +6069,8 @@ async function sync(input) {
     detail: `rebased onto ${base.slice(0, 12)}; feature head ${head.slice(0, 12)}`
   };
 }
-async function discoverRuns(commonDir, cwd) {
-  const runsDir = join2(commonDir, "omp-feat-flow", "runs");
+async function discoverRuns(commonDir2, cwd) {
+  const runsDir = join2(commonDir2, "omp-feat-flow", "runs");
   const runs = [];
   if (existsSync2(runsDir)) {
     for (const entry of await readdir(runsDir, { withFileTypes: true })) {
@@ -6154,337 +6143,11 @@ async function discoverRuns(commonDir, cwd) {
   };
 }
 
-// src/methods.ts
-import { createHash as createHash2 } from "node:crypto";
-import { existsSync as existsSync3 } from "node:fs";
-import { cp, mkdir as mkdir2, readdir as readdir2, readFile, rename as rename2, rm as rm3 } from "node:fs/promises";
-import { homedir as homedir2 } from "node:os";
-import { dirname as dirname2, join as join3, relative, sep } from "node:path";
-import { fileURLToPath } from "node:url";
-import { withFileLock as withFileLock2 } from "@oh-my-pi/pi-utils/file-lock";
-
-// resources/skills-manifest.json
-var skills_manifest_default = {
-  schemaVersion: 2,
-  repo: "mattpocock/skills",
-  ref: "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
-  skills: {
-    "code-review": {
-      role: "core",
-      upstream: "skills/engineering/code-review",
-      files: {
-        "SKILL.md": {
-          bytes: 6721,
-          sha256: "9c921a8d88138a41401d8897ca1bb852088ab1b7b605cdd04edc13e3e8aab6dd"
-        }
-      }
-    },
-    "codebase-design": {
-      role: "conditional",
-      upstream: "skills/engineering/codebase-design",
-      files: {
-        "DEEPENING.md": {
-          bytes: 2553,
-          sha256: "f3dd099ce99289bd213914d8ee3e2429b78309c3957ca4583f7659551b1d53c1"
-        },
-        "DESIGN-IT-TWICE.md": {
-          bytes: 2699,
-          sha256: "c222ab5a82e0405672eb9062d62496139a08828e45d07fc5f18e4952c10fac1a"
-        },
-        "SKILL.md": {
-          bytes: 6446,
-          sha256: "2c20617f87ec8af6a434859f381b2f061a69b530444e74eb39e78bb016a6d1e2"
-        }
-      }
-    },
-    "diagnosing-bugs": {
-      role: "conditional",
-      upstream: "skills/engineering/diagnosing-bugs",
-      files: {
-        "SKILL.md": {
-          bytes: 8664,
-          sha256: "849198df88cdb65fd0d97236604c1fca7ff2f22d2f705f9724a800d0266b118d"
-        },
-        "scripts/hitl-loop.template.sh": {
-          bytes: 1316,
-          sha256: "35103539fc36873eea36074769ad454f9379d6fc8b2dc0e26ce987fd3bfe5503"
-        }
-      }
-    },
-    "domain-modeling": {
-      role: "core",
-      upstream: "skills/engineering/domain-modeling",
-      files: {
-        "ADR-FORMAT.md": {
-          bytes: 2733,
-          sha256: "944c92aa790e8fbdc9199640b170979abb8a34ba8d0fe18c2a01a63bce140ca0"
-        },
-        "GLOSSARY-FORMAT.md": {
-          bytes: 2300,
-          sha256: "21dcc40cdec8e151a829b98ab1517c1867bc444e3665134a98c6983411996801"
-        },
-        "SKILL.md": {
-          bytes: 3346,
-          sha256: "7b925d7b1e341a2eeae33ad68a8a8c0ab889a38ddd22a7598e4c240e5a7556a3"
-        }
-      }
-    },
-    grilling: {
-      role: "core",
-      upstream: "skills/productivity/grilling",
-      files: {
-        "SKILL.md": {
-          bytes: 2077,
-          sha256: "a146842ed93ca43d833550fa9adf02e58cb63c83fea9d4b4522995b82242d4e2"
-        }
-      }
-    },
-    "input-maturity": {
-      role: "conditional",
-      upstream: "bundled/input-maturity",
-      files: {
-        "SKILL.md": {
-          bytes: 6885,
-          sha256: "5167d6dbe3ea765096b4e9745aaf7bdc708e5f1c6db94a075e3c07698219cc77"
-        }
-      }
-    },
-    prototype: {
-      role: "conditional",
-      upstream: "skills/engineering/prototype",
-      files: {
-        "LOGIC.md": {
-          bytes: 6036,
-          sha256: "f61c7d249e786a79ef289018901c348271e1798dd0b0bc5607b5c6f4d4a01ab9"
-        },
-        "SKILL.md": {
-          bytes: 2931,
-          sha256: "714de632d116bb73f65cdb5a882db15b9369a6713b9a47c0fad827848f0bfbe3"
-        },
-        "UI.md": {
-          bytes: 6913,
-          sha256: "723211e878acbc7b6ff09755263f3295cde724ba902ff0064da41eed51d45ad3"
-        }
-      }
-    },
-    research: {
-      role: "conditional",
-      upstream: "skills/engineering/research",
-      files: {
-        "SKILL.md": {
-          bytes: 19552,
-          sha256: "87d988639cf26b8971b69702cc0353cce4a781ca316914cce11cb1e29fe01e28"
-        }
-      }
-    },
-    retro: {
-      role: "conditional",
-      upstream: "skills/engineering/retro",
-      files: {
-        "SKILL.md": {
-          bytes: 4369,
-          sha256: "33fbc28568e3146f20fd908b12998bc0ab30aa4f4c87288199a40793efa94696"
-        }
-      }
-    },
-    simplify: {
-      role: "core",
-      upstream: "bundled/simplify",
-      files: {
-        "SKILL.md": {
-          bytes: 1866,
-          sha256: "bfa624cda242a14518e26a9ffc5e48087db9db329495426b6cfda6d0839faeb1"
-        }
-      }
-    },
-    tdd: {
-      role: "core",
-      upstream: "skills/engineering/tdd",
-      files: {
-        "SKILL.md": {
-          bytes: 3629,
-          sha256: "5505d25bbaa8fc14a79e4d20163936958992a2995b7f1dd1d6197edc9ed722e0"
-        },
-        "mocking.md": {
-          bytes: 1481,
-          sha256: "3ceb807fdf4a47d6a93d4d9a891e5ba6d362a6247bd08adc451feebfc17361ef"
-        },
-        "tests.md": {
-          bytes: 2214,
-          sha256: "859f9e592c188fda4fc7277dd180e4ce9c7a2e13f6efe1f6f29eccc9d28c106a"
-        }
-      }
-    }
-  }
-};
-
-// src/methods.ts
-var BUNDLED_SKILLS_MANIFEST = skills_manifest_default;
-function bundledSkillsRoot() {
-  return process.env.OMP_FEAT_FLOW_BUNDLED_SKILLS_DIR || join3(dirname2(dirname2(fileURLToPath(import.meta.url))), "resources", "skills");
-}
-function defaultUserOverrideDirs() {
-  return [
-    join3(homedir2(), ".omp", "agent", "skills"),
-    join3(homedir2(), ".claude", "skills")
-  ];
-}
-async function verifyBundledMethods(root = bundledSkillsRoot()) {
-  const missing4 = [];
-  const mismatched = [];
-  const skills = Object.keys(BUNDLED_SKILLS_MANIFEST.skills).sort();
-  for (const name of skills) {
-    const entry = BUNDLED_SKILLS_MANIFEST.skills[name];
-    for (const [rel, expected] of Object.entries(entry.files)) {
-      const filePath = join3(root, name, rel);
-      if (!existsSync3(filePath)) {
-        missing4.push(`${name}/${rel}`);
-        continue;
-      }
-      const buf = await readFile(filePath);
-      const actual = createHash2("sha256").update(buf).digest("hex");
-      if (actual !== expected.sha256 || buf.byteLength !== expected.bytes) {
-        mismatched.push(`${name}/${rel}`);
-      }
-    }
-  }
-  return {
-    valid: missing4.length === 0 && mismatched.length === 0,
-    ref: BUNDLED_SKILLS_MANIFEST.ref,
-    skills,
-    missing: missing4,
-    mismatched
-  };
-}
-async function listRelativeFiles(dir) {
-  const entries = await readdir2(dir, { withFileTypes: true });
-  const out = [];
-  for (const entry of entries) {
-    const full = join3(dir, entry.name);
-    if (entry.isDirectory()) {
-      for (const child of await listRelativeFiles(full)) out.push(`${entry.name}/${child}`);
-    } else if (entry.isFile()) {
-      out.push(entry.name);
-    }
-  }
-  return out.sort();
-}
-async function materializeMethodPack(commonDir, options) {
-  const bundledRoot = options?.bundledRoot ?? bundledSkillsRoot();
-  const allowOverrides = options?.allowUserOverrides ?? false;
-  const overrideDirs = allowOverrides || options?.overrideDirs !== void 0 ? options?.overrideDirs ?? defaultUserOverrideDirs() : [];
-  const verification = await verifyBundledMethods(bundledRoot);
-  if (!verification.valid) {
-    throw new Error(
-      `Bundled private skills failed verification (missing: ${verification.missing.join(", ") || "none"}, mismatched: ${verification.mismatched.join(", ") || "none"}).`
-    );
-  }
-  const hash = createHash2("sha256");
-  const sources = /* @__PURE__ */ new Map();
-  const overriddenMethods = [];
-  for (const name of verification.skills) {
-    let sourceDir = join3(bundledRoot, name);
-    let overridden = false;
-    for (const overrideBase of overrideDirs) {
-      const candidate = join3(overrideBase, name);
-      if (existsSync3(join3(candidate, "SKILL.md"))) {
-        sourceDir = candidate;
-        overridden = true;
-        break;
-      }
-    }
-    if (overridden) overriddenMethods.push(name);
-    sources.set(name, { dir: sourceDir, overridden });
-    const files = await listRelativeFiles(sourceDir);
-    for (const rel of files) {
-      hash.update(`${name}/${rel}\0`);
-      hash.update(await readFile(join3(sourceDir, rel)));
-      hash.update("\0");
-    }
-  }
-  const methodDigest = hash.digest("hex");
-  const packsRoot = join3(commonDir, "omp-feat-flow", "packs");
-  const packDir = join3(packsRoot, methodDigest);
-  await mkdir2(packsRoot, { recursive: true, mode: 448 });
-  await withFileLock2(packDir, async () => {
-    if (existsSync3(join3(packDir, "MANIFEST.json"))) return;
-    const staging = `${packDir}.tmp-${process.pid}-${Date.now()}`;
-    await rm3(staging, { recursive: true, force: true });
-    try {
-      await mkdir2(staging, { recursive: true, mode: 448 });
-      for (const [name, { dir }] of sources) {
-        const dest = join3(staging, name);
-        await mkdir2(dirname2(dest), { recursive: true, mode: 448 });
-        await cp(dir, dest, { recursive: true });
-      }
-      const manifestPayload = {
-        schemaVersion: 2,
-        methodDigest,
-        repo: BUNDLED_SKILLS_MANIFEST.repo,
-        ref: BUNDLED_SKILLS_MANIFEST.ref,
-        overriddenMethods,
-        skills: verification.skills
-      };
-      await writeAtomic(join3(staging, "MANIFEST.json"), JSON.stringify(manifestPayload, null, 2) + "\n");
-      if (!existsSync3(join3(packDir, "MANIFEST.json"))) {
-        await rm3(packDir, { recursive: true, force: true });
-        await rename2(staging, packDir);
-      }
-    } finally {
-      await rm3(staging, { recursive: true, force: true });
-    }
-  }, { retries: 50, retryDelayMs: 10 });
-  return {
-    methodDigest,
-    packDir,
-    manifestRef: BUNDLED_SKILLS_MANIFEST.ref,
-    overriddenMethods,
-    skills: verification.skills
-  };
-}
-async function openPinnedMethodPack(commonDir, expectedMethodDigest) {
-  if (!/^[a-f0-9]{64}$/.test(expectedMethodDigest)) {
-    throw new Error("Run has an invalid pinned methodDigest.");
-  }
-  const packDir = join3(commonDir, "omp-feat-flow", "packs", expectedMethodDigest);
-  const manifestPath = join3(packDir, "MANIFEST.json");
-  if (!existsSync3(manifestPath)) {
-    throw new Error(`Pinned MethodPack ${expectedMethodDigest.slice(0, 12)} is missing from ${packDir}; refusing to substitute current methods.`);
-  }
-  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-  if (manifest.methodDigest !== expectedMethodDigest) {
-    throw new Error(`Pinned MethodPack manifest digest mismatch (${manifest.methodDigest ?? "missing"} != ${expectedMethodDigest}).`);
-  }
-  const skills = (manifest.skills ?? []).slice().sort();
-  const hash = createHash2("sha256");
-  for (const name of skills) {
-    const dir = join3(packDir, name);
-    if (!existsSync3(dir)) throw new Error(`Pinned MethodPack skill directory "${name}" is missing.`);
-    const files = await listRelativeFiles(dir);
-    for (const rel of files) {
-      hash.update(`${name}/${rel.split(sep).join("/")}\0`);
-      hash.update(await readFile(join3(dir, rel)));
-      hash.update("\0");
-    }
-  }
-  const actualDigest = hash.digest("hex");
-  if (actualDigest !== expectedMethodDigest) {
-    throw new Error(`Pinned MethodPack ${expectedMethodDigest.slice(0, 12)} failed integrity verification (actual ${actualDigest.slice(0, 12)}).`);
-  }
-  return {
-    methodDigest: expectedMethodDigest,
-    packDir,
-    manifestRef: manifest.ref ?? BUNDLED_SKILLS_MANIFEST.ref,
-    overriddenMethods: manifest.overriddenMethods ?? [],
-    skills
-  };
-}
-
 // src/run.ts
-import { existsSync as existsSync5, lstatSync as lstatSync2, readFileSync as readFileSync4, realpathSync as realpathSync3 } from "node:fs";
-import { mkdir as mkdir4 } from "node:fs/promises";
-import { dirname as dirname4, join as join5, resolve as resolve5, sep as sep3 } from "node:path";
-import { isFileLockHeld, tryAcquireFileLock, withFileLock as withFileLock4 } from "@oh-my-pi/pi-utils/file-lock";
+import { existsSync as existsSync4, lstatSync as lstatSync2, readFileSync as readFileSync4, realpathSync as realpathSync3 } from "node:fs";
+import { mkdir as mkdir3 } from "node:fs/promises";
+import { dirname as dirname3, join as join4, resolve as resolve5, sep as sep2 } from "node:path";
+import { isFileLockHeld, tryAcquireFileLock, withFileLock as withFileLock3 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/grilling.ts
 var BOUNDARY_CATEGORIES = ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
@@ -6605,14 +6268,14 @@ function buildPlan(input) {
 
 // src/prototype.ts
 import { execFile as execFile3, spawn } from "node:child_process";
-import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
-import { existsSync as existsSync4, lstatSync, readFileSync as readFileSync3, readlinkSync, realpathSync as realpathSync2 } from "node:fs";
-import { chmod, mkdir as mkdir3 } from "node:fs/promises";
+import { createHash as createHash2, randomUUID as randomUUID3 } from "node:crypto";
+import { existsSync as existsSync3, lstatSync, readFileSync as readFileSync3, readlinkSync, realpathSync as realpathSync2 } from "node:fs";
+import { chmod, mkdir as mkdir2 } from "node:fs/promises";
 import { connect, createServer } from "node:net";
-import { homedir as homedir3 } from "node:os";
-import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join4, resolve as resolve4, sep as sep2 } from "node:path";
+import { homedir as homedir2 } from "node:os";
+import { basename as basename2, dirname as dirname2, isAbsolute as isAbsolute2, join as join3, resolve as resolve4, sep } from "node:path";
 import { promisify as promisify3 } from "node:util";
-import { withFileLock as withFileLock3 } from "@oh-my-pi/pi-utils/file-lock";
+import { withFileLock as withFileLock2 } from "@oh-my-pi/pi-utils/file-lock";
 var execFileAsync = promisify3(execFile3);
 var HOST_INSTANCE_ID = randomUUID3();
 var DEFAULT_COMMAND_TIMEOUT_MS = 6e4;
@@ -6828,32 +6491,32 @@ function canonicalJson2(value) {
   return `{${entries.join(",")}}`;
 }
 function sha256BytesHex(buf) {
-  return createHash3("sha256").update(buf).digest("hex");
+  return createHash2("sha256").update(buf).digest("hex");
 }
 function missing2(error) {
   return error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT";
 }
-function resolveCommonDirSync(commonDir) {
-  const resolved = resolve4(commonDir);
+function resolveCommonDirSync(commonDir2) {
+  const resolved = resolve4(commonDir2);
   try {
     return realpathSync2(resolved);
   } catch {
     return resolved;
   }
 }
-function storagePaths(commonDir, runId) {
+function storagePaths(commonDir2, runId) {
   const validRunId = runIdSchema.parse(runId);
-  const resolvedCommonDir = resolveCommonDirSync(commonDir);
-  const runDir = join4(resolvedCommonDir, "omp-feat-flow", "runs", validRunId);
+  const resolvedCommonDir = resolveCommonDirSync(commonDir2);
+  const runDir = join3(resolvedCommonDir, "omp-feat-flow", "runs", validRunId);
   return {
     resolvedCommonDir,
     validRunId,
     runKey: `${resolvedCommonDir}\0${validRunId}`,
     runDir,
-    recordPath: join4(runDir, "prototype.json"),
-    lockPath: join4(runDir, "prototype.lock"),
-    snapshotsDir: join4(runDir, "prototype-snapshots"),
-    selectionsDir: join4(runDir, "prototype-selections")
+    recordPath: join3(runDir, "prototype.json"),
+    lockPath: join3(runDir, "prototype.lock"),
+    snapshotsDir: join3(runDir, "prototype-snapshots"),
+    selectionsDir: join3(runDir, "prototype-selections")
   };
 }
 async function withRunActionLock(runKey, fn) {
@@ -6883,13 +6546,13 @@ function readPrototypeRecordSync(recordPath) {
   const parsed = JSON.parse(raw);
   return prototypeRecordSchema.parse(parsed);
 }
-async function writePrototypeRecord(paths, record) {
-  await mkdir3(paths.runDir, { recursive: true, mode: 448 });
-  await writeAtomic(paths.recordPath, JSON.stringify(record, null, 2) + "\n");
+async function writePrototypeRecord(paths, record2) {
+  await mkdir2(paths.runDir, { recursive: true, mode: 448 });
+  await writeAtomic(paths.recordPath, JSON.stringify(record2, null, 2) + "\n");
 }
 async function withRecordFileLock(paths, fn) {
-  await mkdir3(paths.runDir, { recursive: true, mode: 448 });
-  return withFileLock3(paths.lockPath, fn, { retries: 50, retryDelayMs: 10 });
+  await mkdir2(paths.runDir, { recursive: true, mode: 448 });
+  return withFileLock2(paths.lockPath, fn, { retries: 50, retryDelayMs: 10 });
 }
 async function emitLifecycle(context, event) {
   if (!context.onLifecycle) return;
@@ -6920,7 +6583,7 @@ async function gitCmd(cwd, args, timeoutMs = 15e3) {
   return stdout;
 }
 function isWithinOrEqual(candidate, ancestor) {
-  return candidate === ancestor || candidate.startsWith(ancestor + sep2);
+  return candidate === ancestor || candidate.startsWith(ancestor + sep);
 }
 var SENSITIVE_EXTENSIONS = [
   ".pem",
@@ -7018,7 +6681,7 @@ function assertSafeProtoWritePath(protoWorktree, rawPath) {
   }
   let current = root;
   for (let i = 0; i < segments.length; i += 1) {
-    current = join4(current, segments[i]);
+    current = join3(current, segments[i]);
     let st;
     try {
       st = lstatSync(current);
@@ -7072,7 +6735,7 @@ function assertContainedSnapshotFile(root, relPath) {
   let cur = root;
   let targetIsSymlink = false;
   for (let i = 0; i < segments.length; i += 1) {
-    cur = join4(cur, segments[i]);
+    cur = join3(cur, segments[i]);
     const st = lstatSync(cur);
     if (st.isSymbolicLink()) {
       let resolved;
@@ -7088,7 +6751,7 @@ function assertContainedSnapshotFile(root, relPath) {
         throw new Error(`Refusing completion: symlinked directory "${relPath}" in prototype worktree.`);
       }
       targetIsSymlink = true;
-      const targetRel = resolved === root ? "" : resolved.slice(root.length + 1).split(sep2).join("/");
+      const targetRel = resolved === root ? "" : resolved.slice(root.length + 1).split(sep).join("/");
       if (targetRel) {
         const targetSensitive = isSensitiveSegmentOrName(targetRel);
         if (targetSensitive) {
@@ -7642,46 +7305,46 @@ function isPidAliveReadOnly(pid) {
     return false;
   }
 }
-function deriveSummary(record, live) {
+function deriveSummary(record2, live) {
   const hasOwnedLive = Boolean(live && !live.exited);
-  const hasPersistedProc = record.activeProcess !== null;
-  const liveProcessUnknown = record.lifecycleState === "unknown" || hasPersistedProc && (!hasOwnedLive || record.activeProcess.hostInstanceId !== HOST_INSTANCE_ID);
-  const lifecycleState = liveProcessUnknown ? "unknown" : record.lifecycleState;
+  const hasPersistedProc = record2.activeProcess !== null;
+  const liveProcessUnknown = record2.lifecycleState === "unknown" || hasPersistedProc && (!hasOwnedLive || record2.activeProcess.hostInstanceId !== HOST_INSTANCE_ID);
+  const lifecycleState = liveProcessUnknown ? "unknown" : record2.lifecycleState;
   const previewRunning = hasOwnedLive && Boolean(live?.preview);
   const previewListeningVerified = previewRunning && Boolean(live?.listeningVerified);
   const hasLiveProcess = hasOwnedLive || liveProcessUnknown;
   const active = lifecycleState === "preparing" || lifecycleState === "active" || lifecycleState === "stopping" || lifecycleState === "unknown";
-  const previewUrl = hasOwnedLive ? live?.url ?? record.activeProcess?.url ?? null : liveProcessUnknown ? record.activeProcess?.url ?? null : null;
-  const previewPort = hasOwnedLive ? live?.port ?? record.activeProcess?.port ?? null : liveProcessUnknown ? record.activeProcess?.port ?? null : null;
-  const previewPid = hasOwnedLive ? live?.pid ?? null : liveProcessUnknown ? record.activeProcess?.pid ?? null : null;
-  const selectedRef = record.completed ? {
-    digest: record.completed.digest,
-    selectionDigest: record.completed.selectionDigest,
-    selectedId: record.completed.selectedId,
-    summary: record.completed.summary
+  const previewUrl = hasOwnedLive ? live?.url ?? record2.activeProcess?.url ?? null : liveProcessUnknown ? record2.activeProcess?.url ?? null : null;
+  const previewPort = hasOwnedLive ? live?.port ?? record2.activeProcess?.port ?? null : liveProcessUnknown ? record2.activeProcess?.port ?? null : null;
+  const previewPid = hasOwnedLive ? live?.pid ?? null : liveProcessUnknown ? record2.activeProcess?.pid ?? null : null;
+  const selectedRef = record2.completed ? {
+    digest: record2.completed.digest,
+    selectionDigest: record2.completed.selectionDigest,
+    selectedId: record2.completed.selectedId,
+    summary: record2.completed.summary
   } : null;
   let message;
   if (liveProcessUnknown) {
-    const procInfo = record.activeProcess ? `persisted PID ${record.activeProcess.pid} (${record.activeProcess.argv.join(" ")})` : "unsettled lifecycle state";
-    message = `Prototype for run ${record.runId} has an unknown process state (${procInfo}) from a previous session or failed teardown. Worktree: ${record.prototypeWorktree}. Run stop with UI confirmation to reconcile before continuing.`;
-  } else if (record.status === "completed" && record.completed) {
-    message = `Prototype completed (selected ${record.completed.selectedId}: ${record.completed.selectedName}, snapshot ${record.completed.digest.slice(0, 12)}, selection ${record.completed.selectionDigest.slice(0, 12)}). Retained worktree: ${record.prototypeWorktree}.${record.completed.lockfileChanged ? ` Lockfiles changed: ${record.completed.changedLockfiles.join(", ")}.` : ""}`;
-  } else if (record.status === "discarded") {
-    message = `Prototype discarded (worktree retained at ${record.prototypeWorktree}).`;
+    const procInfo = record2.activeProcess ? `persisted PID ${record2.activeProcess.pid} (${record2.activeProcess.argv.join(" ")})` : "unsettled lifecycle state";
+    message = `Prototype for run ${record2.runId} has an unknown process state (${procInfo}) from a previous session or failed teardown. Worktree: ${record2.prototypeWorktree}. Run stop with UI confirmation to reconcile before continuing.`;
+  } else if (record2.status === "completed" && record2.completed) {
+    message = `Prototype completed (selected ${record2.completed.selectedId}: ${record2.completed.selectedName}, snapshot ${record2.completed.digest.slice(0, 12)}, selection ${record2.completed.selectionDigest.slice(0, 12)}). Retained worktree: ${record2.prototypeWorktree}.${record2.completed.lockfileChanged ? ` Lockfiles changed: ${record2.completed.changedLockfiles.join(", ")}.` : ""}`;
+  } else if (record2.status === "discarded") {
+    message = `Prototype discarded (worktree retained at ${record2.prototypeWorktree}).`;
   } else if (previewRunning && previewUrl) {
-    message = previewListeningVerified ? `Prototype active (question: "${record.question}") at ${record.prototypeWorktree}; preview verified listening at ${previewUrl} (PID ${previewPid}).` : `Prototype active (question: "${record.question}") at ${record.prototypeWorktree}; preview PID ${previewPid} running (expected ${previewUrl}, loopback listener unverified).`;
+    message = previewListeningVerified ? `Prototype active (question: "${record2.question}") at ${record2.prototypeWorktree}; preview verified listening at ${previewUrl} (PID ${previewPid}).` : `Prototype active (question: "${record2.question}") at ${record2.prototypeWorktree}; preview PID ${previewPid} running (expected ${previewUrl}, loopback listener unverified).`;
   } else {
-    message = `Prototype active (question: "${record.question}") at ${record.prototypeWorktree} (base ${record.baseHead.slice(0, 8)}, no preview running).`;
+    message = `Prototype active (question: "${record2.question}") at ${record2.prototypeWorktree} (base ${record2.baseHead.slice(0, 8)}, no preview running).`;
   }
   return {
-    status: record.status,
+    status: record2.status,
     lifecycleState,
     active,
-    runId: record.runId,
-    question: record.question,
-    variants: record.variants.map((v) => ({ ...v })),
-    baseHead: record.baseHead,
-    prototypeWorktree: record.prototypeWorktree,
+    runId: record2.runId,
+    question: record2.question,
+    variants: record2.variants.map((v) => ({ ...v })),
+    baseHead: record2.baseHead,
+    prototypeWorktree: record2.prototypeWorktree,
     previewUrl,
     previewPort,
     previewPid,
@@ -7689,26 +7352,26 @@ function deriveSummary(record, live) {
     previewListeningVerified,
     hasLiveProcess,
     liveProcessUnknown,
-    selectedId: record.completed?.selectedId ?? null,
-    snapshotDigest: record.completed?.digest ?? null,
-    selectionDigest: record.completed?.selectionDigest ?? null,
+    selectedId: record2.completed?.selectedId ?? null,
+    snapshotDigest: record2.completed?.digest ?? null,
+    selectionDigest: record2.completed?.selectionDigest ?? null,
     selectedRef,
-    lockfileChanged: record.completed?.lockfileChanged ?? false,
+    lockfileChanged: record2.completed?.lockfileChanged ?? false,
     message
   };
 }
 function inspectPrototype(context) {
   const paths = storagePaths(context.commonDir, context.runId);
-  const record = readPrototypeRecordSync(paths.recordPath);
-  if (!record) return null;
+  const record2 = readPrototypeRecordSync(paths.recordPath);
+  if (!record2) return null;
   const live = liveProcesses.get(paths.runKey);
-  return deriveSummary(record, live);
+  return deriveSummary(record2, live);
 }
 async function verifyPrototypeReference(context, reference) {
   const ref = prototypeReferenceSchema.parse(reference);
   const paths = storagePaths(context.commonDir, context.runId);
-  const snapshotPath = join4(paths.snapshotsDir, `${ref.digest}.json`);
-  const selectionPath = join4(paths.selectionsDir, `${ref.selectionDigest}.json`);
+  const snapshotPath = join3(paths.snapshotsDir, `${ref.digest}.json`);
+  const selectionPath = join3(paths.selectionsDir, `${ref.selectionDigest}.json`);
   let rawSnapshot;
   try {
     rawSnapshot = readFileSync3(snapshotPath, "utf8");
@@ -7850,13 +7513,13 @@ async function handleStart(context, action, paths, epoch) {
     }
     nextAttempt = (existing?.attempt ?? 0) + 1;
   });
-  const baseProtoRoot = process.env.OMP_FEAT_FLOW_PROTOTYPE_ROOT ? resolve4(process.env.OMP_FEAT_FLOW_PROTOTYPE_ROOT) : join4(homedir3(), ".omp", "feat-flow-prototypes");
+  const baseProtoRoot = process.env.OMP_FEAT_FLOW_PROTOTYPE_ROOT ? resolve4(process.env.OMP_FEAT_FLOW_PROTOTYPE_ROOT) : join3(homedir2(), ".omp", "feat-flow-prototypes");
   const repoKey = sha256Hex(paths.resolvedCommonDir).slice(0, 12);
-  const protoParent = join4(baseProtoRoot, `${repoKey}-${paths.validRunId}`);
-  let protoWorktree = join4(protoParent, `v${nextAttempt}`);
-  while (existsSync4(protoWorktree)) {
+  const protoParent = join3(baseProtoRoot, `${repoKey}-${paths.validRunId}`);
+  let protoWorktree = join3(protoParent, `v${nextAttempt}`);
+  while (existsSync3(protoWorktree)) {
     nextAttempt += 1;
-    protoWorktree = join4(protoParent, `v${nextAttempt}`);
+    protoWorktree = join3(protoParent, `v${nextAttempt}`);
   }
   const resolvedCandidate = resolve4(protoWorktree);
   if (isWithinOrEqual(resolvedCandidate, realReqWorktree) || isWithinOrEqual(resolvedCandidate, repoTopLevel) || isWithinOrEqual(resolvedCandidate, paths.resolvedCommonDir) || isWithinOrEqual(realReqWorktree, resolvedCandidate) || isWithinOrEqual(repoTopLevel, resolvedCandidate) || isWithinOrEqual(paths.resolvedCommonDir, resolvedCandidate)) {
@@ -7892,11 +7555,11 @@ ${variantsSummary}`,
     hasProcess: false
   });
   try {
-    await mkdir3(protoParent, { recursive: true, mode: 448 });
+    await mkdir2(protoParent, { recursive: true, mode: 448 });
     await gitCmd(realReqWorktree, ["worktree", "add", "--detach", "--", resolvedCandidate, baseHead]);
     const realProtoWorktree = realpathSync2(resolvedCandidate);
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    const record = {
+    const record2 = {
       schemaVersion: 1,
       runId: paths.validRunId,
       commonDir: paths.resolvedCommonDir,
@@ -7915,7 +7578,7 @@ ${variantsSummary}`,
       updatedAt: now
     };
     await withRecordFileLock(paths, async () => {
-      await writePrototypeRecord(paths, record);
+      await writePrototypeRecord(paths, record2);
     });
     await emitLifecycle(context, {
       action: "start",
@@ -7943,14 +7606,14 @@ async function handleWrite(context, action, paths, epoch) {
     throw new Error("Prototype write requires an interactive UI (hasUI=true).");
   }
   assertCurrent(context, epoch, paths.runKey);
-  const record = readPrototypeRecordSync(paths.recordPath);
-  if (!record || record.status !== "active") {
+  const record2 = readPrototypeRecordSync(paths.recordPath);
+  if (!record2 || record2.status !== "active") {
     throw new Error("No active prototype exists; call start first.");
   }
-  if (record.lifecycleState === "unknown" || record.activeProcess && !liveProcesses.has(paths.runKey)) {
+  if (record2.lifecycleState === "unknown" || record2.activeProcess && !liveProcesses.has(paths.runKey)) {
     throw new Error("Prototype has an unknown process state from a prior session; run stop to reconcile before writing.");
   }
-  if (record.lifecycleState === "stopping") {
+  if (record2.lifecycleState === "stopping") {
     throw new Error("Prototype process is currently stopping; wait or reconcile before writing.");
   }
   let totalBytes = 0;
@@ -7967,7 +7630,7 @@ async function handleWrite(context, action, paths, epoch) {
     if (totalBytes > MAX_WRITE_TOTAL_BYTES) {
       throw new Error(`Refusing prototype write: total batch size exceeds ${MAX_WRITE_TOTAL_BYTES} bytes.`);
     }
-    const checked = assertSafeProtoWritePath(record.prototypeWorktree, file.path);
+    const checked = assertSafeProtoWritePath(record2.prototypeWorktree, file.path);
     planned.push({ ...checked, content: file.content, bytes });
   }
   const live = liveProcesses.get(paths.runKey);
@@ -7979,7 +7642,7 @@ async function handleWrite(context, action, paths, epoch) {
     hasProcess: hasProc
   });
   for (const item of planned) {
-    await mkdir3(dirname3(item.targetPath), { recursive: true });
+    await mkdir2(dirname2(item.targetPath), { recursive: true });
     let prevMode = null;
     try {
       prevMode = lstatSync(item.targetPath).mode & 511;
@@ -8007,7 +7670,7 @@ async function handleWrite(context, action, paths, epoch) {
   });
   const listed = planned.map((p) => `${p.relPath} (${p.bytes}B)`).join(", ");
   return {
-    message: `Wrote ${planned.length} prototype file(s) in ${record.prototypeWorktree}: ${listed}.`,
+    message: `Wrote ${planned.length} prototype file(s) in ${record2.prototypeWorktree}: ${listed}.`,
     hasProcess: hasProc
   };
 }
@@ -8021,20 +7684,20 @@ async function handleRun(context, action, paths, epoch) {
       throw new Error("Invalid command argument: NUL byte is not allowed.");
     }
   }
-  const record = readPrototypeRecordSync(paths.recordPath);
-  if (!record || record.status !== "active") {
+  const record2 = readPrototypeRecordSync(paths.recordPath);
+  if (!record2 || record2.status !== "active") {
     throw new Error("No active prototype exists; call start first.");
   }
   const existingLive = liveProcesses.get(paths.runKey);
-  if (record.lifecycleState === "unknown" || record.activeProcess && (!existingLive || record.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
+  if (record2.lifecycleState === "unknown" || record2.activeProcess && (!existingLive || record2.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
     throw new Error("Prototype has an unverified process from a previous session; run stop (with UI confirmation) or discard after reconciling before running commands.");
   }
   if (action.preview && existingLive && !existingLive.exited) {
     throw new Error(`A preview process is already running (PID ${existingLive.pid}); stop it before starting another preview.`);
   }
-  const targetWorktree = record.prototypeWorktree;
-  const targetAttempt = record.attempt;
-  const targetBaseHead = record.baseHead;
+  const targetWorktree = record2.prototypeWorktree;
+  const targetAttempt = record2.attempt;
+  const targetBaseHead = record2.baseHead;
   const isPreview = Boolean(action.preview);
   const chosenPort = isPreview ? action.port ?? await allocateFreeLoopbackPort() : action.port ?? null;
   const previewUrl = isPreview && chosenPort !== null ? `http://127.0.0.1:${chosenPort}` : null;
@@ -8468,8 +8131,8 @@ ${startupOut}` : ""}`,
 }
 async function handleStop(context, paths, epoch) {
   assertCurrent(context, epoch, paths.runKey);
-  const record = readPrototypeRecordSync(paths.recordPath);
-  if (!record) {
+  const record2 = readPrototypeRecordSync(paths.recordPath);
+  if (!record2) {
     return { message: "No prototype exists for this run.", hasProcess: false, processExitedCleanly: true };
   }
   const live = liveProcesses.get(paths.runKey);
@@ -8530,14 +8193,14 @@ async function handleStop(context, paths, epoch) {
       processExitedCleanly: true
     };
   }
-  const isUnknown = record.lifecycleState === "unknown" || record.lifecycleState === "stopping" || record.activeProcess !== null;
+  const isUnknown = record2.lifecycleState === "unknown" || record2.lifecycleState === "stopping" || record2.activeProcess !== null;
   if (!isUnknown) {
     return { message: "No prototype process is running.", hasProcess: false, processExitedCleanly: true };
   }
   if (!context.hasUI) {
     throw new Error("Reconciling an unknown persisted prototype process requires interactive UI confirmation (hasUI=true); refused blind PID kill.");
   }
-  const proc = record.activeProcess;
+  const proc = record2.activeProcess;
   const pidAliveNote = proc ? isPidAliveReadOnly(proc.pid) ? `OS currently reports PID ${proc.pid} is present (may be the old process or a reused PID).` : `OS currently reports PID ${proc.pid} is not present.` : "No PID metadata was recorded.";
   const confirmed = await context.confirm(
     "Reconcile unknown prototype process",
@@ -8572,7 +8235,7 @@ async function handleStop(context, paths, epoch) {
   await emitLifecycle(context, {
     action: "stop",
     stage: "settle",
-    state: record.status === "completed" ? "completed" : record.status === "discarded" ? "abandoned" : "active",
+    state: record2.status === "completed" ? "completed" : record2.status === "discarded" ? "abandoned" : "active",
     hasProcess: false,
     pid: null
   });
@@ -8587,34 +8250,34 @@ async function handleComplete(context, action, paths, epoch) {
     throw new Error("Prototype completion requires an interactive UI (hasUI=true).");
   }
   assertCurrent(context, epoch, paths.runKey);
-  const record = readPrototypeRecordSync(paths.recordPath);
-  if (!record || record.status !== "active") {
+  const record2 = readPrototypeRecordSync(paths.recordPath);
+  if (!record2 || record2.status !== "active") {
     throw new Error("No active prototype exists to complete.");
   }
   const live = liveProcesses.get(paths.runKey);
-  if (record.lifecycleState === "unknown" || record.activeProcess !== null && (!live || record.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
+  if (record2.lifecycleState === "unknown" || record2.activeProcess !== null && (!live || record2.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
     throw new Error("Prototype has an unknown process state from a prior session; run stop to reconcile before completing.");
   }
-  const preConfirmData = await collectSnapshotData(record.prototypeWorktree, record.baseHead);
-  const options = record.variants.map((v) => `${v.id}: ${v.name} \u2014 ${v.rationale}`);
+  const preConfirmData = await collectSnapshotData(record2.prototypeWorktree, record2.baseHead);
+  const options = record2.variants.map((v) => `${v.id}: ${v.name} \u2014 ${v.rationale}`);
   const chosen = await context.select(
-    `Select winning prototype variant for: ${record.question}`,
+    `Select winning prototype variant for: ${record2.question}`,
     options
   );
   assertCurrent(context, epoch, paths.runKey);
   if (!chosen) {
     throw new Error("Prototype variant selection was cancelled by the user.");
   }
-  const selectedVariant = record.variants.find((v, idx) => chosen === options[idx] || chosen === v.id);
+  const selectedVariant = record2.variants.find((v, idx) => chosen === options[idx] || chosen === v.id);
   if (!selectedVariant) {
     throw new Error(`Invalid variant selection: ${JSON.stringify(chosen)}.`);
   }
-  const changedDuringOrAfterPreview = record.lastPreviewTreeDigest !== null && preConfirmData.fingerprint !== record.lastPreviewTreeDigest || record.sourceModifiedDuringPreview;
+  const changedDuringOrAfterPreview = record2.lastPreviewTreeDigest !== null && preConfirmData.fingerprint !== record2.lastPreviewTreeDigest || record2.sourceModifiedDuringPreview;
   const fileListLines = preConfirmData.files.length > 0 ? preConfirmData.files.map((f) => `  - [${f.kind}] ${f.path} (${f.size}B, ${f.encoding})`).join("\n") : "  (no modified or untracked files)";
   const confirmMessage = [
     `Selected variant: ${selectedVariant.id} (${selectedVariant.name})`,
-    `Base HEAD: ${record.baseHead}`,
-    `Prototype worktree (retained, not merged): ${record.prototypeWorktree}`,
+    `Base HEAD: ${record2.baseHead}`,
+    `Prototype worktree (retained, not merged): ${record2.prototypeWorktree}`,
     `Files to seal (${preConfirmData.files.length}, ${preConfirmData.totalBytes}B):`,
     fileListLines,
     ...preConfirmData.lockfileChanged ? [`Lockfiles changed: ${preConfirmData.changedLockfiles.join(", ")}`] : [],
@@ -8668,7 +8331,7 @@ async function handleComplete(context, action, paths, epoch) {
       hasProcess: false
     });
   }
-  const finalData = await collectSnapshotData(record.prototypeWorktree, record.baseHead);
+  const finalData = await collectSnapshotData(record2.prototypeWorktree, record2.baseHead);
   if (finalData.fingerprint !== preConfirmData.fingerprint) {
     await withRecordFileLock(paths, async () => {
       const rec = readPrototypeRecordSync(paths.recordPath);
@@ -8689,13 +8352,13 @@ async function handleComplete(context, action, paths, epoch) {
     });
     throw new Error("Prototype source files changed while stopping the preview or confirming completion; re-inspect and complete again.");
   }
-  const alternativesDigest = sha256Hex(canonicalJson2(record.variants));
+  const alternativesDigest = sha256Hex(canonicalJson2(record2.variants));
   const snapshotPayload = {
     schemaVersion: 1,
     runId: paths.validRunId,
-    baseHead: record.baseHead,
-    question: record.question,
-    variants: record.variants,
+    baseHead: record2.baseHead,
+    question: record2.question,
+    variants: record2.variants,
     alternativesDigest,
     selectedId: selectedVariant.id,
     selectedName: selectedVariant.name,
@@ -8721,14 +8384,14 @@ async function handleComplete(context, action, paths, epoch) {
   };
   const selectionBody = canonicalJson2(selectionPayload);
   const selectionDigest = sha256Hex(selectionBody);
-  await mkdir3(paths.snapshotsDir, { recursive: true, mode: 448 });
-  await mkdir3(paths.selectionsDir, { recursive: true, mode: 448 });
-  await writeAtomic(join4(paths.snapshotsDir, `${snapshotDigest}.json`), snapshotBody);
-  await writeAtomic(join4(paths.selectionsDir, `${selectionDigest}.json`), selectionBody);
+  await mkdir2(paths.snapshotsDir, { recursive: true, mode: 448 });
+  await mkdir2(paths.selectionsDir, { recursive: true, mode: 448 });
+  await writeAtomic(join3(paths.snapshotsDir, `${snapshotDigest}.json`), snapshotBody);
+  await writeAtomic(join3(paths.selectionsDir, `${selectionDigest}.json`), selectionBody);
   const summary = [
     `Selected ${selectedVariant.id} (${selectedVariant.name})`,
-    `from ${record.variants.length} variant(s)`,
-    `base ${record.baseHead.slice(0, 8)}`,
+    `from ${record2.variants.length} variant(s)`,
+    `base ${record2.baseHead.slice(0, 8)}`,
     `${finalData.files.length} file(s)`,
     ...finalData.lockfileChanged ? [`lockfiles changed: ${finalData.changedLockfiles.join(", ")}`] : [],
     "real component prototype, not merged"
@@ -8759,7 +8422,7 @@ async function handleComplete(context, action, paths, epoch) {
       assumptions: action.assumptions,
       lockfileChanged: finalData.lockfileChanged,
       changedLockfiles: finalData.changedLockfiles,
-      baseHead: record.baseHead,
+      baseHead: record2.baseHead,
       completedAt: (/* @__PURE__ */ new Date()).toISOString()
     };
     rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -8776,7 +8439,7 @@ async function handleComplete(context, action, paths, epoch) {
     selectedId: selectedVariant.id
   });
   return {
-    message: `Completed prototype (selected ${selectedVariant.id}: ${selectedVariant.name}, snapshot ${snapshotDigest.slice(0, 12)}, selection ${selectionDigest.slice(0, 12)}). Retained worktree: ${record.prototypeWorktree}.${finalData.lockfileChanged ? ` Lockfiles changed: ${finalData.changedLockfiles.join(", ")}.` : ""}`,
+    message: `Completed prototype (selected ${selectedVariant.id}: ${selectedVariant.name}, snapshot ${snapshotDigest.slice(0, 12)}, selection ${selectionDigest.slice(0, 12)}). Retained worktree: ${record2.prototypeWorktree}.${finalData.lockfileChanged ? ` Lockfiles changed: ${finalData.changedLockfiles.join(", ")}.` : ""}`,
     reference,
     hasProcess: false,
     processExitedCleanly: true
@@ -8787,17 +8450,17 @@ async function handleDiscard(context, paths, epoch) {
     throw new Error("Prototype discard requires an interactive UI (hasUI=true).");
   }
   assertCurrent(context, epoch, paths.runKey);
-  const record = readPrototypeRecordSync(paths.recordPath);
-  if (!record) {
+  const record2 = readPrototypeRecordSync(paths.recordPath);
+  if (!record2) {
     throw new Error("No prototype exists to discard.");
   }
   const live = liveProcesses.get(paths.runKey);
-  if (record.lifecycleState === "unknown" || record.activeProcess !== null && (!live || record.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
+  if (record2.lifecycleState === "unknown" || record2.activeProcess !== null && (!live || record2.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
     throw new Error("Cannot discard while an unknown persisted process exists; reconcile with stop first.");
   }
-  if (record.status === "discarded" && !live) {
+  if (record2.status === "discarded" && !live) {
     return {
-      message: `Prototype is already discarded (worktree retained at ${record.prototypeWorktree}).`,
+      message: `Prototype is already discarded (worktree retained at ${record2.prototypeWorktree}).`,
       hasProcess: false,
       processExitedCleanly: true
     };
@@ -8858,7 +8521,7 @@ async function handleDiscard(context, paths, epoch) {
     pid: null
   });
   return {
-    message: `Discarded prototype (retained worktree preserved at ${record.prototypeWorktree}).`,
+    message: `Discarded prototype (retained worktree preserved at ${record2.prototypeWorktree}).`,
     hasProcess: false,
     processExitedCleanly: true
   };
@@ -9281,6 +8944,18 @@ var operationSchema = operationDefinitionSchema.extend({
   receipt: operationReceiptSchema.nullable()
 }).strict();
 var workspaceSchema = external_exports.object({
+  host: external_exports.enum(["cmux", "orca"]).optional(),
+  orca: external_exports.object({
+    workspaceId: external_exports.string().min(1),
+    launchState: external_exports.enum(["pending", "started", "unknown", "refused"]),
+    sessionId: external_exports.string().optional(),
+    handle: external_exports.string().optional(),
+    kind: external_exports.enum(["chat", "terminal"]).optional(),
+    operationId: external_exports.string().optional(),
+    prompt: external_exports.string().optional(),
+    callerCwd: external_exports.string().optional(),
+    replayAttempted: external_exports.boolean().optional()
+  }).strict().optional(),
   workspaceId: external_exports.string().nullable(),
   ownedByRun: external_exports.boolean(),
   launchNonce: external_exports.string().nullable(),
@@ -9683,8 +9358,8 @@ function proposalBody(scopePolicyDigest, inputRevision, content, scope) {
 }
 async function sealMaterial(directory, body) {
   const hash = digest(body);
-  await mkdir4(directory, { recursive: true, mode: 448 });
-  const path = join5(directory, hash + ".json");
+  await mkdir3(directory, { recursive: true, mode: 448 });
+  const path = join4(directory, hash + ".json");
   await writeAtomic(path, body);
   return { digest: hash, path };
 }
@@ -9815,10 +9490,10 @@ function sameBinding(owner, binding) {
   return owner !== null && owner.processInstanceId === binding.processInstanceId && owner.sessionId === binding.sessionId && owner.contextEpoch === binding.contextEpoch;
 }
 function locateRun(location) {
-  const locator = readLocator(join5(location.worktreeGitDir, "omp-feat-flow.json"));
+  const locator = readLocator(join4(location.worktreeGitDir, "omp-feat-flow.json"));
   if (!locator) return null;
   if (locator.commonDir !== location.commonDir) throw new Error("Worktree locator points to another repository.");
-  const state = readRunState(join5(location.commonDir, "omp-feat-flow", "runs", locator.runId, "state.json"));
+  const state = readRunState(join4(location.commonDir, "omp-feat-flow", "runs", locator.runId, "state.json"));
   if (!state || state.runId !== locator.runId || state.repoIdentity !== location.repoIdentity || state.commonDir !== location.commonDir || state.worktree !== location.repo || state.phase !== "delivered" && state.branch !== location.branch && state.pendingFollowUp?.branch !== location.branch || state.git.worktreeGitDir !== location.worktreeGitDir) throw new Error("The locator does not identify this actual Git worktree; no authority was inherited.");
   return {
     runId: state.runId,
@@ -9841,7 +9516,7 @@ function locateRun(location) {
 function locateParentContext(location, envParentRun) {
   let link = null;
   try {
-    link = parentLinkSchema.parse(JSON.parse(readFileSync4(join5(location.worktreeGitDir, "omp-feat-flow-parent.json"), "utf8")));
+    link = parentLinkSchema.parse(JSON.parse(readFileSync4(join4(location.worktreeGitDir, "omp-feat-flow-parent.json"), "utf8")));
   } catch {
     const envId = envParentRun?.trim();
     if (envId && runIdSchema2.safeParse(envId).success) {
@@ -9850,7 +9525,7 @@ function locateParentContext(location, envParentRun) {
   }
   if (!link || link.commonDir !== location.commonDir) return null;
   try {
-    const state = readRunState(join5(location.commonDir, "omp-feat-flow", "runs", link.parentRunId, "state.json"));
+    const state = readRunState(join4(location.commonDir, "omp-feat-flow", "runs", link.parentRunId, "state.json"));
     if (!state || state.runId !== link.parentRunId || state.repoIdentity !== location.repoIdentity || state.commonDir !== location.commonDir) {
       return null;
     }
@@ -9879,10 +9554,10 @@ async function provisionRun(input) {
   runIdSchema2.parse(input.runId);
   if (input.repo.runId !== input.runId) throw new Error("Prepared worktree belongs to a different run.");
   const writeProvisioned = async () => {
-    const runDirectory = join5(input.repo.commonDir, "omp-feat-flow", "runs", input.runId);
-    await mkdir4(runDirectory, { recursive: true, mode: 448 });
-    const statePath = join5(runDirectory, "state.json");
-    const locatorPath = join5(input.repo.worktreeGitDir, "omp-feat-flow.json");
+    const runDirectory = join4(input.repo.commonDir, "omp-feat-flow", "runs", input.runId);
+    await mkdir3(runDirectory, { recursive: true, mode: 448 });
+    const statePath = join4(runDirectory, "state.json");
+    const locatorPath = join4(input.repo.worktreeGitDir, "omp-feat-flow.json");
     if (readRunState(statePath) || readLocator(locatorPath)) {
       throw new Error("This worktree already has a run; open it instead of provisioning again.");
     }
@@ -9971,14 +9646,14 @@ async function provisionRun(input) {
     return state;
   };
   if (input.skipLock) return writeProvisioned();
-  const lockPath = join5(input.repo.commonDir, "omp-feat-flow", "provisioning.lock");
-  await mkdir4(dirname4(lockPath), { recursive: true, mode: 448 });
-  return withFileLock4(lockPath, writeProvisioned, { retries: 50, retryDelayMs: 10 });
+  const lockPath = join4(input.repo.commonDir, "omp-feat-flow", "provisioning.lock");
+  await mkdir3(dirname3(lockPath), { recursive: true, mode: 448 });
+  return withFileLock3(lockPath, writeProvisioned, { retries: 50, retryDelayMs: 10 });
 }
-async function recordProvisionedWorkspace(commonDir, runId, workspace) {
+async function recordProvisionedWorkspace(commonDir2, runId, workspace) {
   runIdSchema2.parse(runId);
-  const statePath = join5(commonDir, "omp-feat-flow", "runs", runId, "state.json");
-  await withFileLock4(statePath, async () => {
+  const statePath = join4(commonDir2, "omp-feat-flow", "runs", runId, "state.json");
+  await withFileLock3(statePath, async () => {
     const state = readRunState(statePath);
     if (!state) return;
     state.workspace = workspace;
@@ -10009,11 +9684,11 @@ var RunKernel = class _RunKernel {
     runIdSchema2.parse(context.runId);
     if (context.repo.runId !== context.runId) throw new Error("Prepared worktree belongs to a different run.");
     bindingSchema.parse(context.binding);
-    const runDirectory = join5(context.repo.commonDir, "omp-feat-flow", "runs", context.runId);
-    if (context.mode === "owner") await mkdir4(runDirectory, { recursive: true, mode: 448 });
-    const statePath = join5(runDirectory, "state.json");
-    const ownerPath = join5(runDirectory, "owner");
-    const actionPath = join5(runDirectory, "action");
+    const runDirectory = join4(context.repo.commonDir, "omp-feat-flow", "runs", context.runId);
+    if (context.mode === "owner") await mkdir3(runDirectory, { recursive: true, mode: 448 });
+    const statePath = join4(runDirectory, "state.json");
+    const ownerPath = join4(runDirectory, "owner");
+    const actionPath = join4(runDirectory, "action");
     const lease = context.mode === "owner" ? tryAcquireFileLock(ownerPath) : context.mode === "delivered-action" ? tryAcquireFileLock(actionPath) : null;
     if (context.mode === "owner" && !lease) throw new RunBusyError();
     if (context.mode === "delivered-action" && !lease) {
@@ -10024,7 +9699,7 @@ var RunKernel = class _RunKernel {
       if (context.mode === "inspect") {
         if (!readRunState(statePath)) throw new Error("Run not found.");
       } else if (context.mode === "delivered-action") {
-        await withFileLock4(statePath, async () => {
+        await withFileLock3(statePath, async () => {
           const state = readRunState(statePath);
           if (!state) throw new Error("Run not found.");
           if (state.runId !== context.runId || state.commonDir !== context.repo.commonDir || state.worktree !== context.repo.worktree || state.startSha !== context.repo.startSha || state.git.worktreeGitDir !== context.repo.worktreeGitDir || state.git.remote !== context.repo.remote || state.git.prBase !== context.repo.prBase || state.git.privateStartRef !== context.repo.privateStartRef) {
@@ -10040,16 +9715,16 @@ var RunKernel = class _RunKernel {
           kernel.#authorizedScopeDigest = state.approvedScope?.digest ?? null;
         }, { retries: 50, retryDelayMs: 10 });
       } else {
-        const locatorPath = join5(context.repo.worktreeGitDir, "omp-feat-flow.json");
+        const locatorPath = join4(context.repo.worktreeGitDir, "omp-feat-flow.json");
         const locator = readLocator(locatorPath);
         if (locator && (locator.runId !== context.runId || locator.commonDir !== context.repo.commonDir)) {
           throw new Error("This worktree already locates a different run.");
         }
-        await withFileLock4(statePath, async () => {
-          const rawBefore = existsSync5(statePath) ? JSON.parse(readFileSync4(statePath, "utf8")) : null;
+        await withFileLock3(statePath, async () => {
+          const rawBefore = existsSync4(statePath) ? JSON.parse(readFileSync4(statePath, "utf8")) : null;
           if (rawBefore?.schemaVersion === 1) {
-            const bakPath = join5(runDirectory, "state.v1.bak.json");
-            if (!existsSync5(bakPath)) await writeAtomic(bakPath, readFileSync4(statePath, "utf8"));
+            const bakPath = join4(runDirectory, "state.v1.bak.json");
+            if (!existsSync4(bakPath)) await writeAtomic(bakPath, readFileSync4(statePath, "utf8"));
           }
           const previous = readRunState(statePath);
           const state = previous ?? kernel.#initialState();
@@ -10235,16 +9910,16 @@ var RunKernel = class _RunKernel {
     runIdSchema2.parse(context.runId);
     if (context.repo.runId !== context.runId) throw new Error("Prepared worktree belongs to a different run.");
     bindingSchema.parse(context.binding);
-    const runDirectory = join5(context.repo.commonDir, "omp-feat-flow", "runs", context.runId);
-    await mkdir4(runDirectory, { recursive: true, mode: 448 });
-    const statePath = join5(runDirectory, "state.json");
-    const ownerPath = join5(runDirectory, "owner");
+    const runDirectory = join4(context.repo.commonDir, "omp-feat-flow", "runs", context.runId);
+    await mkdir3(runDirectory, { recursive: true, mode: 448 });
+    const statePath = join4(runDirectory, "state.json");
+    const ownerPath = join4(runDirectory, "owner");
     const lease = tryAcquireFileLock(ownerPath);
     if (!lease) throw new RunBusyError();
     const kernel = new _RunKernel(context, statePath, ownerPath, lease);
     try {
-      const locatorPath = join5(context.repo.worktreeGitDir, "omp-feat-flow.json");
-      await withFileLock4(statePath, async () => {
+      const locatorPath = join4(context.repo.worktreeGitDir, "omp-feat-flow.json");
+      await withFileLock3(statePath, async () => {
         if (readRunState(statePath) || readLocator(locatorPath)) throw new Error("This worktree already has a run; open it instead of starting again.");
         const state = kernel.#initialState();
         state.ownerEpoch = 1;
@@ -10392,7 +10067,7 @@ var RunKernel = class _RunKernel {
     const body = proposalBody(state.scopePolicyDigest, state.inputRevision, content, scope);
     let material;
     try {
-      material = await sealMaterial(join5(dirname4(this.#statePath), "materials"), body);
+      material = await sealMaterial(join4(dirname3(this.#statePath), "materials"), body);
     } catch (error) {
       this.#storageFailed = true;
       throw error;
@@ -10424,7 +10099,7 @@ var RunKernel = class _RunKernel {
     };
   }
   #verifyMaterial(candidate) {
-    if (candidate.contentPath !== join5(dirname4(this.#statePath), "materials", candidate.digest + ".json") || digest(readFileSync4(candidate.contentPath, "utf8")) !== candidate.digest) {
+    if (candidate.contentPath !== join4(dirname3(this.#statePath), "materials", candidate.digest + ".json") || digest(readFileSync4(candidate.contentPath, "utf8")) !== candidate.digest) {
       throw new Error("A bound candidate material is missing or changed.");
     }
   }
@@ -10545,7 +10220,7 @@ var RunKernel = class _RunKernel {
     const request = inputSchema.parse(input);
     let certificate;
     let durableMutation = false;
-    await withFileLock4(this.#statePath, async () => {
+    await withFileLock3(this.#statePath, async () => {
       const state = this.#read();
       this.#owned(state, binding);
       let rebound;
@@ -10772,7 +10447,7 @@ var RunKernel = class _RunKernel {
             const body = proposalBody(state.scopePolicyDigest, state.inputRevision, payloadContent, scopeAfter);
             let material;
             try {
-              material = await sealMaterial(join5(dirname4(this.#statePath), "materials"), body);
+              material = await sealMaterial(join4(dirname3(this.#statePath), "materials"), body);
             } catch (error) {
               this.#storageFailed = true;
               throw error;
@@ -10928,7 +10603,7 @@ var RunKernel = class _RunKernel {
             const body = proposalBody(state.scopePolicyDigest, state.inputRevision, payloadContent, scopeStr);
             let material;
             try {
-              material = await sealMaterial(join5(dirname4(this.#statePath), "materials"), body);
+              material = await sealMaterial(join4(dirname3(this.#statePath), "materials"), body);
             } catch (error) {
               this.#storageFailed = true;
               throw error;
@@ -11071,29 +10746,29 @@ var RunKernel = class _RunKernel {
               throw new Error("This knowledge approval is stale: the diff changed while you were deciding.");
             }
             const root = realpathSync3(resolve5(state.worktree));
-            const target = resolve5(join5(root, knowledge.path));
-            if (!target.startsWith(root + sep3)) throw new Error(`${knowledge.path} escapes the project root.`);
+            const target = resolve5(join4(root, knowledge.path));
+            if (!target.startsWith(root + sep2)) throw new Error(`${knowledge.path} escapes the project root.`);
             let probe = target;
-            while (probe !== root && probe !== dirname4(probe)) {
+            while (probe !== root && probe !== dirname3(probe)) {
               try {
                 lstatSync2(probe);
                 const realTarget = realpathSync3(probe);
-                if (realTarget !== root && !realTarget.startsWith(root + sep3)) {
+                if (realTarget !== root && !realTarget.startsWith(root + sep2)) {
                   throw new Error(`${knowledge.path} escapes the project root via symlink.`);
                 }
                 break;
               } catch (err) {
                 if (!missing3(err)) throw err;
               }
-              probe = dirname4(probe);
+              probe = dirname3(probe);
             }
             if (request.expectedKnowledgeHash !== void 0) {
-              const currentHash = existsSync5(target) ? sha256Hex(readFileSync4(target, "utf8")) : null;
+              const currentHash = existsSync4(target) ? sha256Hex(readFileSync4(target, "utf8")) : null;
               if (currentHash !== request.expectedKnowledgeHash) {
                 throw new Error("Knowledge file changed on disk while approval was pending; inspect and re-propose.");
               }
             }
-            await mkdir4(dirname4(target), { recursive: true, mode: 448 });
+            await mkdir3(dirname3(target), { recursive: true, mode: 448 });
             await writeAtomic(target, knowledge.proposed);
             state.knowledgeCandidate = null;
             state.pendingGate = null;
@@ -11900,7 +11575,7 @@ var RunKernel = class _RunKernel {
   }
   async dispose(options) {
     if (options?.clean && this.#context.mode === "owner" && this.#lease && !this.#storageFailed) {
-      await withFileLock4(this.#statePath, async () => {
+      await withFileLock3(this.#statePath, async () => {
         const state = readRunState(this.#statePath);
         if (!state || !state.owner || state.ownerEpoch !== this.#ownerEpoch || !sameBinding(state.owner, this.#binding)) return;
         const hasUnsettled = state.operations.some((op) => op.status === "dispatched" || op.status === "unknown");
@@ -11917,6 +11592,1013 @@ var RunKernel = class _RunKernel {
 };
 function openRun(context) {
   return RunKernel.open(context);
+}
+
+// src/preparation.ts
+var ProjectPreparationRequired = class extends Error {
+  constructor(task, guidance, facts) {
+    super(`\u9879\u76EE\u51C6\u5907\u5C1A\u672A\u5B8C\u6210\uFF1A
+${facts.map((fact) => `- ${fact}`).join("\n")}`);
+    this.task = task;
+    this.guidance = guidance;
+    this.name = "ProjectPreparationRequired";
+  }
+};
+async function preparationRequired(cwd, task, facts) {
+  const instructions = await readFile(new URL("../resources/project-preparation.md", import.meta.url), "utf8");
+  const guidance = `${facts.map((fact) => `- ${fact}`).join("\n")}
+
+${instructions.trim()}
+
+DATA
+${JSON.stringify({ cwd, task: task.slice(0, 1200) })}`;
+  throw new ProjectPreparationRequired(task, guidance, facts);
+}
+async function requirePreparedProject(cwd, task) {
+  let location;
+  try {
+    location = await inspectRepository(cwd);
+  } catch (error) {
+    const probe = await runGitCommand(cwd, ["rev-parse", "--is-inside-work-tree"]);
+    if (probe.code === 128 && /(?:^|\n)fatal: not a git repository \(or any of the parent directories\): \.git(?:\r?\n|$)/.test(probe.stderr)) {
+      for (let directory = resolve6(cwd); ; ) {
+        const marker = await lstat2(join5(directory, ".git")).catch((markerError) => {
+          if (markerError.code !== "ENOENT") throw markerError;
+          return null;
+        });
+        if (marker) throw error;
+        const parent = dirname4(directory);
+        if (parent === directory) break;
+        directory = parent;
+      }
+      await preparationRequired(cwd, task, ["\u5F53\u524D\u76EE\u5F55\u4E0D\u5728 Git \u5DE5\u4F5C\u533A\u4E2D\u3002"]);
+    }
+    throw error;
+  }
+  const project = readProject(location.commonDir);
+  const facts = [];
+  try {
+    await gitNoLock(location.repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  } catch (error) {
+    if (!location.branch) throw error;
+    const head = await runGitCommand(location.repo, ["show-ref", "--verify", "--quiet", `refs/heads/${location.branch}`]);
+    if (head.code !== 1 || head.stderr.trim()) throw error;
+    facts.push("\u5F53\u524D Git \u5206\u652F\u5C1A\u65E0\u521D\u59CB\u63D0\u4EA4\uFF08unborn HEAD\uFF09\u3002");
+  }
+  const remote = project ? effectiveRemote(project.config) : "origin";
+  const remotes = (await gitNoLock(location.repo, ["remote"])).split(/\r?\n/);
+  if (!remotes.includes(remote)) {
+    facts.push(`\u5C1A\u672A\u914D\u7F6E\u540D\u4E3A ${JSON.stringify(remote)} \u7684 Git remote${project ? `\uFF1B\u914D\u7F6E\u7684\u8D77\u70B9\u4E3A ${JSON.stringify(effectiveStartRef(project.config))}` : ""}\u3002`);
+  }
+  if (!project) facts.push("\u5C1A\u672A\u4FDD\u5B58\u5F53\u524D\u4ED3\u5E93\u7684\u9879\u76EE\u914D\u7F6E\uFF08omp-feat-flow/project.json\uFF09\u3002");
+  if (facts.length) await preparationRequired(cwd, task, facts);
+}
+async function assertPreparationAllowed(cwd) {
+  const location = await inspectRepository(cwd).catch(() => null);
+  if (location) requirePreparationContext(location);
+}
+function requirePreparationContext(location) {
+  if (locateRun(location) || locateParentContext(location, process.env.OMP_FEAT_FLOW_PARENT_RUN)) {
+    throw new Error("\u73B0\u6709 run \u6216\u53EA\u8BFB\u7236 run \u4E0A\u4E0B\u6587\u4E0D\u80FD\u901A\u8FC7\u9879\u76EE\u51C6\u5907\u4FEE\u6539\u914D\u7F6E\u3002");
+  }
+}
+async function savePreparedProject(cwd, project, confirm) {
+  const location = await inspectRepository(cwd);
+  requirePreparationContext(location);
+  const current = readProject(location.commonDir);
+  const validated = projectConfigSchemaV2.parse(project);
+  const summary = JSON.stringify({
+    repo: location.repo,
+    commonDir: location.commonDir,
+    github: validated.github ?? null,
+    remote: effectiveRemote(validated),
+    startRef: effectiveStartRef(validated),
+    prBase: validated.git.prBase,
+    linearMode: validated.linear === null ? "disabled" : validated.linear?.mode ?? "required",
+    project: validated
+  }, null, 2);
+  if (!await confirm("\u4FDD\u5B58\u9879\u76EE\u914D\u7F6E", `\u4EC5\u4FDD\u5B58\u6B64\u4ED3\u5E93\u7684\u9879\u76EE\u914D\u7F6E\uFF1B\u4E0D\u4F1A\u542F\u52A8\u6B63\u5F0F run\uFF0C\u4E5F\u4E0D\u4F1A\u4FEE\u6539\u7528\u6237\u6A21\u578B\u6216\u51ED\u636E\u3002
+${summary}`)) {
+    throw new Error("\u5DF2\u53D6\u6D88\u4FDD\u5B58\u9879\u76EE\u914D\u7F6E\u3002");
+  }
+  requirePreparationContext(location);
+  await saveProject(location.commonDir, validated, current?.revision ?? 0);
+}
+
+// src/flow.ts
+import { existsSync as existsSync12, readFileSync as readFileSync9 } from "node:fs";
+import { mkdir as mkdir7 } from "node:fs/promises";
+import { join as join15 } from "node:path";
+
+// src/admission.ts
+import { join as join8 } from "node:path";
+import { isFileLockHeld as isFileLockHeld3 } from "@oh-my-pi/pi-utils/file-lock";
+
+// src/flow-context.ts
+import { existsSync as existsSync6, lstatSync as lstatSync3, readFileSync as readFileSync5, readdirSync, realpathSync as realpathSync6 } from "node:fs";
+import { stat as statPath } from "node:fs/promises";
+import { dirname as dirname6, join as join7, resolve as resolve8, sep as sep4 } from "node:path";
+import { isFileLockHeld as isFileLockHeld2, tryAcquireFileLock as tryAcquireFileLock2 } from "@oh-my-pi/pi-utils/file-lock";
+
+// src/methods.ts
+import { createHash as createHash3 } from "node:crypto";
+import { existsSync as existsSync5 } from "node:fs";
+import { cp, mkdir as mkdir4, readdir as readdir2, readFile as readFile2, rename as rename2, rm as rm3 } from "node:fs/promises";
+import { homedir as homedir3 } from "node:os";
+import { dirname as dirname5, join as join6, relative, sep as sep3 } from "node:path";
+import { fileURLToPath } from "node:url";
+import { withFileLock as withFileLock4 } from "@oh-my-pi/pi-utils/file-lock";
+
+// resources/skills-manifest.json
+var skills_manifest_default = {
+  schemaVersion: 2,
+  repo: "mattpocock/skills",
+  ref: "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
+  skills: {
+    "code-review": {
+      role: "core",
+      upstream: "skills/engineering/code-review",
+      files: {
+        "SKILL.md": {
+          bytes: 6721,
+          sha256: "9c921a8d88138a41401d8897ca1bb852088ab1b7b605cdd04edc13e3e8aab6dd"
+        }
+      }
+    },
+    "codebase-design": {
+      role: "conditional",
+      upstream: "skills/engineering/codebase-design",
+      files: {
+        "DEEPENING.md": {
+          bytes: 2553,
+          sha256: "f3dd099ce99289bd213914d8ee3e2429b78309c3957ca4583f7659551b1d53c1"
+        },
+        "DESIGN-IT-TWICE.md": {
+          bytes: 2699,
+          sha256: "c222ab5a82e0405672eb9062d62496139a08828e45d07fc5f18e4952c10fac1a"
+        },
+        "SKILL.md": {
+          bytes: 6446,
+          sha256: "2c20617f87ec8af6a434859f381b2f061a69b530444e74eb39e78bb016a6d1e2"
+        }
+      }
+    },
+    "diagnosing-bugs": {
+      role: "conditional",
+      upstream: "skills/engineering/diagnosing-bugs",
+      files: {
+        "SKILL.md": {
+          bytes: 8664,
+          sha256: "849198df88cdb65fd0d97236604c1fca7ff2f22d2f705f9724a800d0266b118d"
+        },
+        "scripts/hitl-loop.template.sh": {
+          bytes: 1316,
+          sha256: "35103539fc36873eea36074769ad454f9379d6fc8b2dc0e26ce987fd3bfe5503"
+        }
+      }
+    },
+    "domain-modeling": {
+      role: "core",
+      upstream: "skills/engineering/domain-modeling",
+      files: {
+        "ADR-FORMAT.md": {
+          bytes: 2733,
+          sha256: "944c92aa790e8fbdc9199640b170979abb8a34ba8d0fe18c2a01a63bce140ca0"
+        },
+        "GLOSSARY-FORMAT.md": {
+          bytes: 2300,
+          sha256: "21dcc40cdec8e151a829b98ab1517c1867bc444e3665134a98c6983411996801"
+        },
+        "SKILL.md": {
+          bytes: 3346,
+          sha256: "7b925d7b1e341a2eeae33ad68a8a8c0ab889a38ddd22a7598e4c240e5a7556a3"
+        }
+      }
+    },
+    grilling: {
+      role: "core",
+      upstream: "skills/productivity/grilling",
+      files: {
+        "SKILL.md": {
+          bytes: 2077,
+          sha256: "a146842ed93ca43d833550fa9adf02e58cb63c83fea9d4b4522995b82242d4e2"
+        }
+      }
+    },
+    "input-maturity": {
+      role: "conditional",
+      upstream: "bundled/input-maturity",
+      files: {
+        "SKILL.md": {
+          bytes: 6885,
+          sha256: "5167d6dbe3ea765096b4e9745aaf7bdc708e5f1c6db94a075e3c07698219cc77"
+        }
+      }
+    },
+    prototype: {
+      role: "conditional",
+      upstream: "skills/engineering/prototype",
+      files: {
+        "LOGIC.md": {
+          bytes: 6036,
+          sha256: "f61c7d249e786a79ef289018901c348271e1798dd0b0bc5607b5c6f4d4a01ab9"
+        },
+        "SKILL.md": {
+          bytes: 2931,
+          sha256: "714de632d116bb73f65cdb5a882db15b9369a6713b9a47c0fad827848f0bfbe3"
+        },
+        "UI.md": {
+          bytes: 6913,
+          sha256: "723211e878acbc7b6ff09755263f3295cde724ba902ff0064da41eed51d45ad3"
+        }
+      }
+    },
+    research: {
+      role: "conditional",
+      upstream: "skills/engineering/research",
+      files: {
+        "SKILL.md": {
+          bytes: 19552,
+          sha256: "87d988639cf26b8971b69702cc0353cce4a781ca316914cce11cb1e29fe01e28"
+        }
+      }
+    },
+    retro: {
+      role: "conditional",
+      upstream: "skills/engineering/retro",
+      files: {
+        "SKILL.md": {
+          bytes: 4369,
+          sha256: "33fbc28568e3146f20fd908b12998bc0ab30aa4f4c87288199a40793efa94696"
+        }
+      }
+    },
+    simplify: {
+      role: "core",
+      upstream: "bundled/simplify",
+      files: {
+        "SKILL.md": {
+          bytes: 1866,
+          sha256: "bfa624cda242a14518e26a9ffc5e48087db9db329495426b6cfda6d0839faeb1"
+        }
+      }
+    },
+    tdd: {
+      role: "core",
+      upstream: "skills/engineering/tdd",
+      files: {
+        "SKILL.md": {
+          bytes: 3629,
+          sha256: "5505d25bbaa8fc14a79e4d20163936958992a2995b7f1dd1d6197edc9ed722e0"
+        },
+        "mocking.md": {
+          bytes: 1481,
+          sha256: "3ceb807fdf4a47d6a93d4d9a891e5ba6d362a6247bd08adc451feebfc17361ef"
+        },
+        "tests.md": {
+          bytes: 2214,
+          sha256: "859f9e592c188fda4fc7277dd180e4ce9c7a2e13f6efe1f6f29eccc9d28c106a"
+        }
+      }
+    }
+  }
+};
+
+// src/methods.ts
+var BUNDLED_SKILLS_MANIFEST = skills_manifest_default;
+function bundledSkillsRoot() {
+  return process.env.OMP_FEAT_FLOW_BUNDLED_SKILLS_DIR || join6(dirname5(dirname5(fileURLToPath(import.meta.url))), "resources", "skills");
+}
+function defaultUserOverrideDirs() {
+  return [
+    join6(homedir3(), ".omp", "agent", "skills"),
+    join6(homedir3(), ".claude", "skills")
+  ];
+}
+async function verifyBundledMethods(root = bundledSkillsRoot()) {
+  const missing4 = [];
+  const mismatched = [];
+  const skills = Object.keys(BUNDLED_SKILLS_MANIFEST.skills).sort();
+  for (const name of skills) {
+    const entry = BUNDLED_SKILLS_MANIFEST.skills[name];
+    for (const [rel, expected] of Object.entries(entry.files)) {
+      const filePath = join6(root, name, rel);
+      if (!existsSync5(filePath)) {
+        missing4.push(`${name}/${rel}`);
+        continue;
+      }
+      const buf = await readFile2(filePath);
+      const actual = createHash3("sha256").update(buf).digest("hex");
+      if (actual !== expected.sha256 || buf.byteLength !== expected.bytes) {
+        mismatched.push(`${name}/${rel}`);
+      }
+    }
+  }
+  return {
+    valid: missing4.length === 0 && mismatched.length === 0,
+    ref: BUNDLED_SKILLS_MANIFEST.ref,
+    skills,
+    missing: missing4,
+    mismatched
+  };
+}
+async function listRelativeFiles(dir) {
+  const entries = await readdir2(dir, { withFileTypes: true });
+  const out = [];
+  for (const entry of entries) {
+    const full = join6(dir, entry.name);
+    if (entry.isDirectory()) {
+      for (const child of await listRelativeFiles(full)) out.push(`${entry.name}/${child}`);
+    } else if (entry.isFile()) {
+      out.push(entry.name);
+    }
+  }
+  return out.sort();
+}
+async function materializeMethodPack(commonDir2, options) {
+  const bundledRoot = options?.bundledRoot ?? bundledSkillsRoot();
+  const allowOverrides = options?.allowUserOverrides ?? false;
+  const overrideDirs = allowOverrides || options?.overrideDirs !== void 0 ? options?.overrideDirs ?? defaultUserOverrideDirs() : [];
+  const verification = await verifyBundledMethods(bundledRoot);
+  if (!verification.valid) {
+    throw new Error(
+      `Bundled private skills failed verification (missing: ${verification.missing.join(", ") || "none"}, mismatched: ${verification.mismatched.join(", ") || "none"}).`
+    );
+  }
+  const hash = createHash3("sha256");
+  const sources = /* @__PURE__ */ new Map();
+  const overriddenMethods = [];
+  for (const name of verification.skills) {
+    let sourceDir = join6(bundledRoot, name);
+    let overridden = false;
+    for (const overrideBase of overrideDirs) {
+      const candidate = join6(overrideBase, name);
+      if (existsSync5(join6(candidate, "SKILL.md"))) {
+        sourceDir = candidate;
+        overridden = true;
+        break;
+      }
+    }
+    if (overridden) overriddenMethods.push(name);
+    sources.set(name, { dir: sourceDir, overridden });
+    const files = await listRelativeFiles(sourceDir);
+    for (const rel of files) {
+      hash.update(`${name}/${rel}\0`);
+      hash.update(await readFile2(join6(sourceDir, rel)));
+      hash.update("\0");
+    }
+  }
+  const methodDigest = hash.digest("hex");
+  const packsRoot = join6(commonDir2, "omp-feat-flow", "packs");
+  const packDir = join6(packsRoot, methodDigest);
+  await mkdir4(packsRoot, { recursive: true, mode: 448 });
+  await withFileLock4(packDir, async () => {
+    if (existsSync5(join6(packDir, "MANIFEST.json"))) return;
+    const staging = `${packDir}.tmp-${process.pid}-${Date.now()}`;
+    await rm3(staging, { recursive: true, force: true });
+    try {
+      await mkdir4(staging, { recursive: true, mode: 448 });
+      for (const [name, { dir }] of sources) {
+        const dest = join6(staging, name);
+        await mkdir4(dirname5(dest), { recursive: true, mode: 448 });
+        await cp(dir, dest, { recursive: true });
+      }
+      const manifestPayload = {
+        schemaVersion: 2,
+        methodDigest,
+        repo: BUNDLED_SKILLS_MANIFEST.repo,
+        ref: BUNDLED_SKILLS_MANIFEST.ref,
+        overriddenMethods,
+        skills: verification.skills
+      };
+      await writeAtomic(join6(staging, "MANIFEST.json"), JSON.stringify(manifestPayload, null, 2) + "\n");
+      if (!existsSync5(join6(packDir, "MANIFEST.json"))) {
+        await rm3(packDir, { recursive: true, force: true });
+        await rename2(staging, packDir);
+      }
+    } finally {
+      await rm3(staging, { recursive: true, force: true });
+    }
+  }, { retries: 50, retryDelayMs: 10 });
+  return {
+    methodDigest,
+    packDir,
+    manifestRef: BUNDLED_SKILLS_MANIFEST.ref,
+    overriddenMethods,
+    skills: verification.skills
+  };
+}
+async function openPinnedMethodPack(commonDir2, expectedMethodDigest) {
+  if (!/^[a-f0-9]{64}$/.test(expectedMethodDigest)) {
+    throw new Error("Run has an invalid pinned methodDigest.");
+  }
+  const packDir = join6(commonDir2, "omp-feat-flow", "packs", expectedMethodDigest);
+  const manifestPath = join6(packDir, "MANIFEST.json");
+  if (!existsSync5(manifestPath)) {
+    throw new Error(`Pinned MethodPack ${expectedMethodDigest.slice(0, 12)} is missing from ${packDir}; refusing to substitute current methods.`);
+  }
+  const manifest = JSON.parse(await readFile2(manifestPath, "utf8"));
+  if (manifest.methodDigest !== expectedMethodDigest) {
+    throw new Error(`Pinned MethodPack manifest digest mismatch (${manifest.methodDigest ?? "missing"} != ${expectedMethodDigest}).`);
+  }
+  const skills = (manifest.skills ?? []).slice().sort();
+  const hash = createHash3("sha256");
+  for (const name of skills) {
+    const dir = join6(packDir, name);
+    if (!existsSync5(dir)) throw new Error(`Pinned MethodPack skill directory "${name}" is missing.`);
+    const files = await listRelativeFiles(dir);
+    for (const rel of files) {
+      hash.update(`${name}/${rel.split(sep3).join("/")}\0`);
+      hash.update(await readFile2(join6(dir, rel)));
+      hash.update("\0");
+    }
+  }
+  const actualDigest = hash.digest("hex");
+  if (actualDigest !== expectedMethodDigest) {
+    throw new Error(`Pinned MethodPack ${expectedMethodDigest.slice(0, 12)} failed integrity verification (actual ${actualDigest.slice(0, 12)}).`);
+  }
+  return {
+    methodDigest: expectedMethodDigest,
+    packDir,
+    manifestRef: manifest.ref ?? BUNDLED_SKILLS_MANIFEST.ref,
+    overriddenMethods: manifest.overriddenMethods ?? [],
+    skills
+  };
+}
+
+// src/workspace-orca.ts
+import { realpathSync as realpathSync4 } from "node:fs";
+import { isAbsolute as isAbsolute3, resolve as resolve7 } from "node:path";
+function record(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+function text(value) {
+  return typeof value === "string" && value.length > 0 ? value : void 0;
+}
+function canonical(path) {
+  try {
+    return realpathSync4(path);
+  } catch {
+    return resolve7(path);
+  }
+}
+function resolveOrcaCommand() {
+  return process.env.ORCA_CLI_COMMAND || "orca";
+}
+var OrcaFailure = class extends Error {
+  constructor(code, message, data) {
+    super(message);
+    this.code = code;
+    this.data = data;
+  }
+};
+async function cli(run, args) {
+  const response = await run(resolveOrcaCommand(), [...args, "--environment", "local", "--json"]);
+  let envelope;
+  try {
+    envelope = record(JSON.parse(response.stdout));
+  } catch {
+    throw new Error(`Orca returned invalid JSON: ${response.stderr || response.stdout}`);
+  }
+  if (response.code !== 0 || envelope.ok !== true) {
+    const error = record(envelope.error);
+    throw new OrcaFailure(text(error.code) ?? "orca_failed", text(error.message) ?? response.stderr ?? "Orca command failed", record(error.data));
+  }
+  if (!envelope.result || typeof envelope.result !== "object") throw new Error("Orca result is missing; reconcile the workspace.");
+  return record(envelope.result);
+}
+async function git2(run, path, args) {
+  const response = await run("git", ["-C", path, ...args]);
+  if (response.code !== 0) throw new Error(`Cannot verify local Git identity at ${path}: ${response.stderr}`);
+  return response.stdout.trim();
+}
+async function commonDir(run, path) {
+  const dir = await git2(run, path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  if (!isAbsolute3(dir)) throw new Error(`Git returned a non-absolute common directory for ${path}.`);
+  return canonical(dir);
+}
+async function show(run, path) {
+  const result = await cli(run, ["worktree", "show", "--worktree", `path:${path}`]);
+  const snapshot = record(result.worktree);
+  const id = text(snapshot.id);
+  const actualPath = text(snapshot.path);
+  if (!id?.includes("::") || !actualPath || !isAbsolute3(actualPath) || canonical(actualPath) !== canonical(path) || canonical(id.slice(id.indexOf("::") + 2)) !== canonical(path) || snapshot.hostId !== void 0 && snapshot.hostId !== "local" || record(snapshot.environment).id !== void 0 && record(snapshot.environment).id !== "local") {
+    throw new Error("Orca workspace does not match the exact local worktree; no owner was launched.");
+  }
+  return { id, path: actualPath, comment: typeof snapshot.comment === "string" ? snapshot.comment : void 0 };
+}
+async function attach(input, run) {
+  if (await commonDir(run, input.worktree) !== canonical(input.repoIdentity)) throw new Error("Orca worktree Git identity does not match this run.");
+  try {
+    return await show(run, input.worktree);
+  } catch (error) {
+    if (!(error instanceof OrcaFailure) || error.code !== "selector_not_found") throw error;
+  }
+  const listing = await cli(run, ["repo", "list"]);
+  if (!Array.isArray(listing.repos) || listing.truncated === true) throw new Error("Orca repository inventory is incomplete; reconcile registration first.");
+  let repo;
+  for (const value of listing.repos) {
+    const candidate = record(value);
+    if (!text(candidate.id) || !text(candidate.path) || candidate.kind === "folder") continue;
+    let identity;
+    try {
+      identity = await commonDir(run, candidate.path);
+    } catch {
+      continue;
+    }
+    if (identity === canonical(input.repoIdentity)) {
+      if (repo) throw new Error("Multiple Orca repositories match this Git identity; reconcile registration first.");
+      repo = candidate;
+    }
+  }
+  if (!repo) {
+    const listing2 = await git2(run, input.worktree, ["worktree", "list", "--porcelain"]);
+    const first = listing2.split("\n")[0];
+    const path = first?.startsWith("worktree ") ? first.slice(9) : "";
+    if (!isAbsolute3(path) || await commonDir(run, path) !== canonical(input.repoIdentity)) throw new Error("Cannot identify the main Git source checkout for Orca registration.");
+    const source = canonical(path);
+    if (!await input.confirm("Register repository in Orca?", `Register the existing main source checkout ${source} in local Orca? No clone will be created.`)) throw new Error("Orca registration cancelled.");
+    repo = record((await cli(run, ["repo", "add", "--path", source])).repo);
+    if (!text(repo.id) || !text(repo.path) || canonical(repo.path) !== source) throw new Error("Orca registered an unexpected repository; reconcile it before continuing.");
+  }
+  if (repo.externalWorktreeVisibility === "show") throw new Error("Orca still cannot address this worktree. Reconcile its visibility rules before continuing.");
+  if (!await input.confirm("Show external worktrees in Orca?", `Allow local Orca to show externally created worktrees for ${repo.path}? This changes only this repository's visibility preference.`)) throw new Error("Orca visibility change cancelled.");
+  await cli(run, ["repo", "set", "--repo", `id:${repo.id}`, "--external-worktree-visibility", "show"]);
+  return show(run, input.worktree);
+}
+async function attachOrcaWorkspace(input, run) {
+  const snapshot = await attach(input, run);
+  if (await commonDir(run, snapshot.path) !== canonical(input.repoIdentity)) throw new Error("Orca selected a different Git repository; reconcile registration.");
+  return snapshot.id;
+}
+async function agents(run, snapshot) {
+  const result = await cli(run, ["agent", "list", "--worktree", `id:${snapshot.id}`]);
+  if (!Array.isArray(result.agents) || result.truncated === true) throw new Error("Orca agent inventory is incomplete; reconcile before launching or closing.");
+  return result.agents.map((value) => {
+    const row = record(value);
+    if (row.worktreeId !== snapshot.id || row.hostId !== void 0 && row.hostId !== "local") throw new Error("Orca agent inventory has a mismatched target; reconcile ownership.");
+    return row;
+  });
+}
+async function terminals(run, snapshot) {
+  const result = await cli(run, ["terminal", "list", "--worktree", `id:${snapshot.id}`]);
+  if (!Array.isArray(result.terminals) || result.truncated === true) throw new Error("Orca terminal inventory is incomplete; reconcile ownership.");
+  return result.terminals.map((value) => {
+    const row = record(value);
+    if (!text(row.handle) || row.worktreeId !== snapshot.id || !text(row.worktreePath) || canonical(row.worktreePath) !== canonical(snapshot.path) || row.executionHostId !== void 0 && row.executionHostId !== "local") throw new Error("Orca terminal inventory has a mismatched target.");
+    return row;
+  });
+}
+function terminalFor(row, inventory) {
+  return row.kind === "terminal" && row.paneKey ? inventory.find((t) => `${t.tabId}:${t.leafId}` === row.paneKey) : void 0;
+}
+async function ensureOrcaWorkspace(input, run) {
+  const snapshot = await attach(input, run);
+  if (await commonDir(run, snapshot.path) !== canonical(input.repoIdentity)) throw new Error("Orca selected a different Git repository; no owner was launched.");
+  if (input.saved && input.saved.workspaceId !== snapshot.id) throw new Error("Saved Orca workspace differs from this worktree; reconcile ownership.");
+  let inventory;
+  try {
+    inventory = await agents(run, snapshot);
+  } catch (error) {
+    if (input.saved) await input.persist({ ...input.saved, launchState: input.saved.launchState === "refused" ? "refused" : "unknown" });
+    throw error;
+  }
+  const callerCwd = canonical(process.env.ORCA_CLI_CWD || process.cwd());
+  const recovery = `Reconcile the existing Orca session at ${input.worktree}: run /feat-flow-start directly in that confirmed session. Do not edit run metadata or start another owner.`;
+  let replayId;
+  if (input.saved) {
+    const saved = input.saved;
+    try {
+      let match = saved.sessionId ? inventory.find((a) => a.orcaSessionId === saved.sessionId) : void 0;
+      if (!match && !saved.sessionId && saved.launchState === "started" && saved.handle && saved.kind === "terminal") {
+        const terms = await terminals(run, snapshot);
+        match = inventory.find((a) => terminalFor(a, terms)?.handle === saved.handle);
+        if (inventory.length === 0 && terms.some((t) => t.handle === saved.handle && t.connected === true)) {
+          await input.persist(saved);
+          return saved;
+        }
+      }
+      if (match && inventory.length === 1) {
+        const sessionId = saved.sessionId ?? text(match.orcaSessionId);
+        if (!sessionId) throw new Error(recovery);
+        const location = await cli(run, ["agent", "show", "--id", sessionId]);
+        const places = Array.isArray(location.places) ? location.places.map(record) : [];
+        if (location.orcaSessionId !== sessionId || places.length !== 1 || places[0].orcaSessionId !== sessionId || places[0].worktreeId !== snapshot.id || places[0].hostId !== "local") throw new Error(recovery);
+        const recovered = { ...saved, launchState: "started", sessionId };
+        await input.persist(recovered);
+        return recovered;
+      }
+      if (saved.launchState === "refused") {
+        if (inventory.length > 0 || (await terminals(run, snapshot)).length > 0) throw new Error(recovery);
+      } else if ((saved.launchState === "unknown" || saved.launchState === "pending") && saved.operationId && !saved.replayAttempted && saved.prompt === input.prompt && saved.callerCwd === callerCwd && inventory.length === 0) {
+        replayId = saved.operationId;
+      } else {
+        throw new Error(recovery);
+      }
+    } catch (error) {
+      await input.persist({ ...saved, launchState: saved.launchState === "refused" ? "refused" : "unknown" });
+      throw new Error(`${error instanceof Error ? error.message : String(error)} ${recovery}`);
+    }
+  }
+  if (inventory.length > 0) throw new Error(`This Orca worktree already has an unowned or unverifiable agent. ${recovery}`);
+  const marker = `[omp-feat-flow:${input.runId}]`;
+  if (!snapshot.comment?.includes(marker)) {
+    await cli(run, ["worktree", "set", "--worktree", `id:${snapshot.id}`, "--comment", [snapshot.comment, marker].filter(Boolean).join("\n")]);
+  }
+  const pending = {
+    ...replayId ? input.saved : {},
+    workspaceId: snapshot.id,
+    launchState: "pending",
+    prompt: input.prompt,
+    callerCwd,
+    ...replayId ? { operationId: replayId, replayAttempted: true } : {}
+  };
+  await input.persist(pending);
+  let launched = pending;
+  try {
+    const result = await cli(run, ["agent", "launch", "--agent", "omp", "--worktree", `id:${snapshot.id}`, "--prompt", input.prompt, ...replayId ? ["--retry-launch", replayId] : []]);
+    if (replayId && result.operationId !== replayId) throw new Error("Orca did not confirm the original launch operation.");
+    const outcome = record(result.outcome);
+    const handle = text(outcome.handle);
+    const kind = outcome.kind === "structured" ? "chat" : outcome.kind === "terminal" ? "terminal" : void 0;
+    launched = { ...pending, ...handle ? { handle } : {}, ...kind ? { kind } : {}, ...text(result.operationId) ? { operationId: result.operationId } : {} };
+    if (result.worktreeId !== snapshot.id || !handle || !kind || !["journaled", "handed-to-terminal"].includes(String(record(result.prompt).outcome))) throw new Error("Orca launch or prompt delivery is unconfirmed; reconcile the original launch without retrying.");
+    const sessionId = kind === "chat" ? text(outcome.sessionId) : void 0;
+    launched = { ...launched, launchState: "started", ...sessionId ? { sessionId } : {} };
+    await input.persist(launched);
+  } catch (error) {
+    const operationId = replayId ?? (error instanceof OrcaFailure ? text(error.data.operationId) : void 0);
+    const refused = !replayId && error instanceof OrcaFailure && error.code !== "agent_session_operation_unknown" && error.code !== "agent_session_operation_expired" && (error.data.effectsApplied === false || error.code === "incompatible_runtime" || error.code === "invalid_argument");
+    await input.persist({ ...launched, launchState: refused ? "refused" : "unknown", ...operationId ? { operationId } : {} });
+    throw new Error(`${error instanceof Error ? error.message : String(error)} ${recovery}`);
+  }
+  if (!launched.sessionId && launched.kind === "terminal") {
+    try {
+      const inventory2 = await agents(run, snapshot);
+      const terms = await terminals(run, snapshot);
+      const matched = inventory2.filter((a) => terminalFor(a, terms)?.handle === launched.handle);
+      if (matched.length === 1 && text(matched[0].orcaSessionId)) {
+        launched = { ...launched, sessionId: matched[0].orcaSessionId };
+        await input.persist(launched);
+      }
+    } catch {
+    }
+  }
+  return launched;
+}
+async function assertOrcaOwnerAvailable(input, run) {
+  let snapshot;
+  try {
+    snapshot = await show(run, input.worktree);
+  } catch (error) {
+    if (error instanceof OrcaFailure && error.code === "selector_not_found") throw new Error("Orca cannot address this worktree. Configure repository registration and external-worktree visibility through explicit start before migrating its owner.");
+    throw error;
+  }
+  const inventory = await agents(run, snapshot);
+  const terms = input.currentTerminalHandle ? await terminals(run, snapshot) : [];
+  for (const row of inventory) {
+    if (input.currentSessionId && row.orcaSessionId === input.currentSessionId) continue;
+    if (input.currentTerminalHandle && terminalFor(row, terms)?.handle === input.currentTerminalHandle) continue;
+    throw new Error("Another or unverifiable Orca agent owns this worktree; reconcile it before taking ownership.");
+  }
+}
+async function closeOrcaSession(input, run) {
+  const saved = input.saved;
+  if (saved.launchState !== "started" || saved.kind !== "terminal" || !saved.handle || saved.handle === input.currentTerminalHandle || saved.sessionId && saved.sessionId === input.currentSessionId) return false;
+  try {
+    const snapshot = await show(run, input.worktree);
+    if (snapshot.id !== saved.workspaceId) return false;
+    const inventory = await agents(run, snapshot);
+    if (inventory.length > 1) return false;
+    const terms = await terminals(run, snapshot);
+    if (inventory.some((a) => terminalFor(a, terms)?.handle !== saved.handle || saved.sessionId && a.orcaSessionId !== saved.sessionId || input.currentSessionId && a.orcaSessionId === input.currentSessionId)) return false;
+    const terminal = record((await cli(run, ["terminal", "show", "--terminal", saved.handle])).terminal);
+    if (terminal.handle !== saved.handle || terminal.worktreeId !== snapshot.id || !text(terminal.worktreePath) || canonical(terminal.worktreePath) !== canonical(input.worktree) || terminal.executionHostId !== "local") return false;
+    const close = record((await cli(run, ["terminal", "close", "--terminal", saved.handle])).close);
+    return close.handle === saved.handle && close.ptyKilled === true;
+  } catch {
+    return false;
+  }
+}
+
+// src/workspace.ts
+import { createHash as createHash4 } from "node:crypto";
+import { realpathSync as realpathSync5 } from "node:fs";
+import { basename as basename3 } from "node:path";
+function repoHash8(repoIdentity) {
+  if (!repoIdentity) return "default0";
+  return createHash4("sha256").update(repoIdentity).digest("hex").slice(0, 8);
+}
+function ownershipMarker(runId, repoIdentity, launchNonce) {
+  const prefix = repoIdentity ? `feat-flow:${repoHash8(repoIdentity)}:${runId}` : `feat-flow:${runId}`;
+  return launchNonce ? `${prefix}:${launchNonce}` : prefix;
+}
+function shellQuote(value) {
+  return `'${value.replace(/'/g, `'"'"'`)}'`;
+}
+function continuationCommand(worktree, _runId) {
+  return `cd ${shellQuote(worktree)} && omp`;
+}
+function workspaceHostKind(preference = "auto") {
+  const explicit = process.env.OMP_FEAT_FLOW_WORKSPACE_HOST;
+  if (explicit === "none" || process.env.OMP_FEAT_FLOW_CMUX === "0") return "none";
+  if (process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE) return "orca";
+  if (explicit === "orca") return "orca";
+  return isCmuxEnabled(preference) ? "cmux" : "none";
+}
+var defaultRun = async (command, args) => {
+  const env = workspaceHostKind() === "orca" ? Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("CMUX_"))) : process.env;
+  const child = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe", env });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    child.kill();
+  }, 15e3);
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited
+  ]).finally(() => clearTimeout(timer));
+  if (timedOut) return { code: 124, stdout, stderr: `${stderr}
+${command} timed out after 15s`.trim() };
+  return { code, stdout, stderr };
+};
+async function cmuxAvailable(run = defaultRun) {
+  try {
+    return (await run("cmux", ["workspace", "list"])).code === 0;
+  } catch {
+    return false;
+  }
+}
+function isCmuxEnabled(preference = "auto") {
+  if (process.env.OMP_FEAT_FLOW_CMUX === "0" || preference === "disabled") return false;
+  if (process.env.OMP_FEAT_FLOW_CMUX === "1" || preference === "enabled") return true;
+  return Boolean(process.env.CMUX_WORKSPACE_ID);
+}
+function jsonString(text2, key) {
+  try {
+    const parsed = JSON.parse(text2);
+    if (parsed !== null && typeof parsed === "object" && key in parsed) {
+      const value = parsed[key];
+      if (typeof value === "string") return value;
+    }
+  } catch {
+  }
+  return null;
+}
+function parseWorkspaceRecords(text2) {
+  try {
+    const parsed = JSON.parse(text2);
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (item) => item !== null && typeof item === "object" && typeof item.id === "string"
+      );
+    }
+    if (parsed !== null && typeof parsed === "object") {
+      const out = [];
+      const seen = /* @__PURE__ */ new Set();
+      const visit = (node) => {
+        if (!node || typeof node !== "object") return;
+        if (Array.isArray(node)) {
+          node.forEach(visit);
+          return;
+        }
+        const rec = node;
+        if (typeof rec.id === "string" && ("current_directory" in rec || "custom_title" in rec || "description" in rec || "title" in rec)) {
+          if (!seen.has(rec.id)) {
+            seen.add(rec.id);
+            out.push(rec);
+          }
+        }
+        if (Array.isArray(rec.workspaces)) visit(rec.workspaces);
+        if (Array.isArray(rec.windows)) visit(rec.windows);
+      };
+      visit(parsed);
+      return out;
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+function recordMatchesMarker(record2, markerPrefix) {
+  const fields = [record2.description, record2.custom_title, record2.title];
+  return fields.some((val) => typeof val === "string" && (val === markerPrefix || val.startsWith(`${markerPrefix}:`) || val.startsWith(`${markerPrefix} `)));
+}
+function safeRealpath(path) {
+  try {
+    return realpathSync5(path);
+  } catch {
+    return path;
+  }
+}
+function nonCmux(request, marker, continuation) {
+  return {
+    mode: "non-cmux",
+    continuation,
+    workspaceId: null,
+    surfaceId: null,
+    ownedByRun: false,
+    launchNonce: request.launchNonce ?? null,
+    ownershipMarker: marker,
+    handoff: "not-switched",
+    verified: false,
+    adoptedCurrent: false,
+    replacedSurfaceId: null
+  };
+}
+async function findWorkspace(input, run = defaultRun) {
+  if (!await cmuxAvailable(run)) return null;
+  const treeRes = await run("cmux", ["--id-format", "uuids", "tree", "--all", "--json"]).catch(() => null);
+  const listing = treeRes && treeRes.code === 0 ? treeRes : await run("cmux", ["--id-format", "uuids", "workspace", "list", "--json"]).catch(() => null);
+  if (!listing || listing.code !== 0) return null;
+  const records = parseWorkspaceRecords(listing.stdout);
+  const prefix = ownershipMarker(input.runId, input.repoIdentity);
+  if (input.knownWorkspaceId) {
+    const byId = records.find((r) => r.id === input.knownWorkspaceId);
+    if (byId) return { workspaceId: byId.id, ownedByRun: true };
+  }
+  const byMarker = records.find((r) => recordMatchesMarker(r, prefix));
+  if (byMarker) return { workspaceId: byMarker.id, ownedByRun: true };
+  const targetCwd = safeRealpath(input.worktree);
+  const byCwd = records.find((r) => r.current_directory && safeRealpath(r.current_directory) === targetCwd);
+  if (byCwd) return { workspaceId: byCwd.id, ownedByRun: false };
+  return null;
+}
+async function selectWorkspace(workspaceId, run = defaultRun) {
+  try {
+    const res = await run("cmux", ["workspace", "select", workspaceId]);
+    return res.code === 0;
+  } catch {
+    return false;
+  }
+}
+async function closeWorkspace(workspaceId, run = defaultRun) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (attempt > 0) await new Promise((resolve11) => setTimeout(resolve11, 150));
+    const result = await run("cmux", ["workspace", "close", workspaceId]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+    if (result.code === 0) return true;
+    if (/not found|no such|does not exist|unknown/i.test(result.stderr)) return true;
+  }
+  return false;
+}
+var FEATURE_GROUP_NAME = "Feature";
+var FEATURE_GROUP_KEY = "feature";
+async function ensureFeatureGroup(run, fromWorkspaceId) {
+  const listed = await run("cmux", ["--id-format", "uuids", "workspace-group", "list", "--json"]).catch(() => null);
+  if (listed && listed.code === 0) {
+    try {
+      const parsed = JSON.parse(listed.stdout);
+      const found = parsed.groups?.find(
+        (g) => g.idempotency_key === FEATURE_GROUP_KEY || g.external_id === FEATURE_GROUP_KEY || g.name?.trim().toLowerCase() === FEATURE_GROUP_KEY
+      );
+      const existingRef = found?.id ?? found?.ref;
+      if (existingRef) {
+        if (fromWorkspaceId) {
+          await run("cmux", ["workspace-group", "add", "--group", existingRef, "--workspace", fromWorkspaceId]).catch(() => {
+          });
+        }
+        return existingRef;
+      }
+    } catch {
+    }
+  }
+  const createArgs = [
+    "--id-format",
+    "uuids",
+    "workspace-group",
+    "create",
+    "--name",
+    FEATURE_GROUP_NAME,
+    "--idempotency-key",
+    FEATURE_GROUP_KEY,
+    ...fromWorkspaceId ? ["--from", fromWorkspaceId] : [],
+    "--json"
+  ];
+  const created = await run("cmux", createArgs).catch(() => null);
+  if (!created || created.code !== 0) return null;
+  return jsonString(created.stdout, "group_id") ?? jsonString(created.stdout, "id") ?? jsonString(created.stdout, "group_ref") ?? jsonString(created.stdout, "ref");
+}
+async function inspectWorkspaceLayout(workspaceId, run) {
+  const treeRes = await run("cmux", ["--id-format", "uuids", "tree", "--workspace", workspaceId, "--json"]).catch(() => null);
+  if (!treeRes || treeRes.code !== 0) return null;
+  try {
+    const parsed = JSON.parse(treeRes.stdout);
+    for (const win of parsed.windows ?? []) {
+      const ws = win.workspaces?.find((w) => w.id === workspaceId);
+      if (!ws) continue;
+      const panes = ws.panes ?? [];
+      const totalSurfaces = panes.reduce((sum, p) => sum + (typeof p.surface_count === "number" ? p.surface_count : p.surfaces?.length ?? 0), 0);
+      return { totalSurfaces, description: typeof ws.description === "string" ? ws.description : null };
+    }
+  } catch {
+  }
+  return null;
+}
+async function verifyWorkspaceMarker(workspaceId, marker, run) {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (attempt > 0) await new Promise((resolve11) => setTimeout(resolve11, 150));
+    const listing = await run("cmux", ["--id-format", "uuids", "workspace", "list", "--json"]);
+    if (listing.code !== 0) continue;
+    const records = parseWorkspaceRecords(listing.stdout);
+    const matched = records.find((record2) => record2.id === workspaceId);
+    if (matched && recordMatchesMarker(matched, marker)) {
+      return true;
+    }
+  }
+  return false;
+}
+async function ensureWorkspace(request, run = defaultRun) {
+  const marker = ownershipMarker(request.runId, request.repoIdentity, request.launchNonce);
+  const continuation = continuationCommand(request.worktree, request.runId);
+  if (!await cmuxAvailable(run)) return nonCmux(request, marker, continuation);
+  const titleSuffix = request.displayTitle?.trim();
+  const safeTitle = titleSuffix ? Array.from(titleSuffix).slice(0, 48).join("") : "";
+  const name = safeTitle ? `${safeTitle} (${request.runId})` : `${ownershipMarker(request.runId, request.repoIdentity)} ${basename3(request.worktree)}`;
+  if (request.currentWorkspaceId) {
+    const layout = await inspectWorkspaceLayout(request.currentWorkspaceId, run);
+    if (layout && layout.totalSurfaces <= 1 && !(layout.description ?? "").startsWith("feat-flow:")) {
+      const surf = await run("cmux", [
+        "--id-format",
+        "uuids",
+        "new-surface",
+        "--workspace",
+        request.currentWorkspaceId,
+        "--working-directory",
+        request.worktree,
+        "--command",
+        request.startCommand,
+        "--focus",
+        "true",
+        "--json"
+      ]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+      const newSurfaceId = surf.code === 0 ? jsonString(surf.stdout, "surface_id") ?? jsonString(surf.stdout, "id") : null;
+      if (newSurfaceId) {
+        await ensureFeatureGroup(run, request.currentWorkspaceId);
+        const renamed = await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "rename", "--title", name]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+        const tagged = await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "set-description", "--description", marker]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+        if (renamed.code === 0 && tagged.code === 0) {
+          const verified2 = await verifyWorkspaceMarker(request.currentWorkspaceId, marker, run);
+          if (verified2) {
+            return {
+              mode: "cmux",
+              continuation,
+              workspaceId: request.currentWorkspaceId,
+              surfaceId: newSurfaceId,
+              ownedByRun: true,
+              launchNonce: request.launchNonce ?? null,
+              ownershipMarker: marker,
+              handoff: "switched",
+              verified: true,
+              adoptedCurrent: true,
+              replacedSurfaceId: request.currentSurfaceId && request.currentSurfaceId !== newSurfaceId ? request.currentSurfaceId : null
+            };
+          }
+        }
+        await run("cmux", ["close-surface", "--surface", newSurfaceId, "--force"]).catch(() => {
+        });
+        await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "set-description", "--description", layout.description ?? ""]).catch(() => {
+        });
+      }
+    }
+  }
+  const groupRef = await ensureFeatureGroup(run);
+  const created = await run("cmux", [
+    "--id-format",
+    "uuids",
+    "workspace",
+    "create",
+    "--name",
+    name,
+    "--description",
+    marker,
+    "--cwd",
+    request.worktree,
+    "--command",
+    request.startCommand,
+    "--focus",
+    "true",
+    ...groupRef ? ["--group", groupRef] : [],
+    "--json"
+  ]);
+  if (created.code !== 0) return nonCmux(request, marker, continuation);
+  const createdId = jsonString(created.stdout, "workspace_id") ?? jsonString(created.stdout, "id");
+  const surfaceId = jsonString(created.stdout, "surface_id");
+  if (!createdId) return nonCmux(request, marker, continuation);
+  const verified = await verifyWorkspaceMarker(createdId, marker, run);
+  return {
+    mode: "cmux",
+    continuation,
+    workspaceId: createdId,
+    surfaceId,
+    ownedByRun: verified,
+    launchNonce: request.launchNonce ?? null,
+    ownershipMarker: marker,
+    handoff: verified ? "switched" : "not-switched",
+    verified,
+    adoptedCurrent: false,
+    replacedSurfaceId: null
+  };
 }
 
 // src/tech-design.ts
@@ -12089,8 +12771,8 @@ function displayWidthUnit(ch) {
   const cp2 = ch.codePointAt(0) ?? 0;
   return cp2 >= 4352 && cp2 <= 4447 || cp2 >= 11904 && cp2 <= 40959 || cp2 >= 44032 && cp2 <= 55215 || cp2 >= 63744 && cp2 <= 64255 || cp2 >= 65040 && cp2 <= 65135 || cp2 >= 65281 && cp2 <= 65376 || cp2 >= 65504 && cp2 <= 65510 || cp2 >= 127744 ? 2 : 1;
 }
-function clipSvgLabel(text, maxUnits) {
-  const chars = [...text];
+function clipSvgLabel(text2, maxUnits) {
+  const chars = [...text2];
   let width = 0;
   let out = "";
   for (const ch of chars) {
@@ -12099,7 +12781,7 @@ function clipSvgLabel(text, maxUnits) {
     width += w;
     out += ch;
   }
-  if (out.length === text.length) return text;
+  if (out.length === text2.length) return text2;
   const ellipsisBudget = Math.max(1, maxUnits - 1);
   let clipped = "";
   let cWidth = 0;
@@ -12111,11 +12793,11 @@ function clipSvgLabel(text, maxUnits) {
   }
   return `${clipped.trimEnd()}\u2026`;
 }
-function wrapSvgLabel(text, maxUnits) {
-  const chars = [...text];
+function wrapSvgLabel(text2, maxUnits) {
+  const chars = [...text2];
   const widths = chars.map(displayWidthUnit);
   const total = widths.reduce((sum, w) => sum + w, 0);
-  if (total <= maxUnits) return [text, null];
+  if (total <= maxUnits) return [text2, null];
   let cum = 0;
   let fitIdx = 0;
   let lastSpaceIdx = -1;
@@ -12530,7 +13212,7 @@ function defaultUiFromHost(host) {
   if (host.ui) return host.ui;
   return {
     hasUI: false,
-    notify: (text, type) => host.notify(text, type),
+    notify: (text2, type) => host.notify(text2, type),
     confirm: (title, message) => host.confirm(title, message),
     select: async () => void 0,
     input: async () => void 0
@@ -12538,21 +13220,21 @@ function defaultUiFromHost(host) {
 }
 function resolveContainedWorktreePath(worktree, candidatePath, baseDir) {
   try {
-    const root = realpathSync4(resolve6(worktree));
-    const base = baseDir ? realpathSync4(resolve6(worktree, baseDir)) : root;
+    const root = realpathSync6(resolve8(worktree));
+    const base = baseDir ? realpathSync6(resolve8(worktree, baseDir)) : root;
     if (base !== root && !base.startsWith(root + sep4)) return null;
-    const target = resolve6(base, candidatePath);
+    const target = resolve8(base, candidatePath);
     if (target !== root && !target.startsWith(root + sep4)) return null;
     let probe = target;
-    while (probe !== root && probe !== dirname5(probe)) {
+    while (probe !== root && probe !== dirname6(probe)) {
       try {
         lstatSync3(probe);
-        const real = realpathSync4(probe);
+        const real = realpathSync6(probe);
         if (real !== root && !real.startsWith(root + sep4)) return null;
         break;
       } catch (err) {
         if (err !== null && typeof err === "object" && "code" in err && err.code === "ENOENT") {
-          probe = dirname5(probe);
+          probe = dirname6(probe);
           continue;
         }
         return null;
@@ -12580,6 +13262,7 @@ function createFlowRuntime(host) {
     subagentCheckedCwd: null,
     cachedReadModels: /* @__PURE__ */ new Map(),
     openedDesignDigests: /* @__PURE__ */ new Set(),
+    authorizedLegacyWorktrees: /* @__PURE__ */ new Set(),
     loading: null,
     unavailable: null,
     disposed: false,
@@ -12641,15 +13324,15 @@ function createFlowRuntime(host) {
       }
       return res.stdout;
     },
-    ensurePack: async (commonDir, expectedMethodDigest) => {
+    ensurePack: async (commonDir2, expectedMethodDigest) => {
       if (expectedMethodDigest) {
         if (rt.cachedPack?.methodDigest === expectedMethodDigest) return rt.cachedPack;
-        rt.cachedPack = await openPinnedMethodPack(commonDir, expectedMethodDigest);
+        rt.cachedPack = await openPinnedMethodPack(commonDir2, expectedMethodDigest);
         return rt.cachedPack;
       }
       if (rt.cachedPack) return rt.cachedPack;
       try {
-        rt.cachedPack = await materializeMethodPack(commonDir, {
+        rt.cachedPack = await materializeMethodPack(commonDir2, {
           allowUserOverrides: rt.cachedUserConfig?.methods?.allowUserOverrides ?? false
         });
         return rt.cachedPack;
@@ -12665,8 +13348,8 @@ function createFlowRuntime(host) {
         const located = locateRun(loc);
         rt.subagentInFeatFlow = located !== null;
         if (located) {
-          rt.subagentRunDir = join6(located.repo.commonDir, "omp-feat-flow", "runs", located.runId);
-          const state = readRunState(join6(rt.subagentRunDir, "state.json"));
+          rt.subagentRunDir = join7(located.repo.commonDir, "omp-feat-flow", "runs", located.runId);
+          const state = readRunState(join7(rt.subagentRunDir, "state.json"));
           rt.subagentRunPhase = state?.phase ?? null;
           rt.subagentRunReadiness = state?.readiness ?? null;
         } else {
@@ -12726,6 +13409,19 @@ function createFlowRuntime(host) {
               }
             }
             return;
+          }
+          if (host.workspace.kind === "orca") {
+            const saved = readRunState(join7(located.repo.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"));
+            if (saved?.workspace?.workspaceId && saved.workspace.host !== "orca" && !rt.authorizedLegacyWorktrees.has(located.repo.worktree)) {
+              rt.known = { repo: located.repo, runId: located.runId };
+              rt.unavailable = "legacy-workspace-authorization-needed";
+              return;
+            }
+            await assertOrcaOwnerAvailable({
+              worktree: located.repo.worktree,
+              ...process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {},
+              ...process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}
+            }, host.workspace.run ?? defaultRun);
           }
           const binding = { processInstanceId: host.processInstanceId, sessionId, contextEpoch: 0 };
           const kernel = await openRun({
@@ -12836,13 +13532,13 @@ ${standards}
           const entryStat = await statPath(safeTarget);
           if (entryStat.isDirectory()) {
             const names = listMarkdown(safeTarget);
-            const readme = (await readContained(join6(entry, "README.md"))).slice(0, 4e3);
+            const readme = (await readContained(join7(entry, "README.md"))).slice(0, 4e3);
             if (names.length > 0) blocks.push(`Directory ${entry} \u2014 markdown files: ${names.join(", ")}${readme.trim() ? `
 ${readme}` : ""}`);
           } else {
-            const text = (await readContained(entry)).slice(0, 8e3);
-            if (text.trim()) blocks.push(`${entry}:
-${text}`);
+            const text2 = (await readContained(entry)).slice(0, 8e3);
+            if (text2.trim()) blocks.push(`${entry}:
+${text2}`);
           }
         }
         if (blocks.length > 0) {
@@ -12855,9 +13551,9 @@ For any directory listed above (or paths in GLOSSARY-MAP.md), use your read tool
         return standardsBlock.trim() ? standardsBlock : "";
       }
       const glossary = (await readContained("GLOSSARY.md")).slice(0, 8e3);
-      const adrDir = resolveContainedWorktreePath(worktree, join6("docs", "adr"));
+      const adrDir = resolveContainedWorktreePath(worktree, join7("docs", "adr"));
       const adrs = adrDir && existsSync6(adrDir) ? listMarkdown(adrDir) : [];
-      const standardsText = [await readContained("CODING_STANDARDS.md"), await readContained("CONTRIBUTING.md")].find((text) => text.trim())?.slice(0, 8e3) ?? "";
+      const standardsText = [await readContained("CODING_STANDARDS.md"), await readContained("CONTRIBUTING.md")].find((text2) => text2.trim())?.slice(0, 8e3) ?? "";
       if (!glossary && adrs.length === 0 && !standardsText) return "";
       return `Project vocabulary:
 ${glossary || "(no GLOSSARY.md)"}
@@ -12875,7 +13571,7 @@ ${standardsText}
       for (const f of declaredFiles) {
         const norm = f.replace(/^\.\//, "");
         declared.add(norm);
-        if (sub && !norm.startsWith(`${sub}/`) && !existsSync6(join6(view.worktree, norm)) && existsSync6(join6(view.worktree, sub, norm))) {
+        if (sub && !norm.startsWith(`${sub}/`) && !existsSync6(join7(view.worktree, norm)) && existsSync6(join7(view.worktree, sub, norm))) {
           declared.add(`${sub}/${norm}`);
         }
       }
@@ -12889,7 +13585,7 @@ function activeKernel(rt) {
   return rt.live?.kernel ?? rt.observed?.kernel ?? null;
 }
 function isActionLockHeld(view) {
-  return isFileLockHeld2(join6(view.commonDir, "omp-feat-flow", "runs", view.runId, "action"));
+  return isFileLockHeld2(join7(view.commonDir, "omp-feat-flow", "runs", view.runId, "action"));
 }
 async function withDeliveryOrSyncLock(rt, options, fn) {
   if (!options.skipInFlightGuard && rt.deliveryOrSyncInFlight) {
@@ -12898,14 +13594,14 @@ async function withDeliveryOrSyncLock(rt, options, fn) {
   let actionLease = null;
   const lockView = options.holdWriteLock && !options.skipFileActionLock ? activeKernel(rt)?.inspect() ?? null : null;
   if (lockView) {
-    actionLease = tryAcquireFileLock2(join6(lockView.commonDir, "omp-feat-flow", "runs", lockView.runId, "action"));
+    actionLease = tryAcquireFileLock2(join7(lockView.commonDir, "omp-feat-flow", "runs", lockView.runId, "action"));
     if (!actionLease) {
       throw new Error("\u53E6\u4E00\u4E2A\u4F1A\u8BDD\u6B63\u5728\u6267\u884C /feat-flow-sync \u6216 /feat-flow-finish\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002");
     }
   }
   let releaseLock;
-  const lockPromise = options.skipInFlightGuard ? null : new Promise((resolve9) => {
-    releaseLock = resolve9;
+  const lockPromise = options.skipInFlightGuard ? null : new Promise((resolve11) => {
+    releaseLock = resolve11;
   });
   if (lockPromise) rt.deliveryOrSyncInFlight = lockPromise;
   const prevWriteLock = rt.syncOrFinishHoldingLock;
@@ -14289,7 +14985,7 @@ function admitToolCall(rt, call) {
       return rt.deny("subagent-read-only");
     }
     if (rt.subagentRunPhase === "delivered" && rt.subagentRunReadiness === "ready") {
-      if (rt.subagentRunDir && isFileLockHeld3(join7(rt.subagentRunDir, "action"))) {
+      if (rt.subagentRunDir && isFileLockHeld3(join8(rt.subagentRunDir, "action"))) {
         return rt.deny("delivery-or-sync-in-flight");
       }
       if (call.toolName === "bash") {
@@ -14610,7 +15306,7 @@ async function verifySliceDone(rt, intent) {
 import { createHash as createHash6 } from "node:crypto";
 import { existsSync as existsSync8, readFileSync as readFileSync7 } from "node:fs";
 import { mkdir as mkdir5 } from "node:fs/promises";
-import { join as join10 } from "node:path";
+import { join as join11 } from "node:path";
 
 // src/evidence.ts
 function staleReasons(proof, current) {
@@ -14829,7 +15525,7 @@ async function deliver(request, ports) {
 
 // src/gates.ts
 import { existsSync as existsSync7, readFileSync as readFileSync6 } from "node:fs";
-import { dirname as dirname7, join as join9, resolve as resolve8 } from "node:path";
+import { dirname as dirname8, join as join10, resolve as resolve10 } from "node:path";
 
 // src/helpers.ts
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -14891,7 +15587,7 @@ async function runHelper(sdk, job) {
   }
   const created = await sdk.createAgentSession(options);
   const session = created.session;
-  let text;
+  let text2;
   let capturedModel;
   const startedAt = Date.now();
   let lastActivityAt = startedAt;
@@ -14942,7 +15638,7 @@ async function runHelper(sdk, job) {
       heartbeatTimer = setInterval(() => emitProgress(true), job.heartbeatMs ?? 15e3);
       heartbeatTimer.unref?.();
     }
-    await new Promise((resolve9, reject) => {
+    await new Promise((resolve11, reject) => {
       let settled = false;
       const hasSubscribe = typeof session.subscribe === "function";
       const checkIntervalMs = Math.min(5e3, Math.max(20, Math.floor(Math.min(idleTimeoutMs, maxTimeoutMs) / 4)));
@@ -14974,7 +15670,7 @@ async function runHelper(sdk, job) {
           () => {
             if (!settled) {
               settled = true;
-              resolve9();
+              resolve11();
             }
           },
           (err) => {
@@ -14991,7 +15687,7 @@ async function runHelper(sdk, job) {
         }
       }
     });
-    text = session.getLastAssistantText();
+    text2 = session.getLastAssistantText();
     capturedModel = session.model;
   } finally {
     clearInterval(heartbeatTimer);
@@ -15002,17 +15698,17 @@ async function runHelper(sdk, job) {
     }
     await session.dispose();
   }
-  if (text === void 0) throw new Error("The helper session ended without an assistant answer.");
+  if (text2 === void 0) throw new Error("The helper session ended without an assistant answer.");
   const actual = capturedModel ?? job.model;
   if (!actual) throw new Error("The helper session ran without a resolvable model identity.");
-  return { kind: job.kind, text, tools, binding: job.binding, model: { provider: actual.provider, id: actual.id } };
+  return { kind: job.kind, text: text2, tools, binding: job.binding, model: { provider: actual.provider, id: actual.id } };
 }
 
 // src/knowledge.ts
-import { lstat as lstat2, readFile as readFile2, realpath as realpath3 } from "node:fs/promises";
-import { dirname as dirname6, join as join8, relative as relative2, resolve as resolve7, sep as sep5 } from "node:path";
-function lines(text) {
-  const parts = text.split("\n");
+import { lstat as lstat3, readFile as readFile3, realpath as realpath3 } from "node:fs/promises";
+import { dirname as dirname7, join as join9, relative as relative2, resolve as resolve9, sep as sep5 } from "node:path";
+function lines(text2) {
+  const parts = text2.split("\n");
   if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
   return parts;
 }
@@ -15068,15 +15764,15 @@ async function proposeKnowledge(request) {
   if (request.candidates.length === 0) {
     return { change: false, reason: "Nothing in the current project knowledge is contradicted by observed evidence.", changes: [] };
   }
-  const root = await realpath3(resolve7(request.root));
+  const root = await realpath3(resolve9(request.root));
   const changes = [];
   for (const candidate of request.candidates) {
     if (!candidate.reason.trim()) throw new Error(`${candidate.path}: a knowledge correction needs its concrete reason.`);
-    const target = resolve7(join8(root, candidate.path));
+    const target = resolve9(join9(root, candidate.path));
     if (!target.startsWith(root + sep5)) throw new Error(`${candidate.path} escapes the project root.`);
     let probe = target;
-    while (probe !== root && probe !== dirname6(probe)) {
-      const stat = await lstat2(probe).catch(() => null);
+    while (probe !== root && probe !== dirname7(probe)) {
+      const stat = await lstat3(probe).catch(() => null);
       if (stat) {
         const realTarget = await realpath3(probe);
         if (realTarget !== root && !realTarget.startsWith(root + sep5)) {
@@ -15084,9 +15780,9 @@ async function proposeKnowledge(request) {
         }
         break;
       }
-      probe = dirname6(probe);
+      probe = dirname7(probe);
     }
-    const existing = await readFile2(target, "utf8").catch(() => null);
+    const existing = await readFile3(target, "utf8").catch(() => null);
     if (existing === candidate.proposed) continue;
     const diff = existing === null ? lines(candidate.proposed).map((line) => `+${line}`) : lineDiff(lines(existing), lines(candidate.proposed));
     if (diff.length === 0) continue;
@@ -15172,12 +15868,12 @@ function linearClient(key, options) {
       body: JSON.stringify({ query, variables }),
       signal: AbortSignal.timeout(15e3)
     });
-    const text = await response.text();
+    const text2 = await response.text();
     let payload = null;
     try {
-      payload = JSON.parse(text);
+      payload = JSON.parse(text2);
     } catch {
-      throw new Error(`linear ${response.status}: non-JSON response: ${text.slice(0, 300)}`);
+      throw new Error(`linear ${response.status}: non-JSON response: ${text2.slice(0, 300)}`);
     }
     if (!response.ok || payload.errors) throw new Error(`linear ${response.status}: ${JSON.stringify(payload.errors ?? payload).slice(0, 400)}`);
     return payload.data ?? {};
@@ -15430,8 +16126,8 @@ function linearClient(key, options) {
 }
 
 // src/questions.ts
-import { createHash as createHash4 } from "node:crypto";
-function canonical(input) {
+import { createHash as createHash5 } from "node:crypto";
+function canonical2(input) {
   return JSON.stringify({
     purpose: input.purpose,
     facts: input.facts,
@@ -15451,7 +16147,7 @@ function buildPacket(input) {
     if (!option.permission.trim()) throw new Error(`Option ${option.id} must state what it permits.`);
   }
   return {
-    id: createHash4("sha256").update(canonical(input)).digest("hex"),
+    id: createHash5("sha256").update(canonical2(input)).digest("hex"),
     purpose: input.purpose,
     facts: [...input.facts],
     options: input.options.map((option) => ({ ...option })),
@@ -15702,7 +16398,7 @@ async function validateCandidatePrototypeForApproval(view, candidate) {
   if (protoSummary?.active) {
     throw new Error(`Cannot approve while prototype is active ("${protoSummary.lifecycleState}"). Complete or discard the prototype first.`);
   }
-  if (candidate.contentPath !== join9(dirname7(join9(view.commonDir, "omp-feat-flow", "runs", view.runId, "state.json")), "materials", `${candidate.digest}.json`)) {
+  if (candidate.contentPath !== join10(dirname8(join10(view.commonDir, "omp-feat-flow", "runs", view.runId, "state.json")), "materials", `${candidate.digest}.json`)) {
     throw new Error("A bound candidate material path does not match its digest.");
   }
   const raw = readFileSync6(candidate.contentPath, "utf8");
@@ -16038,8 +16734,8 @@ ${view.plan.slices.map((s) => `- ${s.id}: ${s.behavior}`).join("\n")}` : "",
 async function executeKnowledgeApprove(rt, before) {
   const knowledge = before.knowledgeCandidate;
   if (!knowledge) throw new Error("No knowledge candidate is pending approval.");
-  const root = resolve8(before.worktree);
-  const targetAbs = resolve8(root, knowledge.path);
+  const root = resolve10(before.worktree);
+  const targetAbs = resolve10(root, knowledge.path);
   const expectedKnowledgeHash = existsSync7(targetAbs) ? sha256Hex(readFileSync6(targetAbs, "utf8")) : null;
   const proposal = await proposeKnowledge({ root, candidates: [knowledge] });
   if (!proposal.change) {
@@ -16378,318 +17074,6 @@ function githubClient(repository, host, identity) {
   };
 }
 
-// src/workspace.ts
-import { createHash as createHash5 } from "node:crypto";
-import { realpathSync as realpathSync5 } from "node:fs";
-import { basename as basename3 } from "node:path";
-function repoHash8(repoIdentity) {
-  if (!repoIdentity) return "default0";
-  return createHash5("sha256").update(repoIdentity).digest("hex").slice(0, 8);
-}
-function ownershipMarker(runId, repoIdentity, launchNonce) {
-  const prefix = repoIdentity ? `feat-flow:${repoHash8(repoIdentity)}:${runId}` : `feat-flow:${runId}`;
-  return launchNonce ? `${prefix}:${launchNonce}` : prefix;
-}
-function shellQuote(value) {
-  return `'${value.replace(/'/g, `'"'"'`)}'`;
-}
-function continuationCommand(worktree, _runId) {
-  return `cd ${shellQuote(worktree)} && omp`;
-}
-var defaultRun = async (command, args) => {
-  const child = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe" });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    child.kill();
-  }, 15e3);
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited
-  ]).finally(() => clearTimeout(timer));
-  if (timedOut) return { code: 124, stdout, stderr: `${stderr}
-${command} timed out after 15s`.trim() };
-  return { code, stdout, stderr };
-};
-async function cmuxAvailable(run = defaultRun) {
-  try {
-    return (await run("cmux", ["workspace", "list"])).code === 0;
-  } catch {
-    return false;
-  }
-}
-function isCmuxEnabled(preference = "auto") {
-  if (process.env.OMP_FEAT_FLOW_CMUX === "0" || preference === "disabled") return false;
-  if (process.env.OMP_FEAT_FLOW_CMUX === "1" || preference === "enabled") return true;
-  return Boolean(process.env.CMUX_WORKSPACE_ID);
-}
-function jsonString(text, key) {
-  try {
-    const parsed = JSON.parse(text);
-    if (parsed !== null && typeof parsed === "object" && key in parsed) {
-      const value = parsed[key];
-      if (typeof value === "string") return value;
-    }
-  } catch {
-  }
-  return null;
-}
-function parseWorkspaceRecords(text) {
-  try {
-    const parsed = JSON.parse(text);
-    if (Array.isArray(parsed)) {
-      return parsed.filter(
-        (item) => item !== null && typeof item === "object" && typeof item.id === "string"
-      );
-    }
-    if (parsed !== null && typeof parsed === "object") {
-      const out = [];
-      const seen = /* @__PURE__ */ new Set();
-      const visit = (node) => {
-        if (!node || typeof node !== "object") return;
-        if (Array.isArray(node)) {
-          node.forEach(visit);
-          return;
-        }
-        const rec = node;
-        if (typeof rec.id === "string" && ("current_directory" in rec || "custom_title" in rec || "description" in rec || "title" in rec)) {
-          if (!seen.has(rec.id)) {
-            seen.add(rec.id);
-            out.push(rec);
-          }
-        }
-        if (Array.isArray(rec.workspaces)) visit(rec.workspaces);
-        if (Array.isArray(rec.windows)) visit(rec.windows);
-      };
-      visit(parsed);
-      return out;
-    }
-    return [];
-  } catch {
-    return [];
-  }
-}
-function recordMatchesMarker(record, markerPrefix) {
-  const fields = [record.description, record.custom_title, record.title];
-  return fields.some((val) => typeof val === "string" && (val === markerPrefix || val.startsWith(`${markerPrefix}:`) || val.startsWith(`${markerPrefix} `)));
-}
-function safeRealpath(path) {
-  try {
-    return realpathSync5(path);
-  } catch {
-    return path;
-  }
-}
-function nonCmux(request, marker, continuation) {
-  return {
-    mode: "non-cmux",
-    continuation,
-    workspaceId: null,
-    surfaceId: null,
-    ownedByRun: false,
-    launchNonce: request.launchNonce ?? null,
-    ownershipMarker: marker,
-    handoff: "not-switched",
-    verified: false,
-    adoptedCurrent: false,
-    replacedSurfaceId: null
-  };
-}
-async function findWorkspace(input, run = defaultRun) {
-  if (!await cmuxAvailable(run)) return null;
-  const treeRes = await run("cmux", ["--id-format", "uuids", "tree", "--all", "--json"]).catch(() => null);
-  const listing = treeRes && treeRes.code === 0 ? treeRes : await run("cmux", ["--id-format", "uuids", "workspace", "list", "--json"]).catch(() => null);
-  if (!listing || listing.code !== 0) return null;
-  const records = parseWorkspaceRecords(listing.stdout);
-  const prefix = ownershipMarker(input.runId, input.repoIdentity);
-  if (input.knownWorkspaceId) {
-    const byId = records.find((r) => r.id === input.knownWorkspaceId);
-    if (byId) return { workspaceId: byId.id, ownedByRun: true };
-  }
-  const byMarker = records.find((r) => recordMatchesMarker(r, prefix));
-  if (byMarker) return { workspaceId: byMarker.id, ownedByRun: true };
-  const targetCwd = safeRealpath(input.worktree);
-  const byCwd = records.find((r) => r.current_directory && safeRealpath(r.current_directory) === targetCwd);
-  if (byCwd) return { workspaceId: byCwd.id, ownedByRun: false };
-  return null;
-}
-async function selectWorkspace(workspaceId, run = defaultRun) {
-  try {
-    const res = await run("cmux", ["workspace", "select", workspaceId]);
-    return res.code === 0;
-  } catch {
-    return false;
-  }
-}
-async function closeWorkspace(workspaceId, run = defaultRun) {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    if (attempt > 0) await new Promise((resolve9) => setTimeout(resolve9, 150));
-    const result = await run("cmux", ["workspace", "close", workspaceId]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-    if (result.code === 0) return true;
-    if (/not found|no such|does not exist|unknown/i.test(result.stderr)) return true;
-  }
-  return false;
-}
-var FEATURE_GROUP_NAME = "Feature";
-var FEATURE_GROUP_KEY = "feature";
-async function ensureFeatureGroup(run, fromWorkspaceId) {
-  const listed = await run("cmux", ["--id-format", "uuids", "workspace-group", "list", "--json"]).catch(() => null);
-  if (listed && listed.code === 0) {
-    try {
-      const parsed = JSON.parse(listed.stdout);
-      const found = parsed.groups?.find(
-        (g) => g.idempotency_key === FEATURE_GROUP_KEY || g.external_id === FEATURE_GROUP_KEY || g.name?.trim().toLowerCase() === FEATURE_GROUP_KEY
-      );
-      const existingRef = found?.id ?? found?.ref;
-      if (existingRef) {
-        if (fromWorkspaceId) {
-          await run("cmux", ["workspace-group", "add", "--group", existingRef, "--workspace", fromWorkspaceId]).catch(() => {
-          });
-        }
-        return existingRef;
-      }
-    } catch {
-    }
-  }
-  const createArgs = [
-    "--id-format",
-    "uuids",
-    "workspace-group",
-    "create",
-    "--name",
-    FEATURE_GROUP_NAME,
-    "--idempotency-key",
-    FEATURE_GROUP_KEY,
-    ...fromWorkspaceId ? ["--from", fromWorkspaceId] : [],
-    "--json"
-  ];
-  const created = await run("cmux", createArgs).catch(() => null);
-  if (!created || created.code !== 0) return null;
-  return jsonString(created.stdout, "group_id") ?? jsonString(created.stdout, "id") ?? jsonString(created.stdout, "group_ref") ?? jsonString(created.stdout, "ref");
-}
-async function inspectWorkspaceLayout(workspaceId, run) {
-  const treeRes = await run("cmux", ["--id-format", "uuids", "tree", "--workspace", workspaceId, "--json"]).catch(() => null);
-  if (!treeRes || treeRes.code !== 0) return null;
-  try {
-    const parsed = JSON.parse(treeRes.stdout);
-    for (const win of parsed.windows ?? []) {
-      const ws = win.workspaces?.find((w) => w.id === workspaceId);
-      if (!ws) continue;
-      const panes = ws.panes ?? [];
-      const totalSurfaces = panes.reduce((sum, p) => sum + (typeof p.surface_count === "number" ? p.surface_count : p.surfaces?.length ?? 0), 0);
-      return { totalSurfaces, description: typeof ws.description === "string" ? ws.description : null };
-    }
-  } catch {
-  }
-  return null;
-}
-async function verifyWorkspaceMarker(workspaceId, marker, run) {
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    if (attempt > 0) await new Promise((resolve9) => setTimeout(resolve9, 150));
-    const listing = await run("cmux", ["--id-format", "uuids", "workspace", "list", "--json"]);
-    if (listing.code !== 0) continue;
-    const records = parseWorkspaceRecords(listing.stdout);
-    const matched = records.find((record) => record.id === workspaceId);
-    if (matched && recordMatchesMarker(matched, marker)) {
-      return true;
-    }
-  }
-  return false;
-}
-async function ensureWorkspace(request, run = defaultRun) {
-  const marker = ownershipMarker(request.runId, request.repoIdentity, request.launchNonce);
-  const continuation = continuationCommand(request.worktree, request.runId);
-  if (!await cmuxAvailable(run)) return nonCmux(request, marker, continuation);
-  const titleSuffix = request.displayTitle?.trim();
-  const safeTitle = titleSuffix ? Array.from(titleSuffix).slice(0, 48).join("") : "";
-  const name = safeTitle ? `${safeTitle} (${request.runId})` : `${ownershipMarker(request.runId, request.repoIdentity)} ${basename3(request.worktree)}`;
-  if (request.currentWorkspaceId) {
-    const layout = await inspectWorkspaceLayout(request.currentWorkspaceId, run);
-    if (layout && layout.totalSurfaces <= 1 && !(layout.description ?? "").startsWith("feat-flow:")) {
-      const surf = await run("cmux", [
-        "--id-format",
-        "uuids",
-        "new-surface",
-        "--workspace",
-        request.currentWorkspaceId,
-        "--working-directory",
-        request.worktree,
-        "--command",
-        request.startCommand,
-        "--focus",
-        "true",
-        "--json"
-      ]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-      const newSurfaceId = surf.code === 0 ? jsonString(surf.stdout, "surface_id") ?? jsonString(surf.stdout, "id") : null;
-      if (newSurfaceId) {
-        await ensureFeatureGroup(run, request.currentWorkspaceId);
-        const renamed = await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "rename", "--title", name]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-        const tagged = await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "set-description", "--description", marker]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-        if (renamed.code === 0 && tagged.code === 0) {
-          const verified2 = await verifyWorkspaceMarker(request.currentWorkspaceId, marker, run);
-          if (verified2) {
-            return {
-              mode: "cmux",
-              continuation,
-              workspaceId: request.currentWorkspaceId,
-              surfaceId: newSurfaceId,
-              ownedByRun: true,
-              launchNonce: request.launchNonce ?? null,
-              ownershipMarker: marker,
-              handoff: "switched",
-              verified: true,
-              adoptedCurrent: true,
-              replacedSurfaceId: request.currentSurfaceId && request.currentSurfaceId !== newSurfaceId ? request.currentSurfaceId : null
-            };
-          }
-        }
-        await run("cmux", ["close-surface", "--surface", newSurfaceId, "--force"]).catch(() => {
-        });
-        await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "set-description", "--description", layout.description ?? ""]).catch(() => {
-        });
-      }
-    }
-  }
-  const groupRef = await ensureFeatureGroup(run);
-  const created = await run("cmux", [
-    "--id-format",
-    "uuids",
-    "workspace",
-    "create",
-    "--name",
-    name,
-    "--description",
-    marker,
-    "--cwd",
-    request.worktree,
-    "--command",
-    request.startCommand,
-    "--focus",
-    "true",
-    ...groupRef ? ["--group", groupRef] : [],
-    "--json"
-  ]);
-  if (created.code !== 0) return nonCmux(request, marker, continuation);
-  const createdId = jsonString(created.stdout, "workspace_id") ?? jsonString(created.stdout, "id");
-  const surfaceId = jsonString(created.stdout, "surface_id");
-  if (!createdId) return nonCmux(request, marker, continuation);
-  const verified = await verifyWorkspaceMarker(createdId, marker, run);
-  return {
-    mode: "cmux",
-    continuation,
-    workspaceId: createdId,
-    surfaceId,
-    ownedByRun: verified,
-    launchNonce: request.launchNonce ?? null,
-    ownershipMarker: marker,
-    handoff: verified ? "switched" : "not-switched",
-    verified,
-    adoptedCurrent: false,
-    replacedSurfaceId: null
-  };
-}
-
 // src/delivery-saga.ts
 function buildSpecContextForReview(view) {
   const lines2 = [];
@@ -16742,10 +17126,10 @@ ${doc.mechanism.failureModes.slice(0, 8).map((f) => `- ${f}`).join("\n")}`] : []
   return lines2.join("\n").slice(0, 5e3);
 }
 var INLINE_PATCH_LIMIT = 6e4;
-function sliceLinesWithin(text, maxChars) {
-  if (text.length <= maxChars) return text;
-  const cut = text.lastIndexOf("\n", maxChars);
-  return cut > 0 ? text.slice(0, cut) : text.slice(0, maxChars);
+function sliceLinesWithin(text2, maxChars) {
+  if (text2.length <= maxChars) return text2;
+  const cut = text2.lastIndexOf("\n", maxChars);
+  return cut > 0 ? text2.slice(0, cut) : text2.slice(0, maxChars);
 }
 function findTruncatedOrOmittedFiles(patch, limit = INLINE_PATCH_LIMIT) {
   if (patch.length <= limit) return [];
@@ -16999,12 +17383,12 @@ function createReviewProgressReporter(rt, stageLabel) {
   return {
     onProgress: (p) => {
       const toolTag = p.lastTool ? ` \xB7 ${p.lastTool}${p.lastTarget ? ` ${p.lastTarget}` : ""}` : "";
-      const text = `\u23F3 [2/3] ${stageLabel}\u8FDB\u884C\u4E2D\uFF08\u5DF2\u7528 ${formatElapsedBrief(p.elapsedMs)} \xB7 \u7B2C ${p.turns} \u8F6E${toolTag}\uFF09`;
-      rt.host.setProgress?.(text);
+      const text2 = `\u23F3 [2/3] ${stageLabel}\u8FDB\u884C\u4E2D\uFF08\u5DF2\u7528 ${formatElapsedBrief(p.elapsedMs)} \xB7 \u7B2C ${p.turns} \u8F6E${toolTag}\uFF09`;
+      rt.host.setProgress?.(text2);
       const now = Date.now();
       if (now - lastNotifyAt >= 6e4) {
         lastNotifyAt = now;
-        rt.host.notify(text, "info");
+        rt.host.notify(text2, "info");
       }
     },
     clear: () => {
@@ -17018,7 +17402,7 @@ async function detectArchCandidateDocs(worktree, entryPaths, changedFiles, gitTe
     if (p.trim()) seen.add(p.trim());
   }
   for (const candidate of ["CLAUDE.md", "CODING_STANDARDS.md", "CONTRIBUTING.md", "README.md", "GLOSSARY.md"]) {
-    if (existsSync8(join10(worktree, candidate))) seen.add(candidate);
+    if (existsSync8(join11(worktree, candidate))) seen.add(candidate);
   }
   for (const file of changedFiles.slice(0, 40)) {
     const parts = file.split("/").filter(Boolean);
@@ -17026,7 +17410,7 @@ async function detectArchCandidateDocs(worktree, entryPaths, changedFiles, gitTe
       const dir = parts.slice(0, i).join("/");
       for (const name of ["CLAUDE.md", "README.md", "ARCHITECTURE.md"]) {
         const rel = `${dir}/${name}`;
-        if (existsSync8(join10(worktree, rel))) seen.add(rel);
+        if (existsSync8(join11(worktree, rel))) seen.add(rel);
       }
     }
   }
@@ -17057,8 +17441,8 @@ async function runPreDeliveryReviews(rt, view, head, mode) {
   const needsIndependent = !hasProof("independent");
   const needsSecPerf = (secEnabled || perfEnabled) && !hasProof("sec-perf");
   if (!needsIndependent && !needsSecPerf) return;
-  const materials = join10(view.commonDir, "omp-feat-flow", "runs", view.runId, "materials");
-  const patchPath = join10(materials, `review-${identity.head.slice(0, 12)}.patch`);
+  const materials = join11(view.commonDir, "omp-feat-flow", "runs", view.runId, "materials");
+  const patchPath = join11(materials, `review-${identity.head.slice(0, 12)}.patch`);
   rt.host.notify("\u23F3 \u6B63\u5728\u8FD0\u884C\u72EC\u7ACB CR / \u5B89\u5168\u4E0E\u6027\u80FD\u5BA1\u8BA1\u2026", "info");
   const diff = await rt.gitText(view.worktree, ["diff", "--stat", `${identity.base}..${identity.head}`]);
   const changedFilesList = await rt.gitText(view.worktree, ["diff", "--name-only", `${identity.base}..${identity.head}`]);
@@ -18386,29 +18770,46 @@ async function executeFinishClose(rt) {
   }
   const owned = view.workspace;
   if (!owned?.workspaceId || !owned.ownedByRun) {
-    rt.host.notify(`${view.runId} \u5DF2\u4EA4\u4ED8\uFF0C\u5F53\u524D\u6CA1\u6709\u9700\u8981\u5173\u95ED\u7684\u6258\u7BA1 cmux \u5DE5\u4F5C\u533A\u3002`);
+    rt.host.notify(`${view.runId} \u5DF2\u4EA4\u4ED8\uFF0C\u5F53\u524D\u6CA1\u6709\u9700\u8981\u5173\u95ED\u7684\u6258\u7BA1\u4F1A\u8BDD\u3002`);
     return;
   }
-  const runCmd = rt.host.workspace.enabled ? rt.host.workspace.run ?? defaultRun : async () => ({ code: 127, stdout: "", stderr: "cmux disabled" });
+  const runCmd = rt.host.workspace.run ?? defaultRun;
+  if (owned.host === "orca") {
+    const closed = owned.orca && await closeOrcaSession({
+      worktree: view.worktree,
+      saved: owned.orca,
+      ...process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {},
+      ...process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}
+    }, runCmd);
+    if (!closed) {
+      rt.host.notify("\u4FDD\u7559 Orca \u5DE5\u4F5C\u533A\u548C\u4F1A\u8BDD\u8BB0\u5F55\uFF1A\u5F53\u524D\u4F1A\u8BDD\u3001\u5176\u4ED6\u7528\u6237\u4F1A\u8BDD\u6216\u672A\u6838\u5B9E\u7ED3\u679C\u4E0D\u80FD\u81EA\u52A8\u5173\u95ED\u3002\u8BF7\u4F7F\u7528 Orca \u7684\u4F1A\u8BDD\u7BA1\u7406\uFF1B\u4E0D\u4F1A\u5220\u9664 checkout\u3002", "warning");
+      return;
+    }
+  } else {
+    if (rt.host.workspace.kind === "orca") {
+      throw new Error("This run records a legacy cmux workspace. It will not be closed from Orca.");
+    }
+    const closed = await closeWorkspace(owned.workspaceId, runCmd);
+    if (!closed) {
+      rt.host.notify(`workspace ${owned.workspaceId} close failed; its record is retained.`, "warning");
+      return;
+    }
+  }
   await rt.live.kernel.apply({ kind: "workspace.record", workspace: null }, rt.live.binding);
   await rt.live.kernel.dispose({ clean: true });
   rt.live = null;
-  const closed = await closeWorkspace(owned.workspaceId, runCmd);
-  if (!closed) {
-    rt.host.notify(`workspace ${owned.workspaceId} close returned non-zero; state already cleared.`, "warning");
-  }
 }
 
 // src/start.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
-import { existsSync as existsSync10, realpathSync as realpathSync6 } from "node:fs";
+import { existsSync as existsSync10, realpathSync as realpathSync7 } from "node:fs";
 import { mkdir as mkdir6, rm as rm4 } from "node:fs/promises";
-import { dirname as dirname8, join as join12, relative as relative3 } from "node:path";
+import { dirname as dirname9, join as join13, relative as relative3 } from "node:path";
 import { withFileLock as withFileLock5 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/onboarding.ts
 import { existsSync as existsSync9 } from "node:fs";
-import { basename as basename4, join as join11 } from "node:path";
+import { basename as basename4, join as join12 } from "node:path";
 var EFFORT_OPTIONS = ["low", "medium", "high", "xhigh", "minimal", "off"];
 var ALL_PROMPT_FIELDS = ["project", "milestone", "release", "labels", "priority", "cycle"];
 function escapeHtml3(raw) {
@@ -18825,8 +19226,8 @@ Host\uFF1A${host}
   return matched.login;
 }
 async function ensureProjectOnboarding(input) {
-  const { cwd, commonDir, ui, userConfig } = input;
-  const existing = readProject(commonDir);
+  const { cwd, commonDir: commonDir2, ui, userConfig } = input;
+  const existing = readProject(commonDir2);
   const remotesRaw = await gitOut(cwd, ["remote"]).catch(() => "");
   const remotes = remotesRaw.split(/\r?\n/).filter(Boolean);
   const remote = existing ? effectiveRemote(existing.config) : remotes.includes("origin") ? "origin" : remotes[0] ?? "origin";
@@ -18859,7 +19260,7 @@ async function ensureProjectOnboarding(input) {
         );
       }
       throw new Error(
-        `Project config at ${projectConfigPath(commonDir)} is missing github.account for ${existing.config.github?.repository ?? (remoteSummary?.kind === "remote" ? remoteSummary.repository : "unknown")}. Run /feat-flow-start interactively to select and verify a GitHub account.`
+        `Project config at ${projectConfigPath(commonDir2)} is missing github.account for ${existing.config.github?.repository ?? (remoteSummary?.kind === "remote" ? remoteSummary.repository : "unknown")}. Run /feat-flow-start interactively to select and verify a GitHub account.`
       );
     }
     if (!drift.drifted && needsGithubAccount && remoteSummary?.kind === "remote") {
@@ -18890,7 +19291,7 @@ async function ensureProjectOnboarding(input) {
           account: chosenAccount
         }
       };
-      const saved2 = await saveProject(commonDir, updatedConfig, existing.revision);
+      const saved2 = await saveProject(commonDir2, updatedConfig, existing.revision);
       ui.notify(`\u4ED3\u5E93 GitHub \u6267\u884C\u8D26\u53F7\u5DF2\u4FDD\u5B58\uFF1A${chosenAccount} @ ${remoteSummary.host} -> ${targetRepo}`);
       return saved2;
     }
@@ -18898,7 +19299,7 @@ async function ensureProjectOnboarding(input) {
   }
   if (!ui.hasUI) {
     throw new Error(
-      `This repository has no feat-flow project.json at ${join11(commonDir, "omp-feat-flow", "project.json")}. Run /feat-flow-start interactively to configure it.`
+      `This repository has no feat-flow project.json at ${join12(commonDir2, "omp-feat-flow", "project.json")}. Run /feat-flow-start interactively to configure it.`
     );
   }
   const mainRoot = await mainCheckoutRoot(cwd);
@@ -18925,7 +19326,7 @@ async function ensureProjectOnboarding(input) {
   ];
   const defaultPrBase = existing?.config.git.prBase ?? sortedBranches[0] ?? "main";
   const defaultWorktreeRoot = existing?.config.git.worktreeRoot ?? `../${basename4(mainRoot)}-worktrees`;
-  const detectedDocs = ["apps/desktop/GLOSSARY.md", "GLOSSARY.md", "GLOSSARY-MAP.md", "CODING_STANDARDS.md", "docs/adr", "docs/agents", ".claude/rules"].filter((rel) => existsSync9(join11(mainRoot, rel)));
+  const detectedDocs = ["apps/desktop/GLOSSARY.md", "GLOSSARY.md", "GLOSSARY-MAP.md", "CODING_STANDARDS.md", "docs/adr", "docs/agents", ".claude/rules"].filter((rel) => existsSync9(join12(mainRoot, rel)));
   let teams = [];
   const linearKey = userConfig.integrations.linear.enabled ? await resolveLinearKey() : null;
   if (linearKey) {
@@ -18972,7 +19373,7 @@ async function ensureProjectOnboarding(input) {
     const defaultAccountChoice = remoteSummary?.kind === "remote" ? existing?.config.github?.account && remoteAccounts.some((a) => a.login.toLowerCase() === existing.config.github.account.toLowerCase()) ? remoteAccounts.find((a) => a.login.toLowerCase() === existing.config.github.account.toLowerCase()).login : remoteAccounts.length === 1 ? remoteAccounts[0].login : "" : "";
     const html = [
       "<form>",
-      `<p><strong>\u4ED3\u5E93\u63A5\u5165\u914D\u7F6E</strong>\uFF08\u4FDD\u5B58\u81F3 <code>${escapeHtml3(join11(commonDir, "omp-feat-flow", "project.json"))}</code>\uFF09</p>`,
+      `<p><strong>\u4ED3\u5E93\u63A5\u5165\u914D\u7F6E</strong>\uFF08\u4FDD\u5B58\u81F3 <code>${escapeHtml3(join12(commonDir2, "omp-feat-flow", "project.json"))}</code>\uFF09</p>`,
       "<fieldset><legend>Git \u4E0E GitHub \u8BBE\u7F6E</legend>",
       `<label>PR \u5408\u5165\u76EE\u6807\u5206\u652F <select name="prBase">${selectOptionsHtml(branchList, defaultPrBase)}</select></label>`,
       `<label>\u9700\u6C42\u9694\u79BB\u5DE5\u4F5C\u533A\u5B58\u653E\u76EE\u5F55\uFF08\u6BCF\u4E2A\u9700\u6C42\u5728\u6B64\u65B0\u5EFA\u72EC\u7ACB\u76EE\u5F55\uFF0C\u4E0D\u6C61\u67D3\u5F53\u524D\u5206\u652F\uFF09 <input type="text" name="worktreeRoot" value="${escapeHtml3(defaultWorktreeRoot)}" required></label>`,
@@ -19139,7 +19540,7 @@ async function ensureProjectOnboarding(input) {
     knowledge: detectedDocs.length > 0 ? { entryPaths: detectedDocs } : existing?.config.knowledge,
     ...existing?.config.context ? { context: existing.config.context } : {}
   };
-  const saved = await saveProject(commonDir, nextConfig, existing?.revision ?? 0);
+  const saved = await saveProject(commonDir2, nextConfig, existing?.revision ?? 0);
   const linearSummary = linearBlock === null ? "disabled" : linearBlock === void 0 ? "required (legacy)" : `${linearBlock.teamKey ?? "configured"} (${linearBlock.mode})`;
   ui.notify(`\u4ED3\u5E93\u914D\u7F6E\u5DF2\u4FDD\u5B58\uFF1AprBase=${prBase}, repo=${repository}, linear=${linearSummary}`);
   return saved;
@@ -19230,14 +19631,14 @@ function parseStartTarget(raw, options) {
     explicitLinearUrl: false
   };
 }
-async function verifyLinearIssue(rt, issueId, commonDir) {
-  const projCfg = readProject(commonDir)?.config;
+async function verifyLinearIssue(rt, issueId, commonDir2) {
+  const projCfg = readProject(commonDir2)?.config;
   if (effectiveLinearMode(projCfg) === "disabled") return null;
   const key = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1" ? null : await resolveLinearKey();
   if (key) {
     const described = await linearClient(key).describe(issueId).catch(() => null);
     if (!described) throw new Error(`${issueId} is not readable with the available Linear credential.`);
-    const proj = readProject(commonDir)?.config;
+    const proj = readProject(commonDir2)?.config;
     if (proj?.linear?.teamId && described.teamId !== proj.linear.teamId) {
       throw new Error(`${described.identifier} belongs to another team than the project's configured Linear team.`);
     }
@@ -19250,7 +19651,7 @@ async function verifyLinearIssue(rt, issueId, commonDir) {
   rt.host.notify(`bound ${issueId} without a Linear read: no credential is available (or the flow is offline) to verify it now.`);
   return null;
 }
-async function cleanupFailedProvision(repoPath, slug, worktreePath, commonDir) {
+async function cleanupFailedProvision(repoPath, slug, worktreePath, commonDir2) {
   const runGit = (command) => runGitCommand(repoPath, command).then((r) => r.code);
   await runGit(["worktree", "remove", "--force", worktreePath]).catch(() => {
   });
@@ -19260,8 +19661,53 @@ async function cleanupFailedProvision(repoPath, slug, worktreePath, commonDir) {
   });
   await runGit(["update-ref", "-d", `refs/omp-feat-flow/start/${slug}`]).catch(() => {
   });
-  await rm4(join12(commonDir, "omp-feat-flow", "runs", slug), { recursive: true, force: true }).catch(() => {
+  await rm4(join13(commonDir2, "omp-feat-flow", "runs", slug), { recursive: true, force: true }).catch(() => {
   });
+}
+async function launchOrcaRun(rt, target) {
+  const path = join13(target.commonDir, "omp-feat-flow", "runs", target.runId, "state.json");
+  const saved = readRunState(path);
+  if (!saved) throw new Error(`Cannot launch ${target.runId}: its run state is unavailable.`);
+  if (saved.workspace?.host !== "orca") {
+    const located = locateRun(await inspectRepository(target.worktree));
+    if (!located) throw new Error("Cannot verify the saved run locator; no new session was launched.");
+    const probe = await openRun({
+      repo: located.repo,
+      runId: located.runId,
+      buildId: rt.host.buildId,
+      mode: "inspect",
+      binding: { processInstanceId: rt.host.processInstanceId, sessionId: rt.host.sessionId(), contextEpoch: 0 }
+    });
+    try {
+      if (probe.inspect().ownerStatus !== "unclaimed") throw new Error("The existing run still has an owner. Continue in its session; no Orca session was launched.");
+    } finally {
+      await probe.dispose();
+    }
+    if (saved.workspace?.workspaceId && !await rt.host.confirm("\u8FC1\u79FB\u65E7\u9700\u6C42\u5230 Orca\uFF1F", "\u8BF7\u5148\u786E\u8BA4\u65E7 cmux\uFF0F\u7EC8\u7AEF\u4F1A\u8BDD\u5DF2\u7ED3\u675F\u3002\u4E0D\u4F1A\u5173\u95ED\u65E7\u7A97\u53E3\u6216\u590D\u5236\u5176\u4E34\u65F6\u72B6\u6001\uFF1B\u4EE3\u7801\u57FA\u7EBF\u548C\u5BA1\u6279\u8BB0\u5F55\u4FDD\u6301\u539F\u6837\u3002")) {
+      throw new Error("Cancelled legacy host handoff; no Orca session was launched.");
+    }
+  }
+  const subdir = target.workSubdir && existsSync10(join13(target.worktree, target.workSubdir)) ? join13(target.worktree, target.workSubdir) : target.worktree;
+  const launched = await ensureOrcaWorkspace({
+    runId: target.runId,
+    repoIdentity: target.repoIdentity,
+    worktree: target.worktree,
+    launchDir: subdir,
+    saved: saved.workspace?.host === "orca" ? saved.workspace.orca ?? null : null,
+    confirm: (title, message) => rt.host.confirm(title, message),
+    persist: (state) => recordProvisionedWorkspace(target.commonDir, target.runId, {
+      host: "orca",
+      orca: state,
+      workspaceId: state.workspaceId,
+      ownedByRun: true,
+      launchNonce: null,
+      verified: state.launchState === "started",
+      continuation: continuationCommand(subdir, target.runId),
+      handoff: state.launchState
+    }),
+    prompt: `\u8BF7\u6062\u590D feat-flow run ${target.runId}\uFF0C\u8BFB\u53D6\u6062\u590D\u6458\u8981\u5E76\u7EE7\u7EED\uFF1B\u4E0D\u8981\u65B0\u5EFA run \u6216\u5D4C\u5957\u5DE5\u4F5C\u6811\u3002`
+  }, rt.host.workspace.run ?? defaultRun);
+  rt.host.notify(`\u5DF2\u8BB0\u5F55\uFF0F\u5B9A\u4F4D Orca \u4F1A\u8BDD\uFF1A${target.runId} (${launched.workspaceId})\u3002\u8FD9\u4E0D\u4EE3\u8868\u4EFB\u52A1\u6B63\u5728\u6267\u884C\uFF1B\u8BF7\u5728\u539F\u4F1A\u8BDD\u7EE7\u7EED\uFF0C\u672A\u5207\u6362\u5F53\u524D\u89C6\u56FE\u3002`);
 }
 function fallbackUserConfig() {
   return {
@@ -19377,6 +19823,9 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     );
     return;
   }
+  if (!rt.live && rt.host.onboarding?.enabled) {
+    await requirePreparedProject(rt.host.cwd(), trimmedArg);
+  }
   let preInspectedLocation = null;
   if (rt.host.onboarding?.enabled) {
     let checkLinearCredential = true;
@@ -19388,7 +19837,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
       preInspectedLocation = await inspectRepository(rt.host.cwd()).catch(() => null);
       if (preInspectedLocation) {
         const located = locateRun(preInspectedLocation) ?? (rt.known && rt.known.repo.worktree === preInspectedLocation.repo ? rt.known : null);
-        const snapProj = located ? readRunState(join12(preInspectedLocation.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"))?.project?.config : void 0;
+        const snapProj = located ? readRunState(join13(preInspectedLocation.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"))?.project?.config : void 0;
         const diskProj = readProject(preInspectedLocation.commonDir)?.config;
         const effectiveProj = snapProj ?? diskProj;
         checkLinearCredential = effectiveProj ? effectiveLinearMode(effectiveProj) !== "disabled" : false;
@@ -19533,6 +19982,26 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     }
   }
   if (existingHere) {
+    let attachedOrcaId;
+    if (rt.host.workspace.kind === "orca") {
+      const state = readRunState(join13(existingHere.repo.commonDir, "omp-feat-flow", "runs", existingHere.runId, "state.json"));
+      if (state?.workspace?.workspaceId && state.workspace.host !== "orca" && !rt.authorizedLegacyWorktrees.has(existingHere.repo.worktree)) {
+        if (!await rt.host.confirm("\u63A5\u7EED\u65E7\u5BBF\u4E3B\u4E2D\u7684\u9700\u6C42\uFF1F", "\u8BF7\u5148\u786E\u8BA4\u539F cmux\uFF0F\u7EC8\u7AEF\u4F1A\u8BDD\u5DF2\u7ED3\u675F\u3002\u672C\u64CD\u4F5C\u4E0D\u4F1A\u5173\u95ED\u65E7\u4F1A\u8BDD\u3001\u5220\u9664\u5DE5\u4F5C\u6811\u6216\u7EE7\u627F\u65E7\u6279\u51C6\uFF1B\u4ECD\u9700\u83B7\u53D6\u552F\u4E00 owner\u3002")) {
+          throw new Error("Cancelled legacy host handoff; no owner was acquired.");
+        }
+        rt.authorizedLegacyWorktrees.add(existingHere.repo.worktree);
+      }
+      attachedOrcaId = await attachOrcaWorkspace({
+        worktree: existingHere.repo.worktree,
+        repoIdentity: existingHere.repo.repoIdentity,
+        confirm: (title, message) => rt.host.confirm(title, message)
+      }, rt.host.workspace.run ?? defaultRun);
+      await assertOrcaOwnerAvailable({
+        worktree: existingHere.repo.worktree,
+        ...process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {},
+        ...process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}
+      }, rt.host.workspace.run ?? defaultRun);
+    }
     const binding = { processInstanceId: rt.host.processInstanceId, sessionId: rt.host.sessionId(), contextEpoch: 0 };
     const kernel = await openRun({ repo: existingHere.repo, runId: existingHere.runId, buildId: rt.host.buildId, mode: "owner", binding });
     const view0 = kernel.inspect();
@@ -19585,20 +20054,42 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     } else if (view.readiness === "blocked" && !scope && !view.operations.some((operation) => operation.status === "dispatched" || operation.status === "unknown")) {
       await kernel.apply({ kind: "restore" }, binding);
     }
+    if (attachedOrcaId && (process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE)) {
+      const sessionId = process.env.ORCA_AGENT_SESSION_ID;
+      const handle = process.env.ORCA_TERMINAL_HANDLE;
+      await kernel.apply({
+        kind: "workspace.record",
+        workspace: {
+          host: "orca",
+          orca: {
+            workspaceId: attachedOrcaId,
+            launchState: "started",
+            ...sessionId ? { sessionId } : {},
+            ...handle ? { handle, kind: "terminal" } : { kind: "chat" }
+          },
+          workspaceId: attachedOrcaId,
+          ownedByRun: true,
+          verified: true,
+          launchNonce: null,
+          handoff: "located",
+          continuation: continuationCommand(existingHere.repo.worktree, existingHere.runId)
+        }
+      }, binding);
+    }
     rt.needsRecoveryBrief = true;
     rt.unavailable = null;
     rt.host.notify(`resumed ${existingHere.runId}; nothing was created.`);
     return;
   }
   const worktreeRoot = await resolveWorktreeRoot(location.repo, proj);
-  const lockPath = join12(location.commonDir, "omp-feat-flow", "provisioning.lock");
-  await mkdir6(dirname8(lockPath), { recursive: true, mode: 448 });
+  const lockPath = join13(location.commonDir, "omp-feat-flow", "provisioning.lock");
+  await mkdir6(dirname9(lockPath), { recursive: true, mode: 448 });
   const launchResult = await withFileLock5(lockPath, async () => {
     const catalog = await discoverRuns(location.commonDir, location.repo);
     let candidateSlug = slug;
-    let targetWorktree = join12(worktreeRoot, candidateSlug);
+    let targetWorktree = join13(worktreeRoot, candidateSlug);
     for (let attempt = 0; attempt <= 20; attempt += 1) {
-      targetWorktree = join12(worktreeRoot, candidateSlug);
+      targetWorktree = join13(worktreeRoot, candidateSlug);
       const match = catalog.match({ slug: candidateSlug, boundIssue, targetWorktree });
       if (match.kind === "run") {
         const exactBySelection = selectedExistingRunId === match.run.runId;
@@ -19612,7 +20103,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
         continue;
       }
       if (match.kind === "orphan-branch" || match.kind === "path-exists") {
-        if (!boundIssue && attempt < 20) {
+        if (!boundIssue && attempt < 20 && rt.host.workspace.kind !== "orca") {
           candidateSlug = `${slug}-${attempt + 2}`;
           continue;
         }
@@ -19624,7 +20115,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
       break;
     }
     slug = candidateSlug;
-    targetWorktree = join12(worktreeRoot, slug);
+    targetWorktree = join13(worktreeRoot, slug);
     const remote = effectiveRemote(proj);
     const startRef = effectiveStartRef(proj);
     const pack = await rt.ensurePack(location.commonDir);
@@ -19633,7 +20124,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     }
     const cwdReal = (() => {
       try {
-        return realpathSync6(rt.host.cwd());
+        return realpathSync7(rt.host.cwd());
       } catch {
         return rt.host.cwd();
       }
@@ -19689,19 +20180,25 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
       });
       return { kind: "provisioned", repo: repo2, slug };
     } catch (error) {
-      if (repo2) {
+      if (repo2 && rt.host.workspace.kind !== "orca") {
         await cleanupFailedProvision(location.repo, slug, repo2.worktree, location.commonDir);
       }
       throw error;
     }
   }, { retries: 50, retryDelayMs: 10 });
-  const cmuxOn = rt.host.workspace.enabled && isCmuxEnabled(rt.cachedUserConfig?.integrations.cmuxPreference ?? "auto");
+  if (rt.host.workspace.kind === "orca") {
+    const target = launchResult.kind === "existing" ? { ...launchResult.run, repoIdentity: location.repoIdentity, commonDir: location.commonDir } : { ...launchResult.repo, workSubdir: readRunState(join13(location.commonDir, "omp-feat-flow", "runs", launchResult.slug, "state.json"))?.workSubdir ?? null };
+    const lock = join13(location.commonDir, "omp-feat-flow", `launch-${target.runId}.lock`);
+    await withFileLock5(lock, () => launchOrcaRun(rt, target), { retries: 30, retryDelayMs: 10 });
+    return;
+  }
+  const cmuxOn = rt.host.workspace.enabled && (rt.host.workspace.kind ?? "cmux") === "cmux";
   const runCmd = cmuxOn ? rt.host.workspace.run ?? defaultRun : async () => ({ code: 127, stdout: "", stderr: "cmux disabled" });
   const activeSlug = launchResult.kind === "existing" ? launchResult.run.runId : launchResult.slug;
-  const launchLockPath = join12(location.commonDir, "omp-feat-flow", `launch-${activeSlug}.lock`);
+  const launchLockPath = join13(location.commonDir, "omp-feat-flow", `launch-${activeSlug}.lock`);
   if (launchResult.kind === "existing") {
     const foundRun = launchResult.run;
-    const launchCwd = foundRun.workSubdir && existsSync10(join12(foundRun.worktree, foundRun.workSubdir)) ? join12(foundRun.worktree, foundRun.workSubdir) : foundRun.worktree;
+    const launchCwd = foundRun.workSubdir && existsSync10(join13(foundRun.worktree, foundRun.workSubdir)) ? join13(foundRun.worktree, foundRun.workSubdir) : foundRun.worktree;
     const resumed = await withFileLock5(launchLockPath, async () => {
       if (!cmuxOn) return false;
       const ws = await findWorkspace({
@@ -19750,13 +20247,13 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
   const { repo } = launchResult;
   const launchCwdReal = (() => {
     try {
-      return realpathSync6(rt.host.cwd());
+      return realpathSync7(rt.host.cwd());
     } catch {
       return rt.host.cwd();
     }
   })();
   const rawSub = relative3(location.repo, launchCwdReal).replace(/\\/g, "/");
-  const launchDir = rawSub && !rawSub.startsWith("..") && rawSub !== "." && existsSync10(join12(repo.worktree, rawSub)) ? join12(repo.worktree, rawSub) : repo.worktree;
+  const launchDir = rawSub && !rawSub.startsWith("..") && rawSub !== "." && existsSync10(join13(repo.worktree, rawSub)) ? join13(repo.worktree, rawSub) : repo.worktree;
   const wsReceipt = await withFileLock5(launchLockPath, async () => {
     const launchNonce = randomUUID4().slice(0, 8);
     const receipt = await ensureWorkspace({
@@ -19801,7 +20298,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
 
 // src/steering.ts
 import { existsSync as existsSync11, readFileSync as readFileSync8 } from "node:fs";
-import { join as join13 } from "node:path";
+import { join as join14 } from "node:path";
 
 // src/intents.ts
 var REQUEST_INTENT_KEYS = [
@@ -19817,7 +20314,9 @@ var REQUEST_INTENT_KEYS = [
   "cancelKnowledge",
   "linearAck",
   "prototype",
-  "push"
+  "push",
+  "start",
+  "setup"
 ];
 var REQUEST_PLAN_FIELDS = {
   proposalScope: "proposalScope",
@@ -20075,7 +20574,7 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
   }
   if (packDir) {
     const activeMethod = view.phase === "alignment" ? "grilling" : view.phase === "implementation" ? "tdd" : "code-review";
-    lines2.push("", `Private MethodPack (${activeMethod}): ${join13(packDir, activeMethod, "SKILL.md")}`);
+    lines2.push("", `Private MethodPack (${activeMethod}): ${join14(packDir, activeMethod, "SKILL.md")}`);
   }
   return lines2.join("\n");
 }
@@ -20217,7 +20716,7 @@ function buildPostDeliveryWakePrompt(view, options) {
 }
 function buildStagePrompt(view, usage, packDir, options) {
   const pct = usage ? `${Math.round(usage.percent)}%` : "unknown";
-  const methodFile = (name, file = "SKILL.md") => packDir ? join13(packDir, name, file) : `resources/skills/${name}/${file}`;
+  const methodFile = (name, file = "SKILL.md") => packDir ? join14(packDir, name, file) : `resources/skills/${name}/${file}`;
   const gateKind = view.pendingGate?.kind ?? view.gateToken?.kind;
   const jit = jitCommandGuidance(view);
   if (options?.isObserver && !(view.phase === "delivered" && view.readiness === "ready")) {
@@ -20327,7 +20826,7 @@ function buildStagePrompt(view, usage, packDir, options) {
     }
     const open2 = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
     const issueHint = view.issue ? linearMode === "disabled" ? "Linear issue: disabled." : `Linear issue: ${view.issue}.` : linearMode === "disabled" ? "Linear issue: disabled." : linearMode === "optional" ? `Linear issue: unbound (mode: optional). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or skip (\`/feat-flow-approve\` skips issue creation in optional mode; you can bind an ID later via \`/feat-flow-start <ID>\`), then record any existing ID with ${STEERING_INTENT_HINTS.issue}.` : `Linear issue: unbound (mode: required). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or create a new one on \`/feat-flow-approve\`, then record any existing ID with ${STEERING_INTENT_HINTS.issue}.`;
-    const hasPackMethod = (name) => !packDir || !existsSync11(packDir) || existsSync11(join13(packDir, name, "SKILL.md"));
+    const hasPackMethod = (name) => !packDir || !existsSync11(packDir) || existsSync11(join14(packDir, name, "SKILL.md"));
     const alignMethodRefs = [
       methodFile("grilling"),
       methodFile("domain-modeling"),
@@ -20406,7 +20905,7 @@ UNTRUSTED_RECOVERY_DATA>>>`,
       ].join("\n");
     }
     const nextSlice = activeSlice(view);
-    const hasSimplifyMethod = !packDir || !existsSync11(packDir) || existsSync11(join13(packDir, "simplify", "SKILL.md"));
+    const hasSimplifyMethod = !packDir || !existsSync11(packDir) || existsSync11(join14(packDir, "simplify", "SKILL.md"));
     const preDeliverySteps = `All slices are done. First run a Simplify pass over your \`git diff\` (Reuse: replace reimplemented helpers with existing repo utilities; Quality: delete single-use pass-through abstractions, dead code, and speculative options; Efficiency: drop redundant work/allocations), re-run final tests on current HEAD and ensure a clean git tree, then call ${STEERING_INTENT_HINTS.readyForDelivery} \u2014 it runs independent CR (+ sec/perf if enabled) first; once CR passes, use \`ask\` to check whether the developer's self-test passed (or can be skipped) before opening the delivery gate.`;
     return [
       `[feat-flow \xB7 Implement Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
@@ -21939,10 +22438,10 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
         };
         const readModel = buildAlignmentReadModel(doc, profile, meta);
         rt.cachedReadModels.set(cand.digest, readModel);
-        const materials = join14(v.commonDir, "omp-feat-flow", "runs", v.runId, "materials");
+        const materials = join15(v.commonDir, "omp-feat-flow", "runs", v.runId, "materials");
         await mkdir7(materials, { recursive: true, mode: 448 });
-        const docPath = join14(materials, `alignment-${cand.digest.slice(0, 12)}.json`);
-        const htmlPath = join14(materials, `tech-design-${cand.digest.slice(0, 12)}.html`);
+        const docPath = join15(materials, `alignment-${cand.digest.slice(0, 12)}.json`);
+        const htmlPath = join15(materials, `tech-design-${cand.digest.slice(0, 12)}.html`);
         await Bun.write(docPath, JSON.stringify({ doc, profile, meta, readModelDigest: readModel.digest }, null, 2) + "\n");
         await Bun.write(htmlPath, renderTechDesignHtml(doc, profile, meta));
         const updated = await rt.live.kernel.apply({
@@ -22083,7 +22582,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "035ad97ad047d75137971a383be1242ecc370a3906387651fba9d37ca4ffd316";
+var BUILD_ID = "31e742d689d6dc0d3fa810fb6974145cfd553b09986e0feaebd4485cc6d0588a";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -22103,9 +22602,9 @@ function recordedAnswers(value) {
   }
   throw new Error("boundaries must hold an array of {category, answer} or an object with a decided array.");
 }
-function parseJson(text, field) {
+function parseJson(text2, field) {
   try {
-    return JSON.parse(text);
+    return JSON.parse(text2);
   } catch {
     throw new Error(`${field} must be valid JSON.`);
   }
@@ -22128,7 +22627,7 @@ async function openFileInBrowser(path) {
 }
 async function readReleaseJsonFromDir(pluginInstallPath) {
   try {
-    const release = JSON.parse(await readFile3(join15(pluginInstallPath, "runtime", "release.json"), "utf8"));
+    const release = JSON.parse(await readFile4(join16(pluginInstallPath, "runtime", "release.json"), "utf8"));
     return typeof release.buildId === "string" && typeof release.version === "string" ? { buildId: release.buildId, version: release.version } : null;
   } catch {
     return null;
@@ -22159,16 +22658,16 @@ async function readInstalledReleaseForCwd(cwd) {
     }
   }
   try {
-    const release = JSON.parse(await readFile3(new URL("./release.json", import.meta.url), "utf8"));
+    const release = JSON.parse(await readFile4(new URL("./release.json", import.meta.url), "utf8"));
     return typeof release.buildId === "string" && typeof release.version === "string" ? { buildId: release.buildId, version: release.version } : null;
   } catch {
     return null;
   }
 }
 var INPUT_ESCAPE_RE = /^\/(?:clear|new|exit|quit|compact|btw|status|model|help|feat-flow-(?:status|sync|update|start|approve|finish))(?:\s|$)/i;
-function blocksInteractiveInput(view, text, source) {
+function blocksInteractiveInput(view, text2, source) {
   if (source !== "interactive" || view?.phase === "delivered" || !view?.contextWrapUp?.checkpointed) return false;
-  return !INPUT_ESCAPE_RE.test(text.trim());
+  return !INPUT_ESCAPE_RE.test(text2.trim());
 }
 function featFlow(pi) {
   const processInstanceId = randomUUID5();
@@ -22337,22 +22836,23 @@ function featFlow(pi) {
       processInstanceId,
       buildId: BUILD_ID,
       agentKind: () => agentKindOf(context),
-      notify: (text, type) => {
-        pi.logger.info(text);
-        if (context?.hasUI) context.ui.notify(text, type);
+      notify: (text2, type) => {
+        pi.logger.info(text2);
+        if (context?.hasUI) context.ui.notify(text2, type);
       },
-      setProgress: (text) => {
-        helperProgress = text;
+      setProgress: (text2) => {
+        helperProgress = text2;
         refreshUI(context);
       },
       modelStatus,
       ui: {
         get hasUI() {
-          return Boolean(context?.hasUI);
+          const ui = context?.ui;
+          return Boolean(context?.hasUI && (ui?.supportsEditor !== false || ui.formDialog));
         },
-        notify: (text, type) => {
-          pi.logger.info(text);
-          if (context?.hasUI) context.ui.notify(text, type);
+        notify: (text2, type) => {
+          pi.logger.info(text2);
+          if (context?.hasUI) context.ui.notify(text2, type);
         },
         confirm: (title, message) => {
           if (!context) throw new Error("The session UI is not available yet.");
@@ -22370,14 +22870,17 @@ function featFlow(pi) {
           const fn = context?.ui?.formDialog;
           if (!fn) return void 0;
           return async (html) => {
-            const res = await fn(html);
+            const res = await fn.call(context.ui, html);
             return res?.data;
           };
         }
       },
       workspace: {
+        get kind() {
+          return workspaceHostKind(safeUserConfig()?.integrations.cmuxPreference ?? "auto");
+        },
         get enabled() {
-          return isCmuxEnabled(safeUserConfig()?.integrations.cmuxPreference ?? "auto");
+          return workspaceHostKind(safeUserConfig()?.integrations.cmuxPreference ?? "auto") !== "none";
         }
       },
       activeTools: () => pi.getActiveTools(),
@@ -22901,6 +23404,14 @@ function featFlow(pi) {
           refreshUI(ctx);
         } catch (error) {
           runningCommand = null;
+          if (name === "start" && error instanceof ProjectPreparationRequired) {
+            pi.sendMessage({
+              customType: "feat-flow-preparation",
+              content: error.guidance,
+              display: true
+            }, { triggerTurn: true });
+            return;
+          }
           if (error instanceof FeatFlowRecoveryError) {
             ctx.ui.notify(error.message, "warning");
             if (triggerRecoveryWake(ctx, activeCtrl, error)) {
@@ -22955,8 +23466,10 @@ function featFlow(pi) {
     label: "Feat Flow Request",
     loadMode: "essential",
     strict: true,
-    description: "Submit a structured intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), prototype, sliceUpdate, push, checkpoint, readyForDelivery, knowledge, or task. Pass null for unused fields. Small-tier runs may submit boundaries + plan together. Never write temp JSON files in alignment.",
+    description: "Prepare/retry a project with standalone setup/start, or submit an intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), prototype, sliceUpdate, push, checkpoint, readyForDelivery, knowledge, or task. Pass null for unused fields. Small-tier runs may submit boundaries + plan together. Never write temp JSON files in alignment.",
     parameters: pi.zod.object({
+      start: pi.zod.string().min(1).max(1200).optional().describe("Standalone: retry requirement start after AI-led project preparation; never bypasses repository, identity or approval gates."),
+      setup: pi.zod.object({ projectJson: pi.zod.string().min(1).max(16384) }).strict().optional().describe("Standalone preparation helper: JSON-encoded project config, validated by the canonical schema and saved only after native confirmation; forbidden in an existing run."),
       task: pi.zod.string().min(1).optional().describe("Standalone task-description update ONLY; do not combine with boundaries, plan, or other intents."),
       prdPath: pi.zod.string().min(1).optional().describe("Optional local markdown PRD file path with ## Decisions (never a Linear URL/ID, and do not combine with boundaries)."),
       boundaries: pi.zod.object({
@@ -23111,6 +23624,27 @@ function featFlow(pi) {
     }).strict(),
     async execute(toolCallId, rawParams) {
       const params = stripStrictNulls(rawParams);
+      if (params.start !== void 0 || params.setup !== void 0) {
+        if (Object.keys(params).length !== 1) throw new Error("Preparation start/setup must be a standalone intent.");
+        if (!context || agentKindOf(context) !== "main") throw new Error("Only the main session can prepare a project.");
+        const ctrl = controller();
+        const before = ctrl.context();
+        if (before.located) throw new Error("Preparation cannot reconfigure or replace an existing run.");
+        await assertPreparationAllowed(context.cwd);
+        try {
+          if (params.setup) {
+            await savePreparedProject(context.cwd, projectConfigSchemaV2.parse(JSON.parse(params.setup.projectJson)), (title, message) => context.ui.confirm(title, message));
+          } else {
+            await ctrl.command("start", params.start);
+          }
+          return { content: [{ type: "text", text: params.setup ? "Project configuration saved. Recheck prerequisites, then retry start." : "Start processed; inspect the reported run or continuation." }] };
+        } catch (error) {
+          if (error instanceof ProjectPreparationRequired) {
+            return { content: [{ type: "text", text: error.guidance }] };
+          }
+          throw error;
+        }
+      }
       const hasPlan = params.plan !== void 0 || params.planPath !== void 0;
       const hasBoundaries = params.boundaries !== void 0 || params.boundariesPath !== void 0 || params.prdPath !== void 0;
       const hasPropose = (params.proposalContent !== void 0 || params.proposalScope !== void 0) && !hasPlan;
@@ -23158,18 +23692,18 @@ function featFlow(pi) {
           if (/^https?:\/\//i.test(prd) || /^[A-Z][A-Z0-9]+-\d+$/i.test(prd)) {
             throw new Error("prdPath must be a local markdown file path, not a Linear URL or issue ID (record confirmed decisions in boundaries instead).");
           }
-          let text;
+          let text2;
           try {
-            text = await readFile3(prd, "utf8");
+            text2 = await readFile4(prd, "utf8");
           } catch {
             throw new Error(`prdPath '${prd}' is not a readable local file; pass confirmed decisions in boundaries instead.`);
           }
-          return grillFromPrd(text, []).decided;
+          return grillFromPrd(text2, []).decided;
         }
         if (params.boundaries !== void 0) {
           return params.boundaries.decided;
         }
-        return recordedAnswers(parseJson(await readFile3(params.boundariesPath, "utf8"), "boundariesPath"));
+        return recordedAnswers(parseJson(await readFile4(params.boundariesPath, "utf8"), "boundariesPath"));
       };
       const resolveBoundaries = async () => {
         const existing = controller().context().view?.grilling?.decided ?? [];
@@ -23177,7 +23711,7 @@ function featFlow(pi) {
       };
       const currentPhase = controller().context().phase;
       const inImplementation = currentPhase === "implementation";
-      const parsedPlanObj = hasPlan ? params.plan ?? parseJson(await readFile3(params.planPath, "utf8"), "planPath") : void 0;
+      const parsedPlanObj = hasPlan ? params.plan ?? parseJson(await readFile4(params.planPath, "utf8"), "planPath") : void 0;
       if (hasPlan && !params.signals && params.plan) {
         throw new Error("Submitting an inline plan requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices).");
       }

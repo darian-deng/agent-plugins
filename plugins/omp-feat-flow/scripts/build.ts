@@ -68,7 +68,7 @@ const release = {
 	bundleSha256: createHash("sha256").update(bytes).digest("hex"),
 	tools: { esbuild: esbuildVersion, bun: Bun.version, sdk: sdkVersion },
 	// Executable resources stay out of the manifest; only identities and facts are recorded.
-	capabilities: ["commands", "tool-call-admission", "request-outbox", "workspace", "sync", "delivery", "onboarding", "tech-design"],
+	capabilities: ["commands", "tool-call-admission", "request-outbox", "workspace", "orca-workspace", "project-preparation", "sync", "delivery", "onboarding", "tech-design"],
 };
 await writeFile(join(outdir, "release.json"), JSON.stringify(release, null, 2) + "\n");
 for (const output of result.outputFiles ?? []) void output;

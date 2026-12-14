@@ -5,8 +5,32 @@ import {
 	findWorkspace,
 	ownershipMarker,
 	selectWorkspace,
+	workspaceHostKind,
 	type Run,
 } from "../../src/workspace";
+
+test("actual Orca host wins over inherited cmux, with an explicit host-off escape", () => {
+	const names = ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE", "CMUX_WORKSPACE_ID", "OMP_FEAT_FLOW_CMUX", "OMP_FEAT_FLOW_WORKSPACE_HOST"];
+	const saved = Object.fromEntries(names.map(name => [name, process.env[name]]));
+	try {
+		for (const name of names) delete process.env[name];
+		expect(workspaceHostKind()).toBe("none");
+		process.env.CMUX_WORKSPACE_ID = "legacy";
+		expect(workspaceHostKind()).toBe("cmux");
+		process.env.ORCA_AGENT_SESSION_ID = "actual";
+		expect(workspaceHostKind()).toBe("orca");
+		process.env.OMP_FEAT_FLOW_WORKSPACE_HOST = "none";
+		expect(workspaceHostKind()).toBe("none");
+		delete process.env.OMP_FEAT_FLOW_WORKSPACE_HOST;
+		process.env.OMP_FEAT_FLOW_CMUX = "0";
+		expect(workspaceHostKind()).toBe("none");
+	} finally {
+		for (const name of names) {
+			if (saved[name] === undefined) delete process.env[name];
+			else process.env[name] = saved[name];
+		}
+	}
+});
 
 const request = {
 	runId: "desk-1",

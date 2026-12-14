@@ -11,7 +11,8 @@ import {
 	readInstalledPluginsRegistry,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/registry";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import { readUserConfigSafe, type RoleEffort, type UserConfigV1 } from "./config";
+import { projectConfigSchemaV2, readUserConfigSafe, type RoleEffort, type UserConfigV1 } from "./config";
+import { assertPreparationAllowed, ProjectPreparationRequired, savePreparedProject } from "./preparation";
 import { createFlow, effectOf, FeatFlowRecoveryError, flowCommandDescription, READ_ONLY_SUBAGENTS, recoveryReceipt, type FlowController, type ModelStatus, type RecoveryWakeKind } from "./flow";
 import { grillFromPrd, mergeBoundaryDecisions, type BoundaryDecision } from "./grilling";
 import { countProvidedIntents, isAllowedIntentCombination } from "./intents";
@@ -21,7 +22,7 @@ import { prototypeActionSchema } from "./prototype";
 import type { FlowRequestIntent } from "./run";
 import { buildPostDeliveryWakePrompt } from "./steering";
 import { stripStrictNulls } from "./strict-params";
-import { isCmuxEnabled } from "./workspace";
+import { workspaceHostKind } from "./workspace";
 
 const BUILD_ID = process.env.OMP_FEAT_FLOW_BUILD_ID ?? "unknown";
 
@@ -339,7 +340,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 			},
 			modelStatus,
 			ui: {
-				get hasUI() { return Boolean(context?.hasUI); },
+				get hasUI() {
+					const ui = context?.ui as (ExtensionContext["ui"] & { supportsEditor?: boolean }) | undefined;
+					return Boolean(context?.hasUI && (ui?.supportsEditor !== false || ui.formDialog));
+				},
 				notify: (text, type) => {
 					pi.logger.info(text);
 					if (context?.hasUI) context.ui.notify(text, type);
@@ -360,14 +364,17 @@ export default function featFlow(pi: ExtensionAPI): void {
 					const fn = context?.ui?.formDialog;
 					if (!fn) return undefined;
 					return async (html: string) => {
-						const res = await fn(html);
+						const res = await fn.call(context!.ui, html);
 						return res?.data;
 					};
 				},
 			},
 			workspace: {
+				get kind() {
+					return workspaceHostKind(safeUserConfig()?.integrations.cmuxPreference ?? "auto");
+				},
 				get enabled() {
-					return isCmuxEnabled(safeUserConfig()?.integrations.cmuxPreference ?? "auto");
+					return workspaceHostKind(safeUserConfig()?.integrations.cmuxPreference ?? "auto") !== "none";
 				},
 			},
 			activeTools: () => pi.getActiveTools(),
@@ -996,6 +1003,14 @@ export default function featFlow(pi: ExtensionAPI): void {
 					refreshUI(ctx);
 				} catch (error) {
 					runningCommand = null;
+					if (name === "start" && error instanceof ProjectPreparationRequired) {
+						pi.sendMessage({
+							customType: "feat-flow-preparation",
+							content: error.guidance,
+							display: true,
+						}, { triggerTurn: true });
+						return;
+					}
 					if (error instanceof FeatFlowRecoveryError) {
 						ctx.ui.notify(error.message, "warning");
 						if (triggerRecoveryWake(ctx, activeCtrl, error)) {
@@ -1042,9 +1057,11 @@ export default function featFlow(pi: ExtensionAPI): void {
 		label: "Feat Flow Request",
 		loadMode: "essential",
 		strict: true,
-		description: "Submit a structured intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), prototype, sliceUpdate, push, checkpoint, readyForDelivery, knowledge, or task. "
+		description: "Prepare/retry a project with standalone setup/start, or submit an intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), prototype, sliceUpdate, push, checkpoint, readyForDelivery, knowledge, or task. "
 			+ "Pass null for unused fields. Small-tier runs may submit boundaries + plan together. Never write temp JSON files in alignment.",
 		parameters: pi.zod.object({
+			start: pi.zod.string().min(1).max(1200).optional().describe("Standalone: retry requirement start after AI-led project preparation; never bypasses repository, identity or approval gates."),
+			setup: pi.zod.object({ projectJson: pi.zod.string().min(1).max(16384) }).strict().optional().describe("Standalone preparation helper: JSON-encoded project config, validated by the canonical schema and saved only after native confirmation; forbidden in an existing run."),
 			task: pi.zod.string().min(1).optional().describe("Standalone task-description update ONLY; do not combine with boundaries, plan, or other intents."),
 			prdPath: pi.zod.string().min(1).optional().describe("Optional local markdown PRD file path with ## Decisions (never a Linear URL/ID, and do not combine with boundaries)."),
 			boundaries: pi.zod.object({
@@ -1210,6 +1227,27 @@ export default function featFlow(pi: ExtensionAPI): void {
 		}).strict(),
 		async execute(toolCallId, rawParams) {
 			const params = stripStrictNulls(rawParams) as typeof rawParams;
+			if (params.start !== undefined || params.setup !== undefined) {
+				if (Object.keys(params).length !== 1) throw new Error("Preparation start/setup must be a standalone intent.");
+				if (!context || agentKindOf(context) !== "main") throw new Error("Only the main session can prepare a project.");
+				const ctrl = controller();
+				const before = ctrl.context();
+				if (before.located) throw new Error("Preparation cannot reconfigure or replace an existing run.");
+				await assertPreparationAllowed(context.cwd);
+				try {
+					if (params.setup) {
+						await savePreparedProject(context.cwd, projectConfigSchemaV2.parse(JSON.parse(params.setup.projectJson)), (title, message) => context!.ui.confirm(title, message));
+					} else {
+						await ctrl.command("start", params.start!);
+					}
+					return { content: [{ type: "text", text: params.setup ? "Project configuration saved. Recheck prerequisites, then retry start." : "Start processed; inspect the reported run or continuation." }] };
+				} catch (error) {
+					if (error instanceof ProjectPreparationRequired) {
+						return { content: [{ type: "text", text: error.guidance }] };
+					}
+					throw error;
+				}
+			}
 			const hasPlan = params.plan !== undefined || params.planPath !== undefined;
 			const hasBoundaries = params.boundaries !== undefined || params.boundariesPath !== undefined || params.prdPath !== undefined;
 			const hasPropose = (params.proposalContent !== undefined || params.proposalScope !== undefined) && !hasPlan;

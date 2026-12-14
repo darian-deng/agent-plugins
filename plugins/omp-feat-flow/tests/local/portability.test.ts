@@ -1550,7 +1550,7 @@ exit 1
 			.rejects.toThrow(/unauthenticated:.*linearMissing: false/);
 		expect((await Bun.file(secLogPath).text()).trim()).toBe("");
 
-		// 3) New unconfigured repo onboarding (GitHub-only default) does not fail drift or wipe global linear.enabled=true
+		// 3) New repositories now enter AI preparation without touching company integration or writing config.
 		const unconfiguredFx = await gitFixture();
 		fixtures.push(unconfiguredFx);
 		await git(unconfiguredFx.seed, ["push", "origin", "main:staging"]);
@@ -1574,8 +1574,10 @@ exit 1
 		}));
 		flows.push(newRepoFlow);
 		await newRepoFlow.lifecycle({ type: "session_start" });
-		await newRepoFlow.command("start", "brand new personal task");
-		expect(readProject(unconfiguredLoc.commonDir)?.config.linear).toBeNull();
+		await expect(newRepoFlow.command("start", "brand new personal task")).rejects.toThrow("project.json");
+		expect(readProject(unconfiguredLoc.commonDir)).toBeNull();
+		expect((await discoverRuns(unconfiguredLoc.commonDir, unconfiguredFx.source)).runs).toHaveLength(0);
+		expect((await Bun.file(secLogPath).text()).trim()).toBe("");
 		expect(readUserConfig(userCfgPath)?.integrations.linear.enabled).toBe(true);
 
 		// 4) Configured required repo in noUI mode STILL enforces Linear credential drift (probes keychain and fails)

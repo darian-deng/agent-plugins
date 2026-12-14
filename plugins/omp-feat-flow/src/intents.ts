@@ -17,6 +17,8 @@ export const REQUEST_INTENT_KEYS = [
 	"linearAck",
 	"prototype",
 	"push",
+	"start",
+	"setup",
 ] as const;
 export type RequestIntentKey = typeof REQUEST_INTENT_KEYS[number];
 

@@ -16,6 +16,7 @@ import { parseArchCheckVerdict, parseReviewVerdict } from "./questions";
 import { reconcileInterruptedSync } from "./reconcile";
 import type { DeliveryReceiptState, RunView } from "./run";
 import { closeWorkspace, defaultRun } from "./workspace";
+import { closeOrcaSession } from "./workspace-orca";
 function buildSpecContextForReview(view: RunView): string {
 	const lines: string[] = [];
 	const revisions = view.boundaryRevisions ?? [];
@@ -1898,15 +1899,31 @@ export async function executeFinishClose(rt: FlowRuntime): Promise<void> {
 	}
 	const owned = view.workspace;
 	if (!owned?.workspaceId || !owned.ownedByRun) {
-		rt.host.notify(`${view.runId} 已交付，当前没有需要关闭的托管 cmux 工作区。`);
+		rt.host.notify(`${view.runId} 已交付，当前没有需要关闭的托管会话。`);
 		return;
 	}
-	const runCmd = rt.host.workspace.enabled ? rt.host.workspace.run ?? defaultRun : async () => ({ code: 127, stdout: "", stderr: "cmux disabled" });
+	const runCmd = rt.host.workspace.run ?? defaultRun;
+	if (owned.host === "orca") {
+		const closed = owned.orca && await closeOrcaSession({
+			worktree: view.worktree, saved: owned.orca,
+			...(process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {}),
+			...(process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}),
+		}, runCmd);
+		if (!closed) {
+			rt.host.notify("保留 Orca 工作区和会话记录：当前会话、其他用户会话或未核实结果不能自动关闭。请使用 Orca 的会话管理；不会删除 checkout。", "warning");
+			return;
+		}
+	} else {
+		if (rt.host.workspace.kind === "orca") {
+			throw new Error("This run records a legacy cmux workspace. It will not be closed from Orca.");
+		}
+		const closed = await closeWorkspace(owned.workspaceId, runCmd);
+		if (!closed) {
+			rt.host.notify(`workspace ${owned.workspaceId} close failed; its record is retained.`, "warning");
+			return;
+		}
+	}
 	await rt.live.kernel.apply({ kind: "workspace.record", workspace: null }, rt.live.binding);
 	await rt.live.kernel.dispose({ clean: true });
 	rt.live = null;
-	const closed = await closeWorkspace(owned.workspaceId, runCmd);
-	if (!closed) {
-		rt.host.notify(`workspace ${owned.workspaceId} close returned non-zero; state already cleared.`, "warning");
-	}
 }

@@ -58,8 +58,21 @@ export function continuationCommand(worktree: string, _runId: string): string {
 	return `cd ${shellQuote(worktree)} && omp`;
 }
 
+export type WorkspaceHostKind = "orca" | "cmux" | "none";
+
+export function workspaceHostKind(preference: "auto" | "enabled" | "disabled" = "auto"): WorkspaceHostKind {
+	const explicit = process.env.OMP_FEAT_FLOW_WORKSPACE_HOST;
+	if (explicit === "none" || process.env.OMP_FEAT_FLOW_CMUX === "0") return "none";
+	if (process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE) return "orca";
+	if (explicit === "orca") return "orca";
+	return isCmuxEnabled(preference) ? "cmux" : "none";
+}
+
 export const defaultRun: Run = async (command, args) => {
-	const child = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe" });
+	const env = workspaceHostKind() === "orca"
+		? Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("CMUX_")))
+		: process.env;
+	const child = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe", env });
 	let timedOut = false;
 	const timer = setTimeout(() => { timedOut = true; child.kill(); }, 15_000);
 	const [stdout, stderr, code] = await Promise.all([

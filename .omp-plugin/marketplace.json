@@ -2,7 +2,7 @@
   "name": "darian-omp-plugins",
   "owner": { "name": "darian-deng" },
   "plugins": [
-    { "name": "omp-feat-flow", "source": "./plugins/omp-feat-flow", "version": "0.5.1",
-      "description": "GitHub PR delivery with optional Linear and human-selected, isolated UI prototypes." }
+    { "name": "omp-feat-flow", "source": "./plugins/omp-feat-flow", "version": "0.6.0",
+      "description": "AI-led project preparation and guarded GitHub PR delivery in Orca, cmux or a plain terminal." }
   ]
 }

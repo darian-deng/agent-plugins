@@ -1,9 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { saveProject } from "../../src/config";
-import { inspectRepository } from "../../src/git";
+import { inspectRepository, prepare } from "../../src/git";
+import { provisionRun } from "../../src/run";
 import featFlow, { blocksInteractiveInput } from "../../src/index";
 import { git, gitFixture, type GitFixture } from "../support/git-fixture";
 
@@ -63,6 +65,46 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
 		...overrides,
 	};
 }
+
+test("empty-folder start wakes AI preparation without initializing Git or creating a run", async () => {
+	const cwd = await mkdtemp(join(tmpdir(), "flow-empty-start-"));
+	const old = process.env.OMP_FEAT_FLOW_SKIP_USER_ONBOARDING;
+	delete process.env.OMP_FEAT_FLOW_SKIP_USER_ONBOARDING;
+	try {
+		const { commands, sentMessages } = createFakePi();
+		await commands.get("feat-flow-start")!.handler("Build my new app", makeCtx({ cwd }));
+		const message = sentMessages.find(item => item.msg.customType === "feat-flow-preparation");
+		expect(message?.msg.content).toContain("Build my new app");
+		expect(message?.options?.triggerTurn).toBe(true);
+		expect(await readdir(cwd)).toEqual([]);
+	} finally {
+		if (old === undefined) delete process.env.OMP_FEAT_FLOW_SKIP_USER_ONBOARDING;
+		else process.env.OMP_FEAT_FLOW_SKIP_USER_ONBOARDING = old;
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("standalone preparation start cannot create a new run from a read-only parent context", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const parent = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main", runId: "parent-prep", branch: "feat/parent-prep", worktree: join(fixture.root, "parent") });
+	await provisionRun({ repo: parent, runId: parent.runId, buildId: "parent-test" });
+	const child = join(fixture.root, "child");
+	await git(fixture.source, ["worktree", "add", "--detach", child, "HEAD"]);
+	const location = await inspectRepository(child);
+	await writeFile(join(location.worktreeGitDir, "omp-feat-flow-parent.json"), JSON.stringify({
+		schemaVersion: 1, parentRunId: parent.runId, commonDir: parent.commonDir,
+	}));
+	const fake = createFakePi();
+	await fake.commands.get("feat-flow-status")!.handler("", makeCtx({ cwd: child }));
+	const before = await git(fixture.source, ["worktree", "list", "--porcelain"]);
+	await expect(fake.toolDef.execute("parent-start", { start: "must not start" })).rejects.toThrow(/run.*配置/);
+	expect(await git(fixture.source, ["worktree", "list", "--porcelain"])).toBe(before);
+});
+
+test("preparation tool rejects mixed intents without writing files", async () => {
+	const fake = createFakePi();
+	await expect(fake.toolDef.execute("mixed", { start: "new app", task: "mutate" })).rejects.toThrow("standalone");
+});
 
 test("extension registers expected commands (no feat-flow-continue) and isolates subagents", async () => {
 	const { commands, handlers } = createFakePi();
