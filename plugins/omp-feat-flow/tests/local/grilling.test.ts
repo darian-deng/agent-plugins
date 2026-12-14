@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { BOUNDARY_CATEGORIES, grillFromConversation, grillFromPrd } from "../../src/grilling";
+import { BOUNDARY_CATEGORIES, fillMissingBoundaries, grillFromConversation, grillFromPrd, mergeBoundaryDecisions } from "../../src/grilling";
 import { buildPlan, PLAN_INVARIANT } from "../../src/plan";
 
 const prd = `# Export requirement
@@ -78,4 +78,43 @@ test("the plan stays serial and refuses parallel writers", () => {
 	expect(() => buildPlan({ uncertainties: [], slices: [slices[0]!, { ...slices[1]!, id: "s1" }] })).toThrow(/appears twice/);
 	expect(() => buildPlan({ uncertainties: [], slices: [{ ...slices[0]!, dependsOn: ["s9"] }] })).toThrow(/earlier slice/);
 	expect(() => buildPlan({ uncertainties: [], slices: [] })).toThrow();
+});
+
+test("mergeBoundaryDecisions retains prior categories on partial resubmission and fillMissingBoundaries fills only gaps", () => {
+	const round1 = mergeBoundaryDecisions([], [
+		{ category: "goals", answer: "User goal from PRD" },
+		{ category: "non-goals", answer: "No schema migration" },
+	]);
+	expect(round1.decided).toEqual([
+		{ category: "goals", answer: "User goal from PRD" },
+		{ category: "non-goals", answer: "No schema migration" },
+	]);
+	expect(round1.open.map(b => b.category)).toEqual(["business-boundary", "error-path", "acceptance"]);
+
+	const round2 = mergeBoundaryDecisions(round1.decided, [
+		{ category: "business-boundary", answer: "Only owner session edits" },
+		{ category: "goals", answer: "Updated user goal" },
+	]);
+	expect(round2.decided).toEqual([
+		{ category: "goals", answer: "Updated user goal" },
+		{ category: "non-goals", answer: "No schema migration" },
+		{ category: "business-boundary", answer: "Only owner session edits" },
+	]);
+	expect(round2.open.map(b => b.category)).toEqual(["error-path", "acceptance"]);
+
+	const filled = fillMissingBoundaries(round2.decided, {
+		goals: "[Small-tier proposed default] fallback goal",
+		"non-goals": "[Small-tier proposed default] fallback non-goal",
+		"business-boundary": "[Small-tier proposed default] fallback biz",
+		"error-path": "[Small-tier proposed default] preserve fail-closed",
+		acceptance: "[Small-tier proposed default] tests green",
+	});
+	expect(filled.open).toEqual([]);
+	expect(filled.decided).toEqual([
+		{ category: "goals", answer: "Updated user goal" },
+		{ category: "non-goals", answer: "No schema migration" },
+		{ category: "business-boundary", answer: "Only owner session edits" },
+		{ category: "error-path", answer: "[Small-tier proposed default] preserve fail-closed" },
+		{ category: "acceptance", answer: "[Small-tier proposed default] tests green" },
+	]);
 });

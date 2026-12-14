@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { reconcileAsyncWriteJobs } from "./admission";
 import { readProject, sha256Hex, type ProjectConfigV2 } from "./config";
 import { executeFinish } from "./delivery-saga";
@@ -15,7 +15,9 @@ import {
 	parseKnowledgeColdReadVerdict,
 	validateApprovalPacket,
 } from "./questions";
-import type { ColdReadProof, RunView } from "./run";
+import { parseSealedAlignmentDoc } from "./profile";
+import { inspectPrototype, verifyPrototypeReference } from "./prototype";
+import type { ColdReadProof, RunCandidate, RunView } from "./run";
 import type { AlignmentReadModel } from "./tech-design";
 
 function escapeHtml(raw: string): string {
@@ -27,6 +29,100 @@ function escapeHtml(raw: string): string {
 		.replace(/'/g, "&#39;");
 }
 
+
+export async function validateCandidatePrototypeForApproval(view: RunView, candidate: RunCandidate): Promise<void> {
+	if (view.prototype && (
+		view.prototype.status === "preparing"
+		|| view.prototype.status === "active"
+		|| view.prototype.status === "stopping"
+		|| view.prototype.status === "unknown"
+	)) {
+		throw new Error(`Cannot approve while prototype lifecycle is "${view.prototype.status}" (complete or discard it first).`);
+	}
+	const protoSummary = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+	if (protoSummary?.active) {
+		throw new Error(`Cannot approve while prototype is active ("${protoSummary.lifecycleState}"). Complete or discard the prototype first.`);
+	}
+	if (candidate.contentPath !== join(dirname(join(view.commonDir, "omp-feat-flow", "runs", view.runId, "state.json")), "materials", `${candidate.digest}.json`)) {
+		throw new Error("A bound candidate material path does not match its digest.");
+	}
+	const raw = readFileSync(candidate.contentPath, "utf8");
+	if (sha256Hex(raw) !== candidate.digest) {
+		throw new Error("A bound candidate material digest mismatch was detected.");
+	}
+	const sealedProtoRef = parseSealedAlignmentDoc(raw)?.productDesign?.prototype;
+	if (view.phase === "alignment") {
+		if (view.prototype?.status === "completed") {
+			if (
+				!sealedProtoRef
+				|| sealedProtoRef.digest !== view.prototype.snapshotDigest
+				|| sealedProtoRef.selectionDigest !== view.prototype.selectionDigest
+				|| sealedProtoRef.selectedId !== view.prototype.selectedId
+			) {
+				throw new Error("Completed prototype record must be referenced accurately in sealed candidate alignmentDoc.productDesign.prototype.");
+			}
+		}
+		if (view.prototype?.status !== "abandoned" && protoSummary?.status === "completed" && protoSummary.selectedRef) {
+			if (
+				!sealedProtoRef
+				|| sealedProtoRef.digest !== protoSummary.selectedRef.digest
+				|| sealedProtoRef.selectionDigest !== protoSummary.selectedRef.selectionDigest
+				|| sealedProtoRef.selectedId !== protoSummary.selectedRef.selectedId
+			) {
+				throw new Error("Completed prototype receipt must match sealed candidate alignmentDoc.productDesign.prototype.");
+			}
+		}
+		if (sealedProtoRef) {
+			const matchesStateCompleted = Boolean(
+				view.prototype?.status === "completed"
+				&& sealedProtoRef.digest === view.prototype.snapshotDigest
+				&& sealedProtoRef.selectionDigest === view.prototype.selectionDigest
+				&& sealedProtoRef.selectedId === view.prototype.selectedId,
+			);
+			const matchesDirectDiskCompleted = Boolean(
+				view.prototype === null
+				&& protoSummary?.status === "completed"
+				&& protoSummary.selectedRef
+				&& sealedProtoRef.digest === protoSummary.selectedRef.digest
+				&& sealedProtoRef.selectionDigest === protoSummary.selectedRef.selectionDigest
+				&& sealedProtoRef.selectedId === protoSummary.selectedRef.selectedId,
+			);
+			if (!matchesStateCompleted && !matchesDirectDiskCompleted) {
+				throw new Error("Cannot approve a discarded, superseded, or unverified prototype reference in alignment.");
+			}
+		}
+	} else if (sealedProtoRef) {
+		const approvedRef = view.approvedScope
+			? parseSealedAlignmentDoc(readFileSync(view.approvedScope.contentPath, "utf8"))?.productDesign?.prototype
+			: undefined;
+		const matchesApproved = Boolean(
+			approvedRef
+			&& sealedProtoRef.digest === approvedRef.digest
+			&& sealedProtoRef.selectionDigest === approvedRef.selectionDigest
+			&& sealedProtoRef.selectedId === approvedRef.selectedId,
+		);
+		const matchesActiveCompleted = Boolean(
+			view.prototype?.status === "completed"
+			&& sealedProtoRef.digest === view.prototype.snapshotDigest
+			&& sealedProtoRef.selectionDigest === view.prototype.selectionDigest
+			&& sealedProtoRef.selectedId === view.prototype.selectedId,
+		);
+		if (!matchesApproved && !matchesActiveCompleted) {
+			throw new Error("Amendment cannot cite an unapproved or invalidated prototype reference.");
+		}
+	}
+	if (sealedProtoRef) {
+		const granted = (view.prototypeCertificates ?? []).some(
+			c => c.snapshotDigest === sealedProtoRef.digest
+				&& c.selectionDigest === sealedProtoRef.selectionDigest
+				&& c.selectedId === sealedProtoRef.selectedId,
+		);
+		if (!granted) {
+			throw new Error("Prototype reference lacks a host-settled completion certificate on this run.");
+		}
+		await verifyPrototypeReference({ commonDir: view.commonDir, runId: view.runId }, sealedProtoRef);
+	}
+}
 export async function runColdReadForCandidate(rt: FlowRuntime, view: RunView, readModel?: AlignmentReadModel): Promise<ColdReadProof> {
 	const activeAmend = view.pendingAmendment && view.pendingAmendment.candidate.digest === view.candidate?.digest
 		? view.pendingAmendment
@@ -34,6 +130,7 @@ export async function runColdReadForCandidate(rt: FlowRuntime, view: RunView, re
 	const candidate = activeAmend?.candidate ?? view.candidate!;
 	const effectiveProfile = activeAmend?.profile ?? view.profile;
 	const effectivePlan = activeAmend?.plan ?? view.plan;
+	await validateCandidatePrototypeForApproval(view, candidate);
 	const material = JSON.parse(readFileSync(candidate.contentPath, "utf8")) as { content?: unknown; scope?: unknown };
 	const packet = approvalPacket({
 		runId: view.runId,
@@ -392,6 +489,7 @@ async function executeAmendmentApprove(rt: FlowRuntime, before: RunView): Promis
 	const amend = before.pendingAmendment;
 	if (!amend) throw new Error("No pending plan amendment to approve.");
 	const cand = amend.candidate;
+	await validateCandidatePrototypeForApproval(before, cand);
 	let coldProof = before.coldReadProof?.candidateDigest === cand.digest ? before.coldReadProof : null;
 	let coldError: string | null = null;
 	if (!coldProof) {
@@ -420,8 +518,9 @@ async function executeAmendmentApprove(rt: FlowRuntime, before: RunView): Promis
 	rt.host.notify(`approved plan amendment r${cand.revision} for ${rt.live!.runId}.`);
 }
 
-export async function executeApprove(rt: FlowRuntime): Promise<void> {
-	await rt.ensureLoaded();
+async function executeApproveInternal(rt: FlowRuntime): Promise<void> {
+	const loadP = rt.ensureLoaded();
+	if (loadP) await loadP;
 	if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
 	const before = rt.live.kernel.inspect();
 	const gateKind = before.pendingGate?.kind ?? before.gateToken?.kind
@@ -462,6 +561,7 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 		throw new Error(`Recovery is not ready (${readyBefore.waitingReason ?? readyBefore.readiness}); approve is refused.`);
 	}
 
+	await validateCandidatePrototypeForApproval(readyBefore, candidate);
 	let coldProof = readyBefore.coldReadProof?.candidateDigest === candidate.digest ? readyBefore.coldReadProof : null;
 	if (!coldProof) {
 		if (rt.backgroundColdRead?.digest === candidate.digest) {
@@ -483,6 +583,9 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 
 	await ensureLinearIssueForApproval(rt, rt.live.kernel.inspect(), proj);
 
+	if (rt.prototypeInFlight) {
+		throw new Error("A prototype action is currently in flight; finish or cancel it before approving.");
+	}
 	const after = rt.live.kernel.inspect();
 	if (after.readiness !== "ready" || after.candidate?.digest !== candidate.digest || after.candidate.revision !== candidate.revision) {
 		throw new Error("The candidate changed while you were deciding; approve the current one again.");
@@ -501,11 +604,33 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 	rt.host.notify(`approved ${rt.live.runId} r${candidate.revision}（${scopeNotice}正在自动开始第 1 切片…）${highCtxSuffix}`);
 }
 
+export async function executeApprove(rt: FlowRuntime): Promise<void> {
+	const loadP = rt.ensureLoaded();
+	if (loadP) await loadP;
+	if (rt.gateInFlight) {
+		await rt.gateInFlight.catch(() => {});
+	}
+	if (rt.prototypeInFlight) {
+		throw new Error("A prototype action is currently in flight; finish or cancel it before approving.");
+	}
+	const approvePromise = executeApproveInternal(rt).then(() => true);
+	rt.gateInFlight = approvePromise;
+	try {
+		await approvePromise;
+	} finally {
+		if (rt.gateInFlight === approvePromise) rt.gateInFlight = null;
+	}
+}
+
 export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; silentAuto?: boolean }): Promise<boolean> {
 	if (!rt.isMainAgent() || !rt.live) return false;
 	if (rt.gateInFlight) {
 		if (options?.silentAuto) return false;
 		await rt.gateInFlight.catch(() => {});
+	}
+	if (rt.prototypeInFlight) {
+		if (options?.silentAuto) return false;
+		throw new Error("A prototype action is currently in flight; finish or cancel it before approving.");
 	}
 	const runGate = async (): Promise<boolean> => {
 		if (!rt.isMainAgent() || !rt.live) return false;
@@ -521,7 +646,7 @@ export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; 
 			|| token.kind === "amendment-approval"
 		) {
 			if (options?.silentAuto) return false;
-			await executeApprove(rt);
+			await executeApproveInternal(rt);
 			return true;
 		}
 		if (token.kind === "delivery") {

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { admitToolCall, reconcileAsyncWriteJobs, recordToolOutcome as recordOutcome, verifySliceDone } from "./admission";
-import { sha256Hex } from "./config";
+import { readProject, sha256Hex } from "./config";
 import { abortSync, classifyLocalSyncState, detectArchCandidateDocs, executeFinish, executeFinishClose, executeFinishReopen, inspectDeliveredPrState, runPreDeliveryReviews, syncRun } from "./delivery-saga";
 import { deliveryBlockers } from "./evidence";
 import {
@@ -11,12 +11,14 @@ import {
 	defaultUiFromHost,
 	effectOf,
 	effectiveLinearMode,
+	ensureGithubIdentity,
 	FeatFlowRecoveryError,
 	flowCommandDescription,
 	READ_ONLY_SUBAGENTS,
 	recoveryReceipt,
 	withDeliveryOrSyncLock,
 	type FlowCommand,
+	type FlowRuntime,
 	type FlowController,
 	type RecoveryWakeKind,
 	type ModelStatus,
@@ -28,9 +30,18 @@ import {
 	type ToolEffect,
 } from "./flow-context";
 import { decideGate, executeApprove, runColdReadForCandidate } from "./gates";
+import { probeAncestry } from "./git";
+import { inspectGitRemoteTarget, runGitCommand } from "./github-auth";
 import { verifyBundledMethods } from "./methods";
-import { alignmentDocumentSchema, deriveRequirementProfile, preserveAmendedReviewOverrides, type AlignmentDocument } from "./profile";
-import { openRun, RunBusyError, type RequestIntent, type RunKernel, type RunOutcome } from "./run";
+import {
+	executePrototypeAction,
+	inspectPrototype,
+	stopPrototype,
+	type PrototypeLifecycleEvent,
+	type PrototypeReference,
+} from "./prototype";
+import { alignmentDocumentSchema, deriveRequirementProfile, parseSealedAlignmentDoc, preserveAmendedReviewOverrides, type AlignmentDocument } from "./profile";
+import { openRun, RunBusyError, type HostBinding, type RequestIntent, type RunKernel, type RunOutcome } from "./run";
 import { executeStart } from "./start";
 import { buildParentContextBrief, buildParentContextPrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget, type GitRecoverySnapshot } from "./steering";
 import { buildAlignmentReadModel, renderTechDesignHtml } from "./tech-design";
@@ -149,6 +160,96 @@ function syncAlignmentDocWithDecisions(
 	};
 }
 
+function readApprovedSealedDoc(view: {
+	approvedScope: { contentPath: string; digest: string } | null;
+	alignmentDocPath: string | null;
+}): AlignmentDocument | null {
+	if (view.approvedScope?.contentPath && existsSync(view.approvedScope.contentPath)) {
+		const raw = readFileSync(view.approvedScope.contentPath, "utf8");
+		if (sha256Hex(raw) !== view.approvedScope.digest) {
+			throw new Error("Approved scope material digest mismatch; refusing unverified sealed alignmentDoc.");
+		}
+		const parsedDoc = parseSealedAlignmentDoc(raw);
+		if (parsedDoc) return parsedDoc;
+	}
+	if (view.alignmentDocPath && existsSync(view.alignmentDocPath)) {
+		try {
+			const parsed = JSON.parse(readFileSync(view.alignmentDocPath, "utf8")) as { doc?: unknown };
+			const checked = alignmentDocumentSchema.safeParse(parsed.doc);
+			if (checked.success) return checked.data;
+		} catch { /* ignore unreadable legacy sidecar */ }
+	}
+	return null;
+}
+
+function preserveProductDesignOnAmend(
+	approvedDoc: AlignmentDocument | null,
+	incomingDoc: AlignmentDocument | undefined,
+	summaryFallback?: string,
+): AlignmentDocument | undefined {
+	if (incomingDoc) {
+		if (!incomingDoc.productDesign && approvedDoc?.productDesign) {
+			return { ...incomingDoc, productDesign: approvedDoc.productDesign };
+		}
+		if (incomingDoc.productDesign && !incomingDoc.productDesign.prototype && approvedDoc?.productDesign?.prototype) {
+			return {
+				...incomingDoc,
+				productDesign: { ...incomingDoc.productDesign, prototype: approvedDoc.productDesign.prototype },
+			};
+		}
+		return incomingDoc;
+	}
+	if (approvedDoc) {
+		return summaryFallback ? { ...approvedDoc, tldr: summaryFallback } : approvedDoc;
+	}
+	return undefined;
+}
+
+async function stopLivePrototypeOnLifecycle(rt: FlowRuntime): Promise<void> {
+	rt.prototypeEpoch += 1;
+	if (!rt.live || rt.observed) return;
+	const view = rt.live.kernel.inspect();
+	const liveSummary = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+	if (!view.prototype?.hasProcess && !liveSummary?.hasLiveProcess) return;
+	try {
+		await stopPrototype({
+			commonDir: view.commonDir,
+			runId: view.runId,
+			onLifecycle: async event => {
+				if (!rt.live) return;
+				if (event.stage === "prepare") {
+					await rt.live.kernel.apply({
+						kind: "prototype.prepare",
+						action: event.action,
+						status: event.state as "preparing" | "active" | "stopping",
+						hasProcess: event.hasProcess ?? true,
+						...(event.pid !== undefined ? { pid: event.pid } : {}),
+					}, rt.live.binding).catch(() => {});
+				} else {
+					await rt.live.kernel.apply({
+						kind: "prototype.settle",
+						action: event.action,
+						status: event.state as "active" | "completed" | "abandoned" | "unknown",
+						hasProcess: event.hasProcess ?? false,
+						...(event.pid !== undefined ? { pid: event.pid } : {}),
+					}, rt.live.binding).catch(() => {});
+				}
+			},
+		});
+	} catch {
+		const latest = rt.live?.kernel.inspect();
+		if (rt.live && latest?.prototype && (latest.prototype.hasProcess || latest.prototype.status === "stopping")) {
+			await rt.live.kernel.apply({
+				kind: "prototype.settle",
+				action: "stop-teardown",
+				status: "unknown",
+				hasProcess: true,
+				pid: latest.prototype.pid,
+			}, rt.live.binding).catch(() => {});
+		}
+	}
+}
+
 export function createFlow(host: NativeHost): FlowController {
 	const rt = createFlowRuntime(host);
 	const drainInFlightAction = async (): Promise<void> => {
@@ -175,9 +276,21 @@ export function createFlow(host: NativeHost): FlowController {
 		if (obsView.readiness !== "ready" && obsView.waitingReason !== "operation-result-unknown") {
 			throw new Error(`Cannot execute delivered action while recovery is blocked (${obsView.waitingReason ?? obsView.readiness}).`);
 		}
+		if (!obsView.githubIdentity) {
+			const remoteTarget = await inspectGitRemoteTarget(obsView.worktree, obsView.git.remote);
+			if (remoteTarget.kind === "remote") {
+				throw new Error(
+					`Legacy run ${obsView.runId} has no pinned GitHub identity; run /feat-flow-start in the owner session first to verify and bind a GitHub account.`,
+				);
+			}
+		}
+		const callerBinding: HostBinding = {
+			processInstanceId: host.processInstanceId,
+			sessionId: host.sessionId() || obs.binding.sessionId,
+			contextEpoch: obs.binding.contextEpoch,
+		};
 		const startEpoch = rt.lifecycleEpoch;
-		let releaseGate!: () => void;
-		const gatePromise = new Promise<void>(resolve => { releaseGate = resolve; });
+		const { promise: gatePromise, resolve: releaseGate } = Promise.withResolvers<void>();
 		rt.deliveryOrSyncInFlight = gatePromise;
 		let installedActionKernel: RunKernel | null = null;
 		let promotedOwner = false;
@@ -186,7 +299,7 @@ export function createFlow(host: NativeHost): FlowController {
 				let promoted: RunKernel | null = null;
 				try {
 					promoted = await openRun({
-						repo: obs.repo, runId: obs.runId, buildId: host.buildId, mode: "owner", binding: obs.binding,
+						repo: obs.repo, runId: obs.runId, buildId: host.buildId, mode: "owner", binding: callerBinding,
 					});
 				} catch (err) {
 					if (!(err instanceof RunBusyError)) throw err;
@@ -197,21 +310,21 @@ export function createFlow(host: NativeHost): FlowController {
 						throw new Error("Session switched or closed while opening delivered action.");
 					}
 					promotedOwner = true;
-					rt.live = { kernel: promoted, binding: obs.binding, runId: obs.runId };
+					rt.live = { kernel: promoted, binding: callerBinding, runId: obs.runId };
 					rt.observed = null;
 					rt.unavailable = null;
 					return await withDeliveryOrSyncLock(rt, { holdWriteLock: true, skipInFlightGuard: true }, fn);
 				}
 			}
 			const actionKernel = await openRun({
-				repo: obs.repo, runId: obs.runId, buildId: host.buildId, mode: "delivered-action", binding: obs.binding,
+				repo: obs.repo, runId: obs.runId, buildId: host.buildId, mode: "delivered-action", binding: callerBinding,
 			});
 			if (rt.disposed || rt.lifecycleEpoch !== startEpoch) {
 				await actionKernel.dispose();
 				throw new Error("Session switched or closed while opening delivered action.");
 			}
 			installedActionKernel = actionKernel;
-			rt.live = { kernel: actionKernel, binding: obs.binding, runId: obs.runId };
+			rt.live = { kernel: actionKernel, binding: callerBinding, runId: obs.runId };
 			return await withDeliveryOrSyncLock(rt, { holdWriteLock: true, skipFileActionLock: true, skipInFlightGuard: true }, fn);
 		} finally {
 			if (!promotedOwner && installedActionKernel && rt.live?.kernel === installedActionKernel) {
@@ -233,7 +346,9 @@ export function createFlow(host: NativeHost): FlowController {
 			if (event.type === "session_start") {
 				await rt.ensureLoaded();
 			} else if (event.type === "session_clear") {
+				rt.prototypeEpoch += 1;
 				if (!rt.live || rt.observed) return;
+				await stopLivePrototypeOnLifecycle(rt);
 				await drainInFlightAction();
 				if (!rt.live || rt.observed) return;
 				const current = rt.live.kernel.inspect();
@@ -254,6 +369,8 @@ export function createFlow(host: NativeHost): FlowController {
 				if (rt.live) rt.needsRecoveryBrief = true;
 			} else if (event.type === "session_switch") {
 				rt.lifecycleEpoch += 1;
+				rt.prototypeEpoch += 1;
+				await stopLivePrototypeOnLifecycle(rt);
 				await drainInFlightAction();
 				if (event.reason === "new" && rt.live) {
 					const current = rt.live.kernel.inspect();
@@ -288,6 +405,8 @@ export function createFlow(host: NativeHost): FlowController {
 				await rt.ensureLoaded();
 			} else if (event.type === "session_shutdown") {
 				rt.lifecycleEpoch += 1;
+				rt.prototypeEpoch += 1;
+				await stopLivePrototypeOnLifecycle(rt);
 				await drainInFlightAction();
 				rt.activeWriteToolsInFlight.clear();
 				rt.activeAsyncWriteJobs.clear();
@@ -451,6 +570,7 @@ export function createFlow(host: NativeHost): FlowController {
 			const kernel = activeKernel(rt);
 			if (view.located && kernel) {
 				const run = kernel.inspect();
+				const proj = run.project?.config ?? readProject(run.commonDir)?.config;
 				const head = (() => { try { return rt.gitHead(run.worktree); } catch { return run.currentIntegrationSha; } })();
 				const stale = deliveryBlockers(run.proofs, {
 					worktree: run.worktree, base: run.currentIntegrationSha, head,
@@ -458,8 +578,11 @@ export function createFlow(host: NativeHost): FlowController {
 				});
 				const installed = await host.installedRelease();
 				const build = inspectUpdate({ loadedBuildId: host.buildId, installed, unresolvedEffects: 0 });
+				const githubSummary = run.githubIdentity
+					? `${run.githubIdentity.login}@${run.githubIdentity.host}`
+					: (proj?.github?.repository ? "unbound (UNKNOWN — run /feat-flow-start)" : "none");
 				host.notify(`baseline ${run.currentIntegrationSha.slice(0, 12)} (start ${run.startSha.slice(0, 12)}), head ${head.slice(0, 12)}, `
-					+ `issue ${run.issue ?? "unbound"}, proofs ${run.proofs.length}${stale.length ? ` (${stale.length} stale)` : ""}, build ${build.relation}`);
+					+ `issue ${run.issue ?? "unbound"}, github ${githubSummary}, proofs ${run.proofs.length}${stale.length ? ` (${stale.length} stale)` : ""}, build ${build.relation}`);
 				host.notify(`next: ${run.knowledgeCandidate ? `approve knowledge diff for ${run.knowledgeCandidate.path}`
 					: !run.approvedScope ? "align & approve plan" : run.phase === "delivered" ? "delivered (unlocked; run /feat-flow-finish after follow-up commits to push/open PR)" : "implement slices, then finish"}`);
 			}
@@ -468,9 +591,10 @@ export function createFlow(host: NativeHost): FlowController {
 				: `no run: ${view.reason}`);
 		},
 
-		async request(intent, requestId): Promise<RunOutcome & { advisory?: string | null }> {
+		async request(intent, requestId): Promise<RunOutcome & { advisory?: string | null; prototypeReference?: PrototypeReference | null }> {
 			if (!rt.isMainAgent()) throw new Error("Subagents cannot submit feat_flow_request.");
-			await rt.ensureLoaded();
+			const loadP = rt.ensureLoaded();
+			if (loadP) await loadP;
 			if (!rt.live) {
 				if (rt.observed && intent.kind === "linear.ack") {
 					return withDeliveredObserverAction(async () => {
@@ -484,14 +608,659 @@ export function createFlow(host: NativeHost): FlowController {
 					});
 				}
 				if (rt.observed) {
-					throw new Error("当前会话为只读观察者（run 由另一会话持有），不能修改方案或切片状态。");
+					throw new Error("当前会话为只读观察者（run 由另一会话持有），不能修改方案、推送分支或变更切片状态。");
 				}
 				throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+			}
+			if (intent.kind === "push") {
+				if (rt.live.kernel.mode !== "owner") {
+					throw new Error("Controlled branch push is only permitted in owner mode.");
+				}
+				if (rt.gateInFlight) {
+					throw new Error("Gate approval is currently in flight; wait for it to finish before pushing.");
+				}
+				if (rt.prototypeInFlight) {
+					throw new Error("A prototype action is currently in flight; finish it before pushing.");
+				}
+				const asyncCheck = reconcileAsyncWriteJobs(rt);
+				if (asyncCheck.blocked) {
+					throw new Error(asyncCheck.reason ?? "Write work is in flight; wait before pushing.");
+				}
+				return withDeliveryOrSyncLock(rt, { holdWriteLock: true }, async () => {
+					if (rt.wrapUpPersist) {
+						try { await rt.wrapUpPersist; } finally { rt.wrapUpPersist = null; }
+					}
+					const startLifecycleEpoch = rt.lifecycleEpoch;
+					const startView = rt.live!.kernel.inspect();
+					const startOwnerEpoch = startView.ownerEpoch;
+					const isCurrent = () =>
+						!rt.disposed
+						&& rt.lifecycleEpoch === startLifecycleEpoch
+						&& rt.live !== null
+						&& rt.live.kernel.mode === "owner"
+						&& rt.live.kernel.inspect().ownerEpoch === startOwnerEpoch;
+
+					if (startView.contextWrapUp?.checkpointed) {
+						throw new Error("Checkpoint is already saved; /clear before continuing.");
+					}
+					const usage = host.contextUsage?.();
+					if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= 75) {
+						throw new Error("Context usage >= 75% hard cutoff: save checkpoint and /clear before pushing.");
+					}
+					if (startView.phase !== "implementation" && startView.phase !== "delivered") {
+						throw new Error(`Controlled branch push is only permitted during implementation or delivered phase (current: ${startView.phase}).`);
+					}
+					if (startView.pendingGate && startView.pendingGate.kind !== "delivery") {
+						throw new Error(`Cannot push while gate "${startView.pendingGate.kind}" is pending.`);
+					}
+					if (startView.syncConflict != null) {
+						throw new Error("Resolve or clear the active sync conflict before pushing.");
+					}
+
+					const gitState = await classifyLocalSyncState(rt, startView);
+					if (gitState.kind === "conflicted" || gitState.kind === "indeterminate") {
+						throw new Error(`Worktree Git state is ${gitState.kind}; resolve before pushing.`);
+					}
+					if (gitState.snap.branch !== startView.branch) {
+						throw new Error(`Worktree is on branch ${gitState.snap.branch ?? "none"}, expected ${startView.branch}.`);
+					}
+
+					const unsettled = startView.operations.filter(op => op.status === "dispatched" || op.status === "unknown");
+					const pendingPush = startView.pendingPush ?? null;
+					const onlyPendingPushUnsettled = Boolean(
+						pendingPush
+						&& unsettled.length > 0
+						&& unsettled.every(op => op.type === "git-push" && op.id === pendingPush.operationId),
+					);
+					if (unsettled.length > 0 && !onlyPendingPushUnsettled) {
+						throw new Error("Unsettled non-push external operations exist; reconcile them before pushing.");
+					}
+					if (startView.readiness !== "ready" && !(startView.waitingReason === "operation-result-unknown" && onlyPendingPushUnsettled)) {
+						throw new Error(`Recovery is blocked (${startView.waitingReason ?? startView.readiness}); restore readiness before pushing.`);
+					}
+
+					const pinnedIdentity = await ensureGithubIdentity(rt, { access: "write" });
+					if (!isCurrent()) {
+						throw new Error("Session or owner changed while resolving GitHub identity.");
+					}
+
+					let viewNow = rt.live!.kernel.inspect();
+					const proj = viewNow.project?.config ?? readProject(viewNow.commonDir)?.config;
+					const repository = viewNow.deliveryReceipt?.repository ?? proj?.github?.repository;
+
+					if (viewNow.pendingPush) {
+						const pPush = viewNow.pendingPush;
+						const op = viewNow.operations.find(item => item.id === pPush.operationId);
+						if (!op || op.status === "settled") {
+							await rt.live!.kernel.apply({ kind: "push.clear" }, rt.live!.binding);
+						} else if (op.status === "prepared") {
+							await rt.live!.kernel.apply({ kind: "operation.resume", operationId: op.id, intentDigest: op.intentDigest }, rt.live!.binding);
+							await rt.live!.kernel.apply({ kind: "operation.dispatch", operationId: op.id }, rt.live!.binding);
+							await rt.live!.kernel.apply({
+								kind: "operation.settle",
+								operationId: op.id,
+								outcome: "not-applied",
+								receipt: { target: op.target, intentDigest: op.intentDigest, reference: "cancelled-before-dispatch" },
+							}, rt.live!.binding);
+						} else {
+							const lsRes = await runGitCommand(viewNow.worktree, ["ls-remote", "--heads", pPush.remote, pPush.branch], {
+								identity: pinnedIdentity,
+								repository: pPush.repository ?? repository,
+								host: proj?.github?.host,
+								remote: pPush.remote,
+							});
+							if (!isCurrent()) {
+								throw new Error("Session or owner changed during push reconciliation.");
+							}
+							if (lsRes.code !== 0) {
+								throw new Error(`Cannot reconcile unknown push for ${pPush.branch}: ls-remote failed (${lsRes.stderr.trim().slice(0, 200) || `exit ${lsRes.code}`}).`);
+							}
+							const remoteSha = /^([0-9a-f]{40,64})\s/m.exec(lsRes.stdout)?.[1]?.toLowerCase() ?? null;
+							if (remoteSha === pPush.targetHead.toLowerCase()) {
+								await rt.live!.kernel.apply({
+									kind: "operation.settle",
+									operationId: op.id,
+									outcome: "applied",
+									receipt: { target: op.target, intentDigest: op.intentDigest, reference: pPush.targetHead },
+								}, rt.live!.binding);
+								const reconciledView = rt.live!.kernel.inspect();
+								const currentHead = rt.gitHead(reconciledView.worktree).toLowerCase();
+								if (currentHead === pPush.targetHead.toLowerCase()) {
+									return {
+										view: reconciledView,
+										advisory: `Reconciled interrupted push: remote ${pPush.branch} already points to ${pPush.targetHead.slice(0, 12)}.`,
+									};
+								}
+							} else if (remoteSha === (pPush.expectedRemoteTip?.toLowerCase() ?? null)) {
+								await rt.live!.kernel.apply({
+									kind: "operation.settle",
+									operationId: op.id,
+									outcome: "not-applied",
+									receipt: { target: op.target, intentDigest: op.intentDigest, reference: "reconciled-not-applied" },
+								}, rt.live!.binding);
+							} else {
+								const reconcileRef = `refs/feat-flow/${viewNow.runId}/push-reconcile`;
+								let outcome: "applied" | "not-applied";
+								let fetchedSha: string | null = null;
+								if (remoteSha === null) {
+									await rt.live!.kernel.apply({
+										kind: "operation.settle",
+										operationId: op.id,
+										outcome: "not-applied",
+										receipt: { target: op.target, intentDigest: op.intentDigest, reference: "remote-branch-absent-head-not-contained" },
+									}, rt.live!.binding);
+									outcome = "not-applied";
+								} else {
+									try {
+										const fetchRes = await runGitCommand(
+											viewNow.worktree,
+											["fetch", "--no-tags", "--no-write-fetch-head", pPush.remote, `+refs/heads/${pPush.branch}:${reconcileRef}`],
+											{
+												identity: pinnedIdentity,
+												repository: pPush.repository ?? repository,
+												host: proj?.github?.host,
+												remote: pPush.remote,
+											},
+										);
+										if (!isCurrent()) {
+											throw new Error("Session or owner changed during push reconciliation.");
+										}
+										if (fetchRes.code !== 0) {
+											throw new Error(
+												`Cannot reconcile moved remote branch ${pPush.branch}: fetch failed (${fetchRes.stderr.trim().slice(0, 200) || `exit ${fetchRes.code}`}).`,
+											);
+										}
+										fetchedSha = (await rt.gitText(viewNow.worktree, ["rev-parse", "--verify", `${reconcileRef}^{commit}`])).trim().toLowerCase();
+										const targetLower = pPush.targetHead.toLowerCase();
+										if (fetchedSha === targetLower) {
+											await rt.live!.kernel.apply({
+												kind: "operation.settle",
+												operationId: op.id,
+												outcome: "applied",
+												receipt: { target: op.target, intentDigest: op.intentDigest, reference: targetLower },
+											}, rt.live!.binding);
+											outcome = "applied";
+										} else {
+											const ancestry = await probeAncestry(viewNow.worktree, targetLower, fetchedSha);
+											if (ancestry === "yes") {
+												await rt.live!.kernel.apply({
+													kind: "operation.settle",
+													operationId: op.id,
+													outcome: "applied",
+													receipt: {
+														target: op.target,
+														intentDigest: op.intentDigest,
+														reference: `remote-contains-${targetLower.slice(0, 12)}-at-${fetchedSha.slice(0, 12)}`,
+													},
+												}, rt.live!.binding);
+												outcome = "applied";
+											} else if (ancestry === "no") {
+												await rt.live!.kernel.apply({
+													kind: "operation.settle",
+													operationId: op.id,
+													outcome: "not-applied",
+													receipt: {
+														target: op.target,
+														intentDigest: op.intentDigest,
+														reference: `remote-moved-head-not-contained:${fetchedSha.slice(0, 12)}`,
+													},
+												}, rt.live!.binding);
+												outcome = "not-applied";
+											} else {
+												throw new Error(
+													`Cannot verify ancestry of ${targetLower.slice(0, 12)} against remote ${pPush.branch} (${fetchedSha.slice(0, 12)}).`,
+												);
+											}
+										}
+									} finally {
+										await rt.gitText(viewNow.worktree, ["update-ref", "-d", reconcileRef]).catch(() => {});
+									}
+								}
+								const reconciledView = rt.live!.kernel.inspect();
+								if (reconciledView.readiness !== "ready") {
+									return {
+										view: reconciledView,
+										advisory: outcome === "applied"
+											? `Reconciled interrupted push: remote ${pPush.branch} (${fetchedSha?.slice(0, 12) ?? pPush.targetHead.slice(0, 12)}) already contains ${pPush.targetHead.slice(0, 12)}. Run /feat-flow-start to complete recovery (${reconciledView.waitingReason ?? reconciledView.readiness}) and integrate remote feature branch.`
+											: `Reconciled interrupted push as not-applied (remote ${pPush.branch} moved to ${fetchedSha?.slice(0, 12) ?? "absent"} without ${pPush.targetHead.slice(0, 12)}). Run /feat-flow-start to complete recovery (${reconciledView.waitingReason ?? reconciledView.readiness}), integrate remote feature branch then retry.`,
+									};
+								}
+								return {
+									view: reconciledView,
+									advisory: outcome === "applied"
+										? `Reconciled interrupted push: remote ${pPush.branch} (${fetchedSha?.slice(0, 12) ?? pPush.targetHead.slice(0, 12)}) already contains ${pPush.targetHead.slice(0, 12)}. Integrate remote feature branch (${pPush.remote}/${pPush.branch}) before pushing newer commits or running /feat-flow-finish.`
+										: `Reconciled interrupted push as not-applied: remote ${pPush.branch} moved to ${fetchedSha?.slice(0, 12) ?? "absent"} and does not contain ${pPush.targetHead.slice(0, 12)}. Integrate remote feature branch then retry.`,
+								};
+							}
+						}
+					}
+					const freshView = rt.live!.kernel.inspect();
+					if (freshView.readiness !== "ready") {
+						return {
+							view: freshView,
+							advisory: `Reconciled interrupted push; run /feat-flow-start to complete recovery (${freshView.waitingReason ?? freshView.readiness}) before pushing.`,
+						};
+					}
+					const head = rt.gitHead(freshView.worktree).toLowerCase();
+					const branch = freshView.branch;
+					const remote = freshView.git.remote;
+					if (!branch || branch === "main" || branch === "master" || branch === freshView.git.prBase || branch === "HEAD") {
+						throw new Error(`Controlled push refuses protected or base branch "${branch}".`);
+					}
+					const actualBranch = (await rt.gitText(freshView.worktree, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+					if (actualBranch !== branch) {
+						throw new Error(`Worktree is on branch ${actualBranch || "(detached)"}, expected ${branch}.`);
+					}
+
+					const lsRes = await runGitCommand(freshView.worktree, ["ls-remote", "--heads", remote, branch], {
+						identity: pinnedIdentity,
+						repository,
+						host: proj?.github?.host,
+						remote,
+					});
+					if (!isCurrent()) {
+						throw new Error("Session or owner changed during remote check.");
+					}
+					if (lsRes.code !== 0) {
+						throw new Error(`Failed to read remote branch ${branch}: ${lsRes.stderr.trim().slice(0, 300) || `exit ${lsRes.code}`}`);
+					}
+					const expectedRemoteTip = /^([0-9a-f]{40,64})\s/m.exec(lsRes.stdout)?.[1]?.toLowerCase() ?? null;
+					if (expectedRemoteTip === head) {
+						return {
+							view: freshView,
+							advisory: `Remote branch ${branch} is already up to date at ${head.slice(0, 12)}.`,
+						};
+					}
+
+					const remoteUrl = (await rt.gitText(freshView.worktree, ["remote", "get-url", remote]).catch(() => remote)).trim();
+					const ui = defaultUiFromHost(host);
+					if (!ui.hasUI) {
+						throw new Error("Controlled branch push requires interactive native confirmation (hasUI=true).");
+					}
+					const idDisplay = pinnedIdentity ? `${pinnedIdentity.login} @ ${pinnedIdentity.host}` : "(local repository)";
+					const confirmed = await ui.confirm(
+						`确认推送分支 ${branch} 到远端？`,
+						`目标仓库：${repository ?? remoteUrl} (${remote})\n`
+						+ `分支：${branch} (HEAD ${head.slice(0, 12)})\n`
+						+ `执行身份：${idDisplay}\n`
+						+ `模式：fast-forward only（不使用 force）`,
+					);
+					if (!confirmed) throw new Error("Cancelled: user cancelled branch push.");
+					if (!isCurrent()) {
+						throw new Error("Session or owner changed during push confirmation.");
+					}
+					const headAfterConfirm = rt.gitHead(freshView.worktree).toLowerCase();
+					if (headAfterConfirm !== head) {
+						throw new Error(`Worktree HEAD changed during confirmation (${head.slice(0, 12)} -> ${headAfterConfirm.slice(0, 12)}); retry push.`);
+					}
+
+					const targetLabel = repository ? `${repository}#${branch}` : `${remote}#${branch}`;
+					const opId = `push-${freshView.revision + 1}-${head.slice(0, 8)}`;
+					const intentDigest = sha256Hex(JSON.stringify({
+						runId: freshView.runId,
+						branch,
+						head,
+						expectedRemoteTip,
+					}));
+					await rt.live!.kernel.apply({
+						kind: "push.prepare",
+						operation: { id: opId, type: "git-push", target: targetLabel, intentDigest },
+						pendingPush: {
+							operationId: opId,
+							remote,
+							branch,
+							targetHead: head,
+							expectedRemoteTip,
+							repository: repository ?? null,
+						},
+					}, rt.live!.binding);
+					await rt.live!.kernel.apply({ kind: "operation.dispatch", operationId: opId }, rt.live!.binding);
+
+					let pushRes: { code: number; stdout: string; stderr: string };
+					try {
+						pushRes = await runGitCommand(freshView.worktree, ["push", remote, `${head}:refs/heads/${branch}`], {
+							identity: pinnedIdentity,
+							repository,
+							host: proj?.github?.host,
+							remote,
+						});
+					} catch (err) {
+						const msg = err instanceof Error ? err.message : String(err);
+						if (isCurrent()) {
+							await rt.live!.kernel.apply({
+								kind: "operation.unknown",
+								operationId: opId,
+								reason: msg.slice(0, 1000),
+							}, rt.live!.binding).catch(() => {});
+						}
+						throw err;
+					}
+					if (!isCurrent()) {
+						throw new Error("Session or owner changed while git push was running; run push again to reconcile.");
+					}
+					if (pushRes.code === 0) {
+						await rt.live!.kernel.apply({
+							kind: "operation.settle",
+							operationId: opId,
+							outcome: "applied",
+							receipt: { target: targetLabel, intentDigest, reference: head },
+						}, rt.live!.binding);
+						return {
+							view: rt.live!.kernel.inspect(),
+							advisory: `Pushed ${branch} (${head.slice(0, 12)}) to ${remote}.`,
+						};
+					}
+					const verifyRes = await runGitCommand(freshView.worktree, ["ls-remote", "--heads", remote, branch], {
+						identity: pinnedIdentity,
+						repository,
+						host: proj?.github?.host,
+						remote,
+					}).catch(() => null);
+					if (!isCurrent()) {
+						throw new Error("Session or owner changed while verifying push outcome.");
+					}
+					const nowSha = verifyRes && verifyRes.code === 0
+						? (/^([0-9a-f]{40,64})\s/m.exec(verifyRes.stdout)?.[1]?.toLowerCase() ?? null)
+						: undefined;
+					if (nowSha === head) {
+						await rt.live!.kernel.apply({
+							kind: "operation.settle",
+							operationId: opId,
+							outcome: "applied",
+							receipt: { target: targetLabel, intentDigest, reference: head },
+						}, rt.live!.binding);
+						return {
+							view: rt.live!.kernel.inspect(),
+							advisory: `Pushed ${branch} (${head.slice(0, 12)}) to ${remote}.`,
+						};
+					}
+					if (nowSha !== undefined && nowSha === expectedRemoteTip) {
+						await rt.live!.kernel.apply({
+							kind: "operation.settle",
+							operationId: opId,
+							outcome: "not-applied",
+							receipt: { target: targetLabel, intentDigest, reference: "push-rejected-remote-unchanged" },
+						}, rt.live!.binding);
+						throw new Error(`Push rejected (remote unchanged): ${pushRes.stderr.trim().slice(0, 300) || `exit ${pushRes.code}`}`);
+					}
+					if (nowSha !== undefined) {
+						if (nowSha === null) {
+							await rt.live!.kernel.apply({
+								kind: "operation.settle",
+								operationId: opId,
+								outcome: "not-applied",
+								receipt: { target: targetLabel, intentDigest, reference: "remote-branch-absent-head-not-contained" },
+							}, rt.live!.binding);
+							throw new Error(
+								`Push not applied: remote branch ${branch} was removed concurrently. Retry push or integrate remote feature branch then retry.`,
+							);
+						}
+						const reconcileRef = `refs/feat-flow/${freshView.runId}/push-reconcile`;
+						let liveReconcile: { outcome: "applied" | "not-applied"; fetchedSha: string } | null = null;
+						try {
+							const fetchRes = await runGitCommand(
+								freshView.worktree,
+								["fetch", "--no-tags", "--no-write-fetch-head", remote, `+refs/heads/${branch}:${reconcileRef}`],
+								{
+									identity: pinnedIdentity,
+									...(repository ? { repository } : {}),
+									...(proj?.github?.host ? { host: proj.github.host } : {}),
+									remote,
+								},
+							);
+							if (!isCurrent()) {
+								throw new Error("Session or owner changed while verifying push outcome.");
+							}
+							if (fetchRes.code === 0) {
+								const fetchedSha = (await rt.gitText(freshView.worktree, ["rev-parse", "--verify", `${reconcileRef}^{commit}`])).trim().toLowerCase();
+								if (fetchedSha === head) {
+									await rt.live!.kernel.apply({
+										kind: "operation.settle",
+										operationId: opId,
+										outcome: "applied",
+										receipt: { target: targetLabel, intentDigest, reference: head },
+									}, rt.live!.binding);
+									liveReconcile = { outcome: "applied", fetchedSha };
+								} else {
+									const ancestry = await probeAncestry(freshView.worktree, head, fetchedSha);
+									if (ancestry === "yes") {
+										await rt.live!.kernel.apply({
+											kind: "operation.settle",
+											operationId: opId,
+											outcome: "applied",
+											receipt: {
+												target: targetLabel,
+												intentDigest,
+												reference: `remote-contains-${head.slice(0, 12)}-at-${fetchedSha.slice(0, 12)}`,
+											},
+										}, rt.live!.binding);
+										liveReconcile = { outcome: "applied", fetchedSha };
+									} else if (ancestry === "no") {
+										await rt.live!.kernel.apply({
+											kind: "operation.settle",
+											operationId: opId,
+											outcome: "not-applied",
+											receipt: {
+												target: targetLabel,
+												intentDigest,
+												reference: `remote-moved-head-not-contained:${fetchedSha.slice(0, 12)}`,
+											},
+										}, rt.live!.binding);
+										liveReconcile = { outcome: "not-applied", fetchedSha };
+									}
+								}
+							}
+						} catch (err) {
+							if (!isCurrent()) throw err;
+							liveReconcile = null;
+						} finally {
+							await rt.gitText(freshView.worktree, ["update-ref", "-d", reconcileRef]).catch(() => {});
+						}
+						if (liveReconcile?.outcome === "applied") {
+							return {
+								view: rt.live!.kernel.inspect(),
+								advisory: `Remote branch ${branch} (${liveReconcile.fetchedSha.slice(0, 12)}) already contains ${head.slice(0, 12)}; integrate remote feature branch before pushing newer commits.`,
+							};
+						}
+						if (liveReconcile?.outcome === "not-applied") {
+							throw new Error(
+								`Push not applied: remote branch ${branch} moved concurrently to ${liveReconcile.fetchedSha.slice(0, 12)} and does not contain ${head.slice(0, 12)}. Integrate remote feature branch then retry.`,
+							);
+						}
+					}
+					await rt.live!.kernel.apply({
+						kind: "operation.unknown",
+						operationId: opId,
+						reason: `push status ambiguous (${pushRes.stderr.trim().slice(0, 200) || `exit ${pushRes.code}`})`,
+					}, rt.live!.binding);
+					throw new Error(`Push outcome unknown for ${branch}; re-run feat_flow_request({ push: true }) to reconcile.`);
+				});
+			}
+			if (intent.kind === "prototype") {
+				if (rt.gateInFlight) {
+					throw new Error("Gate approval is currently in flight; wait for it to finish before running prototype actions.");
+				}
+				if (rt.prototypeInFlight) {
+					throw new Error("Another prototype action is already in flight.");
+				}
+				const runProtoPromise = (async (): Promise<RunOutcome & { advisory?: string | null; prototypeReference?: PrototypeReference | null }> => {
+					if (rt.wrapUpPersist) {
+						try { await rt.wrapUpPersist; } finally { rt.wrapUpPersist = null; }
+					}
+					const view = rt.live!.kernel.inspect();
+					if (view.contextWrapUp?.checkpointed) {
+						throw new Error("Checkpoint is already saved; /clear before continuing.");
+					}
+					if (intent.action.action !== "stop" && intent.action.action !== "status") {
+						const usage = host.contextUsage?.();
+						if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= 75) {
+							throw new Error("Context usage >= 75% hard cutoff: save checkpoint and /clear before running prototype actions.");
+						}
+					}
+					if (view.readiness !== "ready") {
+						throw new Error(`Recovery is blocked (${view.waitingReason ?? view.readiness}); restore readiness before running prototype actions.`);
+					}
+					if (view.phase !== "alignment" || view.approvedScope) {
+						throw new Error("Prototype exploration is only permitted during alignment before Gate 1 approval (reopen alignment first).");
+					}
+					if (view.pendingGate && view.pendingGate.kind !== "plan-approval") {
+						throw new Error(`Cannot execute prototype action while gate "${view.pendingGate.kind}" is pending.`);
+					}
+					const ui = defaultUiFromHost(host);
+					if (!ui.hasUI && intent.action.action !== "stop" && intent.action.action !== "status") {
+						throw new Error(`Prototype action "${intent.action.action}" requires an interactive UI (hasUI=true).`);
+					}
+					const expectedEpoch = rt.lifecycleEpoch;
+					const expectedProtoEpoch = rt.prototypeEpoch;
+					const expectedOwnerEpoch = view.ownerEpoch;
+					const isCurrent = () =>
+						!rt.disposed
+						&& rt.lifecycleEpoch === expectedEpoch
+						&& rt.prototypeEpoch === expectedProtoEpoch
+						&& rt.live !== null
+						&& rt.live.kernel.inspect().ownerEpoch === expectedOwnerEpoch;
+					let sawPrepare = false;
+					let sawTerminal = false;
+					const onLifecycle = async (event: PrototypeLifecycleEvent): Promise<void> => {
+						if (!isCurrent() || !rt.live) return;
+						const shouldInvalidate =
+							event.stage === "prepare"
+							&& (
+								event.action === "start"
+								|| event.action === "write"
+								|| event.action === "run"
+								|| event.action === "complete"
+								|| event.action === "discard"
+							);
+						if (event.stage === "prepare") {
+							sawPrepare = true;
+							await rt.live.kernel.apply({
+								kind: "prototype.prepare",
+								action: event.action,
+								status: event.state as "preparing" | "active" | "stopping",
+								hasProcess: event.hasProcess ?? false,
+								...(event.pid !== undefined ? { pid: event.pid } : {}),
+								...(event.command !== undefined ? { command: event.command } : {}),
+								...(shouldInvalidate ? { invalidateCandidate: true } : {}),
+							}, rt.live.binding);
+							if (shouldInvalidate) rt.backgroundColdRead = null;
+							return;
+						}
+						sawTerminal = true;
+						let nextStatus = event.state as "active" | "completed" | "abandoned" | "unknown";
+						let nextHasProcess = event.hasProcess ?? false;
+						let nextPid = event.pid;
+						if (event.stage === "fail" && event.state === "unknown") {
+							const diskSummary = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+							if (event.action === "start" && (!diskSummary || (!diskSummary.hasLiveProcess && !diskSummary.liveProcessUnknown && !diskSummary.active))) {
+								nextStatus = "abandoned";
+								nextHasProcess = false;
+								nextPid = undefined;
+							} else if (event.action === "run" && diskSummary && !diskSummary.hasLiveProcess && !diskSummary.liveProcessUnknown && diskSummary.lifecycleState === "active") {
+								nextStatus = "active";
+								nextHasProcess = false;
+								nextPid = null;
+							}
+						}
+						await rt.live.kernel.apply({
+							kind: "prototype.settle",
+							action: event.action,
+							status: nextStatus,
+							hasProcess: nextHasProcess,
+							...(nextPid !== undefined ? { pid: nextPid } : {}),
+							...(event.command !== undefined ? { command: event.command } : {}),
+							...(event.snapshotDigest !== undefined ? { snapshotDigest: event.snapshotDigest } : {}),
+							...(event.selectionDigest !== undefined ? { selectionDigest: event.selectionDigest } : {}),
+							...(event.selectedId !== undefined ? { selectedId: event.selectedId } : {}),
+						}, rt.live.binding);
+					};
+					try {
+						const result = await executePrototypeAction({
+							commonDir: view.commonDir,
+							runId: view.runId,
+							worktree: view.worktree,
+							confirm: (title, message) => ui.confirm(title, message),
+							select: (title, options) => ui.select(title, options),
+							hasUI: ui.hasUI,
+							isCurrent,
+							onLifecycle,
+						}, intent.action);
+						if (!isCurrent()) {
+							throw new Error("Session or run context changed while prototype action was executing.");
+						}
+						if (intent.action.action === "stop" && !sawTerminal && isCurrent() && rt.live) {
+							const preRepairView = rt.live.kernel.inspect();
+							const diskSummary = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+							const kernelStuck = Boolean(
+								preRepairView.prototype
+								&& (preRepairView.prototype.status === "unknown"
+									|| preRepairView.prototype.status === "stopping"
+									|| preRepairView.prototype.status === "preparing"),
+							);
+							const diskClean = !diskSummary
+								|| (!diskSummary.hasLiveProcess
+									&& !diskSummary.liveProcessUnknown
+									&& diskSummary.lifecycleState !== "unknown"
+									&& diskSummary.lifecycleState !== "stopping");
+							if (kernelStuck && diskClean) {
+								const sameCompletedRef = Boolean(
+									diskSummary?.status === "completed"
+									&& diskSummary.selectedRef
+									&& preRepairView.prototype?.snapshotDigest === diskSummary.selectedRef.digest,
+								);
+								await rt.live.kernel.apply({
+									kind: "prototype.settle",
+									action: "stop",
+									status: sameCompletedRef ? "completed" : diskSummary?.status === "active" ? "active" : "abandoned",
+									hasProcess: false,
+									pid: null,
+									...(sameCompletedRef && diskSummary?.selectedRef ? {
+										snapshotDigest: diskSummary.selectedRef.digest,
+										selectionDigest: diskSummary.selectedRef.selectionDigest,
+										selectedId: diskSummary.selectedRef.selectedId,
+										summary: diskSummary.selectedRef.summary,
+									} : {}),
+								}, rt.live.binding);
+							}
+						}
+						const latestView = rt.live!.kernel.inspect();
+						const advisory = result.reference
+							? `${result.message}\nPrototypeReference: ${JSON.stringify(result.reference)}`
+							: result.message;
+						return {
+							view: latestView,
+							advisory,
+							prototypeReference: result.reference ?? null,
+						};
+					} catch (error) {
+						if (sawPrepare && !sawTerminal && isCurrent() && rt.live) {
+							const summary = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+							const settledStatus: "active" | "abandoned" | "unknown" = !summary || (!summary.hasLiveProcess && !summary.liveProcessUnknown && !summary.active)
+								? "abandoned"
+								: (summary.hasLiveProcess || summary.liveProcessUnknown || summary.lifecycleState === "unknown" || summary.lifecycleState === "stopping" || summary.lifecycleState === "preparing")
+									? "unknown"
+									: "active";
+							await rt.live.kernel.apply({
+								kind: "prototype.settle",
+								action: intent.action.action,
+								status: settledStatus,
+								hasProcess: summary?.hasLiveProcess ?? false,
+								...(summary?.previewPid !== undefined ? { pid: summary.previewPid } : {}),
+							}, rt.live.binding).catch(() => {});
+						}
+						throw error;
+					}
+				})();
+				rt.prototypeInFlight = runProtoPromise;
+				try {
+					return await runProtoPromise;
+				} finally {
+					if (rt.prototypeInFlight === runProtoPromise) rt.prototypeInFlight = null;
+				}
 			}
 			if (rt.wrapUpPersist) {
 				try { await rt.wrapUpPersist; } finally { rt.wrapUpPersist = null; }
 			}
-
 			let normalizedIntent = intent;
 			if (intent.kind === "slice.update" && intent.status === "done") {
 				const resolvedSha = await verifySliceDone(rt, intent);
@@ -532,22 +1301,32 @@ export function createFlow(host: NativeHost): FlowController {
 			let skipKernelBecauseArtifactRetry = false;
 			let snapshotViewForRetry: ReturnType<typeof rt.live.kernel.inspect> | null = null;
 
+			if (intent.kind === "plan" && rt.prototypeInFlight) {
+				throw new Error("A prototype action is currently in flight; finish it before submitting a plan.");
+			}
 			if (intent.kind === "plan.amend") {
 				const currentView = rt.live.kernel.inspect();
 				expectedRevision = currentView.revision;
-				if (intent.profile) {
-					const adjusted = preserveAmendedReviewOverrides(currentView.profile, intent.profile);
-					normalizedIntent = { ...intent, profile: adjusted };
+				const approvedDoc = readApprovedSealedDoc(currentView);
+				if (approvedDoc) {
+					gate1FixedBoundaries = { goals: approvedDoc.goals, nonGoals: approvedDoc.nonGoals };
 				}
-				if (currentView.alignmentDocPath && existsSync(currentView.alignmentDocPath)) {
-					try {
-						const parsed = JSON.parse(readFileSync(currentView.alignmentDocPath, "utf8")) as { doc?: unknown };
-						const checked = alignmentDocumentSchema.safeParse(parsed.doc);
-						if (checked.success) {
-							gate1FixedBoundaries = { goals: checked.data.goals, nonGoals: checked.data.nonGoals };
-						}
-					} catch { /* fallback to grilling boundaries in delivery review */ }
-				}
+				const adjusted = intent.profile
+					? preserveAmendedReviewOverrides(currentView.profile, intent.profile)
+					: undefined;
+				const preservedDoc = preserveProductDesignOnAmend(
+					approvedDoc,
+					intent.alignmentDoc,
+					intent.summary ?? approvedDoc?.tldr,
+				);
+				const finalizedDoc = preservedDoc && gate1FixedBoundaries
+					? { ...preservedDoc, goals: gate1FixedBoundaries.goals, nonGoals: gate1FixedBoundaries.nonGoals }
+					: preservedDoc;
+				normalizedIntent = {
+					...intent,
+					...(adjusted ? { profile: adjusted } : {}),
+					...(finalizedDoc ? { alignmentDoc: finalizedDoc } : {}),
+				};
 			} else if (intent.kind === "boundaries.amend") {
 				const snapView = rt.live.kernel.inspect();
 				expectedRevision = snapView.revision;
@@ -567,22 +1346,10 @@ export function createFlow(host: NativeHost): FlowController {
 				if (intent.decided.length !== 5 || uniqueCats.size !== 5) {
 					throw new Error("Mid-implementation boundary updates require all 5 unique boundary categories.");
 				}
-				if (snapView.alignmentDocPath && existsSync(snapView.alignmentDocPath)) {
-					try {
-						const parsed = JSON.parse(readFileSync(snapView.alignmentDocPath, "utf8")) as { doc?: unknown };
-						const checked = alignmentDocumentSchema.safeParse(parsed.doc);
-						if (checked.success) existingValidDoc = checked.data;
-					} catch { /* fall back cleanly */ }
-				}
+				existingValidDoc = readApprovedSealedDoc(snapView);
 				const adjustedProfile = intent.profile
 					? preserveAmendedReviewOverrides(snapView.profile, intent.profile)
 					: undefined;
-				const confirmedIntent: Extract<RequestIntent, { kind: "boundaries.amend" }> = {
-					...intent,
-					...(adjustedProfile ? { profile: adjustedProfile } : {}),
-					humanConfirmed: true,
-				};
-				kernelIntent = confirmedIntent;
 				boundaryPrevAnswers = new Map((snapView.grilling?.decided ?? []).map(d => [d.category, d.answer]));
 				boundaryPrevScope = snapView.approvedScope.scope;
 				for (const item of intent.decided) {
@@ -590,6 +1357,30 @@ export function createFlow(host: NativeHost): FlowController {
 						boundaryChangedCats.add(item.category);
 					}
 				}
+				const scopeAfterForDoc = intent.scope ?? boundaryPrevScope;
+				const baseDocForAmend = preserveProductDesignOnAmend(
+					existingValidDoc,
+					intent.alignmentDoc,
+					intent.summary ?? existingValidDoc?.tldr,
+				);
+				const syncedAmendDoc = baseDocForAmend
+					? syncAlignmentDocWithDecisions(
+						baseDocForAmend,
+						intent.decided,
+						boundaryChangedCats,
+						boundaryPrevAnswers,
+						boundaryPrevScope,
+						scopeAfterForDoc,
+						intent.summary ?? scopeAfterForDoc,
+					)
+					: undefined;
+				const confirmedIntent: Extract<RequestIntent, { kind: "boundaries.amend" }> = {
+					...intent,
+					...(adjustedProfile ? { profile: adjustedProfile } : {}),
+					...(syncedAmendDoc ? { alignmentDoc: syncedAmendDoc } : {}),
+					humanConfirmed: true,
+				};
+				kernelIntent = confirmedIntent;
 
 				const expectedDigest = sha256Hex(JSON.stringify(confirmedIntent));
 				const missingDesign = Boolean(snapView.candidate)
@@ -770,7 +1561,10 @@ export function createFlow(host: NativeHost): FlowController {
 					},
 					actualSlices: activePlan?.slices.length ?? 1,
 				});
-				const rawDoc = intent.alignmentDoc
+				const submittedDoc = kernelIntent && kernelIntent.kind === "boundaries.amend"
+					? kernelIntent.alignmentDoc
+					: (normalizedIntent.kind === "plan" || normalizedIntent.kind === "plan.amend" ? normalizedIntent.alignmentDoc : undefined);
+				const rawDoc = submittedDoc
 					?? (isBoundaryAmend ? existingValidDoc : null)
 					?? fallbackAlignmentDoc(
 						cand.scope,
@@ -779,15 +1573,17 @@ export function createFlow(host: NativeHost): FlowController {
 						activePlan?.slices ?? [],
 					);
 				const doc = isBoundaryAmend
-					? syncAlignmentDocWithDecisions(
-						rawDoc,
-						v.grilling?.decided ?? [],
-						boundaryChangedCats,
-						boundaryPrevAnswers,
-						boundaryPrevScope,
-						cand.scope,
-						intent.summary ?? cand.scope,
-					)
+					? (submittedDoc
+						? rawDoc
+						: syncAlignmentDocWithDecisions(
+							rawDoc,
+							v.grilling?.decided ?? [],
+							boundaryChangedCats,
+							boundaryPrevAnswers,
+							boundaryPrevScope,
+							cand.scope,
+							intent.summary ?? cand.scope,
+						))
 					: (isAmend && gate1FixedBoundaries
 						? { ...rawDoc, goals: gate1FixedBoundaries.goals, nonGoals: gate1FixedBoundaries.nonGoals }
 						: rawDoc);
@@ -807,7 +1603,7 @@ export function createFlow(host: NativeHost): FlowController {
 					midCheckpointAfterSliceId: v.midCheckpointAfterSliceId,
 					hasArchDocs: archCandidates.length > 0,
 					isAmendment: isAmend,
-					projectionVersion: 2 as const,
+					projectionVersion: 3 as const,
 				};
 				const readModel = buildAlignmentReadModel(doc, profile, meta);
 				rt.cachedReadModels.set(cand.digest, readModel);
@@ -919,7 +1715,9 @@ export function createFlow(host: NativeHost): FlowController {
 
 		async rebindSession() {
 			rt.lifecycleEpoch += 1;
+			rt.prototypeEpoch += 1;
 			await rt.loading;
+			await stopLivePrototypeOnLifecycle(rt);
 			await drainInFlightAction();
 			await rt.live?.kernel.dispose({ clean: true });
 			rt.live = null;
@@ -932,7 +1730,9 @@ export function createFlow(host: NativeHost): FlowController {
 		async dispose(options) {
 			rt.disposed = true;
 			rt.lifecycleEpoch += 1;
+			rt.prototypeEpoch += 1;
 			await rt.loading;
+			await stopLivePrototypeOnLifecycle(rt);
 			await drainInFlightAction();
 			await rt.live?.kernel.dispose(options);
 			rt.live = null;

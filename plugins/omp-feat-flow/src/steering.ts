@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { effectiveLinearMode } from "./flow-context";
 import { STEERING_INTENT_HINTS } from "./intents";
+import { inspectPrototype, type PrototypeSummary } from "./prototype";
 import type { AlignmentDocument } from "./profile";
 import type { RunView } from "./run";
 import { clipSvgLabel } from "./tech-design";
@@ -82,11 +83,12 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 	}
 
 	const issueSuffix = view.issue ? ` │ ${view.issue}` : "";
+	const ghSuffix = view.githubIdentity ? ` │ gh:${view.githubIdentity.login}` : "";
 	const tierText = view.profile
 		? view.profile.tier === "small" ? "小型" : view.profile.tier === "medium" ? "中型" : "大型"
 		: "";
 	const tierSuffix = tierText ? ` · ${tierText}` : "";
-	const line1 = `${chain}${issueSuffix}${tierSuffix}`;
+	const line1 = `${chain}${issueSuffix}${ghSuffix}${tierSuffix}`;
 
 	let line2 = "";
 	if (status?.runningCommand) {
@@ -105,7 +107,9 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 		line2 = status.wakingStage;
 	} else if (view.readiness === "blocked") {
 		if (view.waitingReason === "operation-result-unknown" || view.waitingReason === "operation-in-flight") {
-			line2 = "⛔ 外部操作未对账：输入 /feat-flow-approve 或 /feat-flow-sync 对账";
+			line2 = view.pendingPush
+				? "⛔ 推送结果未知：重调 push 工具或 /feat-flow-finish 对账"
+				: "⛔ 外部操作未对账：输入 /feat-flow-approve 或 /feat-flow-sync 对账";
 		} else {
 			line2 = `⛔ 已暂停（${waitingReasonLabel(view.waitingReason)}）：恢复请输入 /feat-flow-start`;
 		}
@@ -123,7 +127,14 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 		const shortPath = view.knowledgeCandidate.path.slice(-24);
 		line2 = `⏸ 待审文档(${shortPath})：讨论后输入 /feat-flow-approve 写入并继续`;
 	} else if (gateKind === "plan-approval") {
-		line2 = "⏸ 方案已就绪：可审图或调整，认可输入 /feat-flow-approve 开始开发";
+		if (view.prototype?.status === "unknown") {
+			line2 = "⚠ 原型进程状态未知：请先用 prototype(stop) 核实后再继续";
+		} else if (view.prototype && (view.prototype.status === "preparing" || view.prototype.status === "active" || view.prototype.status === "stopping")) {
+			line2 = "◉ 原型探索进行中：须 complete 或 discard 后才可审批";
+		} else {
+			line2 = "⏸ 方案已就绪：可审图或调整，认可输入 /feat-flow-approve 开始开发";
+		}
+
 	} else if (gateKind === "checkpoint-review") {
 		line2 = `⏸ 中段检查(完成${doneSlices}步)：核查后输入 /feat-flow-approve 继续开发`;
 	} else if (gateKind === "amendment-approval") {
@@ -135,7 +146,13 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 		const abortTip = view.syncConflict.provenanceVerified && view.syncConflict.attemptToken ? " 或 /feat-flow-sync abort" : "";
 		line2 = `⚠ 同步冲突待解(${files})：AI 正在处理${abortTip}`;
 	} else if (view.phase === "alignment") {
-		line2 = "正在核对需求目标与边界（支持只读调研与冷读，确认后出方案）";
+		if (view.prototype?.status === "unknown") {
+			line2 = "⚠ 原型进程状态未知：请用 prototype(stop) 确认后继续";
+		} else if (view.prototype && (view.prototype.status === "preparing" || view.prototype.status === "active" || view.prototype.status === "stopping")) {
+			line2 = "◉ 原型探索中：完成后 complete 或 discard 才可进入开发";
+		} else {
+			line2 = "正在核对需求目标与边界（支持只读调研与冷读，确认后出方案）";
+		}
 	} else if (view.phase === "implementation") {
 		if (nextSlice) {
 			const prefix = nextSlice.status === "partial" ? "待收尾：" : "当前：";
@@ -177,6 +194,12 @@ function readAlignmentSummaryForBrief(view: RunView): string[] {
 			`- Persistence/Migration: ${doc.mechanism.persistenceOrMigration.slice(0, 200)}`,
 			`- Change Surface: ${doc.changeSurface.slice(0, 12).map(r => `[${r.action}] ${r.path}`).join(", ")}`,
 		];
+		if (doc.productDesign) {
+			lines.push(
+				`- Product/UI Route: ${doc.productDesign.route}`
+				+ (doc.productDesign.prototype ? ` | Selected Prototype: ${doc.productDesign.prototype.selectedId} (${doc.productDesign.prototype.digest.slice(0, 12)})` : ""),
+			);
+		}
 		if (view.profile) {
 			lines.push(
 				`- Reviews: Security=${view.profile.reviews.security.enabled ? "ON" : "OFF"}, Performance=${view.profile.reviews.performance.enabled ? "ON" : "OFF"}`,
@@ -193,7 +216,14 @@ export function buildRecoveryBrief(
 	gitSnap: GitRecoverySnapshot,
 	packDir: string | null,
 	options?: { isObserver?: boolean },
+
 ): string {
+	let liveProto: PrototypeSummary | null = null;
+	try {
+		liveProto = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+	} catch {
+		liveProto = null;
+	}
 	const decided = view.grilling?.decided.map(d => `- ${d.category}: ${d.answer}`).join("\n") || "- (none)";
 	const open = view.grilling?.open ?? [];
 	const slices = view.plan?.slices.map(s => {
@@ -212,6 +242,7 @@ export function buildRecoveryBrief(
 		...(roleLine ? [roleLine] : []),
 		`Phase: ${view.phase} | Readiness: ${view.readiness}${view.waitingReason ? ` (${view.waitingReason})` : ""}`,
 		`Issue: ${view.issue ?? "unbound"} | Branch: ${view.branch} -> ${view.git.prBase} | HEAD: ${gitSnap.head.slice(0, 12)}`,
+		`GitHub Identity: ${view.githubIdentity ? `${view.githubIdentity.login}@${view.githubIdentity.host}` : (view.project?.config.github?.repository ? "UNBOUND (UNKNOWN — owner /feat-flow-start required before GitHub remote ops)" : "none")}`,
 		...(view.initialTask ? [`Initial Requirement: ${view.initialTask}`] : []),
 		`Approved Scope: ${view.approvedScope?.scope ?? "(not yet approved)"}`,
 		...(view.pendingGate?.kind === "checkpoint-review" && view.midCheckpointAfterSliceId ? [`Mid-Checkpoint: after ${view.midCheckpointAfterSliceId} (pending)`] : []),
@@ -222,6 +253,20 @@ export function buildRecoveryBrief(
 	if (open.length > 0) lines.push(`Open Boundaries: ${open.join(", ")}`);
 	lines.push(...readAlignmentSummaryForBrief(view));
 	const artifactLines: string[] = [];
+	if (view.prototype || liveProto) {
+		const status = view.prototype?.status ?? liveProto?.lifecycleState ?? "unknown";
+		const protoLines = [`Prototype Status: ${status}${view.prototype?.hasProcess || liveProto?.hasLiveProcess ? " (process active)" : ""}`];
+		if (liveProto?.prototypeWorktree) protoLines.push(`Prototype Worktree: ${liveProto.prototypeWorktree}`);
+		if (liveProto?.previewUrl) protoLines.push(`Prototype Preview URL: ${liveProto.previewUrl}`);
+		const selectedId = view.prototype?.selectedId ?? liveProto?.selectedId;
+		const snapDigest = view.prototype?.snapshotDigest ?? liveProto?.snapshotDigest;
+		const selDigest = view.prototype?.selectionDigest ?? liveProto?.selectionDigest;
+		if (selectedId && snapDigest && selDigest) {
+			protoLines.push(`Prototype Reference: selectedId=${selectedId}, digest=${snapDigest}, selectionDigest=${selDigest}`);
+		}
+		if (liveProto?.selectedRef?.summary) protoLines.push(`Prototype Summary: ${liveProto.selectedRef.summary}`);
+		lines.push("", "Prototype Exploration:", ...protoLines);
+	}
 	if (view.techDesignHtmlPath) artifactLines.push(`- Tech Design HTML: ${view.techDesignHtmlPath}`);
 	if (view.alignmentDocPath) artifactLines.push(`- Alignment Doc JSON: ${view.alignmentDocPath}`);
 	if (view.deliveryReceipt?.pr) {
@@ -232,6 +277,9 @@ export function buildRecoveryBrief(
 	}
 	for (const p of view.deliveryReceipt?.pendingLinearFollowUps ?? []) {
 		artifactLines.push(`- Follow-up PR (pending Linear): #${p.number} (${p.url})`);
+	}
+	if (view.pendingPush) {
+		artifactLines.push(`- Pending Push: ${view.pendingPush.branch} -> ${view.pendingPush.targetHead.slice(0, 12)} (op ${view.pendingPush.operationId}; re-run feat_flow_request({ push: true }) to reconcile)`);
 	}
 	if (artifactLines.length > 0) lines.push("", "Artifacts & Delivery:", ...artifactLines);
 	lines.push("", "Slices:", slices);
@@ -296,17 +344,151 @@ export function buildParentContextPrompt(view: RunView): string {
 
 function jitCommandGuidance(view: RunView): string {
 	const prBase = view.git.prBase;
+	const linearMode = effectiveLinearMode(view.project?.config);
 	const hasNonDeliveryGate = Boolean(view.pendingGate && view.pendingGate.kind !== "delivery");
 	const syncHint = hasNonDeliveryGate
 		? `Sync branch base to latest \`origin/${prBase}\`: \`/feat-flow-sync\` refuses while a gate is pending; explain that the pending gate must be resolved/cancelled first before running \`/feat-flow-sync\`.`
 		: `Sync branch base to latest \`origin/${prBase}\`: explain that \`/feat-flow-sync\` fetches & rebases onto latest \`origin/${prBase}\` (if conflicts occur, \`sync.conflict\` hands the conflict straight back to AI to resolve, or \`/feat-flow-sync abort\` cancels a flow-started rebase) and tell the user to run \`/feat-flow-sync\`.`;
+	const tailCmds = linearMode === "disabled"
+		? "- Reconfigure settings / inspect status or build: `/feat-flow-start config`, `/feat-flow-status`, `/feat-flow-update`."
+		: "- Bind Linear issue / reconfigure settings / inspect status or build: `/feat-flow-start <DESK-123>`, `/feat-flow-start config`, `/feat-flow-status`, `/feat-flow-update`.";
 	return [
 		"Just-in-time user guidance (no modal hijacking — explain impact/answers first, then give the exact command):",
 		`- ${syncHint}`,
 		"- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`), which asks the user once via inline confirmation; (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
+		`- Intermediate feature-branch push: call ${STEERING_INTENT_HINTS.push} (owner only, requests native confirmation, uses pinned GitHub identity; no force).`,
 		"- Deliver PR: `/feat-flow-finish` (syncs latest base -> architecture maintenance if needed -> pushes & opens/updates PR; quality review + self-test confirmation run before handoff).",
-		"- Bind Linear issue / reconfigure settings / inspect status or build: `/feat-flow-start <DESK-123>`, `/feat-flow-start config`, `/feat-flow-status`, `/feat-flow-update`.",
+		tailCmds,
 	].join("\n");
+}
+
+function deliveredLinearContext(view: RunView) {
+	const linearMode = effectiveLinearMode(view.project?.config);
+	const routingMetadata = view.project?.config.linear?.routingMetadata !== false;
+	const receipt = view.deliveryReceipt;
+	const pendingFollowUpList = receipt?.pendingLinearFollowUps ?? [];
+	const primaryNumber = receipt?.pr?.number;
+	const primaryUrl = receipt?.pr?.url;
+	const linearStepsUnsettled = Boolean(
+		receipt && (receipt.steps.linearState !== "settled" || receipt.steps.linearComment !== "settled"),
+	);
+	const hasUnsettledLinearOp = view.operations.some(
+		op => (op.type === "linear-issue" || op.type === "linear-state")
+			&& (op.status === "dispatched" || op.status === "unknown"),
+	);
+	const primaryUnverified = primaryNumber !== undefined && receipt?.metadataVerified !== true;
+	const hasGenuineUnsettled = Boolean(view.issue) && (
+		pendingFollowUpList.length > 0
+		|| linearStepsUnsettled
+		|| hasUnsettledLinearOp
+	);
+	const linearApplicable = Boolean(view.issue) && (linearMode !== "disabled" || hasGenuineUnsettled);
+	const needsLinear = linearApplicable && (
+		hasGenuineUnsettled
+		|| (linearMode !== "disabled" && (receipt == null || (routingMetadata && primaryUnverified)))
+	);
+	const pendingAckNumbers = [...pendingFollowUpList.map(p => p.number)];
+	if (primaryNumber !== undefined && (linearStepsUnsettled || (routingMetadata && primaryUnverified)) && !pendingAckNumbers.includes(primaryNumber)) {
+		pendingAckNumbers.push(primaryNumber);
+	}
+	return {
+		linearMode,
+		routingMetadata,
+		receipt,
+		pendingFollowUpList,
+		primaryNumber,
+		primaryUrl,
+		linearStepsUnsettled,
+		primaryUnverified,
+		hasGenuineUnsettled,
+		linearApplicable,
+		needsLinear,
+		pendingAckNumbers,
+	};
+}
+
+export interface PostDeliveryWakePrompt {
+	wakingStage: string;
+	prompt: string;
+	needsLinear: boolean;
+}
+
+export function buildPostDeliveryWakePrompt(
+	view: RunView,
+	options?: { afterKnowledge?: boolean; isFollowUpCommand?: boolean },
+): PostDeliveryWakePrompt {
+	const ctx = deliveredLinearContext(view);
+	const prRef = ctx.primaryNumber !== undefined
+		? (ctx.primaryUrl ? `PR #${ctx.primaryNumber} (${ctx.primaryUrl})` : `PR #${ctx.primaryNumber}`)
+		: (ctx.primaryUrl ?? "PR");
+	const ackPart = ctx.pendingAckNumbers.length > 0
+		? `，并在验证后调用 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ctx.pendingAckNumbers)} } })\` 确认完成`
+		: "";
+
+	if (options?.afterKnowledge) {
+		if (!ctx.needsLinear) {
+			const modeNote = ctx.linearMode === "disabled" || !view.issue
+				? "（GitHub-only 模式，无需操作 Linear）"
+				: "（Linear 已由宿主更新完成）";
+			return {
+				wakingStage: "✓ 文档更新已合入，正在启动 AI 完成交付汇总…",
+				prompt: `架构文档更新已审批写入。${prRef} 已交付${modeNote}，请向用户汇总交付结果。`,
+				needsLinear: false,
+			};
+		}
+		return {
+			wakingStage: "✓ 文档更新已合入，正在启动 AI 完成 Linear 收尾与汇总…",
+			prompt: ctx.routingMetadata
+				? `架构文档更新已审批写入。若已连接 Linear MCP，请确认 ${view.issue} 的 Linear 状态/评论与 bug-controller 元数据（\`Dev Branch:\` / \`Feature PR:\` / \`Integration PRs:\`）是否已补齐${ackPart}；若未连接 Linear MCP，请直接说明待补写状态并汇总结果。`
+				: `架构文档更新已审批写入。若已连接 Linear MCP，请确认 ${view.issue} 的 Linear 状态与交付评论是否已补齐${ackPart}；若未连接 Linear MCP，请直接说明待补写状态并汇总结果。`,
+			needsLinear: true,
+		};
+	}
+
+	if (!ctx.needsLinear) {
+		if (!ctx.linearApplicable) {
+			return {
+				wakingStage: options?.isFollowUpCommand
+					? "✓ 跟进 PR 已更新，正在启动 AI 汇总结果…"
+					: "✓ PR 已创建，正在启动 AI 汇总交付结果…",
+				prompt: `${options?.isFollowUpCommand ? `跟进 ${prRef} 已交付` : `${prRef} 已创建`}（GitHub-only 模式，无需写入 Linear）。请直接向用户汇总本次交付的变更内容、验证结果与 PR 链接。`,
+				needsLinear: false,
+			};
+		}
+		return {
+			wakingStage: options?.isFollowUpCommand
+				? "✓ 跟进 PR 已更新，正在启动 AI 汇总结果…"
+				: "✓ PR 已创建，正在启动 AI 汇总交付结果…",
+			prompt: `${prRef} 已创建，Linear 单据 ${view.issue} 已由宿主自动更新完成（无需重复写入或调用 linearAck）。请直接向用户汇总本次交付的变更内容、验证结果、PR 与 Linear 状态。`,
+			needsLinear: false,
+		};
+	}
+
+	const isFollowUpPr = options?.isFollowUpCommand === true
+		|| ctx.receipt?.isFollowUp === true
+		|| ctx.pendingFollowUpList.length > 0;
+
+	if (!ctx.routingMetadata) {
+		return {
+			wakingStage: isFollowUpPr
+				? "✓ 跟进 PR 已创建，正在启动 AI 更新 Linear 状态与汇总…"
+				: "✓ PR 已创建，正在启动 AI 执行 Linear 状态闭环与汇总…",
+			prompt: isFollowUpPr
+				? `跟进 ${prRef} 已创建。若已连接 Linear MCP，请按交付收尾清单更新 ${view.issue} 的 Linear 状态与交付评论${ackPart}；若未连接 Linear MCP，请勿伪造成功或调用 linearAck，直接向用户说明 Linear 待更新并汇总结果。`
+				: `${prRef} 已创建。若已连接 Linear MCP，请按交付收尾清单更新 ${view.issue} 的 Linear 状态与交付评论${ackPart}；若未连接 Linear MCP，请勿伪造成功或调用 linearAck，直接向用户说明 Linear 待更新并汇总结果。`,
+			needsLinear: true,
+		};
+	}
+
+	return {
+		wakingStage: isFollowUpPr
+			? "✓ 跟进 PR 已创建，正在唤醒 AI 补充 Linear Integration PRs…"
+			: "✓ PR 已创建，正在启动 AI 执行 Linear 收尾与汇总…",
+		prompt: isFollowUpPr
+			? `跟进 ${prRef} 待写入 Linear。若已连接 Linear MCP，请读取 ${view.issue} 的当前 description，确保原 \`Dev Branch:\` 与 \`Feature PR:\` 存在且不被篡改，在 \`Integration PRs:\` 追加待补写 PR 链接，并在验证后调用 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ctx.pendingAckNumbers)} } })\` 确认完成；若未连接 Linear MCP，请勿调用 linearAck，直接说明 Linear 待补写并向用户汇总结果。`
+			: `${prRef} 已创建。若已连接 Linear MCP，请按交付收尾清单完成 ${view.issue} 的 Linear 单据闭环（先读取现有 description 无损追加 \`Dev Branch:\` 与 \`Feature PR:\` 供 bug-controller 接续${ackPart ? `，再调用 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ctx.pendingAckNumbers)} } })\` 确认回执` : ""}）；若未连接 Linear MCP，请勿伪造成功或调用 linearAck，直接说明 Linear 待补写并汇总结果。`,
+		needsLinear: true,
+	};
 }
 
 export function buildStagePrompt(
@@ -335,18 +517,15 @@ export function buildStagePrompt(
 	}
 
 	if (view.phase === "delivered") {
-		const linearDone = view.deliveryReceipt?.steps.linearState === "settled" && view.deliveryReceipt?.steps.linearComment === "settled";
-		const prUrl = view.deliveryReceipt?.pr?.url;
-		const isFollowUp = view.deliveryReceipt?.isFollowUp === true;
-		const originalBranch = view.deliveryReceipt?.originalBranch ?? view.branch;
-		const originalPrUrl = view.deliveryReceipt?.originalPrUrl;
-		const pendingFollowUpList = view.deliveryReceipt?.pendingLinearFollowUps ?? [];
-		const primaryNumber = view.deliveryReceipt?.pr?.number;
-		const primaryUnverified = primaryNumber !== undefined && view.deliveryReceipt?.metadataVerified !== true;
-		const pendingAckNumbers = [...pendingFollowUpList.map(p => p.number)];
-		if (primaryUnverified && !pendingAckNumbers.includes(primaryNumber)) {
-			pendingAckNumbers.push(primaryNumber);
-		}
+		const lctx = deliveredLinearContext(view);
+		const linearDone = lctx.receipt?.steps.linearState === "settled" && lctx.receipt?.steps.linearComment === "settled";
+		const prUrl = lctx.primaryUrl;
+		const isFollowUp = lctx.receipt?.isFollowUp === true;
+		const originalBranch = lctx.receipt?.originalBranch ?? view.branch;
+		const originalPrUrl = lctx.receipt?.originalPrUrl;
+		const pendingFollowUpList = lctx.pendingFollowUpList;
+		const primaryUnverified = lctx.primaryUnverified;
+		const pendingAckNumbers = lctx.pendingAckNumbers;
 		const integrationTargetsList = pendingFollowUpList.map(p => p.url);
 		if (isFollowUp && primaryUnverified && prUrl && !integrationTargetsList.includes(prUrl)) {
 			integrationTargetsList.push(prUrl);
@@ -354,7 +533,7 @@ export function buildStagePrompt(
 		const integrationPrTargets = integrationTargetsList.length > 0
 			? integrationTargetsList.join(" ")
 			: (prUrl ?? "<follow_up_pr_url>");
-		const prHint = view.deliveryReceipt?.pr ? `PR #${view.deliveryReceipt.pr.number} (${prUrl})` : "PR delivered";
+		const prHint = lctx.receipt?.pr ? `PR #${lctx.receipt.pr.number} (${prUrl})` : "PR delivered";
 		const bugControllerLines = isFollowUp
 			? `ensure \`Dev Branch: ${originalBranch}\` and \`Feature PR: ${originalPrUrl ?? "<original_pr_url>"}\` exist if missing (NEVER replace existing ones or add a second \`Dev Branch:\` / \`Feature PR:\`), and add/append ${integrationPrTargets} under \`Integration PRs:\``
 			: prUrl
@@ -363,15 +542,26 @@ export function buildStagePrompt(
 		const ackHint = pendingAckNumbers.length > 0
 			? ` Finally verify via \`mcp__linear_get_issue\` and acknowledge via \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(pendingAckNumbers)} } })\` so the pending queue clears.`
 			: "";
+		let linearStatusLine: string;
+		if (!lctx.linearApplicable) {
+			linearStatusLine = lctx.linearMode === "disabled" ? "Linear: disabled (GitHub-only)." : "Linear: unbound.";
+		} else if (linearDone && pendingFollowUpList.length === 0) {
+			linearStatusLine = lctx.routingMetadata
+				? `Linear (${view.issue}): updated by host during delivery — do not duplicate. (Parent description carries ${bugControllerLines} for bug-controller routing.)`
+				: `Linear (${view.issue}): updated by host during delivery — do not duplicate.`;
+		} else if (!lctx.routingMetadata) {
+			linearStatusLine = `Linear (${view.issue}): Linear backwrite is still pending (MCP mode, missing credential, or API write failed — do NOT assume host updated it). If Linear MCP is connected, update \`${view.issue}\` state/links via \`mcp__linear_save_issue\` when appropriate and post a concise PR comment via \`mcp__linear_save_comment\` if no delivery/follow-up comment for this PR exists yet${ackHint}; otherwise report that Linear backwrite remains pending instead of calling \`linearAck\`.`;
+		} else {
+			linearStatusLine = `Linear (${view.issue}): Linear backwrite is still pending (MCP mode, missing credential, or API write failed — do NOT assume host updated it). If Linear MCP is connected, first call \`mcp__linear_get_issue\` on \`${view.issue}\` to read its current \`description\`, preserve ALL existing content, and ${bugControllerLines} cleanly at the bottom via \`mcp__linear_save_issue\` (also setting \`state\` / \`links\` when appropriate), plus post a concise PR comment via \`mcp__linear_save_comment\` if no delivery/follow-up comment for this PR exists yet${ackHint}; otherwise report that Linear backwrite remains pending instead of calling \`linearAck\`. Do this right now at finish so bug-controller can route child bugs immediately regardless of merge/QA timing.`;
+		}
+		const followUpLinearNote = lctx.linearApplicable && lctx.routingMetadata
+			? ", and records it under Linear `Integration PRs:`"
+			: "";
 		return [
 			`[feat-flow · Delivered · ${view.runId} · ctx ${pct}]`,
-			`Delivery finished (${prHint}). Workflow locks are retired for both main and subagent sessions: \`bash\` (CI triggers, builds, scripts), \`edit\`/\`write\`, subagents, and all \`mcp__*\` tools are unrestricted for follow-up tasks. \`/feat-flow-sync\` (rebase onto latest \`${view.git.prBase}\`) and \`/feat-flow-finish\` (push update or create follow-up PR) remain available.`,
-			view.issue
-				? (linearDone
-					? `Linear (${view.issue}): updated by host during delivery — do not duplicate. (Parent description carries ${bugControllerLines} for bug-controller routing.)`
-					: `Linear (${view.issue}): Linear backwrite is still pending (MCP mode, missing credential, or API write failed — do NOT assume host updated it). First call \`mcp__linear_get_issue\` on \`${view.issue}\` to read its current \`description\`, preserve ALL existing content, and ${bugControllerLines} cleanly at the bottom via \`mcp__linear_save_issue\` (also setting \`state\` / \`links\` when appropriate), plus post a concise PR comment via \`mcp__linear_save_comment\` if no delivery/follow-up comment for this PR exists yet.${ackHint} Do this right now at finish so bug-controller can route child bugs immediately regardless of merge/QA timing.`)
-				: "Linear: unbound.",
-			`Post-delivery push & follow-up PR rule: (1) Prefer guiding or running \`/feat-flow-finish\` once follow-up fixes are committed — it checks whether the delivered PR is OPEN (pushes to update it) or MERGED/CLOSED (creates a \`-followup-N\` branch from latest \`${view.git.prBase}\`, opens a new PR, and records it under Linear \`Integration PRs:\`). (2) If running \`git push\` or \`gh pr create\` directly via \`bash\`, do NOT ask a duplicate \`ask\` confirmation first — the feat-flow host guard will prompt the user once natively (if the delivered PR is already MERGED/CLOSED, tell the user upfront that pushing cannot modify the merged PR and a new PR is needed).`,
+			`Delivery finished (${prHint}). Local workflow locks are retired for both main and subagent sessions: local \`bash\` (CI triggers, builds, scripts, read-only queries), \`edit\`/\`write\`, subagents, and \`mcp__*\` tools are unrestricted for follow-up tasks. Raw \`bash\` remote git/gh mutations (\`git push\`, \`gh pr create\`, etc.) stay blocked to preserve pinned GitHub identity; \`/feat-flow-sync\` (rebase onto latest \`${view.git.prBase}\`), ${STEERING_INTENT_HINTS.push} (owner-only branch push), and \`/feat-flow-finish\` (push update or create follow-up PR) remain available.`,
+			linearStatusLine,
+			`Post-delivery push & follow-up PR rule: (1) To update an OPEN PR or create a follow-up PR when MERGED/CLOSED, guide or run \`/feat-flow-finish\` once follow-up fixes are committed (it checks PR state and opens a \`-followup-N\` branch from latest \`${view.git.prBase}\` if needed${followUpLinearNote}). (2) For an owner-only intermediate feature-branch push without PR actions, call ${STEERING_INTENT_HINTS.push} (requests native confirmation, no force; raw \`bash\` \`git push\` / \`gh pr create\` are blocked).`,
 		].join("\n");
 	}
 
@@ -410,7 +600,19 @@ export function buildStagePrompt(
 
 	if (view.phase === "alignment") {
 		const linearMode = effectiveLinearMode(view.project?.config);
+		const protoStatus = view.prototype?.status ?? null;
+		const protoBlocked = protoStatus === "preparing" || protoStatus === "active" || protoStatus === "stopping" || protoStatus === "unknown";
 		if (gateKind === "plan-approval") {
+			if (protoBlocked) {
+				return [
+					`[feat-flow · Plan Gate Blocked by Prototype (${protoStatus}) · ${view.runId}]`,
+					protoStatus === "unknown"
+						? `A prototype process is in state \`unknown\`. Reconcile it first via ${STEERING_INTENT_HINTS.prototype} (\`action: "stop"\`) and then \`complete\` or \`discard\` before requesting \`/feat-flow-approve\`.`
+						: `Prototype lifecycle is \`${protoStatus}\` (NOT ready for Gate 1 approval). Finish exploration and call ${STEERING_INTENT_HINTS.prototype} with \`action: "complete"\` (then re-submit the plan carrying \`alignmentDoc.productDesign.prototype\`) or \`action: "discard"\` before asking the user to run \`/feat-flow-approve\`.`,
+					"Repo code writes stay CLOSED until Gate 1 approves.",
+					jit,
+				].join("\n");
+			}
 			const missingLinearNote = linearMode === "required" && !view.issue
 				? " Note: this repo requires a Linear issue and none is bound yet, so tell the user `/feat-flow-approve` will prompt for an issue ID unless bound first."
 				: "";
@@ -425,7 +627,7 @@ export function buildStagePrompt(
 		}
 		const open = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
 		const issueHint = view.issue
-			? `Linear issue: ${view.issue}.`
+			? (linearMode === "disabled" ? "Linear issue: disabled." : `Linear issue: ${view.issue}.`)
 			: linearMode === "disabled"
 				? "Linear issue: disabled."
 				: linearMode === "optional"
@@ -435,14 +637,20 @@ export function buildStagePrompt(
 		const alignMethodRefs = [
 			methodFile("grilling"),
 			methodFile("domain-modeling"),
+			...(hasPackMethod("input-maturity") ? [methodFile("input-maturity")] : []),
 			...(hasPackMethod("codebase-design") ? [methodFile("codebase-design")] : []),
 			...(hasPackMethod("simplify") ? [methodFile("simplify")] : []),
 		];
+		const protoNote = view.prototype
+			? `Prototype state: ${view.prototype.status}${view.prototype.hasProcess ? " (process active)" : ""}${view.prototype.selectedId ? ` | selectedId=${view.prototype.selectedId}` : ""}${view.prototype.snapshotDigest ? ` | digest=${view.prototype.snapshotDigest.slice(0, 12)}` : ""}.`
+			: null;
 		return [
 			`[feat-flow · Align Stage · ${view.runId} · ctx ${pct}]`,
 			...(view.initialTask ? [`Requirement goal: ${view.initialTask}`] : []),
 			issueHint,
+			...(protoNote ? [protoNote] : []),
 			"Repo writes and `bash`/`eval` are CLOSED in alignment. Read-only tools (`read`/`grep`/`glob`/read-only MCP), read-only/review/vision subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`) + `wait`, and `write` to `local://<name>.md` standalone scratch docs are OPEN.",
+			`For real pre-Gate 1 UI/interaction exploration when needed, use host-controlled ${STEERING_INTENT_HINTS.prototype} (actions: \`start\`/\`write\`/\`run\`/\`stop\`/\`complete\`/\`discard\`/\`status\`); record the completed prototype reference in \`alignmentDoc.productDesign.prototype\` (active/unknown prototypes block Gate 1 approval).`,
 			`Method reference (read on demand, private pack): ${alignMethodRefs.join(", ")}.`,
 			"Design for simplicity & reuse: search existing repo helpers/modules before proposing new files or abstractions; apply the deletion test (reject single-caller pass-through wrappers, speculative options, and duplicate conventions).",
 			`Open boundaries (${open.length}): ${open.join(", ") || "none"}.`,
@@ -475,7 +683,7 @@ export function buildStagePrompt(
 				: "tell the user to type `/feat-flow-finish` (or `/feat-flow-approve`) when ready to sync latest base, check architecture maintenance, push, and open the PR.";
 			return [
 				`[feat-flow · Delivery Gate Pending · ${view.runId}]`,
-				`All slices are complete, independent review passed, and self-test was confirmed/skipped. Summarize changes and verified test output concisely, invite questions in chat, and ${autoResumeLine} Repo code writes (\`edit\`/\`write\`) stay locked, while \`bash\` commands (\`pnpm dev\`, logs, diagnostics, tests) remain allowed; \`/feat-flow-finish\` enforces a clean git tree. If the user requests any code or doc edits before opening the PR, immediately call ${STEERING_INTENT_HINTS.cancelDelivery} (or tell them \`/feat-flow-finish reopen\`) to unlock implementation without manual workarounds.`,
+				`All slices are complete, independent review passed, and self-test was confirmed/skipped. Summarize changes and verified test output concisely, invite questions in chat, and ${autoResumeLine} Repo code writes (\`edit\`/\`write\`) stay locked, while local \`bash\` commands (\`pnpm dev\`, logs, diagnostics, tests) remain allowed (raw remote git/gh mutations stay blocked; use ${STEERING_INTENT_HINTS.push} or \`/feat-flow-finish\`); \`/feat-flow-finish\` enforces a clean git tree. If the user requests any code or doc edits before opening the PR, immediately call ${STEERING_INTENT_HINTS.cancelDelivery} (or tell them \`/feat-flow-finish reopen\`) to unlock implementation without manual workarounds.`,
 				jit,
 			].join("\n");
 		}
@@ -522,7 +730,7 @@ export function buildStagePrompt(
 				: preDeliverySteps,
 			`After each slice passes tests, run a quick simplify check (reuse existing helpers, remove duplication/wrappers/dead code, keep tests green), commit cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate}, and immediately advance to the next slice without stopping to ask.`,
 			`Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command — edit directly and use normal chat/\`ask\` if user tradeoffs arise. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if the user explicitly decides to revise a prior boundary/decision/scope mid-implementation, do NOT refuse — explain risks first, then submit updated \`boundaries\` (+ \`signals\`, optional \`proposalScope\`/\`amendPlan\`) in \`feat_flow_request\` for one-click inline confirmation without losing completed slices.`,
-			"Workflow guard: do NOT run `git push` on your own unless the user explicitly asks to push this feature branch for intermediate CI/preview; `gh pr` and pushing to `prBase`/`main`/`--force` stay blocked (delivery runs via `/feat-flow-finish`).",
+			`Workflow guard: raw bash remote git/gh mutations (\`git push\`, \`gh pr\`, etc.) are blocked to enforce pinned GitHub identity; for intermediate CI/preview feature-branch pushes when requested, call ${STEERING_INTENT_HINTS.push} (prompts native confirmation, no force; full delivery runs via \`/feat-flow-finish\`).`,
 			jit,
 		].join("\n");
 	}

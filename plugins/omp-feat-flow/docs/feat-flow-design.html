@@ -129,7 +129,7 @@
     </tr>
     <tr>
       <td><b>5. 两道人工闸与进度卡</b></td>
-      <td>Gate 1（方案批准 + 必选建单）、Gate 2（交付确认）+ 输入框上方 3 行实时 <code>aboveEditor</code> 状态卡</td>
+      <td>Gate 1（方案批准；Linear 仅按仓库策略关联）、Gate 2（交付确认）+ 输入框上方实时状态卡</td>
       <td><b>不用背流程和命令：</b>平时 AI 自动推进；只有到真正需要你拍板的 Gate 时才会停下来弹窗，进度条实时告诉你在哪一步、上下文占了多少、下一步干嘛。</td>
     </tr>
   </table>
@@ -148,7 +148,7 @@
       <b>0.1 个人级一次性引导（每台机器只需 1 次）</b>
       <p>插件弹出一个整洁的原生表单（<code>ui.formDialog</code>；若宿主不支持表单则自动降级为分步选择），小王只需在一个框里确认：<br>
       ① <b>角色模型与 thinking effort：</b>分别为 <code>scout</code>（建议快模型+medium）、<code>coldReader</code>（建议快模型+medium）、<code>reviewer</code>（建议强推理模型+high）选好模型；<code>author</code> 默认「跟随当前 <code>/model</code>」，不强抢你在主窗口的临时切模；<br>
-      ② <b>Linear 凭据：</b>选启用后通过掩码输入框粘贴 Key，macOS 下写入 Keychain <code>omp-linear-api-key</code>（非 macOS 明确提示使用环境变量 <code>LINEAR_API_KEY</code> 持久化，绝不把 Key 存进明文 JSON），并自动拉取团队让你预选常用团队；<br>
+      ② <b>可选 Linear：</b>默认只使用 GitHub PR。明确启用后才探测 Linear 凭据与团队；已有公司的凭据不会替新个人项目选择协作策略。<br>
       ③ <b>环境探测与覆盖开关：</b>自动探测 <code>gh auth status</code> 与 <code>cmux</code> 可用性，确认是否显式允许本机全局 skills 覆盖私有方法包（默认关闭，防止被无关全局 skill 静默劫持）。<br>
       <b>断点续填与漂移修复：</b>哪怕引导填到一半按 Esc 取消，已完成的步骤已落盘，下次重跑从断点接着填；日后某个模型下线或 Key 失效，再次启动时会主动拦截提示修复。</p>
     </div>
@@ -156,12 +156,14 @@
       <b>0.2 仓库级一次性引导（每个仓库只需 1 次）</b>
       <p>个人配置保存后，插件立刻对 <code>my-app</code> 发起单次仓库配置表单（存至共享 <code>&lt;git-common-dir&gt;/omp-feat-flow/project.json</code>，之后所有 worktree 通用）：<br>
       ① 自动推断 <code>origin</code>、<code>owner/repo</code>（不再用假占位符糊弄，解析不出时要求手填合法路径）、本地 <code>prBase</code> 候选（如 <code>staging</code> / <code>main</code>，用本地 refs 零联网秒开）和 <code>worktreeRoot</code>（如 <code>../my-app-worktrees</code>）；<br>
+      <b>GitHub 身份确认：</b>从本机已授权账号中明确选择本仓库使用的账号，并验证真实登录身份与仓库权限；组织名不是登录账号。run 固定所选身份，重启或全局切号不自动改变它。旧 run 需由拥有者明确补绑，观察会话不能代绑。<br>
       ② 自动扫描仓库内已有域文档（<code>GLOSSARY.md</code>、<code>GLOSSARY-MAP.md</code>、<code>CODING_STANDARDS.md</code>、<code>docs/adr</code>、<code>.claude/rules</code> 等）作为独立审查的知识入口；<br>
-      ③ 选择 Linear 协作模式：<code>required</code>（默认：进实现前必须有单）、<code>optional</code>（允许跳过）或 <code>disabled</code>（纯 GitHub PR），以及交付回写状态（如 <code>In Review</code> / <code>In QA</code>）与建单采集字段（<code>project</code> / <code>milestone</code> / <code>labels</code> / <code>priority</code> / <code>cycle</code>）。<br>
-      <b>绝不静默降级：</b>若个人开启了 Linear 但当前离线或团队列表为空，插件会明确弹窗确认是否暂改纯 GitHub PR，不会悄悄把配置写成 disabled。</p>
+      ③ 选择协作模式：新仓库默认 <code>disabled</code>（纯 GitHub PR）；明确启用后可选 <code>required</code> 或 <code>optional</code>，配置回写状态与建单字段。公司的 bug-controller 描述元数据单独选择，未启用时不改写这些描述行。<br>
+      <b>兼容与边界：</b>已有配置保持原策略；配置变更用于后续 run，不会暗改运行中需求的已批准策略。未知的外部建单结果仍需核实，不能当作未发生。</p>
     </div>
   </div>
   <p class="muted">安装方法与升级重设：<code>omp plugin marketplace add darian-deng/agent-plugins &amp;&amp; omp plugin install omp-feat-flow</code>（升级后需重启 omp 进程才加载新包，<code>/reload-plugins</code> 不替换已加载代码）；随时跑 <code>/feat-flow-start config</code>（或在无参菜单选配置项）修改配置。</p>
+  <p class="muted"><b>双账号并行：</b>插件内部 Git 与 gh 使用同一绑定身份及命令级凭据，不切换全局账号、不修改 remote／SSH 配置／commit 作者。中途推送走原生确认的 <code>feat_flow_request({ push: true })</code>，交付及后续 PR 更新走 <code>/feat-flow-finish</code>；普通 bash 的远程写入不再绕过身份绑定。这不是操作系统沙箱。</p>
 </section>
 
 <!-- step 1 -->
@@ -216,6 +218,24 @@
     </li>
   </ul>
 </section>
+
+<section id="prototype-activity">
+  <h2>审批前：按缺口补产品与设计</h2>
+  <p>grilling 仍是唯一对齐主持人。有完整 PRD 与批准稿时只审缺口；
+  缺产品决策时走真实任务与证据；缺 UI 时比较交互方案。截图不是流程验证，
+  纯工程修改无需产品或视觉环节，但仍须经过 Gate 1。</p>
+  <p><b>你看到的是运行的真实项目页面，不是通用线框：</b>原型活动建立独立的
+  detached worktree，复用工程现有组件、主题与相邻页面，在同一组样例任务上
+  切换不同结构。宿主确认创建与每一条执行命令；普通 alignment 写入、
+  bash、eval 权限仍关闭。依赖安装必须单独确认。</p>
+  <p><b>本机执行不是安全沙箱：</b>命令具有当前用户的本地权限、网络与继承环境。
+  使用样例数据、断开真实写入；不要把代码隔离误解为阻止访问其他文件或服务。
+  预览进程受生命周期管理，原型工作树保留，不自动删除或合并。</p>
+  <p>你在浏览器比较并修改方案后，由宿主要求选择版本并确认快照文件清单。
+  选定设计、关键状态、交互规范和内容摘要绑定 Gate 1 的方案版本；
+  未完成活动或无效快照无法批准。探索代码只是设计依据，正式实现仍需测试与审查。</p>
+</section>
+
 
 <!-- step 3 -->
 <section id="s3">

@@ -49,6 +49,7 @@ export interface DeliveryRequest {
 	integrationBase: string;
 	/** Optional: null in GitHub-only / optional Linear mode when no issue is bound. */
 	skipLinearBackwrite?: boolean | undefined;
+	skipLinearReason?: "mcp" | "optional-no-credentials" | undefined;
 	issue: string | null;
 	/** Optional pinned remote tip before sync/push; prevents blindly overwriting concurrent remote commits. */
 	expectedRemoteTip?: string | null;
@@ -193,7 +194,9 @@ export async function deliver(request: DeliveryRequest, ports: DeliveryPorts): P
 			pr,
 			linear: null,
 			detail: request.skipLinearBackwrite
-				? `PR #${pr.number} opened against ${request.prBase} (update ${request.issue} -> ${request.reviewState} via Linear MCP)`
+				? request.skipLinearReason === "optional-no-credentials"
+					? `PR #${pr.number} opened against ${request.prBase} (Linear ${request.issue} backwrite pending: no credentials)`
+					: `PR #${pr.number} opened against ${request.prBase} (update ${request.issue} -> ${request.reviewState || "review state"} via Linear MCP)`
 				: `PR #${pr.number} opened against ${request.prBase} (GitHub-only mode)`,
 		};
 	}
@@ -264,7 +267,9 @@ export async function deliver(request: DeliveryRequest, ports: DeliveryPorts): P
 		outcome: "delivered",
 		blockers: [],
 		pr,
-		linear: { identifier: request.issue, state: request.reviewState, updated: true },
-		detail: `PR #${pr.number} opened against ${request.prBase}; ${request.issue} moved to ${request.reviewState}`,
+		linear: { identifier: request.issue, state: request.reviewState || "unchanged", updated: true },
+		detail: request.reviewState
+			? `PR #${pr.number} opened against ${request.prBase}; ${request.issue} moved to ${request.reviewState}`
+			: `PR #${pr.number} opened against ${request.prBase}; ${request.issue} updated`,
 	};
 }

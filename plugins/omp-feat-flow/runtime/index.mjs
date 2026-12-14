@@ -5,9 +5,9 @@ var __export = (target, all) => {
 };
 
 // src/index.ts
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 import { readFile as readFile3 } from "node:fs/promises";
-import { join as join13 } from "node:path";
+import { join as join15 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ThinkingLevel as ThinkingLevel2 } from "@oh-my-pi/pi-agent-core";
 import { resolveActiveProjectRegistryPath } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
@@ -4121,6 +4121,7 @@ var projectConfigSchemaV2 = external_exports.object({
   }).strict(),
   github: external_exports.object({
     host: external_exports.string().min(1).optional(),
+    account: external_exports.string().min(1).optional(),
     repository: external_exports.string().regex(/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/)
   }).strict().optional(),
   linear: external_exports.object({
@@ -4128,7 +4129,8 @@ var projectConfigSchemaV2 = external_exports.object({
     teamId: external_exports.string().min(1).optional(),
     teamKey: external_exports.string().regex(/^[A-Z][A-Z0-9]+$/).optional(),
     reviewState: external_exports.string().min(1).optional(),
-    promptFields: external_exports.array(linearPromptFieldSchema).optional()
+    promptFields: external_exports.array(linearPromptFieldSchema).optional(),
+    routingMetadata: external_exports.boolean().optional()
   }).strict().nullable().optional(),
   knowledge: external_exports.object({
     entryPaths: external_exports.array(external_exports.string().min(1)).max(64)
@@ -4263,7 +4265,12 @@ function projectConfigPath(commonDir) {
   return join(commonDir, "omp-feat-flow", "project.json");
 }
 function policyDigestFor(config) {
-  const { revision: _rev, ...policy } = config;
+  const { revision: _rev, github, ...rest } = config;
+  const sanitizedGithub = github ? (() => {
+    const { account: _account, ...githubRest } = github;
+    return githubRest;
+  })() : void 0;
+  const policy = sanitizedGithub !== void 0 ? { ...rest, github: sanitizedGithub } : rest;
   return sha256Hex(canonicalJson(policy));
 }
 function readProject(commonDir) {
@@ -4340,6 +4347,9 @@ function effectiveRemote(config) {
 function effectiveStartRef(config) {
   return config.git.startRef ?? `${effectiveRemote(config)}/${config.git.prBase}`;
 }
+function effectiveRoutingMetadata(config) {
+  return config?.linear?.routingMetadata ?? true;
+}
 async function detectProjectDrift(_cwd, config, probe) {
   const remote = effectiveRemote(config);
   const missingPrBase = !await probe.hasRemoteBranch(remote, config.git.prBase);
@@ -4361,36 +4371,1417 @@ async function detectProjectDrift(_cwd, config, probe) {
 }
 
 // src/flow.ts
-import { existsSync as existsSync11, readFileSync as readFileSync8 } from "node:fs";
-import { mkdir as mkdir6 } from "node:fs/promises";
-import { join as join12 } from "node:path";
+import { existsSync as existsSync12, readFileSync as readFileSync9 } from "node:fs";
+import { mkdir as mkdir7 } from "node:fs/promises";
+import { join as join14 } from "node:path";
 
 // src/admission.ts
-import { existsSync as existsSync5, realpathSync as realpathSync4 } from "node:fs";
-import { dirname as dirname5, join as join6, resolve as resolve5 } from "node:path";
+import { join as join7 } from "node:path";
 import { isFileLockHeld as isFileLockHeld3 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/flow-context.ts
-import { existsSync as existsSync4, lstatSync as lstatSync2, readFileSync as readFileSync4, readdirSync, realpathSync as realpathSync3 } from "node:fs";
+import { existsSync as existsSync6, lstatSync as lstatSync3, readFileSync as readFileSync5, readdirSync, realpathSync as realpathSync4 } from "node:fs";
 import { stat as statPath } from "node:fs/promises";
-import { dirname as dirname4, join as join5, resolve as resolve4, sep as sep3 } from "node:path";
+import { dirname as dirname5, join as join6, resolve as resolve6, sep as sep4 } from "node:path";
 import { isFileLockHeld as isFileLockHeld2, tryAcquireFileLock as tryAcquireFileLock2 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/git.ts
 import { execFile as execFile2 } from "node:child_process";
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync, readFileSync as readFileSync2, realpathSync, writeFileSync } from "node:fs";
+import { existsSync as existsSync2, readFileSync as readFileSync2, realpathSync, writeFileSync } from "node:fs";
 import { lstat, readdir, realpath as realpath2, rm as rm2 } from "node:fs/promises";
-import { join as join2, resolve as resolve2 } from "node:path";
+import { join as join2, resolve as resolve3 } from "node:path";
 import { promisify as promisify2 } from "node:util";
-var execute2 = promisify2(execFile2);
-async function git(cwd, args) {
-  const { stdout } = await execute2("git", args, {
+
+// src/github-auth.ts
+import { existsSync } from "node:fs";
+import { resolve as resolve2 } from "node:path";
+var REPOSITORY_PATTERN = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
+var HOST_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?::(\d{1,5}))?$/;
+var IPV6_HOST_PATTERN = /^\[([0-9a-fA-F:]+)\](?::(\d{1,5}))?$/;
+var LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?$/;
+var SAFE_REMOTE_NAME_PATTERN = /^[A-Za-z0-9._-]+$/;
+var SAFE_JSON_FIELDS_PATTERN = /^[a-zA-Z0-9_,]+$/;
+var HEX_SHA_PATTERN = /^[0-9a-f]{40,64}$/i;
+var GITHUB_COMMAND_TIMEOUT_MS = 6e4;
+var GIT_LOCAL_COMMAND_TIMEOUT_MS = 6e4;
+var GIT_NETWORK_COMMAND_TIMEOUT_MS = 3e5;
+var SSH_PROBE_TIMEOUT_MS = 2e3;
+var GH_AMBIENT_ENV_KEYS = [
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+  "GH_ENTERPRISE_TOKEN",
+  "GITHUB_ENTERPRISE_TOKEN",
+  "GH_HOST",
+  "GH_REPO",
+  "GH_DEBUG",
+  "DEBUG",
+  "GH_FORCE_TTY"
+];
+var GIT_PRESERVED_ENV_KEYS = {
+  GIT_SSL_CAINFO: true,
+  GIT_SSL_CAPATH: true
+};
+var FIXED_CREDENTIAL_HELPER = [
+  "!f() {",
+  '  [ "$1" = "get" ] || exit 0;',
+  '  p=""; h=""; a="";',
+  "  while IFS= read -r l; do",
+  `    l=\${l%"$(printf '\\r')"};`,
+  '    [ -z "$l" ] && break;',
+  '    case "$l" in',
+  "      protocol=*) p=${l#protocol=} ;;",
+  "      host=*) h=${l#host=} ;;",
+  "      path=*) a=${l#path=} ;;",
+  "    esac;",
+  "  done;",
+  "  a=${a#/};",
+  '  if [ "$p" = "https" ] && [ "$h" = "$OMP_FF_CRED_HOST" ] && [ "$a" = "$OMP_FF_CRED_PATH" ]; then',
+  '    printf "username=%s\\npassword=%s\\n" "$OMP_FF_CRED_USER" "$OMP_FF_CRED_TOKEN";',
+  "  else",
+  '    printf "quit=1\\n";',
+  "  fi;",
+  "}; f"
+].join(" ");
+var SAFE_LOCAL_GIT_COMMANDS = {
+  add: true,
+  am: true,
+  apply: true,
+  bisect: true,
+  blame: true,
+  branch: true,
+  "cat-file": true,
+  "check-ref-format": true,
+  checkout: true,
+  "cherry-pick": true,
+  clean: true,
+  commit: true,
+  "commit-tree": true,
+  config: true,
+  "count-objects": true,
+  describe: true,
+  diff: true,
+  "for-each-ref": true,
+  fsck: true,
+  gc: true,
+  grep: true,
+  "hash-object": true,
+  init: true,
+  log: true,
+  "ls-files": true,
+  "ls-tree": true,
+  merge: true,
+  "merge-base": true,
+  mktree: true,
+  mktag: true,
+  mv: true,
+  "name-rev": true,
+  prune: true,
+  "read-tree": true,
+  rebase: true,
+  reflog: true,
+  remote: true,
+  reset: true,
+  "rev-list": true,
+  "rev-parse": true,
+  rm: true,
+  shortlog: true,
+  show: true,
+  "show-ref": true,
+  stash: true,
+  status: true,
+  switch: true,
+  "symbolic-ref": true,
+  tag: true,
+  "update-index": true,
+  "update-ref": true,
+  var: true,
+  version: true,
+  worktree: true,
+  "write-tree": true
+};
+var UNSAFE_LOCAL_CONFIG_KEYS = [
+  "credential.",
+  "http.",
+  "url.",
+  "core.sshcommand",
+  "core.askpass",
+  "alias.",
+  "protocol."
+];
+function redactUrlUserinfo(raw) {
+  return raw.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@\s]+@/g, "$1[REDACTED]@");
+}
+function safeHostErrorLabel(raw) {
+  const cleaned = redactUrlUserinfo(raw.trim());
+  if (!cleaned || cleaned.includes("://") || cleaned.includes("@") || cleaned.includes("/")) {
+    return "[invalid-host]";
+  }
+  return JSON.stringify(cleaned);
+}
+function validateHostSyntax(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("://") || trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("@") || trimmed.includes("?") || trimmed.includes("#") || trimmed.includes("..") || /\s/.test(trimmed) || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error(`Invalid GitHub host target: ${safeHostErrorLabel(raw)}`);
+  }
+  const ipv6 = IPV6_HOST_PATTERN.exec(trimmed);
+  if (ipv6) {
+    const addr = ipv6[1].toLowerCase();
+    const portStr2 = ipv6[2] ?? "";
+    if (portStr2) {
+      const portNum = Number(portStr2);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw new Error(`Invalid port in GitHub host target: ${safeHostErrorLabel(raw)}`);
+      }
+      if (portNum === 443) {
+        return { hostname: `[${addr}]`, port: "", normalized: `[${addr}]`, hasPort: true };
+      }
+      return { hostname: `[${addr}]`, port: portStr2, normalized: `[${addr}]:${portStr2}`, hasPort: true };
+    }
+    return { hostname: `[${addr}]`, port: "", normalized: `[${addr}]`, hasPort: false };
+  }
+  const m = HOST_PATTERN.exec(trimmed);
+  if (!m) {
+    throw new Error(`Invalid GitHub host target: ${safeHostErrorLabel(raw)}`);
+  }
+  const colonIdx = trimmed.lastIndexOf(":");
+  const hostPart = (colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed).toLowerCase();
+  const portStr = m[1] ?? "";
+  if (portStr) {
+    const portNum = Number(portStr);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error(`Invalid port in GitHub host target: ${safeHostErrorLabel(raw)}`);
+    }
+    if ((hostPart === "github.com" || hostPart === "ssh.github.com") && portNum !== 443) {
+      throw new Error(`Unsupported port ${portNum} for ${hostPart}.`);
+    }
+    if (portNum === 443) {
+      return { hostname: hostPart, port: "", normalized: hostPart, hasPort: true };
+    }
+    return { hostname: hostPart, port: portStr, normalized: `${hostPart}:${portStr}`, hasPort: true };
+  }
+  return { hostname: hostPart, port: "", normalized: hostPart, hasPort: false };
+}
+function validateLoginSyntax(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed || !LOGIN_PATTERN.test(trimmed)) {
+    throw new Error(`Invalid GitHub login: ${JSON.stringify(raw)}`);
+  }
+  return trimmed;
+}
+function validateRepositorySyntax(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("..") || !REPOSITORY_PATTERN.test(trimmed)) {
+    throw new Error(`Invalid GitHub repository target: ${JSON.stringify(raw)}`);
+  }
+  return trimmed;
+}
+var githubIdentitySchema = external_exports.object({
+  host: external_exports.string().trim().min(1).refine((v) => {
+    try {
+      validateHostSyntax(v);
+      return true;
+    } catch {
+      return false;
+    }
+  }, "Invalid GitHub host"),
+  login: external_exports.string().trim().min(1).refine((v) => {
+    try {
+      validateLoginSyntax(v);
+      return true;
+    } catch {
+      return false;
+    }
+  }, "Invalid GitHub login")
+}).strict();
+function normalizeIdentityInput(identity) {
+  if (!identity || typeof identity !== "object") {
+    throw new Error("Missing GitHub identity; refusing to use ambient credentials.");
+  }
+  return githubIdentitySchema.parse(identity);
+}
+async function resolveGhHost(host) {
+  const trimmed = host?.trim();
+  if (!trimmed) return "github.com";
+  const parsed = validateHostSyntax(trimmed);
+  if (parsed.hostname === "github.com" || parsed.hostname === "ssh.github.com") {
+    return "github.com";
+  }
+  if (parsed.hasPort) {
+    return parsed.normalized;
+  }
+  try {
+    const child = Bun.spawn(["ssh", "-G", "--", trimmed], {
+      stdout: "pipe",
+      stderr: "ignore",
+      env: buildScrubbedBaseEnv()
+    });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, SSH_PROBE_TIMEOUT_MS);
+    const [stdout, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      child.exited
+    ]).finally(() => clearTimeout(timer));
+    if (!timedOut && code === 0) {
+      const m = /^hostname\s+(\S+)/im.exec(stdout);
+      const canonicalRaw = m?.[1]?.trim();
+      if (canonicalRaw) {
+        const resolved = validateHostSyntax(canonicalRaw);
+        if (resolved.hasPort) {
+          throw new Error(`SSH config resolved host ${safeHostErrorLabel(trimmed)} to unexpected host:port.`);
+        }
+        if (resolved.hostname === "github.com" || resolved.hostname === "ssh.github.com") {
+          return "github.com";
+        }
+        return resolved.hostname;
+      }
+    }
+  } catch (error) {
+    if (error instanceof Error && /Invalid GitHub host target|unexpected host:port/.test(error.message)) {
+      throw error;
+    }
+  }
+  return parsed.normalized;
+}
+function buildScrubbedBaseEnv() {
+  const env = {};
+  for (const [key, val] of Object.entries(process.env)) {
+    if (val === void 0) continue;
+    if (GH_AMBIENT_ENV_KEYS.includes(key)) continue;
+    if (key.startsWith("GIT_")) continue;
+    if (key === "SSH_ASKPASS" || key === "SSH_ASKPASS_REQUIRE") continue;
+    if (key.startsWith("OMP_FF_")) continue;
+    env[key] = val;
+  }
+  env.GH_PROMPT_DISABLED = "1";
+  env.GH_NO_UPDATE_NOTIFIER = "1";
+  env.GIT_TERMINAL_PROMPT = "0";
+  return env;
+}
+function buildGhTokenEnv(host, token) {
+  const env = buildScrubbedBaseEnv();
+  if (host === "github.com" || host.endsWith(".ghe.com")) {
+    env.GH_TOKEN = token;
+  } else {
+    env.GH_ENTERPRISE_TOKEN = token;
+  }
+  if (host !== "github.com") {
+    env.GH_HOST = host;
+  }
+  return env;
+}
+function buildGitLocalEnv() {
+  const env = {};
+  for (const [key, val] of Object.entries(process.env)) {
+    if (val === void 0) continue;
+    if (GH_AMBIENT_ENV_KEYS.includes(key)) continue;
+    if (key === "SSH_ASKPASS" || key === "SSH_ASKPASS_REQUIRE" || key === "GIT_ASKPASS") continue;
+    if (key.startsWith("GIT_TRACE") || key === "GIT_CURL_VERBOSE" || key === "GIT_DEBUG") continue;
+    if (key.startsWith("OMP_FF_")) continue;
+    env[key] = val;
+  }
+  env.GIT_TERMINAL_PROMPT = "0";
+  return env;
+}
+function buildGitNetworkEnv(extra) {
+  const env = buildScrubbedBaseEnv();
+  for (const keep of Object.keys(GIT_PRESERVED_ENV_KEYS)) {
+    const val = process.env[keep];
+    if (val !== void 0 && val.trim() !== "") {
+      env[keep] = val;
+    }
+  }
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = process.platform === "win32" ? "NUL" : "/dev/null";
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      env[k] = v;
+    }
+  }
+  return env;
+}
+function buildSecretVariants(token, login) {
+  if (!token) return [];
+  const forms = /* @__PURE__ */ new Set();
+  forms.add(token);
+  try {
+    forms.add(encodeURIComponent(token));
+  } catch {
+  }
+  forms.add(Buffer.from(token, "utf8").toString("base64"));
+  forms.add(Buffer.from(`:${token}`, "utf8").toString("base64"));
+  forms.add(Buffer.from(`${token}:`, "utf8").toString("base64"));
+  forms.add(Buffer.from(`x-access-token:${token}`, "utf8").toString("base64"));
+  if (login) {
+    forms.add(Buffer.from(`${login}:${token}`, "utf8").toString("base64"));
+  }
+  return [...forms].filter((s) => s.length > 0).sort((a, b) => b.length - a.length);
+}
+function sanitizeText(text, token, login, extraSecrets) {
+  let out = text.replace(/(Authorization:\s*(?:Basic|Bearer|token)\s+)\S+/gi, "$1[REDACTED]").replace(/(Proxy-Authorization:\s*(?:Basic|Bearer)\s+)\S+/gi, "$1[REDACTED]").replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^:@/\s]+:[^@/\s]+@/gi, "$1[REDACTED]@");
+  if (token) {
+    for (const variant of buildSecretVariants(token, login)) {
+      if (out.includes(variant)) {
+        out = out.split(variant).join("[REDACTED]");
+      }
+    }
+  }
+  if (extraSecrets) {
+    for (const extra of extraSecrets.filter((s) => s.length > 0).sort((a, b) => b.length - a.length)) {
+      if (out.includes(extra)) {
+        out = out.split(extra).join("[REDACTED]");
+      }
+    }
+  }
+  return out;
+}
+function sanitizeError(error, token, login, extraSecrets) {
+  const raw = error instanceof Error ? error.message : String(error);
+  return new Error(sanitizeText(raw, token, login, extraSecrets));
+}
+async function spawnProcess(cmd, opts, secret) {
+  let timedOut = false;
+  let timer;
+  try {
+    const child = Bun.spawn(cmd, {
+      ...opts.cwd ? { cwd: opts.cwd } : {},
+      stdout: "pipe",
+      stderr: "pipe",
+      env: opts.env
+    });
+    timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, opts.timeoutMs);
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited
+    ]);
+    if (timedOut) {
+      throw new Error(`${cmd[0]} ${cmd[1] ?? ""} timed out after ${Math.round(opts.timeoutMs / 1e3)}s.`.trim());
+    }
+    return {
+      code,
+      stdout: opts.rawStdout ? stdout : sanitizeText(stdout, secret?.token, secret?.login, secret?.extraSecrets),
+      stderr: sanitizeText(stderr, secret?.token, secret?.login, secret?.extraSecrets)
+    };
+  } catch (error) {
+    throw sanitizeError(error, secret?.token, secret?.login, secret?.extraSecrets);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function listGithubAccounts(host = "github.com") {
+  const canonicalHost = await resolveGhHost(host);
+  const res = await spawnProcess(
+    ["gh", "auth", "status", "--json", "hosts", "--hostname", canonicalHost],
+    { env: buildScrubbedBaseEnv(), timeoutMs: GITHUB_COMMAND_TIMEOUT_MS }
+  );
+  if (res.code !== 0) {
+    throw new Error(`gh auth status failed: ${res.stderr.trim().slice(-400) || `exit ${res.code}`}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch {
+    throw new Error("gh auth status returned invalid JSON.");
+  }
+  const hostsRecord = parsed && typeof parsed === "object" && "hosts" in parsed && parsed.hosts && typeof parsed.hosts === "object" ? parsed.hosts : null;
+  if (!hostsRecord) return [];
+  const rawEntries = [];
+  for (const [key, value] of Object.entries(hostsRecord)) {
+    if (key.toLowerCase() === canonicalHost.toLowerCase() && Array.isArray(value)) {
+      rawEntries.push(...value);
+    }
+  }
+  const accounts = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const entry of rawEntries) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry;
+    if (typeof obj.login !== "string" || !obj.login.trim()) continue;
+    if (typeof obj.state === "string" && obj.state !== "success") continue;
+    const login = validateLoginSyntax(obj.login);
+    const key = login.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    accounts.push({
+      host: canonicalHost,
+      login,
+      active: Boolean(obj.active)
+    });
+  }
+  return accounts;
+}
+async function resolveGithubTokenPrivate(host, login) {
+  const res = await spawnProcess(
+    ["gh", "auth", "token", "--hostname", host, "--user", login],
+    { env: buildScrubbedBaseEnv(), timeoutMs: GITHUB_COMMAND_TIMEOUT_MS }
+  );
+  if (res.code !== 0) {
+    throw new Error(`Failed to resolve GitHub token for ${login} on ${host}: ${res.stderr.trim().slice(-300) || `exit ${res.code}`}`);
+  }
+  const token = res.stdout.trim();
+  if (!token) {
+    throw new Error(`No GitHub token returned for ${login} on ${host}.`);
+  }
+  return token;
+}
+async function verifyAndResolveToken(identity, repository, access = "read") {
+  const parsedId = normalizeIdentityInput(identity);
+  const canonicalHost = await resolveGhHost(parsedId.host);
+  const cleanRepo = validateRepositorySyntax(repository);
+  const accounts = await listGithubAccounts(canonicalHost);
+  const matched = accounts.find((a) => a.login === parsedId.login) ?? accounts.find((a) => a.login.toLowerCase() === parsedId.login.toLowerCase());
+  if (!matched) {
+    throw new Error(`GitHub account '${parsedId.login}' is not registered on host '${canonicalHost}'.`);
+  }
+  const token = await resolveGithubTokenPrivate(canonicalHost, matched.login);
+  const secret = { token, login: matched.login };
+  const env = buildGhTokenEnv(canonicalHost, token);
+  const userRes = await spawnProcess(
+    ["gh", "api", "--hostname", canonicalHost, "--method", "GET", "/user"],
+    { env, timeoutMs: GITHUB_COMMAND_TIMEOUT_MS },
+    secret
+  );
+  if (userRes.code !== 0) {
+    throw new Error(`GitHub token verification failed for ${matched.login} on ${canonicalHost}: ${userRes.stderr.trim().slice(-300) || `exit ${userRes.code}`}`);
+  }
+  let userJson;
+  try {
+    userJson = JSON.parse(userRes.stdout);
+  } catch {
+    throw new Error(`GitHub GET /user returned invalid JSON for ${matched.login} on ${canonicalHost}.`);
+  }
+  const viewerLogin = userJson && typeof userJson === "object" && "login" in userJson && typeof userJson.login === "string" ? userJson.login.trim() : "";
+  if (!viewerLogin || viewerLogin.toLowerCase() !== matched.login.toLowerCase()) {
+    throw new Error(`GitHub token for '${matched.login}' on '${canonicalHost}' resolved to unexpected user '${viewerLogin || "unknown"}'.`);
+  }
+  const repoRes = await spawnProcess(
+    ["gh", "api", "--hostname", canonicalHost, "--method", "GET", `/repos/${cleanRepo}`],
+    { env, timeoutMs: GITHUB_COMMAND_TIMEOUT_MS },
+    secret
+  );
+  if (repoRes.code !== 0) {
+    throw new Error(`GitHub repository check failed for ${cleanRepo} as ${matched.login} on ${canonicalHost}: ${repoRes.stderr.trim().slice(-300) || `exit ${repoRes.code}`}`);
+  }
+  let repoJson;
+  try {
+    repoJson = JSON.parse(repoRes.stdout);
+  } catch {
+    throw new Error(`GitHub repository metadata returned invalid JSON for ${cleanRepo}.`);
+  }
+  if (!repoJson || typeof repoJson !== "object") {
+    throw new Error(`GitHub repository metadata was empty for ${cleanRepo}.`);
+  }
+  const permissions = "permissions" in repoJson && repoJson.permissions && typeof repoJson.permissions === "object" ? repoJson.permissions : null;
+  if (access === "write") {
+    const canPush = Boolean(permissions && (permissions.push === true || permissions.admin === true || permissions.maintain === true));
+    if (!canPush) {
+      throw new Error(`GitHub account '${matched.login}' on '${canonicalHost}' lacks push permission on '${cleanRepo}'.`);
+    }
+  } else if (permissions && permissions.pull === false) {
+    throw new Error(`GitHub account '${matched.login}' on '${canonicalHost}' lacks read permission on '${cleanRepo}'.`);
+  }
+  return { host: canonicalHost, login: matched.login, token };
+}
+async function verifyGithubIdentity(identity, repository, access = "read") {
+  await verifyAndResolveToken(identity, repository, access);
+}
+function matchesTargetRepoArg(arg, canonicalHost, cleanRepo) {
+  if (arg.toLowerCase() === cleanRepo.toLowerCase()) return true;
+  if (arg.toLowerCase() === `${canonicalHost}/${cleanRepo}`.toLowerCase()) return true;
+  return false;
+}
+function validateWhitelistedGithubArgs(args, canonicalHost, cleanRepo, requestedAccess) {
+  for (const arg of args) {
+    if (typeof arg !== "string" || arg.includes("\0")) {
+      throw new Error("Invalid gh argument.");
+    }
+  }
+  if (args.length === 10 && args[0] === "pr" && args[1] === "list" && args[2] === "--repo" && args[4] === "--head" && args[6] === "--state" && args[8] === "--json") {
+    const repoArg = args[3];
+    const head = args[5];
+    const state = args[7];
+    const jsonFields = args[9];
+    if (!matchesTargetRepoArg(repoArg, canonicalHost, cleanRepo)) {
+      throw new Error(`Conflicting gh --repo target ${JSON.stringify(repoArg)} for expected ${cleanRepo}.`);
+    }
+    if (!head || head.startsWith("-")) {
+      throw new Error("Invalid --head branch argument for gh pr list.");
+    }
+    if (state !== "all" && state !== "open" && state !== "closed" && state !== "merged") {
+      throw new Error(`Unsupported --state ${JSON.stringify(state)} for gh pr list.`);
+    }
+    if (!SAFE_JSON_FIELDS_PATTERN.test(jsonFields)) {
+      throw new Error("Invalid --json field list for gh pr list.");
+    }
+    return requestedAccess ?? "read";
+  }
+  if (args.length === 12 && args[0] === "pr" && args[1] === "create" && args[2] === "--repo" && args[4] === "--head" && args[6] === "--base" && args[8] === "--title" && args[10] === "--body") {
+    if (requestedAccess === "read") {
+      throw new Error("gh pr create requires write access.");
+    }
+    const repoArg = args[3];
+    const head = args[5];
+    const base = args[7];
+    const title = args[9];
+    if (!matchesTargetRepoArg(repoArg, canonicalHost, cleanRepo)) {
+      throw new Error(`Conflicting gh --repo target ${JSON.stringify(repoArg)} for expected ${cleanRepo}.`);
+    }
+    if (!head || head.startsWith("-") || !base || base.startsWith("-")) {
+      throw new Error("Invalid --head or --base branch argument for gh pr create.");
+    }
+    if (!title.trim()) {
+      throw new Error("PR title must not be empty.");
+    }
+    return "write";
+  }
+  throw new Error(`Unsupported gh command shape: ${args.slice(0, 3).join(" ")}`);
+}
+async function runGithubCommand(identity, args, options) {
+  const parsedId = normalizeIdentityInput(identity);
+  const cleanRepo = validateRepositorySyntax(options.repository);
+  const canonicalHost = await resolveGhHost(parsedId.host);
+  const effectiveAccess = validateWhitelistedGithubArgs(args, canonicalHost, cleanRepo, options.access);
+  const verified = await verifyAndResolveToken(parsedId, cleanRepo, effectiveAccess);
+  const env = buildGhTokenEnv(verified.host, verified.token);
+  return await spawnProcess(
+    ["gh", ...args],
+    { env, timeoutMs: GITHUB_COMMAND_TIMEOUT_MS },
+    { token: verified.token, login: verified.login }
+  );
+}
+function isExplicitLocalPath(raw) {
+  if (raw.startsWith("file://")) return true;
+  if (/^[A-Za-z]:[/\\]/.test(raw)) return true;
+  if (raw.startsWith("/") || raw.startsWith("./") || raw.startsWith("../") || raw === "." || raw === "..") return true;
+  return false;
+}
+function parseRepoPathSegments(pathname) {
+  const cleaned = pathname.replace(/^\/+/, "").replace(/\/+$/, "").replace(/\.git$/, "");
+  return validateRepositorySyntax(cleaned);
+}
+async function parseRemoteTargetUrl(rawUrl, cwd) {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error("Remote URL must not be empty.");
+  }
+  if (trimmed.startsWith("file://")) {
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error("Malformed file:// remote URL.");
+    }
+    if (parsed.hostname && parsed.hostname.toLowerCase() !== "localhost") {
+      throw new Error("Unsupported remote file:// host.");
+    }
+    return { kind: "local", path: resolve2(cwd, decodeURIComponent(parsed.pathname)) };
+  }
+  if (isExplicitLocalPath(trimmed)) {
+    return { kind: "local", path: resolve2(cwd, trimmed) };
+  }
+  if (trimmed.includes("://")) {
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error("Malformed remote URL.");
+    }
+    if (parsed.search || parsed.hash) {
+      throw new Error("Remote URL must not contain query or fragment.");
+    }
+    if (parsed.password) {
+      throw new Error("Remote URL must not contain embedded password.");
+    }
+    if (parsed.protocol === "https:") {
+      const hostWithPort = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+      const canonicalHost = await resolveGhHost(hostWithPort);
+      const repository = parseRepoPathSegments(parsed.pathname);
+      return { kind: "remote", host: canonicalHost, repository, transport: "https" };
+    }
+    if (parsed.protocol === "ssh:") {
+      const canonicalHost = await resolveGhHost(parsed.hostname);
+      const repository = parseRepoPathSegments(parsed.pathname);
+      return { kind: "remote", host: canonicalHost, repository, transport: "ssh" };
+    }
+    throw new Error(`Unsupported remote transport '${parsed.protocol}'; only HTTPS, SSH, or local fixture paths are allowed.`);
+  }
+  if (trimmed.includes("::") || /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(trimmed)) {
+    const scheme = trimmed.split(/[:/]/)[0] || "unknown";
+    throw new Error(`Unsupported remote transport (${JSON.stringify(scheme)}).`);
+  }
+  const scp = /^(?:([A-Za-z0-9._-]+)@)?([A-Za-z0-9._-]+):(.+)$/.exec(trimmed);
+  if (scp) {
+    const rawHost = scp[2];
+    const rawPath = scp[3];
+    const canonicalHost = await resolveGhHost(rawHost);
+    const repository = parseRepoPathSegments(rawPath);
+    return { kind: "remote", host: canonicalHost, repository, transport: "ssh" };
+  }
+  if (!trimmed.includes(":") && !trimmed.includes("@")) {
+    const candidate = resolve2(cwd, trimmed);
+    if (existsSync(candidate)) {
+      return { kind: "local", path: candidate };
+    }
+  }
+  throw new Error("Unsupported or unrecognized remote URL.");
+}
+async function gitConfigGetAllLocal(cwd, key) {
+  const res = await spawnProcess(
+    ["git", "-C", cwd, "config", "--get-all", key],
+    { env: buildGitNetworkEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+  );
+  if (res.code !== 0) return [];
+  return res.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+}
+async function gitConfigGetRegexpLocal(cwd, pattern) {
+  const res = await spawnProcess(
+    ["git", "-C", cwd, "config", "--get-regexp", pattern],
+    { env: buildGitNetworkEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+  );
+  if (res.code !== 0) return [];
+  const out = [];
+  for (const line of res.stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const spaceIdx = line.search(/\s/);
+    if (spaceIdx === -1) {
+      out.push({ key: line.trim(), value: "" });
+    } else {
+      out.push({ key: line.slice(0, spaceIdx), value: line.slice(spaceIdx + 1).trim() });
+    }
+  }
+  return out;
+}
+async function gitRemoteGetUrlsLocal(cwd, remote, push) {
+  const args = ["git", "-C", cwd, "remote", "get-url", ...push ? ["--push"] : [], "--all", "--", remote];
+  const res = await spawnProcess(args, { env: buildGitNetworkEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS });
+  if (res.code !== 0) {
+    throw new Error(`Failed to resolve ${push ? "push" : "fetch"} URL for remote '${redactUrlUserinfo(remote)}': ${res.stderr.trim() || `exit ${res.code}`}`);
+  }
+  return res.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+}
+var NETWORK_PROTECTION_FLAGS = [
+  "-c",
+  "credential.useHttpPath=true",
+  "-c",
+  "http.sslVerify=true",
+  "-c",
+  "http.followRedirects=false"
+];
+async function gitConfigGetUrlMatch(cwd, key, targetHttpsUrl) {
+  return await spawnProcess(
+    ["git", "-C", cwd, ...NETWORK_PROTECTION_FLAGS, "config", "--get-urlmatch", key, targetHttpsUrl],
+    { env: buildGitNetworkEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+  );
+}
+function isGitConfigTruthy(raw) {
+  const lower = raw.trim().toLowerCase();
+  return lower === "true" || lower === "1" || lower === "yes" || lower === "on";
+}
+function isGitConfigFalsy(raw) {
+  const lower = raw.trim().toLowerCase();
+  return lower === "false" || lower === "0" || lower === "no" || lower === "off";
+}
+async function inspectAndCollectLocalGitConfigConflicts(cwd, targetHttpsUrl, targetHost, targetRepo) {
+  const targetBareUrl = `https://${targetHost}/${targetRepo}`;
+  const urlRules = await gitConfigGetRegexpLocal(cwd, "^url\\..*\\.(insteadOf|pushInsteadOf)$");
+  for (const { value } of urlRules) {
+    if (!value) continue;
+    const valLower = value.toLowerCase();
+    if (`${targetHttpsUrl}/`.toLowerCase().startsWith(valLower) || `${targetBareUrl}/`.toLowerCase().startsWith(valLower)) {
+      throw new Error(`Conflicting local Git URL rewrite rule (url.*.insteadOf/pushInsteadOf) matches target '${targetHost}/${targetRepo}'.`);
+    }
+  }
+  const [sslRes, redirRes, useHttpPathRes, effectiveHeaderRes, extraHeaders] = await Promise.all([
+    gitConfigGetUrlMatch(cwd, "http.sslVerify", targetHttpsUrl),
+    gitConfigGetUrlMatch(cwd, "http.followRedirects", targetHttpsUrl),
+    gitConfigGetUrlMatch(cwd, "credential.useHttpPath", targetHttpsUrl),
+    gitConfigGetUrlMatch(cwd, "http.extraHeader", targetHttpsUrl),
+    gitConfigGetRegexpLocal(cwd, "^http\\.(.*\\.)?extraheader$")
+  ]);
+  if (sslRes.code !== 0 || !isGitConfigTruthy(sslRes.stdout)) {
+    throw new Error("Conflicting local Git config disables TLS verification (http.sslVerify).");
+  }
+  if (redirRes.code !== 0 || !isGitConfigFalsy(redirRes.stdout)) {
+    throw new Error("Conflicting local Git config enables HTTP redirects (http.followRedirects).");
+  }
+  if (useHttpPathRes.code !== 0 || !isGitConfigTruthy(useHttpPathRes.stdout)) {
+    throw new Error("Conflicting local Git config disables credential.useHttpPath.");
+  }
+  if (effectiveHeaderRes.code === 0 && effectiveHeaderRes.stdout.trim() !== "") {
+    throw new Error("Conflicting local Git HTTP header config (http.extraHeader) is disallowed during credentialed operation.");
+  }
+  for (const { key, value } of extraHeaders) {
+    const lowerKey = key.toLowerCase();
+    if (lowerKey === "http.extraheader" || /^authorization\s*:/i.test(value)) {
+      throw new Error("Conflicting local Git HTTP header config (http.extraHeader) is disallowed during credentialed operation.");
+    }
+  }
+  const credHelpers = await gitConfigGetRegexpLocal(cwd, "^credential\\..+\\.helper$");
+  const extraClearHelperKeys = [];
+  for (const { key } of credHelpers) {
+    if (!extraClearHelperKeys.includes(key)) {
+      extraClearHelperKeys.push(key);
+    }
+  }
+  return { extraClearHelperKeys };
+}
+function parseLsRemoteArgs(args) {
+  const flags = [];
+  const positionals = [];
+  let endOfOpts = false;
+  for (const arg of args.slice(1)) {
+    if (!endOfOpts && arg === "--") {
+      endOfOpts = true;
+      continue;
+    }
+    if (!endOfOpts && arg.startsWith("-")) {
+      if (arg === "--heads" || arg === "-h" || arg === "--tags" || arg === "-t" || arg === "--refs" || arg === "--exit-code" || arg === "--quiet" || arg === "-q") {
+        flags.push(arg);
+        continue;
+      }
+      throw new Error(`Unsupported or disallowed git ls-remote flag: ${JSON.stringify(arg)}`);
+    }
+    positionals.push(arg);
+  }
+  const target = positionals[0];
+  if (!target) {
+    throw new Error("git ls-remote requires a remote or repository target.");
+  }
+  return { kind: "ls-remote", flags, target, patterns: positionals.slice(1) };
+}
+function parseFetchArgs(args) {
+  const flags = [];
+  const positionals = [];
+  let endOfOpts = false;
+  for (const arg of args.slice(1)) {
+    if (!endOfOpts && arg === "--") {
+      endOfOpts = true;
+      continue;
+    }
+    if (!endOfOpts && arg.startsWith("-")) {
+      if (arg === "--no-tags" || arg === "--tags" || arg === "-t" || arg === "--no-write-fetch-head" || arg === "--prune" || arg === "-p" || arg === "--prune-tags" || arg === "-P" || arg === "--force" || arg === "-f" || arg === "--quiet" || arg === "-q" || arg === "--no-recurse-submodules" || /^--depth=\d+$/.test(arg)) {
+        flags.push(arg);
+        continue;
+      }
+      throw new Error(`Unsupported or disallowed git fetch flag: ${JSON.stringify(arg)}`);
+    }
+    positionals.push(arg);
+  }
+  const target = positionals[0];
+  if (!target) {
+    throw new Error("git fetch requires a remote or repository target.");
+  }
+  return { kind: "fetch", flags, target, refspecs: positionals.slice(1) };
+}
+function parsePushArgs(args) {
+  const flags = [];
+  const positionals = [];
+  let setUpstream = false;
+  let dryRun = false;
+  let endOfOpts = false;
+  for (const arg of args.slice(1)) {
+    if (!endOfOpts && arg === "--") {
+      endOfOpts = true;
+      continue;
+    }
+    if (!endOfOpts && arg.startsWith("-")) {
+      if (arg === "-u" || arg === "--set-upstream") {
+        setUpstream = true;
+        continue;
+      }
+      if (arg === "--dry-run" || arg === "-n") {
+        dryRun = true;
+        flags.push(arg);
+        continue;
+      }
+      if (arg === "--force" || arg === "-f" || arg === "--force-with-lease" || /^--force-with-lease=.+$/.test(arg) || arg === "--atomic" || arg === "--quiet" || arg === "-q" || arg === "--porcelain") {
+        flags.push(arg);
+        continue;
+      }
+      throw new Error(`Unsupported or disallowed git push flag: ${JSON.stringify(arg)}`);
+    }
+    positionals.push(arg);
+  }
+  const target = positionals[0];
+  const refspecs = positionals.slice(1);
+  if (!target) {
+    throw new Error("git push requires a remote or repository target.");
+  }
+  if (refspecs.length === 0) {
+    throw new Error("git push requires explicit refspec(s).");
+  }
+  for (const spec of refspecs) {
+    const cleaned = spec.startsWith("+") ? spec.slice(1) : spec;
+    if (!cleaned || cleaned.startsWith(":") || cleaned.includes("*")) {
+      throw new Error(`Unsupported git push refspec: ${JSON.stringify(spec)}`);
+    }
+  }
+  return { kind: "push", flags, target, refspecs, setUpstream, dryRun };
+}
+function validateRemoteSubcommand(rest) {
+  if (rest.length === 0) return;
+  const first = rest[0];
+  if (first === "-v" || first === "--verbose") {
+    if (rest.length === 1) return;
+    throw new Error(`Unsupported git remote arguments: ${rest.join(" ")}`);
+  }
+  if (first === "get-url") {
+    let endOfOpts = false;
+    let positionals = 0;
+    for (const arg of rest.slice(1)) {
+      if (!endOfOpts && arg === "--") {
+        endOfOpts = true;
+        continue;
+      }
+      if (!endOfOpts && arg.startsWith("-")) {
+        if (arg === "--push" || arg === "--all") continue;
+        throw new Error(`Unsupported git remote get-url flag: ${JSON.stringify(arg)}`);
+      }
+      positionals++;
+    }
+    if (positionals !== 1) {
+      throw new Error("git remote get-url requires exactly one remote name.");
+    }
+    return;
+  }
+  if (first === "show") {
+    let hasNoNetwork = false;
+    let endOfOpts = false;
+    let positionals = 0;
+    for (const arg of rest.slice(1)) {
+      if (!endOfOpts && arg === "--") {
+        endOfOpts = true;
+        continue;
+      }
+      if (!endOfOpts && arg.startsWith("-")) {
+        if (arg === "-n") {
+          hasNoNetwork = true;
+          continue;
+        }
+        throw new Error(`Unsupported git remote show flag: ${JSON.stringify(arg)}`);
+      }
+      positionals++;
+    }
+    if (hasNoNetwork && positionals === 1) return;
+    throw new Error("git remote show is only allowed with -n and a remote name.");
+  }
+  throw new Error(`Unsupported or network-capable git remote subcommand: ${rest.join(" ")}`);
+}
+var CONFIG_READ_ONLY_FLAGS = {
+  "--get": true,
+  "--get-all": true,
+  "--get-regexp": true,
+  "--get-urlmatch": true,
+  "--list": true,
+  "-l": true,
+  "--bool": true,
+  "--int": true,
+  "--bool-or-int": true,
+  "--path": true,
+  "--expiry-date": true,
+  "--null": true,
+  "-z": true,
+  "--local": true,
+  "--show-origin": true,
+  "--show-scope": true,
+  "--includes": true,
+  "--no-includes": true,
+  "--name-only": true
+};
+function validateConfigSubcommand(rest) {
+  let hasReadMode = false;
+  let hasListMode = false;
+  let hasWriteMode = false;
+  let endOfOpts = false;
+  const positionals = [];
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (!endOfOpts && arg === "--") {
+      endOfOpts = true;
+      continue;
+    }
+    if (!endOfOpts && arg.startsWith("-")) {
+      if (arg === "--global" || arg === "--system" || arg === "--file" || arg === "-f" || arg.startsWith("--file=") || arg === "--blob" || arg.startsWith("--blob=") || arg === "--edit" || arg === "-e" || arg === "--rename-section" || arg === "--remove-section") {
+        throw new Error(`Disallowed git config flag: ${JSON.stringify(arg)}`);
+      }
+      if (arg === "--default") {
+        i++;
+        continue;
+      }
+      if (arg.startsWith("--default=")) continue;
+      if (arg === "--unset" || arg === "--unset-all" || arg === "--replace-all" || arg === "--add") {
+        hasWriteMode = true;
+        continue;
+      }
+      if (arg === "--list" || arg === "-l") {
+        hasListMode = true;
+        hasReadMode = true;
+        continue;
+      }
+      if (arg === "--get" || arg === "--get-all" || arg === "--get-regexp" || arg === "--get-urlmatch") {
+        hasReadMode = true;
+        continue;
+      }
+      if (CONFIG_READ_ONLY_FLAGS[arg]) continue;
+      throw new Error(`Unsupported git config flag: ${JSON.stringify(arg)}`);
+    }
+    positionals.push(arg);
+  }
+  if (hasReadMode && hasWriteMode) {
+    throw new Error("Conflicting read and write flags in git config.");
+  }
+  if (hasListMode) {
+    if (positionals.length > 0) {
+      throw new Error("git config --list does not accept positional arguments.");
+    }
+    return;
+  }
+  if (hasReadMode) {
+    if (positionals.length < 1) {
+      throw new Error("git config read requires a key or pattern.");
+    }
+    return;
+  }
+  if (hasWriteMode || positionals.length >= 2) {
+    const key = positionals[0] ?? "";
+    if (!/^branch\..+\.(remote|merge|rebase|pushRemote)$/i.test(key)) {
+      throw new Error(`Local git config writes are restricted to branch.* tracking keys; disallowed key ${JSON.stringify(key)}.`);
+    }
+    return;
+  }
+  if (positionals.length === 1) {
+    return;
+  }
+  throw new Error("git config requires a key or read flag.");
+}
+function splitLeadingGitGlobalFlags(args) {
+  const prefixArgs = [];
+  let hasConfigOverride = false;
+  let i = 0;
+  while (i < args.length) {
+    const arg = args[i];
+    if (arg === "--no-optional-locks" || arg === "--no-pager" || arg === "--literal-pathspecs") {
+      prefixArgs.push(arg);
+      i++;
+      continue;
+    }
+    if (arg === "-c") {
+      const next = args[i + 1];
+      if (!next) throw new Error("Missing argument after -c.");
+      const lower = next.toLowerCase();
+      if (UNSAFE_LOCAL_CONFIG_KEYS.some((prefix) => lower.startsWith(prefix))) {
+        throw new Error(`Disallowed git -c configuration override: ${next.split("=")[0]}`);
+      }
+      hasConfigOverride = true;
+      prefixArgs.push(arg, next);
+      i += 2;
+      continue;
+    }
+    if (arg === "-C") {
+      const next = args[i + 1];
+      if (!next) throw new Error("Missing argument after -C.");
+      hasConfigOverride = true;
+      prefixArgs.push(arg, next);
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      if (arg === "--version" || arg === "-v") {
+        return { prefixArgs, subcommand: "version", restArgs: [], hasConfigOverride };
+      }
+      throw new Error(`Unsupported leading git flag: ${JSON.stringify(arg)}`);
+    }
+    return { prefixArgs, subcommand: arg, restArgs: args.slice(i + 1), hasConfigOverride };
+  }
+  throw new Error("Missing git subcommand.");
+}
+async function resolvePushUpstreamTargets(cwd, refspecs) {
+  const results = [];
+  for (const rawSpec of refspecs) {
+    const spec = rawSpec.startsWith("+") ? rawSpec.slice(1) : rawSpec;
+    const colonIdx = spec.indexOf(":");
+    const srcRaw = colonIdx >= 0 ? spec.slice(0, colonIdx) : spec;
+    const dstRaw = colonIdx >= 0 ? spec.slice(colonIdx + 1) : spec;
+    if (!srcRaw || !dstRaw) continue;
+    const remoteBranch = dstRaw.startsWith("refs/heads/") ? dstRaw.slice("refs/heads/".length) : dstRaw.startsWith("refs/") ? "" : dstRaw;
+    if (!remoteBranch) continue;
+    const revRes = await spawnProcess(
+      ["git", "-C", cwd, "rev-parse", "--verify", `${srcRaw}^{commit}`],
+      { env: buildGitLocalEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+    );
+    if (revRes.code !== 0) continue;
+    const commitSha = revRes.stdout.trim();
+    if (!HEX_SHA_PATTERN.test(commitSha)) continue;
+    let localBranch = null;
+    const srcBranchCandidate = srcRaw.startsWith("refs/heads/") ? srcRaw.slice("refs/heads/".length) : srcRaw;
+    if (!HEX_SHA_PATTERN.test(srcRaw) && srcRaw !== "HEAD") {
+      const checkSrc = await spawnProcess(
+        ["git", "-C", cwd, "show-ref", "--verify", "--quiet", `refs/heads/${srcBranchCandidate}`],
+        { env: buildGitLocalEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+      );
+      if (checkSrc.code === 0) localBranch = srcBranchCandidate;
+    } else if (srcRaw === "HEAD") {
+      const headBranch = await spawnProcess(
+        ["git", "-C", cwd, "symbolic-ref", "--quiet", "--short", "HEAD"],
+        { env: buildGitLocalEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+      );
+      if (headBranch.code === 0 && headBranch.stdout.trim()) {
+        localBranch = headBranch.stdout.trim();
+      }
+    }
+    if (!localBranch) {
+      const checkDst = await spawnProcess(
+        ["git", "-C", cwd, "show-ref", "--verify", "--quiet", `refs/heads/${remoteBranch}`],
+        { env: buildGitLocalEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+      );
+      if (checkDst.code === 0) localBranch = remoteBranch;
+    }
+    if (localBranch) {
+      results.push({ localBranch, remoteBranch, commitSha });
+    }
+  }
+  return results;
+}
+async function setBranchUpstream(cwd, branch, remote, remoteBranch = branch, commitSha) {
+  const cleanRemote = remote.trim();
+  if (!cleanRemote || !SAFE_REMOTE_NAME_PATTERN.test(cleanRemote) || cleanRemote.includes("://")) {
+    throw new Error(`Invalid named remote for upstream tracking: ${JSON.stringify(remote)}`);
+  }
+  const cleanBranch = branch.trim();
+  const cleanRemoteBranch = remoteBranch.trim();
+  const checkLocal = await spawnProcess(
+    ["git", "-C", cwd, "check-ref-format", "--branch", cleanBranch],
+    { env: buildGitLocalEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+  );
+  if (checkLocal.code !== 0) {
+    throw new Error(`Invalid local branch name: ${JSON.stringify(branch)}`);
+  }
+  const checkRemote = await spawnProcess(
+    ["git", "-C", cwd, "check-ref-format", "--branch", cleanRemoteBranch],
+    { env: buildGitLocalEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+  );
+  if (checkRemote.code !== 0) {
+    throw new Error(`Invalid remote branch name: ${JSON.stringify(remoteBranch)}`);
+  }
+  const remoteUrls = await gitConfigGetAllLocal(cwd, `remote.${cleanRemote}.url`);
+  if (remoteUrls.length === 0) {
+    throw new Error(`Remote '${cleanRemote}' is not configured in repository.`);
+  }
+  if (commitSha) {
+    const cleanSha = commitSha.trim();
+    if (!HEX_SHA_PATTERN.test(cleanSha)) {
+      throw new Error(`Invalid commit SHA for remote tracking ref: ${JSON.stringify(commitSha)}`);
+    }
+    const upd = await spawnProcess(
+      ["git", "-C", cwd, "update-ref", `refs/remotes/${cleanRemote}/${cleanRemoteBranch}`, cleanSha],
+      { env: buildGitLocalEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+    );
+    if (upd.code !== 0) {
+      throw new Error(`Failed to update remote-tracking ref: ${upd.stderr.trim() || `exit ${upd.code}`}`);
+    }
+  }
+  const setRemote = await spawnProcess(
+    ["git", "-C", cwd, "config", `branch.${cleanBranch}.remote`, cleanRemote],
+    { env: buildGitLocalEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+  );
+  if (setRemote.code !== 0) {
+    throw new Error(`Failed to set branch.${cleanBranch}.remote: ${setRemote.stderr.trim() || `exit ${setRemote.code}`}`);
+  }
+  const setMerge = await spawnProcess(
+    ["git", "-C", cwd, "config", `branch.${cleanBranch}.merge`, `refs/heads/${cleanRemoteBranch}`],
+    { env: buildGitLocalEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+  );
+  if (setMerge.code !== 0) {
+    throw new Error(`Failed to set branch.${cleanBranch}.merge: ${setMerge.stderr.trim() || `exit ${setMerge.code}`}`);
+  }
+}
+async function resolveAndValidateNetworkTarget(cwd, target, options) {
+  const safeTarget = redactUrlUserinfo(target);
+  if (options?.remote !== void 0 && target !== options.remote) {
+    throw new Error(`Git remote target mismatch: expected '${options.remote}', got '${safeTarget}'.`);
+  }
+  const rawFetchUrls = await gitConfigGetAllLocal(cwd, `remote.${target}.url`);
+  const isNamedRemote = rawFetchUrls.length > 0;
+  let fetchCandidates;
+  let pushCandidates;
+  let configuredFetchRefspecs = [];
+  if (isNamedRemote) {
+    const rawPushUrls = await gitConfigGetAllLocal(cwd, `remote.${target}.pushurl`);
+    const effectiveFetchUrls = await gitRemoteGetUrlsLocal(cwd, target, false);
+    const effectivePushUrls = await gitRemoteGetUrlsLocal(cwd, target, true);
+    const parsedRawFetch = await Promise.all(rawFetchUrls.map((u) => parseRemoteTargetUrl(u, cwd)));
+    const parsedRawPush = await Promise.all(rawPushUrls.map((u) => parseRemoteTargetUrl(u, cwd)));
+    fetchCandidates = await Promise.all(effectiveFetchUrls.map((u) => parseRemoteTargetUrl(u, cwd)));
+    pushCandidates = await Promise.all(effectivePushUrls.map((u) => parseRemoteTargetUrl(u, cwd)));
+    const compareRawToEffective = (rawTargets, effectiveTargets, label) => {
+      const eff = effectiveTargets[0];
+      if (!eff) return;
+      for (const rawTarget of rawTargets) {
+        if (rawTarget.kind !== eff.kind) {
+          throw new Error(`Remote '${safeTarget}' ${label} configuration mixes local and remote transports.`);
+        }
+        if (rawTarget.kind === "local" && eff.kind === "local") {
+          if (rawTarget.path !== eff.path) {
+            throw new Error(`Remote '${safeTarget}' ${label} URL was rewritten.`);
+          }
+        } else if (rawTarget.kind === "remote" && eff.kind === "remote") {
+          if (rawTarget.host !== eff.host || rawTarget.repository.toLowerCase() !== eff.repository.toLowerCase()) {
+            throw new Error(
+              `Remote '${safeTarget}' ${label} URL was rewritten from '${rawTarget.host}/${rawTarget.repository}' to '${eff.host}/${eff.repository}'.`
+            );
+          }
+        }
+      }
+    };
+    compareRawToEffective(parsedRawFetch, fetchCandidates, "fetch");
+    compareRawToEffective(parsedRawPush, pushCandidates, "push");
+    configuredFetchRefspecs = await gitConfigGetAllLocal(cwd, `remote.${target}.fetch`);
+  } else {
+    const parsed = await parseRemoteTargetUrl(target, cwd);
+    fetchCandidates = [parsed];
+    pushCandidates = [parsed];
+  }
+  const allTargets = [...fetchCandidates, ...pushCandidates];
+  if (allTargets.length === 0) {
+    throw new Error(`No URLs resolved for remote target '${safeTarget}'.`);
+  }
+  const first = allTargets[0];
+  if (first.kind === "local") {
+    for (const candidate of allTargets) {
+      if (candidate.kind !== "local" || candidate.path !== first.path) {
+        throw new Error(`Remote '${safeTarget}' fetch and push URLs do not match the same local repository path.`);
+      }
+    }
+    return {
+      kind: "local",
+      namedRemote: isNamedRemote ? target : null,
+      effectiveTarget: isNamedRemote ? target : first.path,
+      configuredFetchRefspecs
+    };
+  }
+  for (const candidate of allTargets) {
+    if (candidate.kind !== "remote" || candidate.host !== first.host || candidate.repository.toLowerCase() !== first.repository.toLowerCase()) {
+      throw new Error(`Remote '${safeTarget}' fetch and push URLs do not resolve to the same canonical host and repository.`);
+    }
+  }
+  if (options?.repository !== void 0) {
+    const expectedRepo = validateRepositorySyntax(options.repository);
+    if (first.repository.toLowerCase() !== expectedRepo.toLowerCase()) {
+      throw new Error(
+        `Remote '${safeTarget}' repository '${first.repository}' does not match expected project repository '${expectedRepo}'.`
+      );
+    }
+  }
+  if (options?.host !== void 0) {
+    const expectedHost = await resolveGhHost(options.host);
+    if (first.host !== expectedHost) {
+      throw new Error(`Remote '${safeTarget}' host '${first.host}' does not match expected host '${expectedHost}'.`);
+    }
+  }
+  const canonicalRepo = options?.repository ? validateRepositorySyntax(options.repository) : first.repository;
+  const httpsUrl = `https://${first.host}/${canonicalRepo}.git`;
+  return {
+    kind: "remote",
+    namedRemote: isNamedRemote ? target : null,
+    host: first.host,
+    repository: canonicalRepo,
+    transport: first.transport,
+    httpsUrl,
+    configuredFetchRefspecs
+  };
+}
+async function inspectGitRemoteTarget(cwd, target) {
+  const resolved = await resolveAndValidateNetworkTarget(cwd, target);
+  if (resolved.kind === "local") {
+    return { kind: "local", path: resolved.effectiveTarget };
+  }
+  return {
+    kind: "remote",
+    host: resolved.host,
+    repository: resolved.repository,
+    transport: resolved.transport
+  };
+}
+function extractProxySecrets(httpProxy) {
+  if (!httpProxy) return [];
+  const secrets = [];
+  try {
+    const parsed = new URL(httpProxy);
+    if (parsed.password) {
+      secrets.push(parsed.password);
+      try {
+        secrets.push(decodeURIComponent(parsed.password));
+      } catch {
+      }
+      if (parsed.username) {
+        secrets.push(Buffer.from(`${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`, "utf8").toString("base64"));
+      }
+    }
+  } catch {
+  }
+  return secrets;
+}
+async function readTrustedGlobalNetworkSettings(cwd, targetHttpsUrl) {
+  const readEnv = buildScrubbedBaseEnv();
+  const [hooksRes, proxyRes] = await Promise.all([
+    spawnProcess(
+      ["git", "-C", cwd, "config", "--get", "core.hooksPath"],
+      { env: readEnv, timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+    ),
+    targetHttpsUrl ? spawnProcess(
+      ["git", "-C", cwd, "config", "--get-urlmatch", "http.proxy", targetHttpsUrl],
+      { env: readEnv, timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS, rawStdout: true }
+    ) : Promise.resolve(null)
+  ]);
+  const hooksPath = hooksRes.code === 0 ? hooksRes.stdout.trim() || null : null;
+  const httpProxy = proxyRes && proxyRes.code === 0 ? proxyRes.stdout.trim() || null : null;
+  return { hooksPath, httpProxy };
+}
+async function executeConstrainedNetworkGit(cwd, parsed, options) {
+  const resolved = await resolveAndValidateNetworkTarget(cwd, parsed.target, options);
+  if (resolved.kind === "local") {
+    const trusted2 = await readTrustedGlobalNetworkSettings(cwd);
+    const configEnvFlags = [];
+    const extraEnv2 = {};
+    if (trusted2.hooksPath) {
+      configEnvFlags.push(`--config-env=core.hooksPath=OMP_FF_GIT_HOOKS_PATH`);
+      extraEnv2.OMP_FF_GIT_HOOKS_PATH = trusted2.hooksPath;
+    }
+    const localTargetArgs = [];
+    if (parsed.kind === "ls-remote") {
+      localTargetArgs.push("ls-remote", ...parsed.flags, "--", resolved.effectiveTarget, ...parsed.patterns);
+    } else if (parsed.kind === "fetch") {
+      localTargetArgs.push("fetch", ...parsed.flags, "--", resolved.effectiveTarget, ...parsed.refspecs);
+    } else {
+      if (parsed.setUpstream && resolved.namedRemote) {
+        localTargetArgs.push("push", ...parsed.flags, "-u", "--", resolved.effectiveTarget, ...parsed.refspecs);
+      } else {
+        localTargetArgs.push("push", ...parsed.flags, "--", resolved.effectiveTarget, ...parsed.refspecs);
+      }
+    }
+    return await spawnProcess(
+      ["git", "-C", cwd, ...configEnvFlags, ...localTargetArgs],
+      { env: buildGitNetworkEnv(extraEnv2), timeoutMs: GIT_NETWORK_COMMAND_TIMEOUT_MS }
+    );
+  }
+  const parsedId = normalizeIdentityInput(options?.identity);
+  const identityHost = await resolveGhHost(parsedId.host);
+  if (identityHost !== resolved.host) {
+    throw new Error(`Bound GitHub identity host '${identityHost}' does not match remote target host '${resolved.host}'.`);
+  }
+  const { extraClearHelperKeys } = await inspectAndCollectLocalGitConfigConflicts(
     cwd,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-    maxBuffer: 16 * 1024 * 1024
+    resolved.httpsUrl,
+    resolved.host,
+    resolved.repository
+  );
+  const trusted = await readTrustedGlobalNetworkSettings(cwd, resolved.httpsUrl);
+  const requiredAccess = parsed.kind === "push" ? "write" : "read";
+  const verified = await verifyAndResolveToken(parsedId, resolved.repository, requiredAccess);
+  const gitConfigFlags = [
+    ...NETWORK_PROTECTION_FLAGS,
+    ...extraClearHelperKeys.flatMap((key) => ["-c", `${key}=`]),
+    "-c",
+    "credential.helper=",
+    "-c",
+    `credential.helper=${FIXED_CREDENTIAL_HELPER}`
+  ];
+  const extraEnv = {
+    GIT_ALLOW_PROTOCOL: "https",
+    OMP_FF_CRED_HOST: verified.host,
+    OMP_FF_CRED_PATH: `${resolved.repository}.git`,
+    OMP_FF_CRED_USER: verified.login,
+    OMP_FF_CRED_TOKEN: verified.token,
+    ...verified.host === "github.com" || verified.host.endsWith(".ghe.com") ? { GH_TOKEN: verified.token } : { GH_ENTERPRISE_TOKEN: verified.token },
+    GH_HOST: verified.host,
+    GH_REPO: `${verified.host}/${resolved.repository}`
+  };
+  if (trusted.hooksPath) {
+    gitConfigFlags.push("--config-env=core.hooksPath=OMP_FF_GIT_HOOKS_PATH");
+    extraEnv.OMP_FF_GIT_HOOKS_PATH = trusted.hooksPath;
+  }
+  if (trusted.httpProxy) {
+    gitConfigFlags.push("--config-env=http.proxy=OMP_FF_GIT_HTTP_PROXY");
+    extraEnv.OMP_FF_GIT_HTTP_PROXY = trusted.httpProxy;
+  }
+  const gitCmdArgs = [];
+  if (parsed.kind === "ls-remote") {
+    gitCmdArgs.push("ls-remote", ...parsed.flags, "--", resolved.httpsUrl, ...parsed.patterns);
+  } else if (parsed.kind === "fetch") {
+    if (parsed.refspecs.length === 0) {
+      gitCmdArgs.push("fetch", ...parsed.flags, "--", resolved.httpsUrl, ...resolved.configuredFetchRefspecs);
+    } else {
+      const refmapFlags = resolved.configuredFetchRefspecs.map((spec) => `--refmap=${spec}`);
+      gitCmdArgs.push("fetch", ...parsed.flags, ...refmapFlags, "--", resolved.httpsUrl, ...parsed.refspecs);
+    }
+  } else {
+    gitCmdArgs.push("push", ...parsed.flags, "--", resolved.httpsUrl, ...parsed.refspecs);
+  }
+  const secret = { token: verified.token, login: verified.login, extraSecrets: extractProxySecrets(trusted.httpProxy) };
+  const networkEnv = buildGitNetworkEnv(extraEnv);
+  const res = await spawnProcess(
+    ["git", "-C", cwd, ...gitConfigFlags, ...gitCmdArgs],
+    { env: networkEnv, timeoutMs: GIT_NETWORK_COMMAND_TIMEOUT_MS },
+    secret
+  );
+  if (parsed.kind === "push" && parsed.setUpstream && resolved.namedRemote && !parsed.dryRun && res.code === 0) {
+    const upstreamTargets = await resolvePushUpstreamTargets(cwd, parsed.refspecs);
+    for (const item of upstreamTargets) {
+      await setBranchUpstream(cwd, item.localBranch, resolved.namedRemote, item.remoteBranch, item.commitSha);
+    }
+  }
+  return res;
+}
+async function runGitCommand(cwd, args, options) {
+  for (const arg of args) {
+    if (typeof arg !== "string" || arg.includes("\0")) {
+      throw new Error("Invalid git argument.");
+    }
+  }
+  const { prefixArgs, subcommand, restArgs, hasConfigOverride } = splitLeadingGitGlobalFlags(args);
+  if (subcommand === "fetch" || subcommand === "ls-remote" || subcommand === "push") {
+    if (hasConfigOverride) {
+      throw new Error(`Leading git -c/-C flags are disallowed for network command '${subcommand}'.`);
+    }
+    const fullCmd = [subcommand, ...restArgs];
+    const parsed = subcommand === "ls-remote" ? parseLsRemoteArgs(fullCmd) : subcommand === "fetch" ? parseFetchArgs(fullCmd) : parsePushArgs(fullCmd);
+    return await executeConstrainedNetworkGit(cwd, parsed, options);
+  }
+  if (!SAFE_LOCAL_GIT_COMMANDS[subcommand]) {
+    throw new Error(`Unsupported or disallowed git subcommand '${subcommand}'.`);
+  }
+  if (subcommand === "remote") {
+    validateRemoteSubcommand(restArgs);
+  }
+  if (subcommand === "config") {
+    validateConfigSubcommand(restArgs);
+  }
+  return await spawnProcess(
+    ["git", "-C", cwd, ...prefixArgs, ...subcommand === "version" && args[args.length - 1] !== "version" ? ["--version"] : [subcommand, ...restArgs]],
+    { env: buildGitLocalEnv(), timeoutMs: GIT_LOCAL_COMMAND_TIMEOUT_MS }
+  );
+}
+
+// src/git.ts
+var execute2 = promisify2(execFile2);
+async function git(cwd, args, options) {
+  const res = await runGitCommand(cwd, args, {
+    ...options?.identity !== void 0 ? { identity: options.identity } : {},
+    ...options?.repository ? { repository: options.repository } : {},
+    ...options?.host ? { host: options.host } : {},
+    ...options?.remote ? { remote: options.remote } : {}
   });
-  return stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
+  if (res.code !== 0) {
+    throw new Error(res.stderr.trim() || res.stdout.trim() || `git ${args[0] ?? ""} failed (exit ${res.code})`);
+  }
+  return res.stdout.endsWith("\n") ? res.stdout.slice(0, -1) : res.stdout;
 }
 async function gitNoLock(cwd, args, timeoutMs = 5e3) {
   const { stdout } = await execute2("git", [
@@ -4462,7 +5853,7 @@ function boundSchemaText(text, max = 4e3) {
 }
 function readTrimmedFile(path) {
   try {
-    if (!existsSync(path)) return null;
+    if (!existsSync2(path)) return null;
     const raw = readFileSync2(path, "utf8").trim();
     return raw.length > 0 ? raw : null;
   } catch {
@@ -4470,8 +5861,8 @@ function readTrimmedFile(path) {
   }
 }
 async function readConflictGitSnapshot(worktree, worktreeGitDir, timeoutMs = 5e3) {
-  const rebaseMerge = existsSync(join2(worktreeGitDir, "rebase-merge"));
-  const rebaseApply = existsSync(join2(worktreeGitDir, "rebase-apply"));
+  const rebaseMerge = existsSync2(join2(worktreeGitDir, "rebase-merge"));
+  const rebaseApply = existsSync2(join2(worktreeGitDir, "rebase-apply"));
   const rebaseActive = rebaseMerge || rebaseApply;
   const activeDir = rebaseMerge ? join2(worktreeGitDir, "rebase-merge") : rebaseApply ? join2(worktreeGitDir, "rebase-apply") : null;
   const rebaseHeadName = activeDir ? readTrimmedFile(join2(activeDir, "head-name")) : null;
@@ -4528,7 +5919,7 @@ async function readConflictGitSnapshot(worktree, worktreeGitDir, timeoutMs = 5e3
 async function prepare(input) {
   const repo = await realpath2(await git(input.repo, ["rev-parse", "--show-toplevel"]));
   const commonDir = await realpath2(await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
-  const worktree = resolve2(repo, input.worktree);
+  const worktree = resolve3(repo, input.worktree);
   const existing = await lstat(worktree).catch((error) => {
     if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
     throw error;
@@ -4545,7 +5936,12 @@ async function prepare(input) {
   }
   let createdWorktree = false;
   try {
-    await git(repo, ["fetch", "--no-tags", "--no-write-fetch-head", "--", input.remote, `${sourceRef}:${privateStartRef}`]);
+    await git(repo, ["fetch", "--no-tags", "--no-write-fetch-head", "--", input.remote, `${sourceRef}:${privateStartRef}`], {
+      ...input.githubIdentity !== void 0 ? { identity: input.githubIdentity } : {},
+      ...input.githubRepository !== void 0 ? { repository: input.githubRepository } : {},
+      ...input.githubHost !== void 0 ? { host: input.githubHost } : {},
+      remote: input.remote
+    });
     const startSha = await git(repo, ["rev-parse", "--verify", `${privateStartRef}^{commit}`]);
     await git(repo, ["worktree", "add", "-b", input.branch, "--", worktree, startSha]);
     createdWorktree = true;
@@ -4588,7 +5984,7 @@ async function inspectRepository(cwd) {
   if (!branch) {
     for (const dir of ["rebase-merge", "rebase-apply"]) {
       const headNamePath = join2(worktreeGitDir, dir, "head-name");
-      if (existsSync(headNamePath)) {
+      if (existsSync2(headNamePath)) {
         const raw = readFileSync2(headNamePath, "utf8").trim();
         if (raw.startsWith("refs/heads/")) {
           branch = raw.slice("refs/heads/".length);
@@ -4611,7 +6007,12 @@ async function sync(input) {
     detail: ""
   };
   try {
-    await git(repo.repo, ["fetch", "--no-tags", repo.remote, `+refs/heads/${repo.prBase}:${baseRef}`]);
+    await git(repo.repo, ["fetch", "--no-tags", repo.remote, `+refs/heads/${repo.prBase}:${baseRef}`], {
+      ...input.githubIdentity !== void 0 ? { identity: input.githubIdentity } : {},
+      ...input.githubRepository !== void 0 ? { repository: input.githubRepository } : {},
+      ...input.githubHost !== void 0 ? { host: input.githubHost } : {},
+      remote: repo.remote
+    });
   } catch (error) {
     return { ...result, detail: `fetch failed: ${error instanceof Error ? error.message : String(error)}` };
   }
@@ -4633,8 +6034,8 @@ async function sync(input) {
   try {
     await git(repo.worktree, ["rebase", base]);
   } catch (error) {
-    const rebaseMerge = existsSync(join2(repo.worktreeGitDir, "rebase-merge"));
-    const rebaseApply = existsSync(join2(repo.worktreeGitDir, "rebase-apply"));
+    const rebaseMerge = existsSync2(join2(repo.worktreeGitDir, "rebase-merge"));
+    const rebaseApply = existsSync2(join2(repo.worktreeGitDir, "rebase-apply"));
     const unmergedRaw = await gitNoLock(repo.worktree, ["diff", "--name-only", "--diff-filter=U"]).catch(() => "");
     const conflictedFiles = boundConflictedFiles(unmergedRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
     if (!rebaseMerge && !rebaseApply && conflictedFiles.length === 0) {
@@ -4682,11 +6083,11 @@ async function sync(input) {
 async function discoverRuns(commonDir, cwd) {
   const runsDir = join2(commonDir, "omp-feat-flow", "runs");
   const runs = [];
-  if (existsSync(runsDir)) {
+  if (existsSync2(runsDir)) {
     for (const entry of await readdir(runsDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const statePath = join2(runsDir, entry.name, "state.json");
-      if (!existsSync(statePath)) continue;
+      if (!existsSync2(statePath)) continue;
       try {
         const parsed = JSON.parse(readFileSync2(statePath, "utf8"));
         if (!parsed.runId || !parsed.branch || !parsed.worktree) continue;
@@ -4703,7 +6104,7 @@ async function discoverRuns(commonDir, cwd) {
           settledIssue,
           initialTask: typeof parsed.initialTask === "string" ? parsed.initialTask : null,
           workspaceId: parsed.workspace?.workspaceId ?? null,
-          worktreeExists: existsSync(parsed.worktree)
+          worktreeExists: existsSync2(parsed.worktree)
         });
       } catch {
       }
@@ -4739,12 +6140,12 @@ async function discoverRuns(commonDir, cwd) {
       if (byBranch) return { kind: "run", run: byBranch };
       if (branches.has(expectedBranch)) return { kind: "orphan-branch", branch: expectedBranch };
       if (targetWorktree) {
-        let resolvedTarget = resolve2(targetWorktree);
+        let resolvedTarget = resolve3(targetWorktree);
         try {
           resolvedTarget = realpathSync(resolvedTarget);
         } catch {
         }
-        if (existsSync(targetWorktree) || worktreePaths.has(resolvedTarget)) {
+        if (existsSync2(targetWorktree) || worktreePaths.has(resolvedTarget)) {
           return { kind: "path-exists", path: targetWorktree };
         }
       }
@@ -4755,7 +6156,7 @@ async function discoverRuns(commonDir, cwd) {
 
 // src/methods.ts
 import { createHash as createHash2 } from "node:crypto";
-import { existsSync as existsSync2 } from "node:fs";
+import { existsSync as existsSync3 } from "node:fs";
 import { cp, mkdir as mkdir2, readdir as readdir2, readFile, rename as rename2, rm as rm3 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
 import { dirname as dirname2, join as join3, relative, sep } from "node:path";
@@ -4835,6 +6236,16 @@ var skills_manifest_default = {
         "SKILL.md": {
           bytes: 2077,
           sha256: "a146842ed93ca43d833550fa9adf02e58cb63c83fea9d4b4522995b82242d4e2"
+        }
+      }
+    },
+    "input-maturity": {
+      role: "conditional",
+      upstream: "bundled/input-maturity",
+      files: {
+        "SKILL.md": {
+          bytes: 6885,
+          sha256: "5167d6dbe3ea765096b4e9745aaf7bdc708e5f1c6db94a075e3c07698219cc77"
         }
       }
     },
@@ -4919,15 +6330,15 @@ function defaultUserOverrideDirs() {
   ];
 }
 async function verifyBundledMethods(root = bundledSkillsRoot()) {
-  const missing3 = [];
+  const missing4 = [];
   const mismatched = [];
   const skills = Object.keys(BUNDLED_SKILLS_MANIFEST.skills).sort();
   for (const name of skills) {
     const entry = BUNDLED_SKILLS_MANIFEST.skills[name];
     for (const [rel, expected] of Object.entries(entry.files)) {
       const filePath = join3(root, name, rel);
-      if (!existsSync2(filePath)) {
-        missing3.push(`${name}/${rel}`);
+      if (!existsSync3(filePath)) {
+        missing4.push(`${name}/${rel}`);
         continue;
       }
       const buf = await readFile(filePath);
@@ -4938,10 +6349,10 @@ async function verifyBundledMethods(root = bundledSkillsRoot()) {
     }
   }
   return {
-    valid: missing3.length === 0 && mismatched.length === 0,
+    valid: missing4.length === 0 && mismatched.length === 0,
     ref: BUNDLED_SKILLS_MANIFEST.ref,
     skills,
-    missing: missing3,
+    missing: missing4,
     mismatched
   };
 }
@@ -4976,7 +6387,7 @@ async function materializeMethodPack(commonDir, options) {
     let overridden = false;
     for (const overrideBase of overrideDirs) {
       const candidate = join3(overrideBase, name);
-      if (existsSync2(join3(candidate, "SKILL.md"))) {
+      if (existsSync3(join3(candidate, "SKILL.md"))) {
         sourceDir = candidate;
         overridden = true;
         break;
@@ -4996,7 +6407,7 @@ async function materializeMethodPack(commonDir, options) {
   const packDir = join3(packsRoot, methodDigest);
   await mkdir2(packsRoot, { recursive: true, mode: 448 });
   await withFileLock2(packDir, async () => {
-    if (existsSync2(join3(packDir, "MANIFEST.json"))) return;
+    if (existsSync3(join3(packDir, "MANIFEST.json"))) return;
     const staging = `${packDir}.tmp-${process.pid}-${Date.now()}`;
     await rm3(staging, { recursive: true, force: true });
     try {
@@ -5015,7 +6426,7 @@ async function materializeMethodPack(commonDir, options) {
         skills: verification.skills
       };
       await writeAtomic(join3(staging, "MANIFEST.json"), JSON.stringify(manifestPayload, null, 2) + "\n");
-      if (!existsSync2(join3(packDir, "MANIFEST.json"))) {
+      if (!existsSync3(join3(packDir, "MANIFEST.json"))) {
         await rm3(packDir, { recursive: true, force: true });
         await rename2(staging, packDir);
       }
@@ -5037,7 +6448,7 @@ async function openPinnedMethodPack(commonDir, expectedMethodDigest) {
   }
   const packDir = join3(commonDir, "omp-feat-flow", "packs", expectedMethodDigest);
   const manifestPath = join3(packDir, "MANIFEST.json");
-  if (!existsSync2(manifestPath)) {
+  if (!existsSync3(manifestPath)) {
     throw new Error(`Pinned MethodPack ${expectedMethodDigest.slice(0, 12)} is missing from ${packDir}; refusing to substitute current methods.`);
   }
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
@@ -5048,7 +6459,7 @@ async function openPinnedMethodPack(commonDir, expectedMethodDigest) {
   const hash = createHash2("sha256");
   for (const name of skills) {
     const dir = join3(packDir, name);
-    if (!existsSync2(dir)) throw new Error(`Pinned MethodPack skill directory "${name}" is missing.`);
+    if (!existsSync3(dir)) throw new Error(`Pinned MethodPack skill directory "${name}" is missing.`);
     const files = await listRelativeFiles(dir);
     for (const rel of files) {
       hash.update(`${name}/${rel.split(sep).join("/")}\0`);
@@ -5070,10 +6481,79 @@ async function openPinnedMethodPack(commonDir, expectedMethodDigest) {
 }
 
 // src/run.ts
-import { existsSync as existsSync3, lstatSync, readFileSync as readFileSync3, realpathSync as realpathSync2 } from "node:fs";
-import { mkdir as mkdir3 } from "node:fs/promises";
-import { dirname as dirname3, join as join4, resolve as resolve3, sep as sep2 } from "node:path";
-import { isFileLockHeld, tryAcquireFileLock, withFileLock as withFileLock3 } from "@oh-my-pi/pi-utils/file-lock";
+import { existsSync as existsSync5, lstatSync as lstatSync2, readFileSync as readFileSync4, realpathSync as realpathSync3 } from "node:fs";
+import { mkdir as mkdir4 } from "node:fs/promises";
+import { dirname as dirname4, join as join5, resolve as resolve5, sep as sep3 } from "node:path";
+import { isFileLockHeld, tryAcquireFileLock, withFileLock as withFileLock4 } from "@oh-my-pi/pi-utils/file-lock";
+
+// src/grilling.ts
+var BOUNDARY_CATEGORIES = ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
+var DECISIONS_HEADING = /^##\s+Decisions\s*$/i;
+var RULE = /^[-*]\s+([a-z-]+)\s*:\s*(.+)$/i;
+function readPrdDecisions(markdown) {
+  const decisions = [];
+  let inside = false;
+  for (const line of markdown.split("\n")) {
+    if (DECISIONS_HEADING.test(line.trim())) {
+      inside = true;
+      continue;
+    }
+    if (!inside) continue;
+    if (/^##\s+/.test(line)) break;
+    const match = RULE.exec(line.trim());
+    if (!match) continue;
+    const category = match[1];
+    if (!BOUNDARY_CATEGORIES.includes(category)) continue;
+    decisions.push({ category, answer: match[2].trim() });
+  }
+  return decisions;
+}
+function openBoundaries(decided, _facts) {
+  const answered = new Set(decided.map((decision) => decision.category));
+  return BOUNDARY_CATEGORIES.filter((category) => !answered.has(category)).map((category) => ({ category }));
+}
+function grillFromPrd(markdown, facts) {
+  const decided = readPrdDecisions(markdown);
+  return { decided, open: openBoundaries(decided, facts) };
+}
+function grillFromConversation(answers, facts) {
+  if (!Array.isArray(answers)) throw new Error("Boundary answers must be a JSON array of {category, answer} objects.");
+  const seen = /* @__PURE__ */ new Set();
+  for (const answer of answers) {
+    if (!BOUNDARY_CATEGORIES.includes(answer.category)) throw new Error(`Unknown boundary category: ${answer.category}`);
+    if (seen.has(answer.category)) throw new Error(`Duplicate boundary answer for ${answer.category}.`);
+    if (!answer.answer.trim()) throw new Error(`The ${answer.category} answer is empty.`);
+    seen.add(answer.category);
+  }
+  return { decided: answers, open: openBoundaries(answers, facts) };
+}
+function mergeBoundaryDecisions(existing, incoming) {
+  const validatedIncoming = grillFromConversation([...incoming], []);
+  const byCategory = /* @__PURE__ */ new Map();
+  for (const item of existing) {
+    if (!BOUNDARY_CATEGORIES.includes(item.category) || !item.answer.trim()) continue;
+    byCategory.set(item.category, { category: item.category, answer: item.answer });
+  }
+  for (const item of validatedIncoming.decided) {
+    byCategory.set(item.category, item);
+  }
+  const decided = BOUNDARY_CATEGORIES.map((category) => byCategory.get(category)).filter((item) => item !== void 0);
+  return { decided, open: openBoundaries(decided, []) };
+}
+function fillMissingBoundaries(existing, defaults) {
+  const byCategory = /* @__PURE__ */ new Map();
+  for (const item of existing) {
+    if (!BOUNDARY_CATEGORIES.includes(item.category) || !item.answer.trim()) continue;
+    byCategory.set(item.category, { category: item.category, answer: item.answer });
+  }
+  for (const category of BOUNDARY_CATEGORIES) {
+    if (!byCategory.has(category)) {
+      byCategory.set(category, { category, answer: defaults[category] });
+    }
+  }
+  const decided = BOUNDARY_CATEGORIES.map((category) => byCategory.get(category));
+  return { decided, open: [] };
+}
 
 // src/plan.ts
 var PLAN_INVARIANT = "one failing behavioral slice, then minimal green, then review; no parallel writers";
@@ -5121,6 +6601,2306 @@ function buildPlan(input) {
     })),
     invariant: PLAN_INVARIANT
   };
+}
+
+// src/prototype.ts
+import { execFile as execFile3, spawn } from "node:child_process";
+import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
+import { existsSync as existsSync4, lstatSync, readFileSync as readFileSync3, readlinkSync, realpathSync as realpathSync2 } from "node:fs";
+import { chmod, mkdir as mkdir3 } from "node:fs/promises";
+import { connect, createServer } from "node:net";
+import { homedir as homedir3 } from "node:os";
+import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join4, resolve as resolve4, sep as sep2 } from "node:path";
+import { promisify as promisify3 } from "node:util";
+import { withFileLock as withFileLock3 } from "@oh-my-pi/pi-utils/file-lock";
+var execFileAsync = promisify3(execFile3);
+var HOST_INSTANCE_ID = randomUUID3();
+var DEFAULT_COMMAND_TIMEOUT_MS = 6e4;
+var DEFAULT_PREVIEW_LEASE_MS = 15 * 6e4;
+var MAX_OUTPUT_BYTES = 16 * 1024;
+var MAX_WRITE_FILES = 64;
+var MAX_WRITE_FILE_BYTES = 256 * 1024;
+var MAX_WRITE_TOTAL_BYTES = 1024 * 1024;
+var MAX_SNAPSHOT_FILES = 200;
+var MAX_SNAPSHOT_FILE_BYTES = 256 * 1024;
+var MAX_SNAPSHOT_TOTAL_BYTES = 2 * 1024 * 1024;
+var runIdSchema = external_exports.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/);
+var variantSchema = external_exports.object({
+  id: external_exports.string().trim().min(1).max(64),
+  name: external_exports.string().trim().min(1).max(120),
+  rationale: external_exports.string().trim().min(1).max(1e3)
+}).strict();
+var writeFileInputSchema = external_exports.object({
+  path: external_exports.string().min(1).max(512),
+  content: external_exports.string()
+}).strict();
+var prototypeActionSchema = external_exports.discriminatedUnion("action", [
+  external_exports.object({
+    action: external_exports.literal("start"),
+    question: external_exports.string().trim().min(1).max(2e3),
+    variants: external_exports.array(variantSchema).min(1).max(8)
+  }).strict(),
+  external_exports.object({
+    action: external_exports.literal("write"),
+    files: external_exports.array(writeFileInputSchema).min(1).max(MAX_WRITE_FILES)
+  }).strict(),
+  external_exports.object({
+    action: external_exports.literal("run"),
+    argv: external_exports.array(external_exports.string().min(1).max(2e3)).min(1).max(64),
+    preview: external_exports.boolean().optional(),
+    port: external_exports.number().int().min(1).max(65535).optional()
+  }).strict(),
+  external_exports.object({
+    action: external_exports.literal("stop")
+  }).strict(),
+  external_exports.object({
+    action: external_exports.literal("complete"),
+    notes: external_exports.string().trim().min(1).max(8e3),
+    componentRefs: external_exports.array(external_exports.string().trim().min(1).max(512)).max(128),
+    states: external_exports.array(external_exports.string().trim().min(1).max(512)).max(64),
+    assumptions: external_exports.array(external_exports.string().trim().min(1).max(512)).max(64)
+  }).strict(),
+  external_exports.object({
+    action: external_exports.literal("discard")
+  }).strict(),
+  external_exports.object({
+    action: external_exports.literal("status")
+  }).strict()
+]);
+var prototypeReferenceSchema = external_exports.object({
+  digest: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  selectionDigest: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  selectedId: external_exports.string().min(1).max(64),
+  summary: external_exports.string().min(1).max(4e3)
+}).strict();
+var persistedProcessSchema = external_exports.object({
+  pid: external_exports.number().int().positive(),
+  pgid: external_exports.number().int().positive().nullable(),
+  hostInstanceId: external_exports.string().min(1),
+  processToken: external_exports.string().min(1),
+  argv: external_exports.array(external_exports.string()),
+  preview: external_exports.boolean(),
+  port: external_exports.number().int().min(1).max(65535).nullable(),
+  url: external_exports.string().nullable(),
+  listeningVerified: external_exports.boolean().default(false),
+  startedAt: external_exports.string(),
+  leaseExpiresAt: external_exports.string()
+}).strict();
+var completedReceiptSchema = external_exports.object({
+  digest: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  selectionDigest: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  selectedId: external_exports.string().min(1),
+  selectedName: external_exports.string().min(1),
+  summary: external_exports.string().min(1),
+  notes: external_exports.string(),
+  componentRefs: external_exports.array(external_exports.string()),
+  states: external_exports.array(external_exports.string()),
+  assumptions: external_exports.array(external_exports.string()),
+  lockfileChanged: external_exports.boolean(),
+  changedLockfiles: external_exports.array(external_exports.string()),
+  baseHead: external_exports.string().regex(/^[a-f0-9]{40,64}$/),
+  completedAt: external_exports.string()
+}).strict();
+var prototypeRecordSchema = external_exports.object({
+  schemaVersion: external_exports.literal(1),
+  runId: runIdSchema,
+  commonDir: external_exports.string().min(1),
+  status: external_exports.enum(["active", "completed", "discarded"]),
+  lifecycleState: external_exports.enum(["preparing", "active", "stopping", "completed", "abandoned", "unknown"]),
+  attempt: external_exports.number().int().positive(),
+  question: external_exports.string().min(1),
+  variants: external_exports.array(variantSchema).min(1),
+  baseHead: external_exports.string().regex(/^[a-f0-9]{40,64}$/),
+  prototypeWorktree: external_exports.string().min(1),
+  activeProcess: persistedProcessSchema.nullable(),
+  lastPreviewTreeDigest: external_exports.string().regex(/^[a-f0-9]{64}$/).nullable().default(null),
+  sourceModifiedDuringPreview: external_exports.boolean().default(false),
+  completed: completedReceiptSchema.nullable(),
+  startedAt: external_exports.string(),
+  updatedAt: external_exports.string()
+}).strict();
+var snapshotFileEntrySchema = external_exports.object({
+  path: external_exports.string().min(1),
+  kind: external_exports.enum(["tracked-modified", "tracked-added", "tracked-renamed", "tracked-deleted", "untracked"]),
+  origPath: external_exports.string().min(1).nullable().optional(),
+  mode: external_exports.string().nullable(),
+  sha256: external_exports.string(),
+  size: external_exports.number().int().nonnegative(),
+  encoding: external_exports.enum(["utf8", "base64"]),
+  content: external_exports.string()
+}).strict();
+var prototypeSnapshotSchema = external_exports.object({
+  schemaVersion: external_exports.literal(1),
+  runId: runIdSchema,
+  baseHead: external_exports.string().regex(/^[a-f0-9]{40,64}$/),
+  question: external_exports.string().min(1),
+  variants: external_exports.array(variantSchema).min(1),
+  alternativesDigest: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  selectedId: external_exports.string().min(1),
+  selectedName: external_exports.string().min(1),
+  notes: external_exports.string().min(1),
+  componentRefs: external_exports.array(external_exports.string()),
+  states: external_exports.array(external_exports.string()),
+  assumptions: external_exports.array(external_exports.string()),
+  trackedDiff: external_exports.string(),
+  files: external_exports.array(snapshotFileEntrySchema),
+  changedLockfiles: external_exports.array(external_exports.string()),
+  lockfileChanged: external_exports.boolean(),
+  notMerged: external_exports.literal(true)
+}).strict();
+var selectionCertificateSchema = external_exports.object({
+  schemaVersion: external_exports.literal(1),
+  runId: runIdSchema,
+  snapshotDigest: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  alternativeId: external_exports.string().min(1),
+  alternativesDigest: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  selectedBy: external_exports.literal("native-ui")
+}).strict();
+var BoundedOutput = class {
+  #chunks = [];
+  #bytes = 0;
+  #truncated = false;
+  #maxBytes;
+  constructor(maxBytes = MAX_OUTPUT_BYTES) {
+    this.#maxBytes = maxBytes;
+  }
+  append(chunk) {
+    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+    if (buf.length === 0) return;
+    if (this.#bytes >= this.#maxBytes) {
+      this.#truncated = true;
+      return;
+    }
+    const remaining = this.#maxBytes - this.#bytes;
+    if (buf.length > remaining) {
+      this.#chunks.push(buf.subarray(0, remaining));
+      this.#bytes += remaining;
+      this.#truncated = true;
+      return;
+    }
+    this.#chunks.push(buf);
+    this.#bytes += buf.length;
+  }
+  text() {
+    const raw = Buffer.concat(this.#chunks).toString("utf8");
+    return this.#truncated ? `${raw}
+\u2026 [output truncated]` : raw;
+  }
+};
+var liveProcesses = /* @__PURE__ */ new Map();
+var runActionMutexes = /* @__PURE__ */ new Map();
+var teardownEpochs = /* @__PURE__ */ new Map();
+var exitHookRegistered = false;
+function ensureExitHook() {
+  if (exitHookRegistered) return;
+  exitHookRegistered = true;
+  process.once("exit", () => {
+    for (const live of liveProcesses.values()) {
+      try {
+        if (live.watchdog && !live.watchdog.killed) {
+          try {
+            live.watchdog.kill("SIGKILL");
+          } catch {
+          }
+        }
+        if (process.platform !== "win32" && live.pgid) {
+          try {
+            process.kill(-live.pgid, "SIGKILL");
+          } catch {
+          }
+        }
+        if (!live.exited) {
+          try {
+            live.child.kill("SIGKILL");
+          } catch {
+          }
+        }
+      } catch {
+      }
+    }
+  });
+}
+function canonicalJson2(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson2).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  const entries = keys.filter((key) => value[key] !== void 0).map((key) => `${JSON.stringify(key)}:${canonicalJson2(value[key])}`);
+  return `{${entries.join(",")}}`;
+}
+function sha256BytesHex(buf) {
+  return createHash3("sha256").update(buf).digest("hex");
+}
+function missing2(error) {
+  return error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT";
+}
+function resolveCommonDirSync(commonDir) {
+  const resolved = resolve4(commonDir);
+  try {
+    return realpathSync2(resolved);
+  } catch {
+    return resolved;
+  }
+}
+function storagePaths(commonDir, runId) {
+  const validRunId = runIdSchema.parse(runId);
+  const resolvedCommonDir = resolveCommonDirSync(commonDir);
+  const runDir = join4(resolvedCommonDir, "omp-feat-flow", "runs", validRunId);
+  return {
+    resolvedCommonDir,
+    validRunId,
+    runKey: `${resolvedCommonDir}\0${validRunId}`,
+    runDir,
+    recordPath: join4(runDir, "prototype.json"),
+    lockPath: join4(runDir, "prototype.lock"),
+    snapshotsDir: join4(runDir, "prototype-snapshots"),
+    selectionsDir: join4(runDir, "prototype-selections")
+  };
+}
+async function withRunActionLock(runKey, fn) {
+  const previous = runActionMutexes.get(runKey) ?? Promise.resolve();
+  const { promise: current, resolve: release } = Promise.withResolvers();
+  const chained = previous.then(() => current, () => current);
+  runActionMutexes.set(runKey, chained);
+  await previous.catch(() => {
+  });
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (runActionMutexes.get(runKey) === chained) {
+      runActionMutexes.delete(runKey);
+    }
+  }
+}
+function readPrototypeRecordSync(recordPath) {
+  let raw;
+  try {
+    raw = readFileSync3(recordPath, "utf8");
+  } catch (error) {
+    if (missing2(error)) return null;
+    throw error;
+  }
+  const parsed = JSON.parse(raw);
+  return prototypeRecordSchema.parse(parsed);
+}
+async function writePrototypeRecord(paths, record) {
+  await mkdir3(paths.runDir, { recursive: true, mode: 448 });
+  await writeAtomic(paths.recordPath, JSON.stringify(record, null, 2) + "\n");
+}
+async function withRecordFileLock(paths, fn) {
+  await mkdir3(paths.runDir, { recursive: true, mode: 448 });
+  return withFileLock3(paths.lockPath, fn, { retries: 50, retryDelayMs: 10 });
+}
+async function emitLifecycle(context, event) {
+  if (!context.onLifecycle) return;
+  await context.onLifecycle(event);
+}
+function assertCurrent(context, initialTeardownEpoch, runKey) {
+  if (context.isCurrent && !context.isCurrent()) {
+    throw new Error("Run is no longer current; prototype action aborted.");
+  }
+  if ((teardownEpochs.get(runKey) ?? 0) !== initialTeardownEpoch) {
+    throw new Error("Prototype was stopped or disposed while action was pending; aborted.");
+  }
+}
+async function gitCmd(cwd, args, timeoutMs = 15e3) {
+  const { stdout } = await execFileAsync("git", [
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "diff.external=",
+    ...args
+  ], {
+    cwd,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: timeoutMs
+  });
+  return stdout;
+}
+function isWithinOrEqual(candidate, ancestor) {
+  return candidate === ancestor || candidate.startsWith(ancestor + sep2);
+}
+var SENSITIVE_EXTENSIONS = [
+  ".pem",
+  ".key",
+  ".p12",
+  ".pfx",
+  ".jks",
+  ".keystore",
+  ".crt",
+  ".cer",
+  ".der",
+  ".secret"
+];
+var SENSITIVE_BASENAMES = {
+  ".env": true,
+  ".npmrc": true,
+  ".netrc": true,
+  ".pypirc": true,
+  "credentials.json": true,
+  "secrets.json": true,
+  "secrets.yaml": true,
+  "secrets.yml": true,
+  "secrets.toml": true
+};
+var SENSITIVE_KEY_PREFIXES = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
+var DEPENDENCY_OR_BUILD_DIRS = {
+  "node_modules": true,
+  ".pnpm-store": true,
+  ".yarn": true
+};
+var LOCKFILE_BASENAMES = {
+  "package-lock.json": true,
+  "bun.lock": true,
+  "bun.lockb": true,
+  "pnpm-lock.yaml": true,
+  "yarn.lock": true,
+  "Cargo.lock": true,
+  "poetry.lock": true,
+  "uv.lock": true,
+  "Gemfile.lock": true,
+  "go.sum": true,
+  "composer.lock": true,
+  "Pipfile.lock": true
+};
+function isSensitiveSegmentOrName(relPath) {
+  const segments = relPath.split("/");
+  for (const seg of segments) {
+    if (seg.toLowerCase() === ".git") return `".git" path segment in "${relPath}"`;
+  }
+  const base = basename2(relPath).toLowerCase();
+  if (base === ".env" || base.startsWith(".env.")) {
+    return `environment secret file "${relPath}"`;
+  }
+  if (SENSITIVE_BASENAMES[base] === true) {
+    return `sensitive credential file "${relPath}"`;
+  }
+  for (const prefix of SENSITIVE_KEY_PREFIXES) {
+    if (base === prefix || base.startsWith(`${prefix}.`)) {
+      return `private key file "${relPath}"`;
+    }
+  }
+  for (const ext of SENSITIVE_EXTENSIONS) {
+    if (base.endsWith(ext)) {
+      return `key/certificate file "${relPath}"`;
+    }
+  }
+  return null;
+}
+function assertSafeProtoWritePath(protoWorktree, rawPath) {
+  if (rawPath.includes("\0")) {
+    throw new Error("Invalid prototype file path: NUL byte is not allowed.");
+  }
+  if (isAbsolute2(rawPath) || rawPath.startsWith("/") || rawPath.startsWith("\\") || /^[a-zA-Z]:/.test(rawPath)) {
+    throw new Error(`Refusing prototype write outside worktree: "${rawPath}" must be a relative path.`);
+  }
+  if (rawPath.includes("\\")) {
+    throw new Error(`Invalid prototype file path "${rawPath}": backslashes are not allowed.`);
+  }
+  const segments = rawPath.split("/");
+  if (segments.length === 0 || segments.some((s) => s === "" || s === "." || s === "..")) {
+    throw new Error(`Refusing prototype write traversal path "${rawPath}".`);
+  }
+  const relPath = segments.join("/");
+  const sensitiveReason = isSensitiveSegmentOrName(relPath);
+  if (sensitiveReason) {
+    throw new Error(`Refusing prototype write to ${sensitiveReason}.`);
+  }
+  if (segments.some((seg) => DEPENDENCY_OR_BUILD_DIRS[seg.toLowerCase()] === true)) {
+    throw new Error(`Refusing prototype write inside dependency directory "${relPath}".`);
+  }
+  const root = realpathSync2(resolve4(protoWorktree));
+  const targetPath = resolve4(root, ...segments);
+  if (!isWithinOrEqual(targetPath, root) || targetPath === root) {
+    throw new Error(`Refusing prototype write outside worktree: "${rawPath}".`);
+  }
+  let current = root;
+  for (let i = 0; i < segments.length; i += 1) {
+    current = join4(current, segments[i]);
+    let st;
+    try {
+      st = lstatSync(current);
+    } catch (error) {
+      if (missing2(error)) break;
+      throw error;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing prototype write through symlink "${relPath}" (at "${current}").`);
+    }
+    if (i < segments.length - 1 && !st.isDirectory()) {
+      throw new Error(`Refusing prototype write "${relPath}": parent "${current}" is not a directory.`);
+    }
+  }
+  return { relPath, targetPath };
+}
+function parsePorcelainZ(raw) {
+  const entries = [];
+  const parts = raw.split("\0");
+  for (let i = 0; i < parts.length; i += 1) {
+    const token = parts[i];
+    if (!token) continue;
+    if (token.length < 4 || token[2] !== " ") {
+      throw new Error(`Unexpected git status porcelain record: ${JSON.stringify(token)}`);
+    }
+    const xy = token.slice(0, 2);
+    const path = token.slice(3);
+    const isRenameOrCopy = xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C";
+    if (isRenameOrCopy) {
+      const origPath = parts[i + 1];
+      i += 1;
+      entries.push(origPath !== void 0 ? { xy, path, origPath } : { xy, path });
+    } else {
+      entries.push({ xy, path });
+    }
+  }
+  return entries;
+}
+function assertContainedSnapshotFile(root, relPath) {
+  const segments = relPath.split("/");
+  if (relPath.includes("\0") || relPath.startsWith("/") || segments.some((s) => s === "" || s === "." || s === "..")) {
+    throw new Error(`Refusing completion: unsafe path "${relPath}" in prototype worktree.`);
+  }
+  const sensitiveReason = isSensitiveSegmentOrName(relPath);
+  if (sensitiveReason) {
+    throw new Error(`Refusing completion before copying ${sensitiveReason}. Remove or gitignore sensitive files before completing.`);
+  }
+  if (segments.some((seg) => DEPENDENCY_OR_BUILD_DIRS[seg.toLowerCase()] === true)) {
+    throw new Error(`Refusing completion before copying unignored dependency directory "${relPath}". Add it to .gitignore or remove it first.`);
+  }
+  let cur = root;
+  let targetIsSymlink = false;
+  for (let i = 0; i < segments.length; i += 1) {
+    cur = join4(cur, segments[i]);
+    const st = lstatSync(cur);
+    if (st.isSymbolicLink()) {
+      let resolved;
+      try {
+        resolved = realpathSync2(cur);
+      } catch {
+        throw new Error(`Refusing completion: broken symlink "${relPath}" in prototype worktree.`);
+      }
+      if (!isWithinOrEqual(resolved, root)) {
+        throw new Error(`Refusing completion: symlink "${relPath}" resolves outside the prototype worktree.`);
+      }
+      if (i < segments.length - 1) {
+        throw new Error(`Refusing completion: symlinked directory "${relPath}" in prototype worktree.`);
+      }
+      targetIsSymlink = true;
+      const targetRel = resolved === root ? "" : resolved.slice(root.length + 1).split(sep2).join("/");
+      if (targetRel) {
+        const targetSensitive = isSensitiveSegmentOrName(targetRel);
+        if (targetSensitive) {
+          throw new Error(`Refusing completion: symlink "${relPath}" targets ${targetSensitive}.`);
+        }
+      }
+    }
+  }
+  return { target: cur, isSymlink: targetIsSymlink };
+}
+async function assertNoHiddenTrackedFlags(root) {
+  const raw = await gitCmd(root, ["ls-files", "-v", "-z"]);
+  for (const entry of raw.split("\0")) {
+    if (!entry || entry.length < 3 || entry[1] !== " ") continue;
+    const tag = entry[0];
+    if (tag === "S" || tag >= "a" && tag <= "z") {
+      throw new Error(
+        `Refusing completion: tracked file "${entry.slice(2)}" has hidden git index flag (${tag}: assume-unchanged/skip-worktree). Clear index flags before completing.`
+      );
+    }
+  }
+}
+function entryKindFromPorcelain(xy) {
+  return xy === "??" ? "untracked" : xy[0] === "A" ? "tracked-added" : xy[0] === "R" || xy[1] === "R" ? "tracked-renamed" : "tracked-modified";
+}
+function fingerprintFromSnapshotData(files, trackedDiff) {
+  const canonicalItems = files.map((f) => ({
+    kind: f.kind,
+    path: f.path,
+    origPath: f.origPath ?? null,
+    mode: f.mode,
+    sha256: f.sha256
+  })).sort((a, b) => a.path.localeCompare(b.path));
+  return sha256Hex(canonicalJson2({
+    files: canonicalItems,
+    trackedDiffDigest: sha256Hex(trackedDiff)
+  }));
+}
+function assertSafeRenameOriginPath(origPath) {
+  const segments = origPath.split("/");
+  if (origPath.includes("\0") || origPath.startsWith("/") || segments.some((s) => s === "" || s === "." || s === "..")) {
+    throw new Error(`Refusing completion: unsafe rename origin path "${origPath}" in prototype worktree.`);
+  }
+  const sensitiveOrigin = isSensitiveSegmentOrName(origPath);
+  if (sensitiveOrigin) {
+    throw new Error(`Refusing completion before reading diff: rename/copy origin involves ${sensitiveOrigin}.`);
+  }
+  if (segments.some((seg) => DEPENDENCY_OR_BUILD_DIRS[seg.toLowerCase()] === true)) {
+    throw new Error(`Refusing completion before reading diff: rename/copy origin "${origPath}" is inside a dependency directory.`);
+  }
+}
+async function collectSnapshotData(protoWorktree, expectedBaseHead) {
+  const root = realpathSync2(resolve4(protoWorktree));
+  const currentHead = (await gitCmd(root, ["rev-parse", "--verify", "HEAD"])).trim().toLowerCase();
+  if (currentHead !== expectedBaseHead) {
+    throw new Error(
+      `Refusing completion: prototype worktree HEAD (${currentHead}) differs from base HEAD (${expectedBaseHead}); commits inside prototype worktree would omit changes from HEAD diff.`
+    );
+  }
+  await assertNoHiddenTrackedFlags(root);
+  const porcelainRaw = await gitCmd(root, ["status", "--porcelain=v1", "-z", "-uall"]);
+  const entries = parsePorcelainZ(porcelainRaw);
+  if (entries.length > MAX_SNAPSHOT_FILES) {
+    throw new Error(`Refusing completion: ${entries.length} changed/untracked files exceed the ${MAX_SNAPSHOT_FILES}-file snapshot cap.`);
+  }
+  const lockfiles = /* @__PURE__ */ new Set();
+  const planItems = [];
+  let totalBytes = 0;
+  for (const entry of entries) {
+    const relPath = entry.path;
+    const origPath = entry.origPath ?? null;
+    if (origPath !== null) {
+      assertSafeRenameOriginPath(origPath);
+    }
+    if (LOCKFILE_BASENAMES[basename2(relPath)] === true) {
+      lockfiles.add(relPath);
+    }
+    if (origPath && LOCKFILE_BASENAMES[basename2(origPath)] === true) {
+      lockfiles.add(origPath);
+    }
+    const isDeletedInWorktree = entry.xy[1] === "D" || entry.xy[0] === "D" && entry.xy[1] === " ";
+    if (isDeletedInWorktree) {
+      const sensitiveDel = isSensitiveSegmentOrName(relPath);
+      if (sensitiveDel) {
+        throw new Error(`Refusing completion: sensitive path "${relPath}" appears in tracked changes.`);
+      }
+      planItems.push({ kind: "tracked-deleted", relPath, origPath });
+      continue;
+    }
+    const { target, isSymlink } = assertContainedSnapshotFile(root, relPath);
+    const st = lstatSync(target);
+    if (!isSymlink && !st.isFile()) {
+      throw new Error(`Refusing completion: non-regular entry "${relPath}" cannot be snapshotted.`);
+    }
+    if (st.size > MAX_SNAPSHOT_FILE_BYTES) {
+      throw new Error(
+        `Refusing completion before copying "${relPath}": size ${st.size} bytes exceeds per-file cap (${MAX_SNAPSHOT_FILE_BYTES} bytes).`
+      );
+    }
+    totalBytes += st.size;
+    if (totalBytes > MAX_SNAPSHOT_TOTAL_BYTES) {
+      throw new Error(
+        `Refusing completion before copying "${relPath}": total snapshot size exceeds ${MAX_SNAPSHOT_TOTAL_BYTES} bytes.`
+      );
+    }
+    const kind = entryKindFromPorcelain(entry.xy);
+    const modeStr = isSymlink ? "120000" : (st.mode & 73) !== 0 ? "100755" : "100644";
+    planItems.push({
+      kind,
+      relPath,
+      origPath,
+      target,
+      isSymlink,
+      modeStr,
+      statSize: st.size,
+      statMtimeMs: st.mtimeMs
+    });
+  }
+  const files = [];
+  for (const item of planItems) {
+    if (item.kind === "tracked-deleted") {
+      files.push({
+        path: item.relPath,
+        kind: "tracked-deleted",
+        ...item.origPath !== null ? { origPath: item.origPath } : {},
+        mode: null,
+        sha256: "",
+        size: 0,
+        encoding: "utf8",
+        content: ""
+      });
+      continue;
+    }
+    const buf = item.isSymlink ? Buffer.from(readlinkSync(item.target), "utf8") : readFileSync3(item.target);
+    if (buf.length > MAX_SNAPSHOT_FILE_BYTES) {
+      throw new Error(`Refusing completion: "${item.relPath}" grew past per-file cap while reading.`);
+    }
+    let decoded = null;
+    if (!buf.includes(0)) {
+      try {
+        decoded = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+      } catch {
+        decoded = null;
+      }
+    }
+    files.push({
+      path: item.relPath,
+      kind: item.kind,
+      ...item.origPath !== null ? { origPath: item.origPath } : {},
+      mode: item.modeStr,
+      sha256: sha256BytesHex(buf),
+      size: buf.length,
+      encoding: decoded !== null ? "utf8" : "base64",
+      content: decoded !== null ? decoded : buf.toString("base64")
+    });
+  }
+  const trackedDiff = await gitCmd(root, ["diff", "--no-ext-diff", "HEAD"]);
+  if (Buffer.byteLength(trackedDiff, "utf8") > MAX_SNAPSHOT_TOTAL_BYTES) {
+    throw new Error(`Refusing completion: tracked git diff exceeds ${MAX_SNAPSHOT_TOTAL_BYTES} bytes.`);
+  }
+  const porcelainAfter = await gitCmd(root, ["status", "--porcelain=v1", "-z", "-uall"]);
+  if (porcelainAfter !== porcelainRaw) {
+    throw new Error("Refusing completion: prototype worktree status changed during snapshot collection.");
+  }
+  for (const item of planItems) {
+    if (item.kind === "tracked-deleted") continue;
+    const stAfter = lstatSync(item.target);
+    if (stAfter.size !== item.statSize || stAfter.mtimeMs !== item.statMtimeMs) {
+      throw new Error(`Refusing completion: "${item.relPath}" changed during snapshot collection.`);
+    }
+  }
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  const changedLockfiles = [...lockfiles].sort();
+  return {
+    trackedDiff,
+    files,
+    changedLockfiles,
+    lockfileChanged: changedLockfiles.length > 0,
+    totalBytes,
+    fingerprint: fingerprintFromSnapshotData(files, trackedDiff)
+  };
+}
+async function computeWorktreeFingerprint(protoWorktree) {
+  const root = realpathSync2(resolve4(protoWorktree));
+  const porcelainRaw = await gitCmd(root, ["status", "--porcelain=v1", "-z", "-uall"]);
+  const entries = parsePorcelainZ(porcelainRaw);
+  const items = [];
+  for (const entry of entries) {
+    const origPath = entry.origPath ?? null;
+    const isDeleted = entry.xy[1] === "D" || entry.xy[0] === "D" && entry.xy[1] === " ";
+    if (isDeleted) {
+      items.push({ kind: "tracked-deleted", path: entry.path, origPath, mode: null, sha256: "" });
+      continue;
+    }
+    const kind = entryKindFromPorcelain(entry.xy);
+    const target = resolve4(root, entry.path);
+    try {
+      const st = lstatSync(target);
+      if (st.isSymbolicLink()) {
+        const buf = Buffer.from(readlinkSync(target), "utf8");
+        items.push({ kind, path: entry.path, origPath, mode: "120000", sha256: sha256BytesHex(buf) });
+      } else if (st.isFile()) {
+        const modeStr = (st.mode & 73) !== 0 ? "100755" : "100644";
+        const buf = st.size <= MAX_SNAPSHOT_FILE_BYTES ? readFileSync3(target) : Buffer.from(`OVERSIZE:${st.size}`);
+        items.push({ kind, path: entry.path, origPath, mode: modeStr, sha256: sha256BytesHex(buf) });
+      } else {
+        items.push({ kind, path: entry.path, origPath, mode: null, sha256: `NONFILE:${st.mode}` });
+      }
+    } catch {
+      items.push({ kind, path: entry.path, origPath, mode: null, sha256: "UNREADABLE" });
+    }
+  }
+  const trackedDiff = await gitCmd(root, ["diff", "--no-ext-diff", "HEAD"]);
+  return fingerprintFromSnapshotData(items, trackedDiff);
+}
+async function allocateFreeLoopbackPort() {
+  const { promise, resolve: resolvePort, reject: rejectPort } = Promise.withResolvers();
+  const server = createServer();
+  server.unref();
+  server.on("error", rejectPort);
+  server.listen(0, "127.0.0.1", () => {
+    const addr = server.address();
+    if (addr && typeof addr === "object") {
+      const port = addr.port;
+      server.close(() => resolvePort(port));
+    } else {
+      server.close(() => rejectPort(new Error("Failed to allocate an ephemeral loopback port.")));
+    }
+  });
+  return promise;
+}
+function getCommandTimeoutMs() {
+  const raw = Number(process.env.OMP_FEAT_FLOW_PROTOTYPE_CMD_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_COMMAND_TIMEOUT_MS;
+}
+function getPreviewLeaseMs() {
+  const raw = Number(process.env.OMP_FEAT_FLOW_PROTOTYPE_LEASE_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_PREVIEW_LEASE_MS;
+}
+var WATCHDOG_SCRIPT = [
+  "const pid = Number(process.env.OMP_WATCHDOG_PID);",
+  "const leaseMs = Number(process.env.OMP_WATCHDOG_LEASE_MS);",
+  "const killG = (sig) => {",
+  "  try { process.kill(-pid, sig); } catch {}",
+  "  try { process.kill(pid, sig); } catch {}",
+  "};",
+  "let done = false;",
+  "const shutdown = () => {",
+  "  if (done) return; done = true;",
+  "  killG('SIGTERM');",
+  "  setTimeout(() => { killG('SIGKILL'); process.exit(0); }, 400).unref();",
+  "};",
+  "if (!Number.isFinite(pid) || pid <= 0) process.exit(0);",
+  "if (Number.isFinite(leaseMs) && leaseMs > 0) setTimeout(shutdown, leaseMs).unref();",
+  "process.stdin.resume();",
+  "process.stdin.on('end', shutdown);",
+  "process.stdin.on('close', shutdown);",
+  "process.stdin.on('error', shutdown);"
+].join("\n");
+function spawnParentDeathWatchdog(targetPid, leaseMs) {
+  if (process.platform === "win32") return null;
+  try {
+    const wd = spawn(process.execPath, ["-e", WATCHDOG_SCRIPT], {
+      detached: true,
+      stdio: ["pipe", "ignore", "ignore"],
+      env: {
+        ...process.env,
+        OMP_WATCHDOG_PID: String(targetPid),
+        OMP_WATCHDOG_LEASE_MS: String(leaseMs)
+      }
+    });
+    wd.on("error", () => {
+    });
+    wd.unref();
+    const stdinObj = wd.stdin;
+    stdinObj?.unref?.();
+    stdinObj?._handle?.unref?.();
+    return wd;
+  } catch {
+    return null;
+  }
+}
+function stopWatchdog(watchdog) {
+  if (!watchdog) return;
+  try {
+    watchdog.stdin?.end();
+  } catch {
+  }
+  try {
+    if (process.platform !== "win32" && watchdog.pid) {
+      try {
+        process.kill(-watchdog.pid, "SIGKILL");
+      } catch {
+      }
+    }
+    watchdog.kill("SIGKILL");
+  } catch {
+  }
+}
+function sendSignalToManagedProcess(live, signal) {
+  if (process.platform === "win32") {
+    if (signal === "SIGKILL" && live.pid > 0) {
+      try {
+        spawn("taskkill", ["/PID", String(live.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => {
+        });
+      } catch {
+      }
+    }
+    if (!live.exited) {
+      try {
+        live.child.kill(signal);
+      } catch {
+      }
+    }
+    return;
+  }
+  if (live.pgid) {
+    try {
+      process.kill(-live.pgid, signal);
+    } catch {
+    }
+  }
+  if (!live.exited) {
+    try {
+      live.child.kill(signal);
+    } catch {
+    }
+  }
+}
+function isProcessGroupAlive(pgid) {
+  if (process.platform === "win32" || pgid <= 0) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    if (error !== null && typeof error === "object" && "code" in error && error.code === "EPERM") {
+      return true;
+    }
+    return false;
+  }
+}
+async function waitForGroupEmpty(pgid, timeoutMs) {
+  if (process.platform === "win32" || pgid <= 0) return true;
+  const deadline = Date.now() + timeoutMs;
+  while (isProcessGroupAlive(pgid)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return true;
+}
+async function waitForPromiseOrTimeout(promise, timeoutMs) {
+  const { promise: timeoutP, resolve: resolveTimeout } = Promise.withResolvers();
+  const timer = setTimeout(() => resolveTimeout(false), timeoutMs);
+  timer.unref();
+  return Promise.race([promise.then(() => true), timeoutP]).finally(() => clearTimeout(timer));
+}
+function getGroupTeardownWaitMs() {
+  const raw = Number(process.env.OMP_FEAT_FLOW_PROTOTYPE_TEARDOWN_WAIT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 800;
+}
+async function teardownProcessGroup(live, options = {}) {
+  if (live.teardownPromise) return live.teardownPromise;
+  const runTeardown = async () => {
+    live.stopping = true;
+    if (live.leaseTimer) {
+      clearTimeout(live.leaseTimer);
+      live.leaseTimer = null;
+    }
+    if (!live.exited && options.signalLeader !== false) {
+      sendSignalToManagedProcess(live, "SIGTERM");
+      const exitedAfterTerm = await waitForPromiseOrTimeout(live.exitPromise, 1e3);
+      if (!exitedAfterTerm && !live.exited) {
+        sendSignalToManagedProcess(live, "SIGKILL");
+        const exitedAfterKill = await waitForPromiseOrTimeout(live.exitPromise, 1e3);
+        if (!exitedAfterKill && !live.exited) {
+          stopWatchdog(live.watchdog);
+          live.watchdog = null;
+          return false;
+        }
+      }
+    }
+    const waitMs = getGroupTeardownWaitMs();
+    if (process.platform !== "win32" && live.pgid && isProcessGroupAlive(live.pgid)) {
+      try {
+        process.kill(-live.pgid, "SIGTERM");
+      } catch {
+      }
+      const emptyAfterTerm = await waitForGroupEmpty(live.pgid, waitMs);
+      if (!emptyAfterTerm) {
+        try {
+          process.kill(-live.pgid, "SIGKILL");
+        } catch {
+        }
+        const emptyAfterKill = await waitForGroupEmpty(live.pgid, waitMs);
+        if (!emptyAfterKill) {
+          stopWatchdog(live.watchdog);
+          live.watchdog = null;
+          return false;
+        }
+      }
+    }
+    stopWatchdog(live.watchdog);
+    live.watchdog = null;
+    if (liveProcesses.get(live.runKey)?.processToken === live.processToken) {
+      liveProcesses.delete(live.runKey);
+    }
+    return true;
+  };
+  const pending = runTeardown().then((ok) => {
+    if (!ok && live.teardownPromise === pending) {
+      live.teardownPromise = null;
+    }
+    return ok;
+  });
+  live.teardownPromise = pending;
+  return pending;
+}
+async function settleStoppedRecord(paths, processToken, stoppedCleanly) {
+  await withRecordFileLock(paths, async () => {
+    const rec = readPrototypeRecordSync(paths.recordPath);
+    if (!rec) return;
+    if (processToken !== null && rec.activeProcess && rec.activeProcess.processToken !== processToken) {
+      return;
+    }
+    if (stoppedCleanly) {
+      rec.activeProcess = null;
+      if (rec.lifecycleState === "stopping") {
+        rec.lifecycleState = rec.status === "completed" ? "completed" : rec.status === "discarded" ? "abandoned" : "active";
+      }
+    } else {
+      rec.lifecycleState = "unknown";
+    }
+    rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    await writePrototypeRecord(paths, rec);
+  });
+}
+async function tryTcpConnectLoopback(port, timeoutMs = 150) {
+  const { promise, resolve: resolveConn } = Promise.withResolvers();
+  const socket = connect({ host: "127.0.0.1", port });
+  let settled = false;
+  const finish = (ok) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    socket.removeAllListeners();
+    socket.destroy();
+    resolveConn(ok);
+  };
+  const timer = setTimeout(() => finish(false), timeoutMs);
+  timer.unref();
+  socket.once("connect", () => finish(true));
+  socket.once("error", () => finish(false));
+  return promise;
+}
+function isLoopbackListenAddr(addr, port) {
+  return addr === `127.0.0.1:${port}` || addr === `[::1]:${port}`;
+}
+function isWildcardListenAddr(addr, port) {
+  return addr === `*:${port}` || addr === `0.0.0.0:${port}` || addr === `[::]:${port}`;
+}
+async function verifyListenerOwnership(port, live) {
+  if (process.platform === "win32") return "unknown";
+  try {
+    const { stdout } = await execFileAsync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fpn"], {
+      timeout: 2500
+    });
+    const listeners = [];
+    let current = null;
+    for (const line of stdout.split(/\r?\n/)) {
+      if (line.startsWith("p")) {
+        const parsedPid = Number(line.slice(1));
+        if (Number.isInteger(parsedPid) && parsedPid > 0) {
+          current = { pid: parsedPid, addrs: [] };
+          listeners.push(current);
+        } else {
+          current = null;
+        }
+      } else if (line.startsWith("n") && current) {
+        current.addrs.push(line.slice(1));
+      }
+    }
+    if (listeners.length === 0) return "unknown";
+    const ownedByLive = async (listenerPid) => {
+      if (listenerPid === live.pid) return true;
+      if (!live.pgid) return false;
+      try {
+        const { stdout: pgidOut } = await execFileAsync("ps", ["-p", String(listenerPid), "-o", "pgid="], {
+          timeout: 500
+        });
+        return Number(pgidOut.trim()) === live.pgid;
+      } catch {
+        return false;
+      }
+    };
+    let sawOwnedWildcard = false;
+    let sawOwnedLoopback = false;
+    let sawOtherOwner = false;
+    for (const entry of listeners) {
+      const isOwned = await ownedByLive(entry.pid);
+      if (isOwned) {
+        if (entry.addrs.some((addr) => isWildcardListenAddr(addr, port))) {
+          sawOwnedWildcard = true;
+        }
+        if (entry.addrs.some((addr) => isLoopbackListenAddr(addr, port))) {
+          sawOwnedLoopback = true;
+        }
+      } else if (entry.addrs.some((addr) => isLoopbackListenAddr(addr, port) || isWildcardListenAddr(addr, port))) {
+        sawOtherOwner = true;
+      }
+    }
+    if (sawOwnedWildcard) return "wildcard";
+    if (sawOtherOwner) return "other-owner";
+    if (sawOwnedLoopback) return "verified";
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+async function probePreviewListening(port, live) {
+  const deadline = Date.now() + 1200;
+  while (Date.now() < deadline) {
+    if (live.exited) {
+      return { exitedEarly: true, listeningVerified: false, ownership: "unknown" };
+    }
+    const connected = await tryTcpConnectLoopback(port, 150);
+    if (live.exited) {
+      return { exitedEarly: true, listeningVerified: false, ownership: "unknown" };
+    }
+    if (connected) {
+      const ownership = await verifyListenerOwnership(port, live);
+      return {
+        exitedEarly: false,
+        listeningVerified: ownership === "verified",
+        ownership
+      };
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await waitForPromiseOrTimeout(live.exitPromise, Math.min(50, remaining));
+  }
+  return { exitedEarly: live.exited, listeningVerified: false, ownership: "unknown" };
+}
+function isPidAliveReadOnly(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error !== null && typeof error === "object" && "code" in error && error.code === "EPERM") {
+      return true;
+    }
+    return false;
+  }
+}
+function deriveSummary(record, live) {
+  const hasOwnedLive = Boolean(live && !live.exited);
+  const hasPersistedProc = record.activeProcess !== null;
+  const liveProcessUnknown = record.lifecycleState === "unknown" || hasPersistedProc && (!hasOwnedLive || record.activeProcess.hostInstanceId !== HOST_INSTANCE_ID);
+  const lifecycleState = liveProcessUnknown ? "unknown" : record.lifecycleState;
+  const previewRunning = hasOwnedLive && Boolean(live?.preview);
+  const previewListeningVerified = previewRunning && Boolean(live?.listeningVerified);
+  const hasLiveProcess = hasOwnedLive || liveProcessUnknown;
+  const active = lifecycleState === "preparing" || lifecycleState === "active" || lifecycleState === "stopping" || lifecycleState === "unknown";
+  const previewUrl = hasOwnedLive ? live?.url ?? record.activeProcess?.url ?? null : liveProcessUnknown ? record.activeProcess?.url ?? null : null;
+  const previewPort = hasOwnedLive ? live?.port ?? record.activeProcess?.port ?? null : liveProcessUnknown ? record.activeProcess?.port ?? null : null;
+  const previewPid = hasOwnedLive ? live?.pid ?? null : liveProcessUnknown ? record.activeProcess?.pid ?? null : null;
+  const selectedRef = record.completed ? {
+    digest: record.completed.digest,
+    selectionDigest: record.completed.selectionDigest,
+    selectedId: record.completed.selectedId,
+    summary: record.completed.summary
+  } : null;
+  let message;
+  if (liveProcessUnknown) {
+    const procInfo = record.activeProcess ? `persisted PID ${record.activeProcess.pid} (${record.activeProcess.argv.join(" ")})` : "unsettled lifecycle state";
+    message = `Prototype for run ${record.runId} has an unknown process state (${procInfo}) from a previous session or failed teardown. Worktree: ${record.prototypeWorktree}. Run stop with UI confirmation to reconcile before continuing.`;
+  } else if (record.status === "completed" && record.completed) {
+    message = `Prototype completed (selected ${record.completed.selectedId}: ${record.completed.selectedName}, snapshot ${record.completed.digest.slice(0, 12)}, selection ${record.completed.selectionDigest.slice(0, 12)}). Retained worktree: ${record.prototypeWorktree}.${record.completed.lockfileChanged ? ` Lockfiles changed: ${record.completed.changedLockfiles.join(", ")}.` : ""}`;
+  } else if (record.status === "discarded") {
+    message = `Prototype discarded (worktree retained at ${record.prototypeWorktree}).`;
+  } else if (previewRunning && previewUrl) {
+    message = previewListeningVerified ? `Prototype active (question: "${record.question}") at ${record.prototypeWorktree}; preview verified listening at ${previewUrl} (PID ${previewPid}).` : `Prototype active (question: "${record.question}") at ${record.prototypeWorktree}; preview PID ${previewPid} running (expected ${previewUrl}, loopback listener unverified).`;
+  } else {
+    message = `Prototype active (question: "${record.question}") at ${record.prototypeWorktree} (base ${record.baseHead.slice(0, 8)}, no preview running).`;
+  }
+  return {
+    status: record.status,
+    lifecycleState,
+    active,
+    runId: record.runId,
+    question: record.question,
+    variants: record.variants.map((v) => ({ ...v })),
+    baseHead: record.baseHead,
+    prototypeWorktree: record.prototypeWorktree,
+    previewUrl,
+    previewPort,
+    previewPid,
+    previewRunning,
+    previewListeningVerified,
+    hasLiveProcess,
+    liveProcessUnknown,
+    selectedId: record.completed?.selectedId ?? null,
+    snapshotDigest: record.completed?.digest ?? null,
+    selectionDigest: record.completed?.selectionDigest ?? null,
+    selectedRef,
+    lockfileChanged: record.completed?.lockfileChanged ?? false,
+    message
+  };
+}
+function inspectPrototype(context) {
+  const paths = storagePaths(context.commonDir, context.runId);
+  const record = readPrototypeRecordSync(paths.recordPath);
+  if (!record) return null;
+  const live = liveProcesses.get(paths.runKey);
+  return deriveSummary(record, live);
+}
+async function verifyPrototypeReference(context, reference) {
+  const ref = prototypeReferenceSchema.parse(reference);
+  const paths = storagePaths(context.commonDir, context.runId);
+  const snapshotPath = join4(paths.snapshotsDir, `${ref.digest}.json`);
+  const selectionPath = join4(paths.selectionsDir, `${ref.selectionDigest}.json`);
+  let rawSnapshot;
+  try {
+    rawSnapshot = readFileSync3(snapshotPath, "utf8");
+  } catch (error) {
+    if (missing2(error)) {
+      throw new Error(`Prototype snapshot "${ref.digest}" does not exist for run ${paths.validRunId}.`);
+    }
+    throw error;
+  }
+  if (sha256Hex(rawSnapshot) !== ref.digest) {
+    throw new Error(`Prototype snapshot tamper detected for "${ref.digest}": SHA-256 digest mismatch.`);
+  }
+  const snapshot = prototypeSnapshotSchema.parse(JSON.parse(rawSnapshot));
+  if (snapshot.runId !== paths.validRunId) {
+    throw new Error(`Prototype snapshot "${ref.digest}" belongs to another run.`);
+  }
+  if (snapshot.selectedId !== ref.selectedId) {
+    throw new Error(`Prototype reference selectedId "${ref.selectedId}" does not match snapshot "${snapshot.selectedId}".`);
+  }
+  const expectedAlternativesDigest = sha256Hex(canonicalJson2(snapshot.variants));
+  if (snapshot.alternativesDigest !== expectedAlternativesDigest) {
+    throw new Error(`Prototype snapshot "${ref.digest}" alternatives digest mismatch.`);
+  }
+  if (!snapshot.variants.some((v) => v.id === snapshot.selectedId && v.name === snapshot.selectedName)) {
+    throw new Error(`Prototype snapshot "${ref.digest}" selected variant "${snapshot.selectedId}" is not a member of snapshot variants.`);
+  }
+  let rawSelection;
+  try {
+    rawSelection = readFileSync3(selectionPath, "utf8");
+  } catch (error) {
+    if (missing2(error)) {
+      throw new Error(`Prototype selection certificate "${ref.selectionDigest}" does not exist for run ${paths.validRunId}.`);
+    }
+    throw error;
+  }
+  if (sha256Hex(rawSelection) !== ref.selectionDigest) {
+    throw new Error(`Prototype selection certificate tamper detected for "${ref.selectionDigest}": SHA-256 digest mismatch.`);
+  }
+  const cert = selectionCertificateSchema.parse(JSON.parse(rawSelection));
+  if (cert.selectedBy !== "native-ui") {
+    throw new Error(`Prototype selection certificate "${ref.selectionDigest}" lacks native-ui provenance.`);
+  }
+  if (cert.runId !== paths.validRunId) {
+    throw new Error(`Prototype selection certificate "${ref.selectionDigest}" belongs to another run.`);
+  }
+  if (cert.snapshotDigest !== ref.digest) {
+    throw new Error(`Prototype selection certificate "${ref.selectionDigest}" does not match snapshot "${ref.digest}".`);
+  }
+  if (cert.alternativeId !== ref.selectedId) {
+    throw new Error(`Prototype selection certificate "${ref.selectionDigest}" does not match selectedId "${ref.selectedId}".`);
+  }
+  if (cert.alternativesDigest !== expectedAlternativesDigest) {
+    throw new Error(`Prototype selection certificate "${ref.selectionDigest}" alternatives digest mismatch.`);
+  }
+}
+async function stopPrototype(context) {
+  const paths = storagePaths(context.commonDir, context.runId);
+  teardownEpochs.set(paths.runKey, (teardownEpochs.get(paths.runKey) ?? 0) + 1);
+  const live = liveProcesses.get(paths.runKey);
+  if (live) {
+    live.cancelledByStop = true;
+    live.resolveCancel();
+    await withRecordFileLock(paths, async () => {
+      const rec = readPrototypeRecordSync(paths.recordPath);
+      if (rec) {
+        rec.lifecycleState = "stopping";
+        rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        await writePrototypeRecord(paths, rec);
+      }
+    });
+    await emitLifecycle(context, {
+      action: "stop-teardown",
+      stage: "prepare",
+      state: "stopping",
+      hasProcess: true,
+      pid: live.pid,
+      command: live.argv.join(" ")
+    });
+    const stopped = await teardownProcessGroup(live);
+    await settleStoppedRecord(paths, live.processToken, stopped);
+    if (!stopped) {
+      await emitLifecycle(context, {
+        action: "stop-teardown",
+        stage: "fail",
+        state: "unknown",
+        hasProcess: true,
+        pid: live.pid,
+        detail: "Timed out verifying child process group termination."
+      });
+      return;
+    }
+    await emitLifecycle(context, {
+      action: "stop-teardown",
+      stage: "settle",
+      state: "active",
+      hasProcess: false,
+      pid: null
+    });
+    return;
+  }
+  const existing = readPrototypeRecordSync(paths.recordPath);
+  if (!existing || !existing.activeProcess) return;
+  if (existing.lifecycleState !== "unknown") {
+    await withRecordFileLock(paths, async () => {
+      const rec = readPrototypeRecordSync(paths.recordPath);
+      if (rec && rec.activeProcess && !liveProcesses.has(paths.runKey)) {
+        rec.lifecycleState = "unknown";
+        rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        await writePrototypeRecord(paths, rec);
+      }
+    });
+  }
+  await emitLifecycle(context, {
+    action: "stop-teardown",
+    stage: "fail",
+    state: "unknown",
+    hasProcess: true,
+    pid: existing.activeProcess.pid,
+    detail: "Persisted prototype process has no live host handle; marked unknown without killing PID."
+  });
+}
+async function handleStart(context, action, paths, epoch) {
+  if (!context.hasUI) {
+    throw new Error("Prototype start requires an interactive UI (hasUI=true).");
+  }
+  assertCurrent(context, epoch, paths.runKey);
+  const variantIds = new Set(action.variants.map((v) => v.id));
+  if (variantIds.size !== action.variants.length) {
+    throw new Error("Prototype variants must have unique IDs.");
+  }
+  const realReqWorktree = realpathSync2(resolve4(context.worktree));
+  const repoTopLevel = realpathSync2((await gitCmd(realReqWorktree, ["rev-parse", "--show-toplevel"])).trim());
+  const baseHead = (await gitCmd(realReqWorktree, ["rev-parse", "--verify", "HEAD"])).trim().toLowerCase();
+  let nextAttempt = 1;
+  await withRecordFileLock(paths, async () => {
+    const existing = readPrototypeRecordSync(paths.recordPath);
+    if (existing && (existing.status === "active" || existing.lifecycleState === "unknown" || existing.activeProcess !== null)) {
+      throw new Error(`A prototype is already ${existing.lifecycleState} for run ${paths.validRunId}; complete, stop, or discard it first.`);
+    }
+    nextAttempt = (existing?.attempt ?? 0) + 1;
+  });
+  const baseProtoRoot = process.env.OMP_FEAT_FLOW_PROTOTYPE_ROOT ? resolve4(process.env.OMP_FEAT_FLOW_PROTOTYPE_ROOT) : join4(homedir3(), ".omp", "feat-flow-prototypes");
+  const repoKey = sha256Hex(paths.resolvedCommonDir).slice(0, 12);
+  const protoParent = join4(baseProtoRoot, `${repoKey}-${paths.validRunId}`);
+  let protoWorktree = join4(protoParent, `v${nextAttempt}`);
+  while (existsSync4(protoWorktree)) {
+    nextAttempt += 1;
+    protoWorktree = join4(protoParent, `v${nextAttempt}`);
+  }
+  const resolvedCandidate = resolve4(protoWorktree);
+  if (isWithinOrEqual(resolvedCandidate, realReqWorktree) || isWithinOrEqual(resolvedCandidate, repoTopLevel) || isWithinOrEqual(resolvedCandidate, paths.resolvedCommonDir) || isWithinOrEqual(realReqWorktree, resolvedCandidate) || isWithinOrEqual(repoTopLevel, resolvedCandidate) || isWithinOrEqual(paths.resolvedCommonDir, resolvedCandidate)) {
+    throw new Error(`Refusing prototype worktree inside repository boundaries: ${resolvedCandidate}`);
+  }
+  const variantsSummary = action.variants.map((v) => `- ${v.id}: ${v.name} \u2014 ${v.rationale}`).join("\n");
+  const confirmed = await context.confirm(
+    "Start isolated prototype?",
+    [
+      `Question: ${action.question}`,
+      `Base HEAD: ${baseHead}`,
+      `Isolated detached worktree: ${resolvedCandidate}`,
+      `Variants:
+${variantsSummary}`,
+      "",
+      "WARNING: The isolated git worktree only keeps prototype edits out of your normal working tree and is NOT an OS security sandbox. Any command you later approve will run with full local machine user rights, network access, inherited credentials, and possible writes outside the worktree. No node_modules symlink will be created."
+    ].join("\n")
+  );
+  if (!confirmed) {
+    throw new Error("Prototype start was denied by the user.");
+  }
+  assertCurrent(context, epoch, paths.runKey);
+  await withRecordFileLock(paths, async () => {
+    const existing = readPrototypeRecordSync(paths.recordPath);
+    if (existing && (existing.status === "active" || existing.lifecycleState === "unknown" || existing.activeProcess !== null)) {
+      throw new Error(`Prototype state changed while waiting for confirmation (now ${existing.lifecycleState}).`);
+    }
+  });
+  await emitLifecycle(context, {
+    action: "start",
+    stage: "prepare",
+    state: "preparing",
+    hasProcess: false
+  });
+  try {
+    await mkdir3(protoParent, { recursive: true, mode: 448 });
+    await gitCmd(realReqWorktree, ["worktree", "add", "--detach", "--", resolvedCandidate, baseHead]);
+    const realProtoWorktree = realpathSync2(resolvedCandidate);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const record = {
+      schemaVersion: 1,
+      runId: paths.validRunId,
+      commonDir: paths.resolvedCommonDir,
+      status: "active",
+      lifecycleState: "active",
+      attempt: nextAttempt,
+      question: action.question,
+      variants: action.variants,
+      baseHead,
+      prototypeWorktree: realProtoWorktree,
+      activeProcess: null,
+      lastPreviewTreeDigest: null,
+      sourceModifiedDuringPreview: false,
+      completed: null,
+      startedAt: now,
+      updatedAt: now
+    };
+    await withRecordFileLock(paths, async () => {
+      await writePrototypeRecord(paths, record);
+    });
+    await emitLifecycle(context, {
+      action: "start",
+      stage: "settle",
+      state: "active",
+      hasProcess: false
+    });
+    return {
+      message: `Started isolated prototype v${nextAttempt} at ${realProtoWorktree} (detached at ${baseHead.slice(0, 8)}).`,
+      hasProcess: false
+    };
+  } catch (error) {
+    await emitLifecycle(context, {
+      action: "start",
+      stage: "fail",
+      state: "unknown",
+      hasProcess: false,
+      detail: error instanceof Error ? error.message : String(error)
+    });
+    throw error;
+  }
+}
+async function handleWrite(context, action, paths, epoch) {
+  if (!context.hasUI) {
+    throw new Error("Prototype write requires an interactive UI (hasUI=true).");
+  }
+  assertCurrent(context, epoch, paths.runKey);
+  const record = readPrototypeRecordSync(paths.recordPath);
+  if (!record || record.status !== "active") {
+    throw new Error("No active prototype exists; call start first.");
+  }
+  if (record.lifecycleState === "unknown" || record.activeProcess && !liveProcesses.has(paths.runKey)) {
+    throw new Error("Prototype has an unknown process state from a prior session; run stop to reconcile before writing.");
+  }
+  if (record.lifecycleState === "stopping") {
+    throw new Error("Prototype process is currently stopping; wait or reconcile before writing.");
+  }
+  let totalBytes = 0;
+  const planned = [];
+  for (const file of action.files) {
+    if (file.content.includes("\0")) {
+      throw new Error(`Refusing prototype write to "${file.path}": NUL byte in text write content.`);
+    }
+    const bytes = Buffer.byteLength(file.content, "utf8");
+    if (bytes > MAX_WRITE_FILE_BYTES) {
+      throw new Error(`Refusing prototype write to "${file.path}": ${bytes} bytes exceeds per-file cap (${MAX_WRITE_FILE_BYTES} bytes).`);
+    }
+    totalBytes += bytes;
+    if (totalBytes > MAX_WRITE_TOTAL_BYTES) {
+      throw new Error(`Refusing prototype write: total batch size exceeds ${MAX_WRITE_TOTAL_BYTES} bytes.`);
+    }
+    const checked = assertSafeProtoWritePath(record.prototypeWorktree, file.path);
+    planned.push({ ...checked, content: file.content, bytes });
+  }
+  const live = liveProcesses.get(paths.runKey);
+  const hasProc = Boolean(live && !live.exited);
+  await emitLifecycle(context, {
+    action: "write",
+    stage: "prepare",
+    state: "active",
+    hasProcess: hasProc
+  });
+  for (const item of planned) {
+    await mkdir3(dirname3(item.targetPath), { recursive: true });
+    let prevMode = null;
+    try {
+      prevMode = lstatSync(item.targetPath).mode & 511;
+    } catch (error) {
+      if (!missing2(error)) throw error;
+    }
+    await writeAtomic(item.targetPath, item.content);
+    await chmod(item.targetPath, prevMode ?? 420);
+  }
+  await withRecordFileLock(paths, async () => {
+    const fresh = readPrototypeRecordSync(paths.recordPath);
+    if (fresh && fresh.status === "active") {
+      if (fresh.lastPreviewTreeDigest !== null) {
+        fresh.sourceModifiedDuringPreview = true;
+      }
+      fresh.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      await writePrototypeRecord(paths, fresh);
+    }
+  });
+  await emitLifecycle(context, {
+    action: "write",
+    stage: "settle",
+    state: "active",
+    hasProcess: hasProc
+  });
+  const listed = planned.map((p) => `${p.relPath} (${p.bytes}B)`).join(", ");
+  return {
+    message: `Wrote ${planned.length} prototype file(s) in ${record.prototypeWorktree}: ${listed}.`,
+    hasProcess: hasProc
+  };
+}
+async function handleRun(context, action, paths, epoch) {
+  if (!context.hasUI) {
+    throw new Error("Prototype run requires an interactive UI (hasUI=true).");
+  }
+  assertCurrent(context, epoch, paths.runKey);
+  for (const arg of action.argv) {
+    if (arg.includes("\0")) {
+      throw new Error("Invalid command argument: NUL byte is not allowed.");
+    }
+  }
+  const record = readPrototypeRecordSync(paths.recordPath);
+  if (!record || record.status !== "active") {
+    throw new Error("No active prototype exists; call start first.");
+  }
+  const existingLive = liveProcesses.get(paths.runKey);
+  if (record.lifecycleState === "unknown" || record.activeProcess && (!existingLive || record.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
+    throw new Error("Prototype has an unverified process from a previous session; run stop (with UI confirmation) or discard after reconciling before running commands.");
+  }
+  if (action.preview && existingLive && !existingLive.exited) {
+    throw new Error(`A preview process is already running (PID ${existingLive.pid}); stop it before starting another preview.`);
+  }
+  const targetWorktree = record.prototypeWorktree;
+  const targetAttempt = record.attempt;
+  const targetBaseHead = record.baseHead;
+  const isPreview = Boolean(action.preview);
+  const chosenPort = isPreview ? action.port ?? await allocateFreeLoopbackPort() : action.port ?? null;
+  const previewUrl = isPreview && chosenPort !== null ? `http://127.0.0.1:${chosenPort}` : null;
+  const leaseMs = getPreviewLeaseMs();
+  const cmdTimeoutMs = getCommandTimeoutMs();
+  const argvDisplay = JSON.stringify(action.argv);
+  const confirmLines = [
+    `Command argv: ${argvDisplay}`,
+    `Working directory (fixed): ${targetWorktree}`,
+    `Prototype revision: v${targetAttempt} (base HEAD ${targetBaseHead})`,
+    ...isPreview && previewUrl ? [
+      `Preview port hint: ${chosenPort} (expected ${previewUrl}, finite lease ${Math.round(leaseMs / 1e3)}s). Host passes HOST=127.0.0.1 & PORT=${chosenPort} as env hints, but the command itself controls what address/port it actually binds.`
+    ] : [`Port: ${chosenPort ?? "none"}, timeout: ${Math.round(cmdTimeoutMs / 1e3)}s`],
+    "",
+    "SECURITY WARNING: This command runs directly with your full local user machine rights, full network access, inherited environment credentials, and possible writes outside the prototype worktree. The isolated git worktree is NOT a security sandbox."
+  ];
+  const confirmed = await context.confirm(
+    isPreview ? "Run prototype preview command?" : "Run prototype command?",
+    confirmLines.join("\n")
+  );
+  if (!confirmed) {
+    throw new Error("Prototype command execution was denied by the user.");
+  }
+  assertCurrent(context, epoch, paths.runKey);
+  const fresh = readPrototypeRecordSync(paths.recordPath);
+  if (!fresh || fresh.status !== "active" || fresh.prototypeWorktree !== targetWorktree) {
+    throw new Error("Prototype ceased to be active or worktree changed while waiting for command confirmation.");
+  }
+  const freshLive = liveProcesses.get(paths.runKey);
+  if (fresh.lifecycleState === "unknown" || fresh.activeProcess && (!freshLive || fresh.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
+    throw new Error("Prototype entered an unknown process state while waiting for confirmation; reconcile with stop first.");
+  }
+  if (isPreview && freshLive && !freshLive.exited) {
+    throw new Error(`A preview process is already running (PID ${freshLive.pid}).`);
+  }
+  const treeDigestAtStart = isPreview ? await computeWorktreeFingerprint(targetWorktree) : null;
+  const commandDisplay = action.argv.join(" ");
+  await emitLifecycle(context, {
+    action: "run",
+    stage: "prepare",
+    state: "active",
+    hasProcess: true,
+    command: commandDisplay
+  });
+  if ((teardownEpochs.get(paths.runKey) ?? 0) !== epoch || context.isCurrent && !context.isCurrent()) {
+    await emitLifecycle(context, {
+      action: "run",
+      stage: "settle",
+      state: "active",
+      hasProcess: false,
+      pid: null,
+      command: commandDisplay,
+      detail: "Stopped or superseded before process spawn."
+    });
+    throw new Error("Prototype was stopped or ceased to be current before process spawn.");
+  }
+  ensureExitHook();
+  const isWin = process.platform === "win32";
+  const processToken = randomUUID3();
+  const env = {
+    ...process.env,
+    OMP_FEAT_FLOW_PROTOTYPE: "1",
+    ...chosenPort !== null ? { PORT: String(chosenPort), HOST: "127.0.0.1" } : {},
+    ...previewUrl ? { OMP_FEAT_FLOW_PROTOTYPE_URL: previewUrl } : {}
+  };
+  const redactOutput = (rawText) => {
+    if (!rawText) return rawText;
+    const SENSITIVE_ENV_NAME_RE = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i;
+    const needles = /* @__PURE__ */ new Set();
+    for (const [k, v] of Object.entries(env)) {
+      if (!v || !SENSITIVE_ENV_NAME_RE.test(k)) continue;
+      const trimmed = v.trim();
+      if (trimmed.length >= 4 && trimmed !== "true" && trimmed !== "false") {
+        needles.add(v);
+        const normalized = v.replace(/\r\n/g, "\n");
+        if (normalized !== v) needles.add(normalized);
+        if (trimmed !== v && trimmed.length >= 4) needles.add(trimmed);
+      }
+      if (v.includes("\n") || v.includes("\r")) {
+        for (const line of v.split(/\r?\n/)) {
+          const lineTrim = line.trim();
+          if (lineTrim.length >= 6) needles.add(lineTrim);
+          if (line.length >= 6) needles.add(line);
+        }
+      }
+    }
+    if (needles.size === 0) return rawText;
+    let out = rawText;
+    const sorted = [...needles].sort((a, b) => b.length - a.length);
+    for (const secret of sorted) {
+      if (out.includes(secret)) {
+        out = out.split(secret).join("[REDACTED]");
+      }
+    }
+    return out;
+  };
+  let child;
+  try {
+    child = spawn(action.argv[0], action.argv.slice(1), {
+      cwd: targetWorktree,
+      detached: !isWin,
+      stdio: ["ignore", "pipe", "pipe"],
+      env,
+      shell: false,
+      windowsHide: true
+    });
+  } catch (error) {
+    await emitLifecycle(context, {
+      action: "run",
+      stage: "fail",
+      state: "unknown",
+      hasProcess: true,
+      command: commandDisplay,
+      detail: error instanceof Error ? error.message : String(error)
+    });
+    throw error;
+  }
+  const pid = child.pid;
+  if (!pid) {
+    await emitLifecycle(context, {
+      action: "run",
+      stage: "fail",
+      state: "unknown",
+      hasProcess: true,
+      command: commandDisplay,
+      detail: "Spawned child process has no PID."
+    });
+    throw new Error(`Failed to start command ${argvDisplay}: no PID returned.`);
+  }
+  const stdout = new BoundedOutput();
+  const stderr = new BoundedOutput();
+  child.stdout?.on("data", (chunk) => stdout.append(chunk));
+  child.stderr?.on("data", (chunk) => stderr.append(chunk));
+  const { promise: exitPromise, resolve: resolveExit } = Promise.withResolvers();
+  const { promise: cancelPromise, resolve: resolveCancel } = Promise.withResolvers();
+  const live = {
+    runKey: paths.runKey,
+    processToken,
+    pid,
+    pgid: isWin ? null : pid,
+    child,
+    watchdog: null,
+    leaseTimer: null,
+    preview: isPreview,
+    port: chosenPort,
+    url: previewUrl,
+    listeningVerified: false,
+    argv: [...action.argv],
+    exited: false,
+    stopping: false,
+    startupProbePending: isPreview,
+    cancelledByStop: false,
+    exitCode: null,
+    exitSignal: null,
+    exitPromise,
+    cancelPromise,
+    resolveCancel,
+    teardownPromise: null,
+    stdout,
+    stderr
+  };
+  liveProcesses.set(paths.runKey, live);
+  const nowMs = Date.now();
+  const watchdogTimeoutMs = isPreview ? leaseMs : cmdTimeoutMs;
+  live.watchdog = spawnParentDeathWatchdog(pid, watchdogTimeoutMs);
+  child.once("error", (err) => {
+    stderr.append(err.message);
+    live.exited = true;
+    resolveExit();
+    if (!live.stopping && !live.startupProbePending && isPreview) {
+      void (async () => {
+        const groupCleaned = await teardownProcessGroup(live, { signalLeader: false });
+        await settleStoppedRecord(paths, processToken, groupCleaned);
+        await emitLifecycle(context, {
+          action: "run",
+          stage: groupCleaned ? "settle" : "fail",
+          state: groupCleaned ? "active" : "unknown",
+          hasProcess: !groupCleaned,
+          pid: groupCleaned ? null : pid,
+          command: commandDisplay
+        });
+      })().catch(() => {
+      });
+    }
+  });
+  child.once("exit", (code, signal) => {
+    live.exited = true;
+    live.exitCode = code;
+    live.exitSignal = signal;
+    if (live.leaseTimer) {
+      clearTimeout(live.leaseTimer);
+      live.leaseTimer = null;
+    }
+    if (!live.stopping && process.platform !== "win32" && live.pgid) {
+      try {
+        process.kill(-live.pgid, "SIGTERM");
+      } catch {
+      }
+    }
+    resolveExit();
+    if (isPreview && !live.stopping && !live.startupProbePending) {
+      void (async () => {
+        const groupCleaned = await teardownProcessGroup(live, { signalLeader: false });
+        await settleStoppedRecord(paths, processToken, groupCleaned);
+        await emitLifecycle(context, {
+          action: "run",
+          stage: groupCleaned ? "settle" : "fail",
+          state: groupCleaned ? "active" : "unknown",
+          hasProcess: !groupCleaned,
+          pid: groupCleaned ? null : pid,
+          command: commandDisplay
+        });
+      })().catch(() => {
+      });
+    }
+  });
+  if ((teardownEpochs.get(paths.runKey) ?? 0) !== epoch || context.isCurrent && !context.isCurrent()) {
+    live.cancelledByStop = true;
+    const groupCleaned = await teardownProcessGroup(live, { signalLeader: true });
+    await settleStoppedRecord(paths, processToken, groupCleaned);
+    await emitLifecycle(context, {
+      action: "run",
+      stage: groupCleaned ? "settle" : "fail",
+      state: groupCleaned ? "active" : "unknown",
+      hasProcess: !groupCleaned,
+      pid: groupCleaned ? null : pid,
+      command: commandDisplay
+    });
+    throw new Error("Prototype was stopped or ceased to be current during process startup.");
+  }
+  if (!isPreview) {
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (!live.exited) sendSignalToManagedProcess(live, "SIGTERM");
+    }, cmdTimeoutMs);
+    timer.unref();
+    await withRecordFileLock(paths, async () => {
+      const rec = readPrototypeRecordSync(paths.recordPath);
+      if (rec) {
+        rec.activeProcess = {
+          pid,
+          pgid: live.pgid,
+          hostInstanceId: HOST_INSTANCE_ID,
+          processToken,
+          argv: [...action.argv],
+          preview: false,
+          port: chosenPort,
+          url: null,
+          listeningVerified: false,
+          startedAt: new Date(nowMs).toISOString(),
+          leaseExpiresAt: new Date(nowMs + cmdTimeoutMs).toISOString()
+        };
+        rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        await writePrototypeRecord(paths, rec);
+      }
+    });
+    const { promise: hardWaitP, resolve: resolveHardWait } = Promise.withResolvers();
+    const hardTimer = setTimeout(() => {
+      timedOut = true;
+      resolveHardWait("timeout");
+    }, cmdTimeoutMs + 2500);
+    hardTimer.unref();
+    const reason = await Promise.race([
+      exitPromise.then(() => "exit"),
+      cancelPromise.then(() => "cancel"),
+      hardWaitP
+    ]).finally(() => {
+      clearTimeout(timer);
+      clearTimeout(hardTimer);
+    });
+    const groupCleaned = await teardownProcessGroup(live, { signalLeader: reason !== "exit" || timedOut || live.cancelledByStop });
+    await settleStoppedRecord(paths, processToken, groupCleaned);
+    if (!groupCleaned) {
+      await emitLifecycle(context, {
+        action: "run",
+        stage: "fail",
+        state: "unknown",
+        hasProcess: true,
+        pid,
+        command: commandDisplay,
+        detail: "Command or descendant group teardown could not confirm exit."
+      });
+      throw new Error(`Prototype command ${argvDisplay} teardown could not confirm all processes exited; state marked unknown.`);
+    }
+    await emitLifecycle(context, {
+      action: "run",
+      stage: "settle",
+      state: "active",
+      hasProcess: false,
+      pid: null,
+      command: commandDisplay
+    });
+    const outText = redactOutput(stdout.text()).trim();
+    const errText = redactOutput(stderr.text()).trim();
+    const outputBlock = [outText ? `stdout:
+${outText}` : "", errText ? `stderr:
+${errText}` : ""].filter(Boolean).join("\n\n");
+    if (live.cancelledByStop) {
+      throw new Error(`Prototype command ${argvDisplay} was stopped by stop action.${outputBlock ? `
+${outputBlock}` : ""}`);
+    }
+    if (timedOut) {
+      throw new Error(`Prototype command ${argvDisplay} timed out after ${cmdTimeoutMs}ms.${outputBlock ? `
+${outputBlock}` : ""}`);
+    }
+    if (live.exitCode !== 0) {
+      throw new Error(
+        `Prototype command ${argvDisplay} exited with code ${live.exitCode ?? "null"}${live.exitSignal ? ` (signal ${live.exitSignal})` : ""}.${outputBlock ? `
+${outputBlock}` : ""}`
+      );
+    }
+    return {
+      message: `Command ${argvDisplay} exited 0 in ${targetWorktree}.${outputBlock ? `
+${outputBlock}` : ""}`,
+      hasProcess: false,
+      processExitedCleanly: true
+    };
+  }
+  const leaseExpiresAt = new Date(nowMs + leaseMs).toISOString();
+  await withRecordFileLock(paths, async () => {
+    const rec = readPrototypeRecordSync(paths.recordPath);
+    if (rec) {
+      rec.activeProcess = {
+        pid,
+        pgid: live.pgid,
+        hostInstanceId: HOST_INSTANCE_ID,
+        processToken,
+        argv: [...action.argv],
+        preview: true,
+        port: chosenPort,
+        url: previewUrl,
+        listeningVerified: false,
+        startedAt: new Date(nowMs).toISOString(),
+        leaseExpiresAt
+      };
+      rec.lastPreviewTreeDigest = treeDigestAtStart;
+      rec.sourceModifiedDuringPreview = false;
+      rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      await writePrototypeRecord(paths, rec);
+    }
+  });
+  const probe = await probePreviewListening(chosenPort, live);
+  live.startupProbePending = false;
+  if (probe.exitedEarly) {
+    const groupCleaned = await teardownProcessGroup(live, { signalLeader: false });
+    await settleStoppedRecord(paths, processToken, groupCleaned);
+    const errText = redactOutput(stderr.text()).trim();
+    if (!groupCleaned) {
+      await emitLifecycle(context, {
+        action: "run",
+        stage: "fail",
+        state: "unknown",
+        hasProcess: true,
+        pid,
+        command: commandDisplay,
+        detail: "Preview exited early and descendant process group teardown could not confirm exit."
+      });
+      throw new Error(
+        `Prototype preview command ${argvDisplay} exited immediately (code ${live.exitCode ?? "null"}), and descendant teardown failed; state marked unknown.${errText ? `
+stderr:
+${errText}` : ""}`
+      );
+    }
+    await emitLifecycle(context, {
+      action: "run",
+      stage: "settle",
+      state: "active",
+      hasProcess: false,
+      pid: null,
+      command: commandDisplay
+    });
+    throw new Error(
+      `Prototype preview command ${argvDisplay} exited immediately (code ${live.exitCode ?? "null"}).${errText ? `
+stderr:
+${errText}` : ""}`
+    );
+  }
+  live.listeningVerified = probe.listeningVerified;
+  live.leaseTimer = setTimeout(() => {
+    void (async () => {
+      await withRecordFileLock(paths, async () => {
+        const rec = readPrototypeRecordSync(paths.recordPath);
+        if (rec && rec.activeProcess?.processToken === processToken) {
+          rec.lifecycleState = "stopping";
+          rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          await writePrototypeRecord(paths, rec);
+        }
+      });
+      const ok = await teardownProcessGroup(live);
+      await settleStoppedRecord(paths, processToken, ok);
+      await emitLifecycle(context, {
+        action: "stop-teardown",
+        stage: ok ? "settle" : "fail",
+        state: ok ? "active" : "unknown",
+        hasProcess: !ok,
+        pid: ok ? null : pid,
+        command: commandDisplay,
+        detail: ok ? "Preview lease expired and process group stopped." : "Preview lease expired but teardown failed to confirm group exit."
+      });
+    })();
+  }, leaseMs);
+  live.leaseTimer.unref();
+  if (probe.listeningVerified) {
+    await withRecordFileLock(paths, async () => {
+      const rec = readPrototypeRecordSync(paths.recordPath);
+      if (rec && rec.activeProcess?.processToken === processToken) {
+        rec.activeProcess.listeningVerified = true;
+        rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        await writePrototypeRecord(paths, rec);
+      }
+    });
+  }
+  await emitLifecycle(context, {
+    action: "run",
+    stage: "settle",
+    state: "active",
+    hasProcess: true,
+    pid,
+    command: commandDisplay
+  });
+  const winNote = isWin ? " (Windows: no full POSIX process-group guarantees)" : "";
+  const startupOut = redactOutput(stdout.text()).trim();
+  const listenMessage = probe.listeningVerified ? `Started prototype preview (PID ${pid}) verified listening at ${previewUrl} in ${targetWorktree}; lease expires ${leaseExpiresAt}.` : probe.ownership === "wildcard" ? `Started prototype preview (PID ${pid}) in ${targetWorktree}, WARNING: command bound a wildcard address (*:${chosenPort} / 0.0.0.0) instead of loopback 127.0.0.1 (loopback listener UNVERIFIED); lease expires ${leaseExpiresAt}.` : probe.ownership === "other-owner" ? `Started prototype preview (PID ${pid}) in ${targetWorktree}, WARNING: loopback ${previewUrl} is held by another process (listener UNVERIFIED); lease expires ${leaseExpiresAt}.` : `Started prototype preview (PID ${pid}) in ${targetWorktree}; expected ${previewUrl} (loopback listener UNVERIFIED \u2014 command controls binding, is still starting, or ownership check unavailable); lease expires ${leaseExpiresAt}.`;
+  return {
+    message: `${listenMessage}${winNote}${startupOut ? `
+stdout:
+${startupOut}` : ""}`,
+    hasProcess: true
+  };
+}
+async function handleStop(context, paths, epoch) {
+  assertCurrent(context, epoch, paths.runKey);
+  const record = readPrototypeRecordSync(paths.recordPath);
+  if (!record) {
+    return { message: "No prototype exists for this run.", hasProcess: false, processExitedCleanly: true };
+  }
+  const live = liveProcesses.get(paths.runKey);
+  if (live) {
+    await withRecordFileLock(paths, async () => {
+      const rec = readPrototypeRecordSync(paths.recordPath);
+      if (rec) {
+        rec.lifecycleState = "stopping";
+        rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        await writePrototypeRecord(paths, rec);
+      }
+    });
+    await emitLifecycle(context, {
+      action: "stop",
+      stage: "prepare",
+      state: "stopping",
+      hasProcess: true,
+      pid: live.pid,
+      command: live.argv.join(" ")
+    });
+    const stopped = await teardownProcessGroup(live);
+    await settleStoppedRecord(paths, live.processToken, stopped);
+    if (!stopped) {
+      await emitLifecycle(context, {
+        action: "stop",
+        stage: "fail",
+        state: "unknown",
+        hasProcess: true,
+        pid: live.pid,
+        detail: "Failed to verify preview process group exit."
+      });
+      throw new Error(`Failed to confirm exit of prototype process PID ${live.pid}; state marked unknown.`);
+    }
+    let modifiedDuringPreview = false;
+    await withRecordFileLock(paths, async () => {
+      const rec = readPrototypeRecordSync(paths.recordPath);
+      if (rec) {
+        if (rec.lastPreviewTreeDigest !== null) {
+          const postStopDigest = await computeWorktreeFingerprint(rec.prototypeWorktree).catch(() => null);
+          if (postStopDigest !== null && postStopDigest !== rec.lastPreviewTreeDigest) {
+            rec.sourceModifiedDuringPreview = true;
+          }
+          modifiedDuringPreview = rec.sourceModifiedDuringPreview;
+        }
+        await writePrototypeRecord(paths, rec);
+      }
+    });
+    await emitLifecycle(context, {
+      action: "stop",
+      stage: "settle",
+      state: "active",
+      hasProcess: false,
+      pid: null
+    });
+    return {
+      message: `Stopped prototype process group (PID ${live.pid}).${modifiedDuringPreview ? " Note: source files changed during preview; re-preview or confirm final diff before completing." : ""}`,
+      hasProcess: false,
+      processExitedCleanly: true
+    };
+  }
+  const isUnknown = record.lifecycleState === "unknown" || record.lifecycleState === "stopping" || record.activeProcess !== null;
+  if (!isUnknown) {
+    return { message: "No prototype process is running.", hasProcess: false, processExitedCleanly: true };
+  }
+  if (!context.hasUI) {
+    throw new Error("Reconciling an unknown persisted prototype process requires interactive UI confirmation (hasUI=true); refused blind PID kill.");
+  }
+  const proc = record.activeProcess;
+  const pidAliveNote = proc ? isPidAliveReadOnly(proc.pid) ? `OS currently reports PID ${proc.pid} is present (may be the old process or a reused PID).` : `OS currently reports PID ${proc.pid} is not present.` : "No PID metadata was recorded.";
+  const confirmed = await context.confirm(
+    "Reconcile unknown prototype process",
+    [
+      `A previous session or failed teardown left an unverified prototype process state.`,
+      ...proc ? [`Recorded PID: ${proc.pid}, command: ${JSON.stringify(proc.argv)}`] : [],
+      pidAliveNote,
+      "",
+      "The host will NOT kill this raw PID automatically. Please verify externally that any old preview/command process has ended, then confirm to mark the prototype process stopped and resume."
+    ].join("\n")
+  );
+  if (!confirmed) {
+    throw new Error("Human reconciliation of unknown prototype process was cancelled.");
+  }
+  assertCurrent(context, epoch, paths.runKey);
+  await emitLifecycle(context, {
+    action: "stop",
+    stage: "prepare",
+    state: "stopping",
+    hasProcess: true,
+    pid: proc?.pid ?? null
+  });
+  await withRecordFileLock(paths, async () => {
+    const rec = readPrototypeRecordSync(paths.recordPath);
+    if (rec) {
+      rec.activeProcess = null;
+      rec.lifecycleState = rec.status === "completed" ? "completed" : rec.status === "discarded" ? "abandoned" : "active";
+      rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      await writePrototypeRecord(paths, rec);
+    }
+  });
+  await emitLifecycle(context, {
+    action: "stop",
+    stage: "settle",
+    state: record.status === "completed" ? "completed" : record.status === "discarded" ? "abandoned" : "active",
+    hasProcess: false,
+    pid: null
+  });
+  return {
+    message: "Reconciled unknown prototype process via explicit human confirmation without blind PID signaling; prototype is resumable.",
+    hasProcess: false,
+    processExitedCleanly: true
+  };
+}
+async function handleComplete(context, action, paths, epoch) {
+  if (!context.hasUI) {
+    throw new Error("Prototype completion requires an interactive UI (hasUI=true).");
+  }
+  assertCurrent(context, epoch, paths.runKey);
+  const record = readPrototypeRecordSync(paths.recordPath);
+  if (!record || record.status !== "active") {
+    throw new Error("No active prototype exists to complete.");
+  }
+  const live = liveProcesses.get(paths.runKey);
+  if (record.lifecycleState === "unknown" || record.activeProcess !== null && (!live || record.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
+    throw new Error("Prototype has an unknown process state from a prior session; run stop to reconcile before completing.");
+  }
+  const preConfirmData = await collectSnapshotData(record.prototypeWorktree, record.baseHead);
+  const options = record.variants.map((v) => `${v.id}: ${v.name} \u2014 ${v.rationale}`);
+  const chosen = await context.select(
+    `Select winning prototype variant for: ${record.question}`,
+    options
+  );
+  assertCurrent(context, epoch, paths.runKey);
+  if (!chosen) {
+    throw new Error("Prototype variant selection was cancelled by the user.");
+  }
+  const selectedVariant = record.variants.find((v, idx) => chosen === options[idx] || chosen === v.id);
+  if (!selectedVariant) {
+    throw new Error(`Invalid variant selection: ${JSON.stringify(chosen)}.`);
+  }
+  const changedDuringOrAfterPreview = record.lastPreviewTreeDigest !== null && preConfirmData.fingerprint !== record.lastPreviewTreeDigest || record.sourceModifiedDuringPreview;
+  const fileListLines = preConfirmData.files.length > 0 ? preConfirmData.files.map((f) => `  - [${f.kind}] ${f.path} (${f.size}B, ${f.encoding})`).join("\n") : "  (no modified or untracked files)";
+  const confirmMessage = [
+    `Selected variant: ${selectedVariant.id} (${selectedVariant.name})`,
+    `Base HEAD: ${record.baseHead}`,
+    `Prototype worktree (retained, not merged): ${record.prototypeWorktree}`,
+    `Files to seal (${preConfirmData.files.length}, ${preConfirmData.totalBytes}B):`,
+    fileListLines,
+    ...preConfirmData.lockfileChanged ? [`Lockfiles changed: ${preConfirmData.changedLockfiles.join(", ")}`] : [],
+    "",
+    "Confirm you personally inspected the selected variant and exact final file list above (a running/started preview server alone is not proof of visual inspection).",
+    ...changedDuringOrAfterPreview ? [
+      "WARNING: Source files changed during or after the last preview run. Confirm only if you accept this final diff as-is; otherwise cancel and re-run preview first."
+    ] : []
+  ].join("\n");
+  const confirmed = await context.confirm("Confirm inspected prototype and seal snapshot?", confirmMessage);
+  if (!confirmed) {
+    throw new Error("Prototype completion was denied by the user.");
+  }
+  assertCurrent(context, epoch, paths.runKey);
+  const liveAtStop = liveProcesses.get(paths.runKey);
+  if (liveAtStop) {
+    await withRecordFileLock(paths, async () => {
+      const rec = readPrototypeRecordSync(paths.recordPath);
+      if (rec) {
+        rec.lifecycleState = "stopping";
+        rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        await writePrototypeRecord(paths, rec);
+      }
+    });
+    await emitLifecycle(context, {
+      action: "complete",
+      stage: "prepare",
+      state: "stopping",
+      hasProcess: true,
+      pid: liveAtStop.pid,
+      command: liveAtStop.argv.join(" ")
+    });
+    const stopped = await teardownProcessGroup(liveAtStop);
+    await settleStoppedRecord(paths, liveAtStop.processToken, stopped);
+    if (!stopped) {
+      await emitLifecycle(context, {
+        action: "complete",
+        stage: "fail",
+        state: "unknown",
+        hasProcess: true,
+        pid: liveAtStop.pid,
+        detail: "Preview process group did not exit cleanly during completion."
+      });
+      throw new Error(`Failed to stop preview process group PID ${liveAtStop.pid} during completion; state marked unknown.`);
+    }
+  } else {
+    await emitLifecycle(context, {
+      action: "complete",
+      stage: "prepare",
+      state: "active",
+      hasProcess: false
+    });
+  }
+  const finalData = await collectSnapshotData(record.prototypeWorktree, record.baseHead);
+  if (finalData.fingerprint !== preConfirmData.fingerprint) {
+    await withRecordFileLock(paths, async () => {
+      const rec = readPrototypeRecordSync(paths.recordPath);
+      if (rec) {
+        rec.activeProcess = null;
+        rec.sourceModifiedDuringPreview = true;
+        rec.lifecycleState = "active";
+        rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        await writePrototypeRecord(paths, rec);
+      }
+    });
+    await emitLifecycle(context, {
+      action: "complete",
+      stage: "fail",
+      state: "active",
+      hasProcess: false,
+      detail: "Prototype source changed while stopping/confirming completion."
+    });
+    throw new Error("Prototype source files changed while stopping the preview or confirming completion; re-inspect and complete again.");
+  }
+  const alternativesDigest = sha256Hex(canonicalJson2(record.variants));
+  const snapshotPayload = {
+    schemaVersion: 1,
+    runId: paths.validRunId,
+    baseHead: record.baseHead,
+    question: record.question,
+    variants: record.variants,
+    alternativesDigest,
+    selectedId: selectedVariant.id,
+    selectedName: selectedVariant.name,
+    notes: action.notes,
+    componentRefs: action.componentRefs,
+    states: action.states,
+    assumptions: action.assumptions,
+    trackedDiff: finalData.trackedDiff,
+    files: finalData.files,
+    changedLockfiles: finalData.changedLockfiles,
+    lockfileChanged: finalData.lockfileChanged,
+    notMerged: true
+  };
+  const snapshotBody = canonicalJson2(snapshotPayload);
+  const snapshotDigest = sha256Hex(snapshotBody);
+  const selectionPayload = {
+    schemaVersion: 1,
+    runId: paths.validRunId,
+    snapshotDigest,
+    alternativeId: selectedVariant.id,
+    alternativesDigest,
+    selectedBy: "native-ui"
+  };
+  const selectionBody = canonicalJson2(selectionPayload);
+  const selectionDigest = sha256Hex(selectionBody);
+  await mkdir3(paths.snapshotsDir, { recursive: true, mode: 448 });
+  await mkdir3(paths.selectionsDir, { recursive: true, mode: 448 });
+  await writeAtomic(join4(paths.snapshotsDir, `${snapshotDigest}.json`), snapshotBody);
+  await writeAtomic(join4(paths.selectionsDir, `${selectionDigest}.json`), selectionBody);
+  const summary = [
+    `Selected ${selectedVariant.id} (${selectedVariant.name})`,
+    `from ${record.variants.length} variant(s)`,
+    `base ${record.baseHead.slice(0, 8)}`,
+    `${finalData.files.length} file(s)`,
+    ...finalData.lockfileChanged ? [`lockfiles changed: ${finalData.changedLockfiles.join(", ")}`] : [],
+    "real component prototype, not merged"
+  ].join("; ");
+  const reference = {
+    digest: snapshotDigest,
+    selectionDigest,
+    selectedId: selectedVariant.id,
+    summary
+  };
+  await withRecordFileLock(paths, async () => {
+    const rec = readPrototypeRecordSync(paths.recordPath);
+    if (!rec || rec.status !== "active") {
+      throw new Error("Prototype record changed concurrently before sealing completion.");
+    }
+    rec.status = "completed";
+    rec.lifecycleState = "completed";
+    rec.activeProcess = null;
+    rec.completed = {
+      digest: snapshotDigest,
+      selectionDigest,
+      selectedId: selectedVariant.id,
+      selectedName: selectedVariant.name,
+      summary,
+      notes: action.notes,
+      componentRefs: action.componentRefs,
+      states: action.states,
+      assumptions: action.assumptions,
+      lockfileChanged: finalData.lockfileChanged,
+      changedLockfiles: finalData.changedLockfiles,
+      baseHead: record.baseHead,
+      completedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    await writePrototypeRecord(paths, rec);
+  });
+  await emitLifecycle(context, {
+    action: "complete",
+    stage: "settle",
+    state: "completed",
+    hasProcess: false,
+    pid: null,
+    snapshotDigest,
+    selectionDigest,
+    selectedId: selectedVariant.id
+  });
+  return {
+    message: `Completed prototype (selected ${selectedVariant.id}: ${selectedVariant.name}, snapshot ${snapshotDigest.slice(0, 12)}, selection ${selectionDigest.slice(0, 12)}). Retained worktree: ${record.prototypeWorktree}.${finalData.lockfileChanged ? ` Lockfiles changed: ${finalData.changedLockfiles.join(", ")}.` : ""}`,
+    reference,
+    hasProcess: false,
+    processExitedCleanly: true
+  };
+}
+async function handleDiscard(context, paths, epoch) {
+  if (!context.hasUI) {
+    throw new Error("Prototype discard requires an interactive UI (hasUI=true).");
+  }
+  assertCurrent(context, epoch, paths.runKey);
+  const record = readPrototypeRecordSync(paths.recordPath);
+  if (!record) {
+    throw new Error("No prototype exists to discard.");
+  }
+  const live = liveProcesses.get(paths.runKey);
+  if (record.lifecycleState === "unknown" || record.activeProcess !== null && (!live || record.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
+    throw new Error("Cannot discard while an unknown persisted process exists; reconcile with stop first.");
+  }
+  if (record.status === "discarded" && !live) {
+    return {
+      message: `Prototype is already discarded (worktree retained at ${record.prototypeWorktree}).`,
+      hasProcess: false,
+      processExitedCleanly: true
+    };
+  }
+  if (live) {
+    await withRecordFileLock(paths, async () => {
+      const rec = readPrototypeRecordSync(paths.recordPath);
+      if (rec) {
+        rec.lifecycleState = "stopping";
+        rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        await writePrototypeRecord(paths, rec);
+      }
+    });
+    await emitLifecycle(context, {
+      action: "discard",
+      stage: "prepare",
+      state: "stopping",
+      hasProcess: true,
+      pid: live.pid,
+      command: live.argv.join(" ")
+    });
+    const stopped = await teardownProcessGroup(live);
+    await settleStoppedRecord(paths, live.processToken, stopped);
+    if (!stopped) {
+      await emitLifecycle(context, {
+        action: "discard",
+        stage: "fail",
+        state: "unknown",
+        hasProcess: true,
+        pid: live.pid,
+        detail: "Failed to stop preview process group during discard."
+      });
+      throw new Error(`Failed to confirm exit of prototype process PID ${live.pid}; discard aborted and state marked unknown.`);
+    }
+  } else {
+    await emitLifecycle(context, {
+      action: "discard",
+      stage: "prepare",
+      state: "active",
+      hasProcess: false
+    });
+  }
+  await withRecordFileLock(paths, async () => {
+    const rec = readPrototypeRecordSync(paths.recordPath);
+    if (rec) {
+      rec.status = "discarded";
+      rec.lifecycleState = "abandoned";
+      rec.activeProcess = null;
+      rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      await writePrototypeRecord(paths, rec);
+    }
+  });
+  await emitLifecycle(context, {
+    action: "discard",
+    stage: "settle",
+    state: "abandoned",
+    hasProcess: false,
+    pid: null
+  });
+  return {
+    message: `Discarded prototype (retained worktree preserved at ${record.prototypeWorktree}).`,
+    hasProcess: false,
+    processExitedCleanly: true
+  };
+}
+async function executePrototypeAction(context, rawAction) {
+  const action = prototypeActionSchema.parse(rawAction);
+  const paths = storagePaths(context.commonDir, context.runId);
+  if (action.action === "status") {
+    const summary = inspectPrototype(context);
+    return {
+      message: summary ? summary.message : `No prototype has been started for run ${paths.validRunId}.`,
+      hasProcess: summary?.hasLiveProcess ?? false
+    };
+  }
+  const initialEpoch = teardownEpochs.get(paths.runKey) ?? 0;
+  if (action.action === "stop") {
+    teardownEpochs.set(paths.runKey, initialEpoch + 1);
+    const live = liveProcesses.get(paths.runKey);
+    if (live) {
+      live.cancelledByStop = true;
+      live.resolveCancel();
+      sendSignalToManagedProcess(live, "SIGTERM");
+    }
+  }
+  const actionEpoch = action.action === "stop" ? teardownEpochs.get(paths.runKey) ?? 0 : initialEpoch;
+  return withRunActionLock(paths.runKey, async () => {
+    assertCurrent(context, actionEpoch, paths.runKey);
+    switch (action.action) {
+      case "start":
+        return handleStart(context, action, paths, actionEpoch);
+      case "write":
+        return handleWrite(context, action, paths, actionEpoch);
+      case "run":
+        return handleRun(context, action, paths, actionEpoch);
+      case "stop":
+        return handleStop(context, paths, actionEpoch);
+      case "complete":
+        return handleComplete(context, action, paths, actionEpoch);
+      case "discard":
+        return handleDiscard(context, paths, actionEpoch);
+    }
+  });
 }
 
 // src/profile.ts
@@ -5274,6 +9054,23 @@ var alignmentDecisionRowSchema = external_exports.object({
   rationale: external_exports.string().min(1),
   impact: external_exports.string().min(1)
 }).strict();
+var PRODUCT_DESIGN_ROUTES = ["engineering", "review", "discovery", "design"];
+var productDesignRouteSchema = external_exports.enum(PRODUCT_DESIGN_ROUTES);
+var PRODUCT_DESIGN_EVIDENCE_BASES = ["source", "user", "assumption"];
+var productDesignEvidenceSchema = external_exports.object({
+  claim: external_exports.string().min(1).max(500),
+  basis: external_exports.enum(PRODUCT_DESIGN_EVIDENCE_BASES),
+  reference: external_exports.string().min(1).max(300)
+}).strict();
+var alignmentProductDesignSchema = external_exports.object({
+  route: productDesignRouteSchema,
+  evidence: external_exports.array(productDesignEvidenceSchema).max(16).default([]),
+  existingComponents: external_exports.array(external_exports.string().min(1).max(200)).max(24).default([]),
+  userTasks: external_exports.array(external_exports.string().min(1).max(300)).max(16).default([]),
+  states: external_exports.array(external_exports.string().min(1).max(200)).max(16).default([]),
+  handoff: external_exports.array(external_exports.string().min(1).max(300)).max(16).default([]),
+  prototype: prototypeReferenceSchema.optional()
+}).strict();
 var alignmentDocumentSchema = external_exports.object({
   tldr: external_exports.string().min(1),
   problem: external_exports.string().min(1),
@@ -5295,8 +9092,26 @@ var alignmentDocumentSchema = external_exports.object({
   changeSurface: external_exports.array(alignmentChangeSurfaceRowSchema).min(1),
   decisions: external_exports.array(alignmentDecisionRowSchema).default([]),
   risksAndAssumptions: external_exports.array(external_exports.string().min(1)).default([]),
-  verification: external_exports.string().min(1)
+  verification: external_exports.string().min(1),
+  productDesign: alignmentProductDesignSchema.optional()
 }).strict();
+function parseSealedAlignmentDoc(raw) {
+  const parsed = JSON.parse(raw);
+  let rawDoc = parsed.alignmentDoc;
+  if (rawDoc === void 0 && typeof parsed.content === "string") {
+    try {
+      const inner = JSON.parse(parsed.content);
+      rawDoc = inner.alignmentDoc;
+    } catch {
+    }
+  }
+  if (rawDoc === void 0 || rawDoc === null) return null;
+  const checked = alignmentDocumentSchema.safeParse(rawDoc);
+  if (!checked.success) {
+    throw new Error("Sealed candidate alignmentDoc failed schema validation.");
+  }
+  return checked.data;
+}
 
 // src/reconcile.ts
 function reconcileInterruptedSync(input) {
@@ -5311,9 +9126,9 @@ function reconcileInterruptedSync(input) {
 
 // src/run.ts
 var OPERATION_TYPES = ["git-sync", "git-commit", "git-push", "github-pr", "linear-issue", "linear-state", "dependency-update"];
-var runIdSchema = external_exports.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
-var locatorSchema = external_exports.object({ schemaVersion: external_exports.literal(1), runId: runIdSchema, commonDir: external_exports.string() }).strict();
-var parentLinkSchema = external_exports.object({ schemaVersion: external_exports.literal(1), parentRunId: runIdSchema, commonDir: external_exports.string() }).strict();
+var runIdSchema2 = external_exports.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
+var locatorSchema = external_exports.object({ schemaVersion: external_exports.literal(1), runId: runIdSchema2, commonDir: external_exports.string() }).strict();
+var parentLinkSchema = external_exports.object({ schemaVersion: external_exports.literal(1), parentRunId: runIdSchema2, commonDir: external_exports.string() }).strict();
 var bindingSchema = external_exports.object({ processInstanceId: external_exports.string().min(1), sessionId: external_exports.string().min(1), contextEpoch: external_exports.number().int().nonnegative() }).strict();
 var ownerSchema = bindingSchema.extend({ epoch: external_exports.number().int().positive(), cleanRelease: external_exports.boolean().optional() }).strict();
 var requestIdSchema = external_exports.string().regex(/^[^\x00-\x1f\x7f]{1,512}$/);
@@ -5430,7 +9245,7 @@ var requestIntentSchema = external_exports.discriminatedUnion("kind", [
   external_exports.object({ kind: external_exports.literal("linear.ack"), prNumbers: external_exports.array(external_exports.number().int().positive()).min(1) }).strict()
 ]);
 var outboxSchema = external_exports.object({
-  runId: runIdSchema,
+  runId: runIdSchema2,
   requestId: requestIdSchema,
   role: external_exports.literal("executor"),
   actor: bindingSchema.extend({ epoch: external_exports.number().int().positive() }),
@@ -5589,6 +9404,29 @@ var pendingFollowUpSchema = external_exports.object({
   repository: external_exports.string().min(1),
   prBase: external_exports.string().min(1)
 }).strict();
+var pendingPushSchema = external_exports.object({
+  operationId: external_exports.string().min(1),
+  remote: external_exports.string().min(1),
+  branch: external_exports.string().min(1),
+  targetHead: external_exports.string().regex(/^[a-f0-9]{40,64}$/),
+  expectedRemoteTip: external_exports.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
+  repository: external_exports.string().min(1).nullable()
+}).strict();
+var prototypeStateSchema = external_exports.object({
+  status: external_exports.enum(["preparing", "active", "stopping", "completed", "abandoned", "unknown"]),
+  hasProcess: external_exports.boolean(),
+  pid: external_exports.number().int().positive().nullable().default(null),
+  command: external_exports.string().max(1e3).nullable().default(null),
+  snapshotDigest: external_exports.string().regex(/^[a-f0-9]{64}$/).nullable().default(null),
+  selectionDigest: external_exports.string().regex(/^[a-f0-9]{64}$/).nullable().default(null),
+  selectedId: external_exports.string().min(1).max(64).nullable().default(null),
+  summary: external_exports.string().max(4e3).nullable().default(null)
+}).strict();
+var prototypeCertificateSchema = external_exports.object({
+  snapshotDigest: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  selectionDigest: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  selectedId: external_exports.string().min(1).max(64)
+}).strict();
 var resolvedProjectSchema = external_exports.object({
   config: projectConfigSchemaV2,
   revision: external_exports.number().int().nonnegative(),
@@ -5597,7 +9435,7 @@ var resolvedProjectSchema = external_exports.object({
 }).strict();
 var stateSchemaV2 = external_exports.object({
   schemaVersion: external_exports.literal(2),
-  runId: runIdSchema,
+  runId: runIdSchema2,
   repoIdentity: external_exports.string(),
   commonDir: external_exports.string(),
   worktree: external_exports.string(),
@@ -5628,6 +9466,7 @@ var stateSchemaV2 = external_exports.object({
   consumedRequestIds: external_exports.array(requestIdSchema).max(64).default([]),
   deliveryGateEpoch: external_exports.number().int().nonnegative().default(0),
   knowledgeGateEpoch: external_exports.number().int().nonnegative().default(0),
+  alignmentCandidateEpoch: external_exports.number().int().nonnegative().optional().default(0),
   outbox: outboxSchema.nullable(),
   grilling: grillingSchema.nullable(),
   boundaryRevisions: external_exports.array(boundaryRevisionSchema).max(32).default([]),
@@ -5659,6 +9498,10 @@ var stateSchemaV2 = external_exports.object({
   selfTestConfirmation: selfTestConfirmationSchema.nullable().optional().default(null),
   archMaintenance: archMaintenanceSchema.nullable().optional().default(null),
   pendingFollowUp: pendingFollowUpSchema.nullable().optional().default(null),
+  pendingPush: pendingPushSchema.nullable().optional().default(null),
+  githubIdentity: githubIdentitySchema.nullable().optional().default(null),
+  prototype: prototypeStateSchema.nullable().optional().default(null),
+  prototypeCertificates: external_exports.array(prototypeCertificateSchema).max(32).optional().default([]),
   contextWrapUp: contextWrapUpSchema.nullable(),
   handoff: handoffSchema.nullable(),
   proofs: external_exports.array(proofSchema).max(64),
@@ -5770,10 +9613,44 @@ var inputSchema = external_exports.discriminatedUnion("kind", [
     deliveredAt: external_exports.string().optional()
   }).strict(),
   external_exports.object({ kind: external_exports.literal("reopenAlignment") }).strict(),
+  external_exports.object({ kind: external_exports.literal("alignment.invalidate") }).strict(),
+  external_exports.object({
+    kind: external_exports.literal("prototype.prepare"),
+    action: external_exports.enum(["start", "write", "run", "stop", "complete", "discard", "status", "stop-teardown"]),
+    status: external_exports.enum(["preparing", "active", "stopping"]),
+    hasProcess: external_exports.boolean(),
+    pid: external_exports.number().int().positive().nullable().optional(),
+    command: external_exports.string().max(1e3).nullable().optional(),
+    invalidateCandidate: external_exports.boolean().optional()
+  }).strict(),
+  external_exports.object({
+    kind: external_exports.literal("prototype.settle"),
+    action: external_exports.enum(["start", "write", "run", "stop", "complete", "discard", "status", "stop-teardown"]),
+    status: external_exports.enum(["active", "completed", "abandoned", "unknown"]),
+    hasProcess: external_exports.boolean(),
+    pid: external_exports.number().int().positive().nullable().optional(),
+    command: external_exports.string().max(1e3).nullable().optional(),
+    snapshotDigest: external_exports.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
+    selectionDigest: external_exports.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
+    selectedId: external_exports.string().min(1).max(64).nullable().optional(),
+    summary: external_exports.string().max(4e3).nullable().optional(),
+    invalidateCandidate: external_exports.boolean().optional()
+  }).strict(),
   external_exports.object({ kind: external_exports.literal("bindIssue"), issue: external_exports.string().regex(/^[A-Z][A-Z0-9]+-\d+$/), issueId: external_exports.string().nullable().optional() }).strict(),
   external_exports.object({ kind: external_exports.literal("workspace.record"), workspace: workspaceSchema.nullable() }).strict(),
   external_exports.object({ kind: external_exports.literal("sync"), previousIntegrationSha: external_exports.string().regex(/^[a-f0-9]{40,64}$/), newIntegrationSha: external_exports.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
-  external_exports.object({ kind: external_exports.literal("restore") }).strict()
+  external_exports.object({ kind: external_exports.literal("restore") }).strict(),
+  external_exports.object({
+    kind: external_exports.literal("githubIdentity.bind"),
+    source: external_exports.literal("native-ui"),
+    runId: external_exports.string().min(1),
+    expectedRevision: external_exports.number().int().nonnegative(),
+    ownerEpoch: external_exports.number().int().positive(),
+    githubIdentity: githubIdentitySchema
+  }).strict(),
+  external_exports.object({ kind: external_exports.literal("push.prepare"), operation: operationDefinitionSchema, pendingPush: pendingPushSchema }).strict(),
+  external_exports.object({ kind: external_exports.literal("push.checkpoint"), pendingPush: pendingPushSchema }).strict(),
+  external_exports.object({ kind: external_exports.literal("push.clear") }).strict()
 ]);
 var RunBusyError = class extends Error {
   constructor() {
@@ -5795,7 +9672,7 @@ var RunStateSchemaError = class extends Error {
     this.name = "RunStateSchemaError";
   }
 };
-function missing2(error) {
+function missing3(error) {
   return error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT";
 }
 function digest(content) {
@@ -5806,16 +9683,16 @@ function proposalBody(scopePolicyDigest, inputRevision, content, scope) {
 }
 async function sealMaterial(directory, body) {
   const hash = digest(body);
-  await mkdir3(directory, { recursive: true, mode: 448 });
-  const path = join4(directory, hash + ".json");
+  await mkdir4(directory, { recursive: true, mode: 448 });
+  const path = join5(directory, hash + ".json");
   await writeAtomic(path, body);
   return { digest: hash, path };
 }
 function readLocator(path) {
   try {
-    return locatorSchema.parse(JSON.parse(readFileSync3(path, "utf8")));
+    return locatorSchema.parse(JSON.parse(readFileSync4(path, "utf8")));
   } catch (error) {
-    if (missing2(error)) return null;
+    if (missing3(error)) return null;
     throw error;
   }
 }
@@ -5885,6 +9762,7 @@ function migrateV1ToV2(raw) {
     lastIntentDigest: raw.lastIntentDigest ?? null,
     consumedIntents: raw.consumedIntents ?? [],
     outbox: raw.outbox ?? null,
+    alignmentCandidateEpoch: 0,
     grilling: raw.grilling ?? null,
     boundaryRevisions: [],
     plan: migratedPlan,
@@ -5907,6 +9785,8 @@ function migrateV1ToV2(raw) {
     selfTestConfirmation: null,
     archMaintenance: null,
     pendingFollowUp: null,
+    prototype: null,
+    prototypeCertificates: [],
     contextWrapUp: null,
     handoff: null,
     proofs: raw.proofs ?? [],
@@ -5921,9 +9801,9 @@ function migrateV1ToV2(raw) {
 function readRunState(path) {
   let raw;
   try {
-    raw = JSON.parse(readFileSync3(path, "utf8"));
+    raw = JSON.parse(readFileSync4(path, "utf8"));
   } catch (error) {
-    if (missing2(error)) return null;
+    if (missing3(error)) return null;
     throw error;
   }
   const version = raw !== null && typeof raw === "object" && "schemaVersion" in raw ? raw.schemaVersion : void 0;
@@ -5935,10 +9815,10 @@ function sameBinding(owner, binding) {
   return owner !== null && owner.processInstanceId === binding.processInstanceId && owner.sessionId === binding.sessionId && owner.contextEpoch === binding.contextEpoch;
 }
 function locateRun(location) {
-  const locator = readLocator(join4(location.worktreeGitDir, "omp-feat-flow.json"));
+  const locator = readLocator(join5(location.worktreeGitDir, "omp-feat-flow.json"));
   if (!locator) return null;
   if (locator.commonDir !== location.commonDir) throw new Error("Worktree locator points to another repository.");
-  const state = readRunState(join4(location.commonDir, "omp-feat-flow", "runs", locator.runId, "state.json"));
+  const state = readRunState(join5(location.commonDir, "omp-feat-flow", "runs", locator.runId, "state.json"));
   if (!state || state.runId !== locator.runId || state.repoIdentity !== location.repoIdentity || state.commonDir !== location.commonDir || state.worktree !== location.repo || state.phase !== "delivered" && state.branch !== location.branch && state.pendingFollowUp?.branch !== location.branch || state.git.worktreeGitDir !== location.worktreeGitDir) throw new Error("The locator does not identify this actual Git worktree; no authority was inherited.");
   return {
     runId: state.runId,
@@ -5961,16 +9841,16 @@ function locateRun(location) {
 function locateParentContext(location, envParentRun) {
   let link = null;
   try {
-    link = parentLinkSchema.parse(JSON.parse(readFileSync3(join4(location.worktreeGitDir, "omp-feat-flow-parent.json"), "utf8")));
+    link = parentLinkSchema.parse(JSON.parse(readFileSync4(join5(location.worktreeGitDir, "omp-feat-flow-parent.json"), "utf8")));
   } catch {
     const envId = envParentRun?.trim();
-    if (envId && runIdSchema.safeParse(envId).success) {
+    if (envId && runIdSchema2.safeParse(envId).success) {
       link = { schemaVersion: 1, parentRunId: envId, commonDir: location.commonDir };
     }
   }
   if (!link || link.commonDir !== location.commonDir) return null;
   try {
-    const state = readRunState(join4(location.commonDir, "omp-feat-flow", "runs", link.parentRunId, "state.json"));
+    const state = readRunState(join5(location.commonDir, "omp-feat-flow", "runs", link.parentRunId, "state.json"));
     if (!state || state.runId !== link.parentRunId || state.repoIdentity !== location.repoIdentity || state.commonDir !== location.commonDir) {
       return null;
     }
@@ -5996,13 +9876,13 @@ function locateParentContext(location, envParentRun) {
   }
 }
 async function provisionRun(input) {
-  runIdSchema.parse(input.runId);
+  runIdSchema2.parse(input.runId);
   if (input.repo.runId !== input.runId) throw new Error("Prepared worktree belongs to a different run.");
   const writeProvisioned = async () => {
-    const runDirectory = join4(input.repo.commonDir, "omp-feat-flow", "runs", input.runId);
-    await mkdir3(runDirectory, { recursive: true, mode: 448 });
-    const statePath = join4(runDirectory, "state.json");
-    const locatorPath = join4(input.repo.worktreeGitDir, "omp-feat-flow.json");
+    const runDirectory = join5(input.repo.commonDir, "omp-feat-flow", "runs", input.runId);
+    await mkdir4(runDirectory, { recursive: true, mode: 448 });
+    const statePath = join5(runDirectory, "state.json");
+    const locatorPath = join5(input.repo.worktreeGitDir, "omp-feat-flow.json");
     if (readRunState(statePath) || readLocator(locatorPath)) {
       throw new Error("This worktree already has a run; open it instead of provisioning again.");
     }
@@ -6049,6 +9929,7 @@ async function provisionRun(input) {
       consumedRequestIds: [],
       deliveryGateEpoch: 0,
       knowledgeGateEpoch: 0,
+      alignmentCandidateEpoch: 0,
       outbox: null,
       grilling: null,
       plan: null,
@@ -6071,6 +9952,10 @@ async function provisionRun(input) {
       selfTestConfirmation: null,
       archMaintenance: null,
       pendingFollowUp: null,
+      pendingPush: null,
+      githubIdentity: input.githubIdentity ? { host: input.githubIdentity.host, login: input.githubIdentity.login } : null,
+      prototype: null,
+      prototypeCertificates: [],
       contextWrapUp: null,
       handoff: null,
       proofs: [],
@@ -6086,14 +9971,14 @@ async function provisionRun(input) {
     return state;
   };
   if (input.skipLock) return writeProvisioned();
-  const lockPath = join4(input.repo.commonDir, "omp-feat-flow", "provisioning.lock");
-  await mkdir3(dirname3(lockPath), { recursive: true, mode: 448 });
-  return withFileLock3(lockPath, writeProvisioned, { retries: 50, retryDelayMs: 10 });
+  const lockPath = join5(input.repo.commonDir, "omp-feat-flow", "provisioning.lock");
+  await mkdir4(dirname4(lockPath), { recursive: true, mode: 448 });
+  return withFileLock4(lockPath, writeProvisioned, { retries: 50, retryDelayMs: 10 });
 }
 async function recordProvisionedWorkspace(commonDir, runId, workspace) {
-  runIdSchema.parse(runId);
-  const statePath = join4(commonDir, "omp-feat-flow", "runs", runId, "state.json");
-  await withFileLock3(statePath, async () => {
+  runIdSchema2.parse(runId);
+  const statePath = join5(commonDir, "omp-feat-flow", "runs", runId, "state.json");
+  await withFileLock4(statePath, async () => {
     const state = readRunState(statePath);
     if (!state) return;
     state.workspace = workspace;
@@ -6110,6 +9995,9 @@ var RunKernel = class _RunKernel {
   #storageFailed = false;
   #authorizedScopeDigest = null;
   #binding;
+  get mode() {
+    return this.#context.mode;
+  }
   constructor(context, statePath, ownerPath, lease) {
     this.#context = context;
     this.#statePath = statePath;
@@ -6118,14 +10006,14 @@ var RunKernel = class _RunKernel {
     this.#binding = bindingSchema.parse(context.binding);
   }
   static async open(context) {
-    runIdSchema.parse(context.runId);
+    runIdSchema2.parse(context.runId);
     if (context.repo.runId !== context.runId) throw new Error("Prepared worktree belongs to a different run.");
     bindingSchema.parse(context.binding);
-    const runDirectory = join4(context.repo.commonDir, "omp-feat-flow", "runs", context.runId);
-    if (context.mode === "owner") await mkdir3(runDirectory, { recursive: true, mode: 448 });
-    const statePath = join4(runDirectory, "state.json");
-    const ownerPath = join4(runDirectory, "owner");
-    const actionPath = join4(runDirectory, "action");
+    const runDirectory = join5(context.repo.commonDir, "omp-feat-flow", "runs", context.runId);
+    if (context.mode === "owner") await mkdir4(runDirectory, { recursive: true, mode: 448 });
+    const statePath = join5(runDirectory, "state.json");
+    const ownerPath = join5(runDirectory, "owner");
+    const actionPath = join5(runDirectory, "action");
     const lease = context.mode === "owner" ? tryAcquireFileLock(ownerPath) : context.mode === "delivered-action" ? tryAcquireFileLock(actionPath) : null;
     if (context.mode === "owner" && !lease) throw new RunBusyError();
     if (context.mode === "delivered-action" && !lease) {
@@ -6136,7 +10024,7 @@ var RunKernel = class _RunKernel {
       if (context.mode === "inspect") {
         if (!readRunState(statePath)) throw new Error("Run not found.");
       } else if (context.mode === "delivered-action") {
-        await withFileLock3(statePath, async () => {
+        await withFileLock4(statePath, async () => {
           const state = readRunState(statePath);
           if (!state) throw new Error("Run not found.");
           if (state.runId !== context.runId || state.commonDir !== context.repo.commonDir || state.worktree !== context.repo.worktree || state.startSha !== context.repo.startSha || state.git.worktreeGitDir !== context.repo.worktreeGitDir || state.git.remote !== context.repo.remote || state.git.prBase !== context.repo.prBase || state.git.privateStartRef !== context.repo.privateStartRef) {
@@ -6152,16 +10040,16 @@ var RunKernel = class _RunKernel {
           kernel.#authorizedScopeDigest = state.approvedScope?.digest ?? null;
         }, { retries: 50, retryDelayMs: 10 });
       } else {
-        const locatorPath = join4(context.repo.worktreeGitDir, "omp-feat-flow.json");
+        const locatorPath = join5(context.repo.worktreeGitDir, "omp-feat-flow.json");
         const locator = readLocator(locatorPath);
         if (locator && (locator.runId !== context.runId || locator.commonDir !== context.repo.commonDir)) {
           throw new Error("This worktree already locates a different run.");
         }
-        await withFileLock3(statePath, async () => {
-          const rawBefore = existsSync3(statePath) ? JSON.parse(readFileSync3(statePath, "utf8")) : null;
+        await withFileLock4(statePath, async () => {
+          const rawBefore = existsSync5(statePath) ? JSON.parse(readFileSync4(statePath, "utf8")) : null;
           if (rawBefore?.schemaVersion === 1) {
-            const bakPath = join4(runDirectory, "state.v1.bak.json");
-            if (!existsSync3(bakPath)) await writeAtomic(bakPath, readFileSync3(statePath, "utf8"));
+            const bakPath = join5(runDirectory, "state.v1.bak.json");
+            if (!existsSync5(bakPath)) await writeAtomic(bakPath, readFileSync4(statePath, "utf8"));
           }
           const previous = readRunState(statePath);
           const state = previous ?? kernel.#initialState();
@@ -6280,8 +10168,7 @@ var RunKernel = class _RunKernel {
               }
             }
             const hasUnsettled = state.operations.some((op) => op.status === "dispatched" || op.status === "unknown");
-            const isCleanResume = previous.owner !== null && previous.owner.cleanRelease === true && !hasUnsettled;
-            const awaitingClaim = previous.owner === null && !hasUnsettled;
+            const cleanOwnershipTransfer = previous.owner === null || previous.owner.cleanRelease === true;
             let materialOk = true;
             try {
               if (state.candidate) kernel.#verifyMaterial(state.candidate);
@@ -6292,10 +10179,22 @@ var RunKernel = class _RunKernel {
             } catch {
               materialOk = false;
             }
-            if ((awaitingClaim || isCleanResume) && materialOk) {
-              state.readiness = "ready";
-              state.waitingReason = null;
+            if (state.prototype && (state.prototype.hasProcess || state.prototype.status === "preparing" || state.prototype.status === "stopping")) {
+              state.prototype = {
+                ...state.prototype,
+                status: "unknown",
+                hasProcess: false
+              };
+            }
+            if (cleanOwnershipTransfer && materialOk) {
               if (state.approvedScope) autoAuthorizedScope = state.approvedScope.digest;
+              if (!hasUnsettled) {
+                state.readiness = "ready";
+                state.waitingReason = null;
+              } else {
+                state.readiness = "blocked";
+                state.waitingReason = "operation-result-unknown";
+              }
             } else {
               state.readiness = "blocked";
               state.waitingReason = hasUnsettled ? "operation-result-unknown" : "owner-recovery";
@@ -6333,19 +10232,19 @@ var RunKernel = class _RunKernel {
     }
   }
   static async create(context) {
-    runIdSchema.parse(context.runId);
+    runIdSchema2.parse(context.runId);
     if (context.repo.runId !== context.runId) throw new Error("Prepared worktree belongs to a different run.");
     bindingSchema.parse(context.binding);
-    const runDirectory = join4(context.repo.commonDir, "omp-feat-flow", "runs", context.runId);
-    await mkdir3(runDirectory, { recursive: true, mode: 448 });
-    const statePath = join4(runDirectory, "state.json");
-    const ownerPath = join4(runDirectory, "owner");
+    const runDirectory = join5(context.repo.commonDir, "omp-feat-flow", "runs", context.runId);
+    await mkdir4(runDirectory, { recursive: true, mode: 448 });
+    const statePath = join5(runDirectory, "state.json");
+    const ownerPath = join5(runDirectory, "owner");
     const lease = tryAcquireFileLock(ownerPath);
     if (!lease) throw new RunBusyError();
     const kernel = new _RunKernel(context, statePath, ownerPath, lease);
     try {
-      const locatorPath = join4(context.repo.worktreeGitDir, "omp-feat-flow.json");
-      await withFileLock3(statePath, async () => {
+      const locatorPath = join5(context.repo.worktreeGitDir, "omp-feat-flow.json");
+      await withFileLock4(statePath, async () => {
         if (readRunState(statePath) || readLocator(locatorPath)) throw new Error("This worktree already has a run; open it instead of starting again.");
         const state = kernel.#initialState();
         state.ownerEpoch = 1;
@@ -6392,6 +10291,7 @@ var RunKernel = class _RunKernel {
       consumedRequestIds: [],
       deliveryGateEpoch: 0,
       knowledgeGateEpoch: 0,
+      alignmentCandidateEpoch: 0,
       knowledgeCandidate: null,
       outbox: null,
       grilling: null,
@@ -6416,6 +10316,10 @@ var RunKernel = class _RunKernel {
       selfTestConfirmation: null,
       archMaintenance: null,
       pendingFollowUp: null,
+      pendingPush: null,
+      githubIdentity: this.#context.githubIdentity ? { host: this.#context.githubIdentity.host, login: this.#context.githubIdentity.login } : null,
+      prototype: null,
+      prototypeCertificates: [],
       contextWrapUp: null,
       handoff: null,
       proofs: [],
@@ -6447,7 +10351,7 @@ var RunKernel = class _RunKernel {
   }
   #owned(state, binding) {
     if (this.#context.mode === "delivered-action") {
-      if (!this.#lease || this.#storageFailed || state.phase !== "delivered") {
+      if (!this.#lease || this.#storageFailed || state.phase !== "delivered" || !sameBinding(this.#binding, binding)) {
         throw new RunOwnershipError();
       }
       return;
@@ -6488,7 +10392,7 @@ var RunKernel = class _RunKernel {
     const body = proposalBody(state.scopePolicyDigest, state.inputRevision, content, scope);
     let material;
     try {
-      material = await sealMaterial(join4(dirname3(this.#statePath), "materials"), body);
+      material = await sealMaterial(join5(dirname4(this.#statePath), "materials"), body);
     } catch (error) {
       this.#storageFailed = true;
       throw error;
@@ -6520,8 +10424,81 @@ var RunKernel = class _RunKernel {
     };
   }
   #verifyMaterial(candidate) {
-    if (candidate.contentPath !== join4(dirname3(this.#statePath), "materials", candidate.digest + ".json") || digest(readFileSync3(candidate.contentPath, "utf8")) !== candidate.digest) {
+    if (candidate.contentPath !== join5(dirname4(this.#statePath), "materials", candidate.digest + ".json") || digest(readFileSync4(candidate.contentPath, "utf8")) !== candidate.digest) {
       throw new Error("A bound candidate material is missing or changed.");
+    }
+  }
+  #invalidateUnapprovedCandidate(state) {
+    state.candidate = null;
+    state.plan = null;
+    state.profile = null;
+    state.alignmentDocPath = null;
+    state.techDesignHtmlPath = null;
+    state.coldReadProof = null;
+    state.autoDeliverGrant = null;
+    if (state.pendingGate?.kind === "plan-approval") state.pendingGate = null;
+    if (state.gateToken?.kind === "plan-approval") state.gateToken = null;
+    state.alignmentCandidateEpoch = (state.alignmentCandidateEpoch ?? 0) + 1;
+  }
+  async #verifyPrototypeCertificate(state, ref) {
+    const granted = (state.prototypeCertificates ?? []).some(
+      (c) => c.snapshotDigest === ref.digest && c.selectionDigest === ref.selectionDigest && c.selectedId === ref.selectedId
+    );
+    if (!granted) {
+      throw new Error("Prototype reference lacks a host-settled completion certificate on this run.");
+    }
+    await verifyPrototypeReference({ commonDir: state.commonDir, runId: state.runId }, ref);
+  }
+  async #verifyAmendmentPrototypeRef(state, ref) {
+    await this.#verifyPrototypeCertificate(state, ref);
+    const approvedRef = state.approvedScope ? parseSealedAlignmentDoc(readFileSync4(state.approvedScope.contentPath, "utf8"))?.productDesign?.prototype : void 0;
+    const matchesApproved = Boolean(
+      approvedRef && ref.digest === approvedRef.digest && ref.selectionDigest === approvedRef.selectionDigest && ref.selectedId === approvedRef.selectedId
+    );
+    const matchesActiveCompleted = Boolean(
+      state.prototype?.status === "completed" && ref.digest === state.prototype.snapshotDigest && ref.selectionDigest === state.prototype.selectionDigest && ref.selectedId === state.prototype.selectedId
+    );
+    if (!matchesApproved && !matchesActiveCompleted) {
+      throw new Error("Amendment cannot cite an unapproved or invalidated prototype reference.");
+    }
+  }
+  async #revalidatePrototypeForCandidate(state, candidate) {
+    if (state.prototype && (state.prototype.status === "preparing" || state.prototype.status === "active" || state.prototype.status === "stopping" || state.prototype.status === "unknown")) {
+      throw new Error(`Cannot approve while prototype lifecycle is "${state.prototype.status}" (complete or discard it first).`);
+    }
+    const protoSummary = inspectPrototype({ commonDir: state.commonDir, runId: state.runId });
+    if (protoSummary?.active) {
+      throw new Error(`Cannot approve while prototype is active ("${protoSummary.lifecycleState}").`);
+    }
+    const rawMaterial = readFileSync4(candidate.contentPath, "utf8");
+    const sealedProtoRef = parseSealedAlignmentDoc(rawMaterial)?.productDesign?.prototype;
+    if (state.phase === "alignment") {
+      if (state.prototype?.status === "completed") {
+        if (!sealedProtoRef || sealedProtoRef.digest !== state.prototype.snapshotDigest || sealedProtoRef.selectionDigest !== state.prototype.selectionDigest || sealedProtoRef.selectedId !== state.prototype.selectedId) {
+          throw new Error("Completed prototype record must be referenced accurately in sealed candidate alignmentDoc.productDesign.prototype.");
+        }
+      }
+      if (state.prototype?.status !== "abandoned" && protoSummary?.status === "completed" && protoSummary.selectedRef) {
+        if (!sealedProtoRef || sealedProtoRef.digest !== protoSummary.selectedRef.digest || sealedProtoRef.selectionDigest !== protoSummary.selectedRef.selectionDigest || sealedProtoRef.selectedId !== protoSummary.selectedRef.selectedId) {
+          throw new Error("Completed prototype receipt must match sealed candidate alignmentDoc.productDesign.prototype.");
+        }
+      }
+      if (sealedProtoRef) {
+        const matchesStateCompleted = Boolean(
+          state.prototype?.status === "completed" && sealedProtoRef.digest === state.prototype.snapshotDigest && sealedProtoRef.selectionDigest === state.prototype.selectionDigest && sealedProtoRef.selectedId === state.prototype.selectedId
+        );
+        const matchesDirectDiskCompleted = Boolean(
+          state.prototype === null && protoSummary?.status === "completed" && protoSummary.selectedRef && sealedProtoRef.digest === protoSummary.selectedRef.digest && sealedProtoRef.selectionDigest === protoSummary.selectedRef.selectionDigest && sealedProtoRef.selectedId === protoSummary.selectedRef.selectedId
+        );
+        if (!matchesStateCompleted && !matchesDirectDiskCompleted) {
+          throw new Error("Cannot approve a discarded, superseded, or unverified prototype reference in alignment.");
+        }
+        await this.#verifyPrototypeCertificate(state, sealedProtoRef);
+      }
+      return;
+    }
+    if (sealedProtoRef) {
+      await this.#verifyAmendmentPrototypeRef(state, sealedProtoRef);
     }
   }
   inspect() {
@@ -6568,7 +10545,7 @@ var RunKernel = class _RunKernel {
     const request = inputSchema.parse(input);
     let certificate;
     let durableMutation = false;
-    await withFileLock3(this.#statePath, async () => {
+    await withFileLock4(this.#statePath, async () => {
       const state = this.#read();
       this.#owned(state, binding);
       let rebound;
@@ -6601,7 +10578,7 @@ var RunKernel = class _RunKernel {
           if (state.readiness !== "ready") throw new Error("Recovery is blocked; a model request cannot bypass it.");
           if (request.expectedRevision !== state.revision) throw new Error("This model request observed a stale revision; inspect the run and submit it again.");
           const intent = request.intent;
-          const digestPayload = intent.kind === "ready_for_delivery" || intent.kind === "delivery.cancel" ? { intent, gateEpoch: state.deliveryGateEpoch } : intent.kind === "knowledge" || intent.kind === "knowledge.cancel" ? { intent, gateEpoch: state.knowledgeGateEpoch } : intent.kind === "linear.ack" ? {
+          const digestPayload = intent.kind === "ready_for_delivery" || intent.kind === "delivery.cancel" ? { intent, gateEpoch: state.deliveryGateEpoch } : intent.kind === "knowledge" || intent.kind === "knowledge.cancel" ? { intent, gateEpoch: state.knowledgeGateEpoch } : intent.kind === "plan" || intent.kind === "propose" ? { intent, alignmentCandidateEpoch: state.alignmentCandidateEpoch ?? 0 } : intent.kind === "linear.ack" ? {
             intent,
             targetHead: state.deliveryReceipt?.targetHead ?? null,
             linearState: state.deliveryReceipt?.steps.linearState ?? null,
@@ -6655,6 +10632,12 @@ var RunKernel = class _RunKernel {
             if (!state.issue) {
               throw new Error("No Linear issue is bound to this run.");
             }
+            const linearMode = !state.project?.config || state.project.config.linear === void 0 ? "required" : state.project.config.linear === null ? "disabled" : state.project.config.linear.mode;
+            const existingPendingCheck = state.deliveryReceipt.pendingLinearFollowUps ?? [];
+            const hasGenuinePending = existingPendingCheck.length > 0 || state.deliveryReceipt.steps.linearState !== "settled" || state.deliveryReceipt.steps.linearComment !== "settled";
+            if (linearMode === "disabled" && !hasGenuinePending) {
+              throw new Error("Linear is disabled on this run and no pending Linear backwrite exists.");
+            }
             const ackSet = new Set(intent.prNumbers);
             const existingPending = state.deliveryReceipt.pendingLinearFollowUps ?? [];
             const primaryPrNum = state.deliveryReceipt.pr?.number;
@@ -6697,7 +10680,12 @@ var RunKernel = class _RunKernel {
           } else if (intent.kind === "boundaries") {
             if (state.phase !== "alignment" || state.approvedScope) throw new Error("Boundaries can only change while the design is unapproved.");
             if (state.pendingGate) throw new Error(`Cannot change boundaries while gate "${state.pendingGate.kind}" is pending.`);
-            state.grilling = { decided: intent.decided, open: intent.open };
+            const merged = mergeBoundaryDecisions(state.grilling?.decided ?? [], intent.decided);
+            const decidedSet = new Set(merged.decided.map((d) => d.category));
+            state.grilling = {
+              decided: merged.decided,
+              open: intent.open.filter((cat) => !decidedSet.has(cat))
+            };
             state.plan = null;
           } else if (intent.kind === "boundaries.amend") {
             if (state.phase !== "implementation" || !state.approvedScope || !state.plan) {
@@ -6768,6 +10756,9 @@ var RunKernel = class _RunKernel {
               stagedPlan = { ...intent.plan, slices: stagedSlices };
             }
             const stagedProfile = intent.profile ? preserveAmendedReviewOverrides(state.profile, intent.profile) : state.profile;
+            if (intent.alignmentDoc?.productDesign?.prototype) {
+              await this.#verifyAmendmentPrototypeRef(state, intent.alignmentDoc.productDesign.prototype);
+            }
             const summaryStr = intent.summary ?? intent.alignmentDoc?.tldr ?? scopeAfter;
             const payloadContent = JSON.stringify({
               amendment: true,
@@ -6781,7 +10772,7 @@ var RunKernel = class _RunKernel {
             const body = proposalBody(state.scopePolicyDigest, state.inputRevision, payloadContent, scopeAfter);
             let material;
             try {
-              material = await sealMaterial(join4(dirname3(this.#statePath), "materials"), body);
+              material = await sealMaterial(join5(dirname4(this.#statePath), "materials"), body);
             } catch (error) {
               this.#storageFailed = true;
               throw error;
@@ -6825,18 +10816,30 @@ var RunKernel = class _RunKernel {
             if (state.pendingGate && state.pendingGate.kind !== "plan-approval") {
               throw new Error(`Cannot submit plan while gate "${state.pendingGate.kind}" is pending.`);
             }
+            if (intent.alignmentDoc?.productDesign?.prototype) {
+              const ref = intent.alignmentDoc.productDesign.prototype;
+              await this.#verifyPrototypeCertificate(state, ref);
+              if (state.prototype?.status !== "completed" || ref.digest !== state.prototype.snapshotDigest || ref.selectionDigest !== state.prototype.selectionDigest || ref.selectedId !== state.prototype.selectedId) {
+                throw new Error("A prototype reference in a new alignment plan must match the current un-discarded completed prototype selection.");
+              }
+            }
+            if (state.prototype?.status === "completed") {
+              const ref = intent.alignmentDoc?.productDesign?.prototype;
+              if (!ref || ref.digest !== state.prototype.snapshotDigest || ref.selectionDigest !== state.prototype.selectionDigest || ref.selectedId !== state.prototype.selectedId) {
+                throw new Error("A completed prototype record must be referenced accurately in alignmentDoc.productDesign.prototype.");
+              }
+            }
             if (!state.grilling || state.grilling.open.length > 0) {
               if (intent.profile?.tier === "small") {
-                state.grilling = {
-                  decided: [
-                    { category: "goals", answer: intent.summary ?? intent.plan.invariant },
-                    { category: "non-goals", answer: "Scoped strictly to declared small fix files." },
-                    { category: "business-boundary", answer: intent.scope ?? "Single small requirement" },
-                    { category: "error-path", answer: "Preserve existing fail-closed guards." },
-                    { category: "acceptance", answer: intent.plan.slices.map((s) => s.test).join("; ") }
-                  ],
-                  open: []
+                const proposedDefaults = {
+                  goals: `[Small-tier proposed default] ${intent.summary ?? intent.plan.invariant}`,
+                  "non-goals": "[Small-tier proposed default] Scoped strictly to declared small fix files.",
+                  "business-boundary": `[Small-tier proposed default] ${intent.scope ?? "Single small requirement"}`,
+                  "error-path": "[Small-tier proposed default] Preserve existing fail-closed guards.",
+                  acceptance: `[Small-tier proposed default] ${intent.plan.slices.map((s) => s.test).join("; ")}`
                 };
+                const filled = fillMissingBoundaries(state.grilling?.decided ?? [], proposedDefaults);
+                state.grilling = { decided: filled.decided, open: [] };
               } else {
                 throw new Error("A plan needs every boundary resolved first.");
               }
@@ -6909,6 +10912,9 @@ var RunKernel = class _RunKernel {
             });
             const stagedPlan = { ...intent.plan, slices: stagedSlices };
             const stagedProfile = intent.profile ? preserveAmendedReviewOverrides(state.profile, intent.profile) : state.profile;
+            if (intent.alignmentDoc?.productDesign?.prototype) {
+              await this.#verifyAmendmentPrototypeRef(state, intent.alignmentDoc.productDesign.prototype);
+            }
             const scopeStr = state.approvedScope.scope;
             const summaryStr = intent.summary ?? intent.alignmentDoc?.tldr ?? scopeStr;
             const payloadContent = JSON.stringify({
@@ -6922,7 +10928,7 @@ var RunKernel = class _RunKernel {
             const body = proposalBody(state.scopePolicyDigest, state.inputRevision, payloadContent, scopeStr);
             let material;
             try {
-              material = await sealMaterial(join4(dirname3(this.#statePath), "materials"), body);
+              material = await sealMaterial(join5(dirname4(this.#statePath), "materials"), body);
             } catch (error) {
               this.#storageFailed = true;
               throw error;
@@ -7064,30 +11070,30 @@ var RunKernel = class _RunKernel {
             if (!knowledge || request.digest !== digest(JSON.stringify(knowledge))) {
               throw new Error("This knowledge approval is stale: the diff changed while you were deciding.");
             }
-            const root = realpathSync2(resolve3(state.worktree));
-            const target = resolve3(join4(root, knowledge.path));
-            if (!target.startsWith(root + sep2)) throw new Error(`${knowledge.path} escapes the project root.`);
+            const root = realpathSync3(resolve5(state.worktree));
+            const target = resolve5(join5(root, knowledge.path));
+            if (!target.startsWith(root + sep3)) throw new Error(`${knowledge.path} escapes the project root.`);
             let probe = target;
-            while (probe !== root && probe !== dirname3(probe)) {
+            while (probe !== root && probe !== dirname4(probe)) {
               try {
-                lstatSync(probe);
-                const realTarget = realpathSync2(probe);
-                if (realTarget !== root && !realTarget.startsWith(root + sep2)) {
+                lstatSync2(probe);
+                const realTarget = realpathSync3(probe);
+                if (realTarget !== root && !realTarget.startsWith(root + sep3)) {
                   throw new Error(`${knowledge.path} escapes the project root via symlink.`);
                 }
                 break;
               } catch (err) {
-                if (!missing2(err)) throw err;
+                if (!missing3(err)) throw err;
               }
-              probe = dirname3(probe);
+              probe = dirname4(probe);
             }
             if (request.expectedKnowledgeHash !== void 0) {
-              const currentHash = existsSync3(target) ? sha256Hex(readFileSync3(target, "utf8")) : null;
+              const currentHash = existsSync5(target) ? sha256Hex(readFileSync4(target, "utf8")) : null;
               if (currentHash !== request.expectedKnowledgeHash) {
                 throw new Error("Knowledge file changed on disk while approval was pending; inspect and re-propose.");
               }
             }
-            await mkdir3(dirname3(target), { recursive: true, mode: 448 });
+            await mkdir4(dirname4(target), { recursive: true, mode: 448 });
             await writeAtomic(target, knowledge.proposed);
             state.knowledgeCandidate = null;
             state.pendingGate = null;
@@ -7100,6 +11106,7 @@ var RunKernel = class _RunKernel {
               throw new Error("This amendment approval is stale or missing.");
             }
             this.#verifyMaterial(amend.candidate);
+            await this.#revalidatePrototypeForCandidate(state, amend.candidate);
             state.approvedScope = amend.candidate;
             state.candidate = amend.candidate;
             state.plan = amend.plan;
@@ -7132,6 +11139,7 @@ var RunKernel = class _RunKernel {
             throw new Error("This native approval is stale or recovery is blocked.");
           }
           this.#verifyMaterial(state.candidate);
+          await this.#revalidatePrototypeForCandidate(state, state.candidate);
           state.approvedScope = state.candidate;
           state.phase = "implementation";
           if (request.clearAutoDeliverGrant) state.autoDeliverGrant = null;
@@ -7277,7 +11285,127 @@ var RunKernel = class _RunKernel {
           state.lastRecoveryNotice = null;
           state.finishContinuation = null;
           state.contextWrapUp = null;
+          if (state.prototype) {
+            state.prototype = {
+              status: "abandoned",
+              hasProcess: false,
+              pid: null,
+              command: null,
+              snapshotDigest: null,
+              selectionDigest: null,
+              selectedId: null,
+              summary: null
+            };
+          }
+          state.pendingPush = null;
           state.currentTask = null;
+          break;
+        }
+        case "alignment.invalidate": {
+          if (state.phase !== "alignment" || state.approvedScope) {
+            throw new Error("Alignment candidate invalidation is only permitted during unapproved alignment.");
+          }
+          if (state.pendingGate && state.pendingGate.kind !== "plan-approval") {
+            throw new Error(`Cannot invalidate alignment candidate while gate "${state.pendingGate.kind}" is pending.`);
+          }
+          this.#invalidateUnapprovedCandidate(state);
+          break;
+        }
+        case "prototype.prepare": {
+          if (state.phase !== "alignment" || state.approvedScope) {
+            throw new Error("Prototype lifecycle transitions are only permitted during alignment before Gate 1 approval.");
+          }
+          if (state.pendingGate && state.pendingGate.kind !== "plan-approval") {
+            throw new Error(`Cannot modify prototype while gate "${state.pendingGate.kind}" is pending.`);
+          }
+          if (request.invalidateCandidate) {
+            this.#invalidateUnapprovedCandidate(state);
+          }
+          state.prototype = {
+            status: request.status,
+            hasProcess: request.hasProcess,
+            pid: request.pid !== void 0 ? request.pid : state.prototype?.pid ?? null,
+            command: request.command !== void 0 ? request.command : state.prototype?.command ?? null,
+            snapshotDigest: request.invalidateCandidate ? null : state.prototype?.snapshotDigest ?? null,
+            selectionDigest: request.invalidateCandidate ? null : state.prototype?.selectionDigest ?? null,
+            selectedId: request.invalidateCandidate ? null : state.prototype?.selectedId ?? null,
+            summary: request.invalidateCandidate ? null : state.prototype?.summary ?? null
+          };
+          break;
+        }
+        case "prototype.settle": {
+          const isLateProcessExit = request.action === "run" && request.status === "active" && !request.hasProcess;
+          if (isLateProcessExit && (state.phase !== "alignment" || state.prototype && state.prototype.status !== "active" && state.prototype.status !== "preparing" && state.prototype.status !== "stopping")) {
+            break;
+          }
+          if (request.action === "stop-teardown" && state.phase !== "alignment" && !state.prototype?.hasProcess && state.prototype?.status !== "stopping") {
+            break;
+          }
+          if (request.action !== "stop-teardown" && (state.phase !== "alignment" || state.approvedScope)) {
+            throw new Error("Prototype lifecycle transitions are only permitted during alignment before Gate 1 approval.");
+          }
+          if (request.invalidateCandidate && state.phase === "alignment" && !state.approvedScope) {
+            this.#invalidateUnapprovedCandidate(state);
+          }
+          if (request.status === "completed") {
+            if (!request.snapshotDigest || !request.selectionDigest || !request.selectedId) {
+              throw new Error("Completed prototype settle requires snapshotDigest, selectionDigest, and selectedId.");
+            }
+            const cert = {
+              snapshotDigest: request.snapshotDigest,
+              selectionDigest: request.selectionDigest,
+              selectedId: request.selectedId
+            };
+            const existingCerts = state.prototypeCertificates ?? [];
+            if (!existingCerts.some(
+              (c) => c.snapshotDigest === cert.snapshotDigest && c.selectionDigest === cert.selectionDigest && c.selectedId === cert.selectedId
+            )) {
+              state.prototypeCertificates = [...existingCerts, cert].slice(-32);
+            }
+            state.prototype = {
+              status: "completed",
+              hasProcess: false,
+              pid: null,
+              command: null,
+              snapshotDigest: request.snapshotDigest,
+              selectionDigest: request.selectionDigest,
+              selectedId: request.selectedId,
+              summary: request.summary ?? state.prototype?.summary ?? null
+            };
+          } else if (request.status === "abandoned") {
+            state.prototype = {
+              status: "abandoned",
+              hasProcess: false,
+              pid: null,
+              command: null,
+              snapshotDigest: null,
+              selectionDigest: null,
+              selectedId: null,
+              summary: null
+            };
+          } else if (request.status === "unknown") {
+            state.prototype = {
+              status: "unknown",
+              hasProcess: request.hasProcess,
+              pid: request.pid !== void 0 ? request.pid : state.prototype?.pid ?? null,
+              command: request.command !== void 0 ? request.command : state.prototype?.command ?? null,
+              snapshotDigest: null,
+              selectionDigest: null,
+              selectedId: null,
+              summary: null
+            };
+          } else {
+            state.prototype = {
+              status: "active",
+              hasProcess: request.hasProcess,
+              pid: request.pid !== void 0 ? request.pid : null,
+              command: request.command !== void 0 ? request.command : state.prototype?.command ?? null,
+              snapshotDigest: null,
+              selectionDigest: null,
+              selectedId: null,
+              summary: null
+            };
+          }
           break;
         }
         case "rebind": {
@@ -7379,6 +11507,9 @@ var RunKernel = class _RunKernel {
           operation.outcome = request.outcome;
           operation.receipt = request.receipt;
           operation.failureReason = null;
+          if (state.pendingPush?.operationId === request.operationId) {
+            state.pendingPush = null;
+          }
           if (request.boundIssue && request.outcome === "applied") {
             if (state.issue && state.issue !== request.boundIssue.identifier) {
               throw new Error(`This run already delivers ${state.issue}.`);
@@ -7652,6 +11783,99 @@ var RunKernel = class _RunKernel {
           state.deliveredAt = request.deliveredAt ?? (/* @__PURE__ */ new Date()).toISOString();
           break;
         }
+        case "githubIdentity.bind": {
+          if (this.#context.mode !== "owner") {
+            throw new Error("githubIdentity.bind is only permitted in owner mode.");
+          }
+          if (request.runId !== state.runId || request.ownerEpoch !== state.ownerEpoch || request.expectedRevision !== state.revision) {
+            throw new Error("GitHub identity binding is stale (run, revision, or ownerEpoch mismatch).");
+          }
+          if (state.githubIdentity !== null && state.githubIdentity !== void 0) {
+            throw new Error("GitHub identity is already pinned on this run and cannot be overwritten.");
+          }
+          state.githubIdentity = {
+            host: request.githubIdentity.host,
+            login: request.githubIdentity.login
+          };
+          break;
+        }
+        case "push.prepare": {
+          if (this.#context.mode !== "owner") {
+            throw new Error("push.prepare is only permitted in owner mode.");
+          }
+          if (state.phase !== "implementation" && state.phase !== "delivered") {
+            throw new Error("Controlled branch push is only permitted during implementation or delivered phase.");
+          }
+          if (state.readiness !== "ready") {
+            throw new Error("Restore readiness before preparing a controlled branch push.");
+          }
+          if (state.pendingPush) {
+            throw new Error("A controlled branch push checkpoint already exists; reconcile it first.");
+          }
+          if (request.operation.type !== "git-push" || request.pendingPush.operationId !== request.operation.id) {
+            throw new Error("push.prepare requires a matching git-push operation and pendingPush checkpoint.");
+          }
+          if (state.operations.length >= 128) {
+            throw new Error("Run operation budget exhausted; no history was discarded.");
+          }
+          for (const op of state.operations) {
+            if (op.type === "git-push" && op.status === "prepared") {
+              op.status = "settled";
+              op.outcome = "not-applied";
+              op.failureReason = null;
+              op.receipt = { target: op.target, intentDigest: op.intentDigest, reference: "cancelled-before-dispatch" };
+            }
+          }
+          if (state.operations.some((operation) => operation.id === request.operation.id || operation.type === request.operation.type && operation.target === request.operation.target && (operation.status !== "settled" || operation.outcome === "applied" && operation.intentDigest === request.operation.intentDigest))) {
+            throw new Error("This operation already exists or requires reconciliation.");
+          }
+          state.operations.push({
+            ...request.operation,
+            status: "prepared",
+            ownerEpoch: state.ownerEpoch,
+            configDigest: state.scopePolicyDigest,
+            inputRevision: state.inputRevision,
+            approvalDigest: state.approvedScope?.digest ?? null,
+            failureReason: null,
+            outcome: null,
+            receipt: null
+          });
+          state.pendingPush = { ...request.pendingPush };
+          break;
+        }
+        case "push.checkpoint": {
+          if (this.#context.mode !== "owner") {
+            throw new Error("push.checkpoint is only permitted in owner mode.");
+          }
+          if (state.phase !== "implementation" && state.phase !== "delivered") {
+            throw new Error("Controlled branch push is only permitted during implementation or delivered phase.");
+          }
+          if (state.readiness !== "ready") {
+            throw new Error("Restore readiness before checkpointing a controlled branch push.");
+          }
+          if (state.pendingPush) {
+            throw new Error("A controlled branch push checkpoint already exists; reconcile it first.");
+          }
+          const targetOp = state.operations.find((op) => op.id === request.pendingPush.operationId);
+          if (!targetOp || targetOp.type !== "git-push" || targetOp.status !== "prepared") {
+            throw new Error("push.checkpoint requires an owned prepared git-push operation.");
+          }
+          state.pendingPush = { ...request.pendingPush };
+          break;
+        }
+        case "push.clear": {
+          if (this.#context.mode !== "owner") {
+            throw new Error("push.clear is only permitted in owner mode.");
+          }
+          if (state.pendingPush) {
+            const pendingOp = state.operations.find((op) => op.id === state.pendingPush.operationId);
+            if (pendingOp && (pendingOp.status === "dispatched" || pendingOp.status === "unknown")) {
+              throw new Error("Cannot clear pendingPush while its git-push operation remains unsettled.");
+            }
+          }
+          state.pendingPush = null;
+          break;
+        }
       }
       state.revision += 1;
       try {
@@ -7676,7 +11900,7 @@ var RunKernel = class _RunKernel {
   }
   async dispose(options) {
     if (options?.clean && this.#context.mode === "owner" && this.#lease && !this.#storageFailed) {
-      await withFileLock3(this.#statePath, async () => {
+      await withFileLock4(this.#statePath, async () => {
         const state = readRunState(this.#statePath);
         if (!state || !state.owner || state.ownerEpoch !== this.#ownerEpoch || !sameBinding(state.owner, this.#binding)) return;
         const hasUnsettled = state.operations.some((op) => op.status === "dispatched" || op.status === "unknown");
@@ -7742,7 +11966,7 @@ function buildWorkflowSteps(profile, meta) {
     id: "delivery-gate",
     label: profile.autoDeliver ? isLegacyV1 ? "Delivery (Pre-Authorized if Scope Unchanged)" : "Auto-Deliver (Unchanged Scope)" : "Gate 2: Delivery Approve",
     kind: profile.autoDeliver ? "auto" : "gate",
-    detail: "Sync base -> Code review -> Push -> 1 PR -> Linear update"
+    detail: meta.linearMode === "disabled" && (meta.projectionVersion ?? 1) >= 3 ? "Sync base -> Code review -> Push -> 1 PR" : "Sync base -> Code review -> Push -> 1 PR -> Linear update"
   });
   if (isLegacyV1) {
     steps.push({ id: "retro", label: "Optional Retro & Workspace Close", kind: "auto", tag: "OPTIONAL", detail: "Optional rule distillation after delivery receipt" });
@@ -7752,7 +11976,7 @@ function buildWorkflowSteps(profile, meta) {
 function buildAlignmentReadModel(doc, profile, meta) {
   const workflowSteps = buildWorkflowSteps(profile, meta);
   const workflowText = [
-    `Tier: ${profile.tier.toUpperCase()} (${profile.tierSource}); Auto-deliver: ${profile.autoDeliver ? "ON" : "OFF"}; Linear: ${meta.linearMode}${meta.issue ? ` (${meta.issue})` : ""}`,
+    `Tier: ${profile.tier.toUpperCase()} (${profile.tierSource}); Auto-deliver: ${profile.autoDeliver ? "ON" : "OFF"}; Linear: ${meta.linearMode}${meta.issue && ((meta.projectionVersion ?? 1) < 3 || meta.linearMode !== "disabled") ? ` (${meta.issue})` : ""}`,
     `Security review: ${profile.reviews.security.enabled ? "ON" : "OFF"} (${profile.reviews.security.reason})`,
     `Performance review: ${profile.reviews.performance.enabled ? "ON" : "OFF"} (${profile.reviews.performance.reason})`,
     ...workflowSteps.map((s) => `- [${s.tag ?? s.kind.toUpperCase()}] ${s.label}: ${s.detail}`)
@@ -7824,6 +12048,30 @@ ${meta.slices.map((s, i) => `${i + 1}. ${s.id}: ${s.behavior} (test: ${s.test})`
       text: doc.risksAndAssumptions.length > 0 ? doc.risksAndAssumptions.map((r) => `- ${r}`).join("\n") : "No extra assumptions recorded."
     }
   ];
+  if (doc.productDesign) {
+    const pd = doc.productDesign;
+    const pdLines = [
+      `Route: ${pd.route}`,
+      ...pd.existingComponents.length > 0 ? [`Existing components: ${pd.existingComponents.join(", ")}`] : [],
+      ...pd.userTasks.length > 0 ? pd.userTasks.map((t) => `User task: ${t}`) : [],
+      ...pd.states.length > 0 ? pd.states.map((s) => `UI state: ${s}`) : [],
+      ...pd.evidence.length > 0 ? pd.evidence.map((e) => `Evidence [${e.basis}] (${e.reference}): ${e.claim}`) : [],
+      ...pd.handoff.length > 0 ? pd.handoff.map((h) => `Handoff: ${h}`) : [],
+      ...pd.prototype ? [
+        `Prototype selected: ${pd.prototype.selectedId}`,
+        `Prototype snapshot: ${pd.prototype.digest}`,
+        `Prototype selection certificate: ${pd.prototype.selectionDigest}`,
+        `Prototype summary: ${pd.prototype.summary}`,
+        "Prototype provenance: real-component isolated prototype from base HEAD (not merged into production branch)."
+      ] : []
+    ];
+    appendixSections.push({
+      sectionId: "product-design",
+      title: "Product & UI Design Alignment",
+      disclosure: "appendix",
+      text: pdLines.join("\n")
+    });
+  }
   const coreText = coreSections.map((s) => `## [${s.sectionId}] ${s.title}
 ${s.text}`).join("\n\n");
   const fullText = [...coreSections, ...appendixSections].map((s) => `## [${s.sectionId}] ${s.title}
@@ -7910,7 +12158,7 @@ function localizeWorkflowStep(step, profile, meta, isZh) {
     case "plan-gate":
       return {
         label: meta.isAmendment ? "\u5BA1\u6279\uFF1A\u8C03\u6574\u8BA1\u5212" : profile.autoDeliver ? "\u5173\u5361 1\uFF1A\u5BA1\u6279\u65B9\u6848\uFF08+\u81EA\u52A8\u4EA4\u4ED8\uFF09" : "\u5173\u5361 1\uFF1A\u5BA1\u6279\u65B9\u6848",
-        detail: meta.issue ? `\u5DF2\u7ED1\u5355 ${meta.issue}` : meta.linearMode === "required" ? "\u5F85\u7ED1\u5B9A/\u65B0\u5EFA Linear \u5355" : "Linear \u53EF\u9009/\u672A\u7ED1\u5355",
+        detail: meta.linearMode === "disabled" ? "\u4EC5 GitHub PR\uFF08\u672A\u542F\u7528 Linear\uFF09" : meta.issue ? `\u5DF2\u7ED1\u5355 ${meta.issue}` : meta.linearMode === "required" ? "\u5F85\u7ED1\u5B9A/\u65B0\u5EFA Linear \u5355" : "Linear \u53EF\u9009/\u672A\u7ED1\u5355",
         badge
       };
     case "implement":
@@ -8099,7 +12347,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
       <span class="badge ${profile.reviews.security.enabled ? "on" : ""}" title="${escapeHtml(profile.reviews.security.reason)}">${isZh ? `\u5B89\u5168\u5BA1\u8BA1\uFF1A${profile.reviews.security.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}`}</span>
       <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}" title="${escapeHtml(profile.reviews.performance.reason)}">${isZh ? `\u6027\u80FD\u5BA1\u8BA1\uFF1A${profile.reviews.performance.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}`}</span>
       <span class="badge ${profile.autoDeliver ? "gate" : ""}">${isZh ? `\u4EA4\u4ED8\u6A21\u5F0F\uFF1A${profile.autoDeliver ? "\u81EA\u52A8\u4EA4\u4ED8\uFF08\u5C0F\u6539\u52A8\u514D\u4E8C\u6B21\u5361\u70B9\uFF09" : "\u9700\u5173\u5361 2 \u786E\u8BA4"}` : `Auto-Deliver: ${profile.autoDeliver ? "ON (bounded small)" : "OFF (Gate 2 required)"}`}</span>
-      <span class="badge">${isZh ? `Linear\uFF1A${meta.issue ? escapeHtml(meta.issue) : meta.linearMode === "required" ? "\u5FC5\u9009\uFF08\u5F85\u7ED1\u5B9A\uFF09" : meta.linearMode === "optional" ? "\u53EF\u9009" : "\u672A\u542F\u7528"}` : `Linear: ${escapeHtml(meta.linearMode)}${meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}`}</span>
+      <span class="badge">${isZh ? `Linear\uFF1A${meta.linearMode === "disabled" ? "\u672A\u542F\u7528" : meta.issue ? escapeHtml(meta.issue) : meta.linearMode === "required" ? "\u5FC5\u9009\uFF08\u5F85\u7ED1\u5B9A\uFF09" : "\u53EF\u9009"}` : `Linear: ${escapeHtml(meta.linearMode)}${meta.linearMode !== "disabled" && meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}`}</span>
       <span class="badge">${isZh ? "\u57FA\u7EBF" : "Base"}: <code>${escapeHtml(meta.baseSha.slice(0, 12))}</code></span>
     </div>
     <p><b>${isZh ? "\u4E00\u53E5\u8BDD\u6982\u89C8\uFF1A" : "TL;DR:"}</b> ${escapeHtml(doc.tldr)}</p>
@@ -8158,6 +12406,20 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     </table>
   </section>
 
+${doc.productDesign ? `  <section>
+    <h2>${isZh ? "\u4EA7\u54C1\u4E0E\u4EA4\u4E92\u5BF9\u9F50\uFF08Product &amp; UI Design\uFF09" : "Product &amp; UI Design Alignment"}</h2>
+    <div class="badges">
+      <span class="badge on">${isZh ? `\u8DEF\u7EBF\uFF1A${escapeHtml(doc.productDesign.route)}` : `Route: ${escapeHtml(doc.productDesign.route)}`}</span>
+      ${doc.productDesign.prototype ? `<span class="badge on">${isZh ? `\u5DF2\u9009\u539F\u578B\u65B9\u6848\uFF1A${escapeHtml(doc.productDesign.prototype.selectedId)}` : `Selected Prototype: ${escapeHtml(doc.productDesign.prototype.selectedId)}`}</span>` : ""}
+    </div>
+    ${doc.productDesign.existingComponents.length > 0 ? `<p><b>${isZh ? "\u590D\u7528\u73B0\u6709\u7EC4\u4EF6" : "Existing Components"}:</b> ${doc.productDesign.existingComponents.map((c) => `<code>${escapeHtml(c)}</code>`).join(", ")}</p>` : ""}
+    ${doc.productDesign.userTasks.length > 0 ? `<p><b>${isZh ? "\u6838\u5FC3\u7528\u6237\u4EFB\u52A1" : "User Tasks"}</b></p><ul>${doc.productDesign.userTasks.map((t) => `<li>${escapeHtml(t)}</li>`).join("")}</ul>` : ""}
+    ${doc.productDesign.states.length > 0 ? `<p><b>${isZh ? "\u5173\u952E\u72B6\u6001\u8986\u76D6" : "UI States"}</b></p><ul>${doc.productDesign.states.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ul>` : ""}
+    ${doc.productDesign.evidence.length > 0 ? `<p><b>${isZh ? "\u4F9D\u636E\u4E0E\u5047\u8BBE\u5206\u7C7B" : "Evidence &amp; Assumptions"}</b></p><table><tr><th>${isZh ? "\u6765\u6E90" : "Basis"}</th><th>${isZh ? "\u5F15\u7528" : "Reference"}</th><th>${isZh ? "\u7ED3\u8BBA" : "Claim"}</th></tr>${doc.productDesign.evidence.map((e) => `<tr><td><code>${escapeHtml(e.basis)}</code></td><td><code>${escapeHtml(e.reference)}</code></td><td>${escapeHtml(e.claim)}</td></tr>`).join("")}</table>` : ""}
+    ${doc.productDesign.handoff.length > 0 ? `<p><b>${isZh ? "\u5DE5\u7A0B\u4EA4\u4ED8\u8981\u70B9" : "Handoff Notes"}</b></p><ul>${doc.productDesign.handoff.map((h) => `<li>${escapeHtml(h)}</li>`).join("")}</ul>` : ""}
+    ${doc.productDesign.prototype ? `<p><b>${isZh ? "\u539F\u751F\u9A8C\u8BC1\u539F\u578B\u51ED\u8BC1" : "Native Verified Prototype Record"}</b> <span class="muted">(${isZh ? "\u57FA\u4E8E\u57FA\u7EBF HEAD \u7684\u72EC\u7ACB\u771F\u5B9E\u7EC4\u4EF6\u539F\u578B\uFF0C\u672A\u5408\u5165\u751F\u4EA7\u5206\u652F" : "real-component isolated prototype from base HEAD, not merged"})</span></p><ul><li><b>${isZh ? "\u9009\u5B9A\u65B9\u6848" : "Selected Variant"}:</b> <code>${escapeHtml(doc.productDesign.prototype.selectedId)}</code></li><li><b>${isZh ? "\u6458\u8981" : "Summary"}:</b> ${escapeHtml(doc.productDesign.prototype.summary)}</li><li><b>${isZh ? "\u5FEB\u7167\u6307\u7EB9" : "Snapshot"}:</b> <code>${escapeHtml(doc.productDesign.prototype.digest)}</code></li><li><b>${isZh ? "\u9009\u578B\u8BC1\u4E66" : "Selection Certificate"}:</b> <code>${escapeHtml(doc.productDesign.prototype.selectionDigest)}</code></li></ul>` : ""}
+  </section>
+` : ""}
   <section>
     <h2>${isZh ? "7. \u5173\u952E\u51B3\u7B56\u4E0E\u98CE\u9669\u5047\u8BBE\uFF08\u9644\u5F55\uFF09" : "7. Decision Ledger &amp; Risks (Appendix)"}</h2>
     <details>
@@ -8236,6 +12498,16 @@ function recoveryReceipt(projection) {
   if (projection.unknownOperations > 0) facts.push(`${projection.unknownOperations} effect(s) of unknown outcome`);
   if (projection.openBoundaries.length > 0) facts.push(`open boundaries: ${projection.openBoundaries.join(", ")}`);
   if (projection.planSlices > 0) facts.push(`${projection.planSlices} planned slice(s)`);
+  if (projection.view?.githubIdentity) {
+    facts.push(`github ${projection.view.githubIdentity.login}@${projection.view.githubIdentity.host}`);
+  } else if (projection.view?.project?.config.github?.repository) {
+    facts.push("github unbound");
+  }
+  if (projection.view?.prototype) {
+    const p = projection.view.prototype;
+    const refPart = p.selectedId && p.snapshotDigest ? ` (${p.selectedId} @ ${p.snapshotDigest.slice(0, 12)})` : "";
+    facts.push(`prototype ${p.status}${p.hasProcess ? " [process]" : ""}${refPart}`);
+  }
   return facts.join("; ");
 }
 var COMMAND_DESCRIPTIONS = {
@@ -8266,21 +12538,21 @@ function defaultUiFromHost(host) {
 }
 function resolveContainedWorktreePath(worktree, candidatePath, baseDir) {
   try {
-    const root = realpathSync3(resolve4(worktree));
-    const base = baseDir ? realpathSync3(resolve4(worktree, baseDir)) : root;
-    if (base !== root && !base.startsWith(root + sep3)) return null;
-    const target = resolve4(base, candidatePath);
-    if (target !== root && !target.startsWith(root + sep3)) return null;
+    const root = realpathSync4(resolve6(worktree));
+    const base = baseDir ? realpathSync4(resolve6(worktree, baseDir)) : root;
+    if (base !== root && !base.startsWith(root + sep4)) return null;
+    const target = resolve6(base, candidatePath);
+    if (target !== root && !target.startsWith(root + sep4)) return null;
     let probe = target;
-    while (probe !== root && probe !== dirname4(probe)) {
+    while (probe !== root && probe !== dirname5(probe)) {
       try {
-        lstatSync2(probe);
-        const real = realpathSync3(probe);
-        if (real !== root && !real.startsWith(root + sep3)) return null;
+        lstatSync3(probe);
+        const real = realpathSync4(probe);
+        if (real !== root && !real.startsWith(root + sep4)) return null;
         break;
       } catch (err) {
         if (err !== null && typeof err === "object" && "code" in err && err.code === "ENOENT") {
-          probe = dirname4(probe);
+          probe = dirname5(probe);
           continue;
         }
         return null;
@@ -8312,6 +12584,7 @@ function createFlowRuntime(host) {
     unavailable: null,
     disposed: false,
     lifecycleEpoch: 0,
+    prototypeEpoch: 0,
     needsRecoveryBrief: false,
     activeWriteToolsInFlight: /* @__PURE__ */ new Set(),
     activeAsyncWriteJobs: /* @__PURE__ */ new Set(),
@@ -8321,6 +12594,7 @@ function createFlowRuntime(host) {
     wrapUpPersist: null,
     backgroundColdRead: null,
     gateInFlight: null,
+    prototypeInFlight: null,
     isMainAgent: () => host.agentKind ? host.agentKind() === "main" : true,
     deny: (reason) => ({
       allow: false,
@@ -8351,19 +12625,21 @@ function createFlowRuntime(host) {
       if (result.exitCode !== 0) throw new Error(`cannot read HEAD in ${worktree}: ${result.stderr.toString().slice(-300)}`);
       return result.stdout.toString().trim();
     },
-    gitText: async (worktree, command) => {
-      const result = Bun.spawn(["git", "-C", worktree, "--no-optional-locks", "-c", "core.fsmonitor=false", ...command], {
-        stdout: "pipe",
-        stderr: "pipe",
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" }
+    gitText: async (worktree, command, options) => {
+      const view = activeKernel(rt)?.inspect();
+      const proj = view?.project?.config ?? (view ? readProject(view.commonDir)?.config : void 0);
+      const isNetwork = command[0] === "fetch" || command[0] === "ls-remote" || command[0] === "push";
+      const args = isNetwork ? command : ["--no-optional-locks", "-c", "core.fsmonitor=false", ...command];
+      const res = await runGitCommand(worktree, args, {
+        identity: options?.identity !== void 0 ? options.identity : view?.githubIdentity ?? null,
+        repository: options?.repository ?? proj?.github?.repository,
+        host: options?.host ?? proj?.github?.host,
+        remote: options?.remote ?? view?.git.remote
       });
-      const [stdout, , code] = await Promise.all([
-        new Response(result.stdout).text(),
-        new Response(result.stderr).text(),
-        result.exited
-      ]);
-      if (code !== 0) throw new Error(`git ${command[0]} failed in ${worktree}`);
-      return stdout;
+      if (res.code !== 0) {
+        throw new Error(res.stderr.trim() || `git ${command[0]} failed in ${worktree}`);
+      }
+      return res.stdout;
     },
     ensurePack: async (commonDir, expectedMethodDigest) => {
       if (expectedMethodDigest) {
@@ -8389,8 +12665,8 @@ function createFlowRuntime(host) {
         const located = locateRun(loc);
         rt.subagentInFeatFlow = located !== null;
         if (located) {
-          rt.subagentRunDir = join5(located.repo.commonDir, "omp-feat-flow", "runs", located.runId);
-          const state = readRunState(join5(rt.subagentRunDir, "state.json"));
+          rt.subagentRunDir = join6(located.repo.commonDir, "omp-feat-flow", "runs", located.runId);
+          const state = readRunState(join6(rt.subagentRunDir, "state.json"));
           rt.subagentRunPhase = state?.phase ?? null;
           rt.subagentRunReadiness = state?.readiness ?? null;
         } else {
@@ -8511,9 +12787,9 @@ function createFlowRuntime(host) {
       const cached = rt.cachedReadModels.get(cand.digest);
       if (cached) return cached;
       const docPath = view.pendingAmendment?.candidate.digest === cand.digest ? view.pendingAmendment.alignmentDocPath : view.alignmentDocPath;
-      if (!docPath || !existsSync4(docPath)) return void 0;
+      if (!docPath || !existsSync6(docPath)) return void 0;
       try {
-        const parsed = JSON.parse(readFileSync4(docPath, "utf8"));
+        const parsed = JSON.parse(readFileSync5(docPath, "utf8"));
         if (!parsed.doc || !parsed.profile || !parsed.meta) return void 0;
         const expectedPendingDigest = view.pendingAmendment?.candidate.digest === cand.digest ? view.pendingAmendment.readModelDigest : void 0;
         const matchesExpected = (digest2) => (!parsed.readModelDigest || parsed.readModelDigest === digest2) && (!expectedPendingDigest || expectedPendingDigest === digest2);
@@ -8523,10 +12799,12 @@ function createFlowRuntime(host) {
           return rebuilt;
         }
         if (parsed.meta.projectionVersion === void 0) {
-          const legacyV1 = buildAlignmentReadModel(parsed.doc, parsed.profile, { ...parsed.meta, projectionVersion: 1 });
-          if (matchesExpected(legacyV1.digest)) {
-            rt.cachedReadModels.set(cand.digest, legacyV1);
-            return legacyV1;
+          for (const legacyVersion of [1, 2]) {
+            const legacy = buildAlignmentReadModel(parsed.doc, parsed.profile, { ...parsed.meta, projectionVersion: legacyVersion });
+            if (matchesExpected(legacy.digest)) {
+              rt.cachedReadModels.set(cand.digest, legacy);
+              return legacy;
+            }
           }
         }
         return void 0;
@@ -8544,7 +12822,7 @@ function createFlowRuntime(host) {
           return "";
         }
       };
-      const listMarkdown = (directory) => existsSync4(directory) ? readdirSync(directory).filter((name) => name.endsWith(".md")).sort().slice(0, 40) : [];
+      const listMarkdown = (directory) => existsSync6(directory) ? readdirSync(directory).filter((name) => name.endsWith(".md")).sort().slice(0, 40) : [];
       const standards = (await readContained("CODING_STANDARDS.md")).slice(0, 8e3);
       const standardsBlock = standards.trim() ? `Standards:
 ${standards}
@@ -8554,11 +12832,11 @@ ${standards}
         const blocks = [];
         for (const entry of entryPaths) {
           const safeTarget = resolveContainedWorktreePath(worktree, entry);
-          if (!safeTarget || !existsSync4(safeTarget)) continue;
+          if (!safeTarget || !existsSync6(safeTarget)) continue;
           const entryStat = await statPath(safeTarget);
           if (entryStat.isDirectory()) {
             const names = listMarkdown(safeTarget);
-            const readme = (await readContained(join5(entry, "README.md"))).slice(0, 4e3);
+            const readme = (await readContained(join6(entry, "README.md"))).slice(0, 4e3);
             if (names.length > 0) blocks.push(`Directory ${entry} \u2014 markdown files: ${names.join(", ")}${readme.trim() ? `
 ${readme}` : ""}`);
           } else {
@@ -8577,8 +12855,8 @@ For any directory listed above (or paths in GLOSSARY-MAP.md), use your read tool
         return standardsBlock.trim() ? standardsBlock : "";
       }
       const glossary = (await readContained("GLOSSARY.md")).slice(0, 8e3);
-      const adrDir = resolveContainedWorktreePath(worktree, join5("docs", "adr"));
-      const adrs = adrDir && existsSync4(adrDir) ? listMarkdown(adrDir) : [];
+      const adrDir = resolveContainedWorktreePath(worktree, join6("docs", "adr"));
+      const adrs = adrDir && existsSync6(adrDir) ? listMarkdown(adrDir) : [];
       const standardsText = [await readContained("CODING_STANDARDS.md"), await readContained("CONTRIBUTING.md")].find((text) => text.trim())?.slice(0, 8e3) ?? "";
       if (!glossary && adrs.length === 0 && !standardsText) return "";
       return `Project vocabulary:
@@ -8597,7 +12875,7 @@ ${standardsText}
       for (const f of declaredFiles) {
         const norm = f.replace(/^\.\//, "");
         declared.add(norm);
-        if (sub && !norm.startsWith(`${sub}/`) && !existsSync4(join5(view.worktree, norm)) && existsSync4(join5(view.worktree, sub, norm))) {
+        if (sub && !norm.startsWith(`${sub}/`) && !existsSync6(join6(view.worktree, norm)) && existsSync6(join6(view.worktree, sub, norm))) {
           declared.add(`${sub}/${norm}`);
         }
       }
@@ -8611,7 +12889,7 @@ function activeKernel(rt) {
   return rt.live?.kernel ?? rt.observed?.kernel ?? null;
 }
 function isActionLockHeld(view) {
-  return isFileLockHeld2(join5(view.commonDir, "omp-feat-flow", "runs", view.runId, "action"));
+  return isFileLockHeld2(join6(view.commonDir, "omp-feat-flow", "runs", view.runId, "action"));
 }
 async function withDeliveryOrSyncLock(rt, options, fn) {
   if (!options.skipInFlightGuard && rt.deliveryOrSyncInFlight) {
@@ -8620,14 +12898,14 @@ async function withDeliveryOrSyncLock(rt, options, fn) {
   let actionLease = null;
   const lockView = options.holdWriteLock && !options.skipFileActionLock ? activeKernel(rt)?.inspect() ?? null : null;
   if (lockView) {
-    actionLease = tryAcquireFileLock2(join5(lockView.commonDir, "omp-feat-flow", "runs", lockView.runId, "action"));
+    actionLease = tryAcquireFileLock2(join6(lockView.commonDir, "omp-feat-flow", "runs", lockView.runId, "action"));
     if (!actionLease) {
       throw new Error("\u53E6\u4E00\u4E2A\u4F1A\u8BDD\u6B63\u5728\u6267\u884C /feat-flow-sync \u6216 /feat-flow-finish\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002");
     }
   }
   let releaseLock;
-  const lockPromise = options.skipInFlightGuard ? null : new Promise((resolve8) => {
-    releaseLock = resolve8;
+  const lockPromise = options.skipInFlightGuard ? null : new Promise((resolve9) => {
+    releaseLock = resolve9;
   });
   if (lockPromise) rt.deliveryOrSyncInFlight = lockPromise;
   const prevWriteLock = rt.syncOrFinishHoldingLock;
@@ -8640,6 +12918,93 @@ async function withDeliveryOrSyncLock(rt, options, fn) {
     if (lockPromise && rt.deliveryOrSyncInFlight === lockPromise) rt.deliveryOrSyncInFlight = null;
     if (lockPromise) releaseLock();
   }
+}
+async function ensureGithubIdentity(rt, options) {
+  if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+  const kernel = rt.live.kernel;
+  const view = kernel.inspect();
+  if (view.githubIdentity) {
+    return { host: view.githubIdentity.host, login: view.githubIdentity.login };
+  }
+  const remoteSummary = await inspectGitRemoteTarget(view.worktree, view.git.remote);
+  if (remoteSummary.kind === "local" && (!options.requireForGithubApi || Boolean(rt.host.deliveryPorts))) {
+    return null;
+  }
+  if (kernel.mode !== "owner") {
+    throw new Error(
+      `Legacy run ${view.runId} has no pinned GitHub identity; run /feat-flow-start in the owner session first to verify and bind a GitHub account.`
+    );
+  }
+  const proj = view.project?.config ?? readProject(view.commonDir)?.config;
+  const repository = remoteSummary.kind === "remote" ? remoteSummary.repository : view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
+  if (remoteSummary.kind === "remote" && proj?.github?.repository && proj.github.repository.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
+    throw new Error(
+      `Remote '${view.git.remote}' repository '${remoteSummary.repository}' does not match project repository '${proj.github.repository}'.`
+    );
+  }
+  if (!repository) {
+    throw new Error("GitHub repository is not configured for this run; run /feat-flow-start config project.");
+  }
+  const canonicalHost = remoteSummary.kind === "remote" ? remoteSummary.host : await resolveGhHost(proj?.github?.host);
+  if (remoteSummary.kind === "remote" && proj?.github?.host) {
+    const configuredHost = await resolveGhHost(proj.github.host);
+    if (configuredHost !== remoteSummary.host) {
+      throw new Error(
+        `Remote '${view.git.remote}' host '${remoteSummary.host}' does not match configured host '${configuredHost}'.`
+      );
+    }
+  }
+  const ui = defaultUiFromHost(rt.host);
+  if (!ui.hasUI) {
+    throw new Error(
+      `Legacy run ${view.runId} has no pinned GitHub identity for ${repository} (${canonicalHost}); run /feat-flow-start interactively as owner to select and bind one.`
+    );
+  }
+  const accounts = await listGithubAccounts(canonicalHost);
+  if (accounts.length === 0) {
+    throw new Error(`No registered gh accounts found for ${canonicalHost}. Run gh auth login -h ${canonicalHost} first.`);
+  }
+  const recommended = proj?.github?.account;
+  const orderedAccounts = recommended ? [
+    ...accounts.filter((a) => a.login.toLowerCase() === recommended.toLowerCase()),
+    ...accounts.filter((a) => a.login.toLowerCase() !== recommended.toLowerCase())
+  ] : accounts;
+  let selectedLogin;
+  if (orderedAccounts.length === 1) {
+    selectedLogin = orderedAccounts[0].login;
+  } else {
+    const picked = await ui.select(
+      `\u9009\u62E9\u7ED1\u5B9A\u5230\u6B64 run (${view.runId} \xB7 ${repository} @ ${canonicalHost}) \u7684 GitHub \u8D26\u53F7`,
+      orderedAccounts.map((a) => a.login)
+    );
+    if (!picked) throw new Error("Cancelled: GitHub identity selection was cancelled.");
+    selectedLogin = picked;
+  }
+  const candidateIdentity = { host: canonicalHost, login: selectedLogin };
+  await verifyGithubIdentity(candidateIdentity, repository, "write");
+  const confirmed = await ui.confirm(
+    "\u786E\u8BA4\u7ED1\u5B9A GitHub \u6267\u884C\u8D26\u53F7",
+    `\u5C06\u4E3A run ${view.runId} \u6C38\u4E45\u7ED1\u5B9A\u4EE5\u4E0B GitHub \u8D26\u53F7\uFF08\u7ED1\u5B9A\u540E\u4E0D\u53EF\u66F4\u6539\uFF09\uFF1A
+\u8D26\u53F7\uFF1A${selectedLogin}
+Host\uFF1A${canonicalHost}
+\u4ED3\u5E93\uFF1A${repository}
+\u6743\u9650\uFF1AGitHub API write permission verified\uFF08\u4EC5\u6821\u9A8C\u5199\u5165\u6743\u9650\uFF0C\u672A\u6267\u884C git push\uFF09`
+  );
+  if (!confirmed) throw new Error("Cancelled: GitHub identity binding was not confirmed.");
+  const latest = kernel.inspect();
+  if (latest.githubIdentity) {
+    return { host: latest.githubIdentity.host, login: latest.githubIdentity.login };
+  }
+  await kernel.apply({
+    kind: "githubIdentity.bind",
+    source: "native-ui",
+    runId: latest.runId,
+    expectedRevision: latest.revision,
+    ownerEpoch: latest.ownerEpoch,
+    githubIdentity: candidateIdentity
+  }, rt.live.binding);
+  rt.host.notify(`\u5DF2\u4E3A run ${latest.runId} \u7ED1\u5B9A GitHub \u8D26\u53F7 ${selectedLogin} @ ${canonicalHost}\u3002`);
+  return { host: candidateIdentity.host, login: candidateIdentity.login };
 }
 
 // src/admission.ts
@@ -8869,7 +13234,11 @@ function isAllowedMcpBashWrapper(cmd, rt, view) {
   if (ENV_ASSIGN_RE.test(head) || !STRICT_MCP_TOOL_HEAD_RE.test(head)) return false;
   const isReadOnly = rt.host.isReadOnlyMcpTool?.(head) === true;
   let isDeliveredLinear = false;
-  if (!isReadOnly && view.phase === "delivered" && !view.pendingGate && view.readiness === "ready" && Boolean(view.issue) && rt.host.hasLinearMcp?.() === true && (head === "mcp__linear_save_comment" || head === "mcp__linear_save_issue")) {
+  const linearPendingInDisabled = Boolean(
+    view.issue && ((view.deliveryReceipt?.pendingLinearFollowUps?.length ?? 0) > 0 || view.deliveryReceipt?.steps.linearState !== "settled" || view.deliveryReceipt?.steps.linearComment !== "settled")
+  );
+  const linearAllowedForDelivered = effectiveLinearMode(view.project?.config) !== "disabled" || linearPendingInDisabled;
+  if (!isReadOnly && view.phase === "delivered" && !view.pendingGate && view.readiness === "ready" && Boolean(view.issue) && linearAllowedForDelivered && rt.host.hasLinearMcp?.() === true && (head === "mcp__linear_save_comment" || head === "mcp__linear_save_issue")) {
     const parsedArgs = parseLinearCliFlagsToInput(first.slice(1));
     isDeliveredLinear = parsedArgs !== null && isAllowedPostDeliveryLinearCall(head, parsedArgs, view.issue, view.issueId);
   }
@@ -8986,7 +13355,6 @@ function isAllowedPostDeliveryLinearCall(toolName, input, boundIdentifier, bound
   }
   return false;
 }
-var ALLOWED_FEATURE_PUSH_FLAGS = { "-u": true, "--set-upstream": true, "-v": true, "--verbose": true, "-q": true, "--quiet": true, "--porcelain": true, "-n": true, "--dry-run": true, "--atomic": true };
 var GH_PR_READ_ONLY_SUBCOMMANDS = { list: true, ls: true, view: true, diff: true, status: true, checks: true };
 var MUTATING_HTTP_METHODS = { POST: true, PUT: true, PATCH: true, DELETE: true };
 var BLOCKED_GIT_REMOTE_SUBCOMMANDS = { add: true, "set-url": true, rename: true, remove: true, rm: true };
@@ -9097,7 +13465,7 @@ var IONICE_VALUE_FLAGS = { "-c": true, "--class": true, "-n": true, "--classdata
 var STDBUF_VALUE_FLAGS = { "-i": true, "--input": true, "-o": true, "--output": true, "-e": true, "--error": true };
 var WATCH_VALUE_FLAGS = { "-n": true, "--interval": true, "-d": true, "--differences": true };
 var WATCH_BOOL_FLAGS = { "-b": true, "--beep": true, "-c": true, "--color": true, "-e": true, "--errexit": true, "-g": true, "--chgexit": true, "-p": true, "--precise": true, "-t": true, "--no-title": true, "-x": true, "--exec": true };
-var DELIVERED_GH_API_TARGET_RE = /(?:^|\/)(?:pulls|git\/refs|merges|merge-updates|graphql)(?:[/?#]|$)/i;
+var DELIVERED_GH_API_TARGET_RE = /(?:^|\/)(?:pulls|git\/|merges|merge-updates|contents|branches|tags|releases|graphql)(?:[/?#]|$)/i;
 var SHELL_GROUPING_HEADS = {
   "{": true,
   "}": true,
@@ -9118,7 +13486,7 @@ var SHELL_GROUPING_HEADS = {
   esac: true
 };
 var ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-var DANGEROUS_ENV_ASSIGN_RE = /^(?:GIT_(?:[A-Z0-9_]*(?:EDITOR|PAGER|DIFF|SSH_COMMAND|CONFIG)[A-Z0-9_]*|SSH|EXEC_PATH|TEMPLATE_DIR|ASKPASS)|SSH_ASKPASS|EDITOR|VISUAL|PAGER|BASH_ENV)=/i;
+var DANGEROUS_ENV_ASSIGN_RE = /^(?:GIT_(?:[A-Z0-9_]*(?:EDITOR|PAGER|DIFF|SSH_COMMAND|CONFIG|CREDENTIAL)[A-Z0-9_]*|SSH|EXEC_PATH|TEMPLATE_DIR|ASKPASS)|GH_(?:TOKEN|HOST|REPO|ENTERPRISE_TOKEN)|GITHUB_(?:TOKEN|ENTERPRISE_TOKEN)|SSH_ASKPASS|EDITOR|VISUAL|PAGER|BASH_ENV)=/i;
 var SAFE_GIT_EDITOR_ASSIGN_RE = /^GIT_EDITOR=(?:true|:)$/i;
 var isDangerousEnvAssign = (tok) => DANGEROUS_ENV_ASSIGN_RE.test(tok) && !SAFE_GIT_EDITOR_ASSIGN_RE.test(tok);
 var GIT_CONFIG_VALUE_FLAGS = { "-f": true, "--file": true, "--blob": true, "--type": true };
@@ -9173,69 +13541,96 @@ var GH_READ_ONLY_FAMILY_SUBCOMMANDS = {
   cache: { list: true },
   secret: { list: true },
   variable: { list: true },
-  auth: { status: true, token: true }
+  auth: { status: true }
+};
+var ALLOWED_GIT_SUBCOMMANDS = {
+  add: true,
+  am: true,
+  apply: true,
+  bisect: true,
+  blame: true,
+  branch: true,
+  "cat-file": true,
+  "check-attr": true,
+  "check-ignore": true,
+  "check-mailmap": true,
+  "check-ref-format": true,
+  checkout: true,
+  cherry: true,
+  "cherry-pick": true,
+  clean: true,
+  column: true,
+  commit: true,
+  "commit-tree": true,
+  "count-objects": true,
+  describe: true,
+  diff: true,
+  "diff-files": true,
+  "diff-index": true,
+  "diff-tree": true,
+  fetch: true,
+  "fmt-merge-msg": true,
+  "for-each-ref": true,
+  "format-patch": true,
+  fsck: true,
+  gc: true,
+  grep: true,
+  "hash-object": true,
+  help: true,
+  init: true,
+  "interpret-trailers": true,
+  log: true,
+  "ls-files": true,
+  "ls-remote": true,
+  "ls-tree": true,
+  merge: true,
+  "merge-base": true,
+  mktree: true,
+  mktag: true,
+  mv: true,
+  "name-rev": true,
+  notes: true,
+  "pack-refs": true,
+  prune: true,
+  pull: true,
+  "range-diff": true,
+  "read-tree": true,
+  rebase: true,
+  reflog: true,
+  repack: true,
+  replace: true,
+  rerere: true,
+  reset: true,
+  restore: true,
+  "rev-list": true,
+  "rev-parse": true,
+  revert: true,
+  rm: true,
+  shortlog: true,
+  show: true,
+  "show-ref": true,
+  "sparse-checkout": true,
+  stash: true,
+  status: true,
+  stripspace: true,
+  switch: true,
+  "symbolic-ref": true,
+  tag: true,
+  "update-index": true,
+  "update-ref": true,
+  var: true,
+  "verify-commit": true,
+  "verify-pack": true,
+  "verify-tag": true,
+  version: true,
+  whatchanged: true,
+  worktree: true,
+  "write-tree": true
 };
 function commandBase(raw) {
   const lower = raw.toLowerCase();
-  return lower.includes("/") ? lower.slice(lower.lastIndexOf("/") + 1) : lower;
-}
-function hasNestedGitRepo(worktree, targetDir) {
-  try {
-    const root = realpathSync4(resolve5(worktree));
-    let probe = realpathSync4(resolve5(targetDir));
-    while (probe !== root && probe !== dirname5(probe)) {
-      if (existsSync5(join6(probe, ".git"))) return true;
-      probe = dirname5(probe);
-    }
-  } catch {
-    return true;
-  }
-  return false;
-}
-function isAllowedSingleFeaturePushSegment(tokens, allowed) {
-  if (!allowed || !allowed.branch || !allowed.remote) return false;
-  if (allowed.branch === allowed.prBase || allowed.branch === "main" || allowed.branch === "master" || allowed.branch === "HEAD") {
-    return false;
-  }
-  if (tokens.length === 0 || commandBase(tokens[0]) !== "git") return false;
-  let i = 1;
-  while (i < tokens.length) {
-    const t = tokens[i];
-    if (t === "-C") {
-      const dir = tokens[i + 1];
-      if (!dir) return false;
-      const contained = resolveContainedWorktreePath(allowed.worktree, dir, allowed.writeBaseDir);
-      if (!contained || hasNestedGitRepo(allowed.worktree, contained)) return false;
-      i += 2;
-      continue;
-    }
-    if (t.startsWith("-")) return false;
-    break;
-  }
-  const sub = tokens[i]?.toLowerCase();
-  if (sub !== "push") return false;
-  const positionals = [];
-  for (let j = i + 1; j < tokens.length; j += 1) {
-    const arg = tokens[j];
-    if (arg === "--" || arg.startsWith("-")) {
-      if (ALLOWED_FEATURE_PUSH_FLAGS[arg] !== true) return false;
-      continue;
-    }
-    positionals.push(arg);
-  }
-  if (positionals.length !== 2) return false;
-  const [remote, refspec] = positionals;
-  if (remote !== allowed.remote) return false;
-  const branch = allowed.branch;
-  const allowedRefspecs = /* @__PURE__ */ new Set([
-    branch,
-    `refs/heads/${branch}`,
-    `HEAD:${branch}`,
-    `HEAD:refs/heads/${branch}`,
-    `${branch}:${branch}`,
-    `${branch}:refs/heads/${branch}`
-  ]);
-  return allowedRefspecs.has(refspec);
+  const slash = lower.lastIndexOf("/");
+  return slash >= 0 ? lower.slice(slash + 1) : lower;
 }
 function segmentHasDisallowedGitOrGhMutation(tokens, depth = 0, mode = "full") {
   if (tokens.length === 0) return false;
@@ -9249,7 +13644,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens, depth = 0, mode = "full") {
     const wrapper = commandBase(tokens[idx]);
     if (wrapper === "eval") {
       const script = tokens.slice(idx + 1).join(" ").replace(/["'`\\]/g, "");
-      if (hintRe.test(script) || isRemoteGitOrGhCommand(script, void 0, depth + 1, mode)) return true;
+      if (hintRe.test(script) || isRemoteGitOrGhCommand(script, depth + 1, mode)) return true;
     } else if (wrapper === "sh" || wrapper === "bash" || wrapper === "zsh" || wrapper === "dash" || wrapper === "ksh") {
       const args = tokens.slice(idx + 1);
       let script;
@@ -9269,7 +13664,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens, depth = 0, mode = "full") {
         }
       }
       if (script !== void 0) {
-        if (!script || isRemoteGitOrGhCommand(script, void 0, depth + 1, mode)) return true;
+        if (!script || isRemoteGitOrGhCommand(script, depth + 1, mode)) return true;
       } else {
         const restText = args.join(" ").replace(/["'`\\]/g, "");
         if (hintRe.test(restText)) return true;
@@ -9278,7 +13673,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens, depth = 0, mode = "full") {
     if (wrapper === "coproc") {
       const coprocArgs = tokens.slice(idx + 1);
       const coprocText = coprocArgs.join(" ");
-      if (hintRe.test(coprocText.replace(/["'`\\]/g, "")) || isRemoteGitOrGhCommand(coprocText, void 0, depth + 1, mode)) {
+      if (hintRe.test(coprocText.replace(/["'`\\]/g, "")) || isRemoteGitOrGhCommand(coprocText, depth + 1, mode)) {
         return true;
       }
       idx += 1;
@@ -9422,7 +13817,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens, depth = 0, mode = "full") {
     if (wrapper === "watch") {
       const watchArgs = tokens.slice(idx).join(" ");
       const restText = watchArgs.replace(/["'`\\]/g, "");
-      if (hintRe.test(restText) || isRemoteGitOrGhCommand(watchArgs, void 0, depth + 1, mode)) return true;
+      if (hintRe.test(restText) || isRemoteGitOrGhCommand(watchArgs, depth + 1, mode)) return true;
     }
     if (wrapper === "xargs") {
       const tailHead = commandBase(tokens[idx] ?? "");
@@ -9462,6 +13857,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens, depth = 0, mode = "full") {
         j += 2;
         continue;
       }
+      if (t === "--exec-path" || t.startsWith("--exec-path=")) return true;
       if (t.startsWith("-")) {
         j += 1;
         continue;
@@ -9471,6 +13867,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens, depth = 0, mode = "full") {
       if (sub === "remote") {
         const remoteSub = tokens.slice(j + 1).find((a) => !a.startsWith("-"))?.toLowerCase() ?? "";
         if (remoteSub && (hasDynamicToken(remoteSub) || BLOCKED_GIT_REMOTE_SUBCOMMANDS[remoteSub] === true)) return true;
+        break;
       }
       if (sub === "config") {
         const cfgSlice = tokens.slice(j + 1);
@@ -9488,10 +13885,16 @@ function segmentHasDisallowedGitOrGhMutation(tokens, depth = 0, mode = "full") {
         const hasWriteFlag = cfgSlice.some((a) => a === "--add" || a === "--set" || a === "--replace-all" || a === "--unset" || a === "--unset-all" || a === "--rename-section" || a === "--remove-section" || a === "--edit" || a === "-e") || nonFlags[0] === "edit";
         const readOnly = !hasWriteFlag && (cfgSlice.some((a) => a === "--get" || a === "--get-all" || a === "--get-regexp" || a === "--list" || a === "-l") || nonFlags.length <= 1 || nonFlags[0] === "get" || nonFlags[0] === "list");
         if (!readOnly) {
+          if (cfgSlice.some((a) => a === "--global" || a === "--system")) return true;
           const key = (nonFlags[0] === "set" || nonFlags[0] === "unset" ? nonFlags[1] : nonFlags[0])?.toLowerCase() ?? "";
           if (GIT_SAFE_CONFIG_KEYS[key] !== true) return true;
         }
+        break;
       }
+      if ((sub === "fetch" || sub === "pull" || sub === "ls-remote") && tokens.slice(j + 1).some((a) => a === "--upload-pack" || a.startsWith("--upload-pack="))) {
+        return true;
+      }
+      if (ALLOWED_GIT_SUBCOMMANDS[sub] !== true) return true;
       break;
     }
     return false;
@@ -9604,6 +14007,10 @@ function segmentHasDisallowedGitOrGhMutation(tokens, depth = 0, mode = "full") {
       if (subCmd === "repo") {
         const repoSub = pos[1] ?? "";
         return !repoSub || hasDynamicToken(repoSub) || DELIVERED_SAFE_GH_REPO_SUBS[repoSub] !== true;
+      }
+      if (subCmd === "auth") {
+        const authSub = pos[1] ?? "";
+        return !authSub || hasDynamicToken(authSub) || authSub !== "status";
       }
       return false;
     }
@@ -9817,7 +14224,7 @@ function splitShellSegmentsAndSubstitutions(raw) {
   pushSeg(false);
   return { unextractable: false, unquotedBacktick, segments, substitutions };
 }
-function isRemoteGitOrGhCommand(cmd, allowedFeaturePush, depth = 0, mode = "full") {
+function isRemoteGitOrGhCommand(cmd, depth = 0, mode = "full") {
   if (depth >= 3) return true;
   if (mode === "full" && /api\.linear\.app\/graphql/i.test(cmd)) return true;
   const split = splitShellSegmentsAndSubstitutions(cmd);
@@ -9826,9 +14233,6 @@ function isRemoteGitOrGhCommand(cmd, allowedFeaturePush, depth = 0, mode = "full
       return DELIVERED_REMOTE_HINT_RE.test(cmd) || split.unquotedBacktick;
     }
     return REMOTE_MUTATION_HINT_RE.test(cmd) || split.unquotedBacktick || /\b(?:git\b[^;&|\n]*(?:push|send-pack|remote|config|\$)|gh\b)/i.test(cmd);
-  }
-  if (mode === "full" && depth === 0 && split.segments.length === 1 && isAllowedSingleFeaturePushSegment(split.segments[0].tokens, allowedFeaturePush)) {
-    return false;
   }
   for (const seg of split.segments) {
     if (seg.pipedFromPrev) {
@@ -9845,7 +14249,7 @@ function isRemoteGitOrGhCommand(cmd, allowedFeaturePush, depth = 0, mode = "full
     if (segmentHasDisallowedGitOrGhMutation(seg.tokens, depth, mode)) return true;
   }
   for (const sub of split.substitutions) {
-    if (isRemoteGitOrGhCommand(sub, void 0, depth + 1, mode)) return true;
+    if (isRemoteGitOrGhCommand(sub, depth + 1, mode)) return true;
   }
   return false;
 }
@@ -9885,13 +14289,13 @@ function admitToolCall(rt, call) {
       return rt.deny("subagent-read-only");
     }
     if (rt.subagentRunPhase === "delivered" && rt.subagentRunReadiness === "ready") {
-      if (rt.subagentRunDir && isFileLockHeld3(join6(rt.subagentRunDir, "action"))) {
+      if (rt.subagentRunDir && isFileLockHeld3(join7(rt.subagentRunDir, "action"))) {
         return rt.deny("delivery-or-sync-in-flight");
       }
       if (call.toolName === "bash") {
         const cmd = typeof call.input?.command === "string" ? call.input.command : "";
-        if (cmd && isRemoteGitOrGhCommand(cmd, void 0, 0, "delivered")) {
-          return { allow: false, reason: "delivered-remote-confirm-required", runId: "", revision: null, ownerEpoch: null };
+        if (cmd && isRemoteGitOrGhCommand(cmd, 0, "delivered")) {
+          return { allow: false, reason: "delivered-remote-mutation-blocked", runId: "", revision: null, ownerEpoch: null };
         }
       }
       return { allow: true, reason: "subagent-post-delivery", runId: "", revision: null, ownerEpoch: null };
@@ -9906,8 +14310,20 @@ function admitToolCall(rt, call) {
     if (live?.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
     const usage2 = rt.host.contextUsage?.();
     const hasValidUsage2 = Boolean(usage2 && usage2.contextWindow > 0 && Number.isFinite(usage2.percent));
-    if (hasValidUsage2 && usage2.percent >= 75 && call.input?.readyForDelivery !== void 0 && call.input?.readyForDelivery !== null) {
-      return rt.deny("context-hard-cutoff-checkpoint-required");
+    if (hasValidUsage2 && usage2.percent >= 75) {
+      if (call.input?.readyForDelivery !== void 0 && call.input?.readyForDelivery !== null) {
+        return rt.deny("context-hard-cutoff-checkpoint-required");
+      }
+      if (call.input?.push !== void 0 && call.input?.push !== null) {
+        return rt.deny("context-hard-cutoff-checkpoint-required");
+      }
+      const protoInput = call.input?.prototype;
+      if (protoInput !== void 0 && protoInput !== null && typeof protoInput === "object") {
+        const protoAction = "action" in protoInput ? protoInput.action : void 0;
+        if (protoAction !== "stop" && protoAction !== "status") {
+          return rt.deny("context-hard-cutoff-checkpoint-required");
+        }
+      }
     }
   }
   if (effect === "read") {
@@ -9930,10 +14346,10 @@ function admitToolCall(rt, call) {
       }
       if (call.toolName === "bash") {
         const cmd = typeof call.input?.command === "string" ? call.input.command : "";
-        if (cmd && isRemoteGitOrGhCommand(cmd, void 0, 0, "delivered")) {
+        if (cmd && isRemoteGitOrGhCommand(cmd, 0, "delivered")) {
           return {
             allow: false,
-            reason: "delivered-remote-confirm-required",
+            reason: "delivered-remote-mutation-blocked",
             runId: initialView.runId,
             revision: initialView.revision,
             ownerEpoch: initialView.ownerEpoch
@@ -9966,10 +14382,10 @@ function admitToolCall(rt, call) {
     }
     if (call.toolName === "bash") {
       const cmd = typeof call.input?.command === "string" ? call.input.command : "";
-      if (cmd && isRemoteGitOrGhCommand(cmd, void 0, 0, "delivered")) {
+      if (cmd && isRemoteGitOrGhCommand(cmd, 0, "delivered")) {
         return {
           allow: false,
-          reason: "delivered-remote-confirm-required",
+          reason: "delivered-remote-mutation-blocked",
           runId: initialView.runId,
           revision: initialView.revision,
           ownerEpoch: initialView.ownerEpoch
@@ -9990,7 +14406,7 @@ function admitToolCall(rt, call) {
     }
     const mcpView = initialView;
     if (mcpView.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
-    if (mcpView.phase === "implementation" && mcpView.readiness === "ready" && !mcpView.pendingGate && mcpView.issue && call.toolName === "mcp__linear_save_comment" && isAllowedPostDeliveryLinearCall(call.toolName, call.input, mcpView.issue, mcpView.issueId)) {
+    if (mcpView.phase === "implementation" && mcpView.readiness === "ready" && !mcpView.pendingGate && effectiveLinearMode(mcpView.project?.config) !== "disabled" && mcpView.issue && call.toolName === "mcp__linear_save_comment" && isAllowedPostDeliveryLinearCall(call.toolName, call.input, mcpView.issue, mcpView.issueId)) {
       return {
         allow: true,
         reason: "allowed-implementation-linear-comment",
@@ -10014,16 +14430,8 @@ function admitToolCall(rt, call) {
   }
   if (call.toolName === "bash") {
     const cmd = typeof call.input?.command === "string" ? call.input.command : "";
-    if (view.phase === "implementation" && cmd) {
-      const writeBaseDir2 = effectiveWriteBaseDir(rt, view.worktree, view.workSubdir);
-      const allowedPush = {
-        remote: view.git.remote,
-        branch: view.branch,
-        prBase: view.git.prBase,
-        worktree: view.worktree,
-        writeBaseDir: writeBaseDir2
-      };
-      if (isRemoteGitOrGhCommand(cmd, allowedPush)) return rt.deny("workflow-guard");
+    if (view.phase === "implementation" && cmd && isRemoteGitOrGhCommand(cmd)) {
+      return rt.deny("workflow-guard");
     }
   }
   const writeTargets = call.toolName === "write" || call.toolName === "edit" ? targetPathsOf(call.toolName, call.input) : [];
@@ -10199,10 +14607,10 @@ async function verifySliceDone(rt, intent) {
 }
 
 // src/delivery-saga.ts
-import { createHash as createHash5 } from "node:crypto";
-import { existsSync as existsSync7, readFileSync as readFileSync6 } from "node:fs";
-import { mkdir as mkdir4 } from "node:fs/promises";
-import { join as join8 } from "node:path";
+import { createHash as createHash6 } from "node:crypto";
+import { existsSync as existsSync8, readFileSync as readFileSync7 } from "node:fs";
+import { mkdir as mkdir5 } from "node:fs/promises";
+import { join as join10 } from "node:path";
 
 // src/evidence.ts
 function staleReasons(proof, current) {
@@ -10345,7 +14753,7 @@ async function deliver(request, ports) {
       blockers: [],
       pr,
       linear: null,
-      detail: request.skipLinearBackwrite ? `PR #${pr.number} opened against ${request.prBase} (update ${request.issue} -> ${request.reviewState} via Linear MCP)` : `PR #${pr.number} opened against ${request.prBase} (GitHub-only mode)`
+      detail: request.skipLinearBackwrite ? request.skipLinearReason === "optional-no-credentials" ? `PR #${pr.number} opened against ${request.prBase} (Linear ${request.issue} backwrite pending: no credentials)` : `PR #${pr.number} opened against ${request.prBase} (update ${request.issue} -> ${request.reviewState || "review state"} via Linear MCP)` : `PR #${pr.number} opened against ${request.prBase} (GitHub-only mode)`
     };
   }
   const issue = await ports.linear.getIssue(request.issue, marker);
@@ -10414,14 +14822,14 @@ async function deliver(request, ports) {
     outcome: "delivered",
     blockers: [],
     pr,
-    linear: { identifier: request.issue, state: request.reviewState, updated: true },
-    detail: `PR #${pr.number} opened against ${request.prBase}; ${request.issue} moved to ${request.reviewState}`
+    linear: { identifier: request.issue, state: request.reviewState || "unchanged", updated: true },
+    detail: request.reviewState ? `PR #${pr.number} opened against ${request.prBase}; ${request.issue} moved to ${request.reviewState}` : `PR #${pr.number} opened against ${request.prBase}; ${request.issue} updated`
   };
 }
 
 // src/gates.ts
-import { existsSync as existsSync6, readFileSync as readFileSync5 } from "node:fs";
-import { resolve as resolve7 } from "node:path";
+import { existsSync as existsSync7, readFileSync as readFileSync6 } from "node:fs";
+import { dirname as dirname7, join as join9, resolve as resolve8 } from "node:path";
 
 // src/helpers.ts
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -10534,7 +14942,7 @@ async function runHelper(sdk, job) {
       heartbeatTimer = setInterval(() => emitProgress(true), job.heartbeatMs ?? 15e3);
       heartbeatTimer.unref?.();
     }
-    await new Promise((resolve8, reject) => {
+    await new Promise((resolve9, reject) => {
       let settled = false;
       const hasSubscribe = typeof session.subscribe === "function";
       const checkIntervalMs = Math.min(5e3, Math.max(20, Math.floor(Math.min(idleTimeoutMs, maxTimeoutMs) / 4)));
@@ -10566,7 +14974,7 @@ async function runHelper(sdk, job) {
           () => {
             if (!settled) {
               settled = true;
-              resolve8();
+              resolve9();
             }
           },
           (err) => {
@@ -10602,7 +15010,7 @@ async function runHelper(sdk, job) {
 
 // src/knowledge.ts
 import { lstat as lstat2, readFile as readFile2, realpath as realpath3 } from "node:fs/promises";
-import { dirname as dirname6, join as join7, relative as relative2, resolve as resolve6, sep as sep4 } from "node:path";
+import { dirname as dirname6, join as join8, relative as relative2, resolve as resolve7, sep as sep5 } from "node:path";
 function lines(text) {
   const parts = text.split("\n");
   if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
@@ -10660,18 +15068,18 @@ async function proposeKnowledge(request) {
   if (request.candidates.length === 0) {
     return { change: false, reason: "Nothing in the current project knowledge is contradicted by observed evidence.", changes: [] };
   }
-  const root = await realpath3(resolve6(request.root));
+  const root = await realpath3(resolve7(request.root));
   const changes = [];
   for (const candidate of request.candidates) {
     if (!candidate.reason.trim()) throw new Error(`${candidate.path}: a knowledge correction needs its concrete reason.`);
-    const target = resolve6(join7(root, candidate.path));
-    if (!target.startsWith(root + sep4)) throw new Error(`${candidate.path} escapes the project root.`);
+    const target = resolve7(join8(root, candidate.path));
+    if (!target.startsWith(root + sep5)) throw new Error(`${candidate.path} escapes the project root.`);
     let probe = target;
     while (probe !== root && probe !== dirname6(probe)) {
       const stat = await lstat2(probe).catch(() => null);
       if (stat) {
         const realTarget = await realpath3(probe);
-        if (realTarget !== root && !realTarget.startsWith(root + sep4)) {
+        if (realTarget !== root && !realTarget.startsWith(root + sep5)) {
           throw new Error(`${candidate.path} escapes the project root via symlink.`);
         }
         break;
@@ -10696,7 +15104,7 @@ async function resolveLinearKey() {
   if (process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN === "1") return null;
   if (process.platform !== "darwin") return null;
   try {
-    const child = Bun.spawn(["security", "find-generic-password", "-s", "omp-linear-api-key", "-w"], { stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn(["security", "find-generic-password", "-s", "omp-linear-api-key", "-w"], { stdout: "pipe", stderr: "pipe", env: { ...process.env } });
     const [stdout, , code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     return code === 0 && stdout.trim() ? stdout.trim() : null;
   } catch {
@@ -10754,8 +15162,9 @@ function upsertBugControllerMetadata(existingDescription, input) {
   }
   return `${nextLines.join(eol)}${eol}`;
 }
-function linearClient(key) {
+function linearClient(key, options) {
   const authKey = key.trim();
+  const writeRoutingMetadata = options?.routingMetadata ?? true;
   const call = async (query, variables = {}) => {
     const response = await fetch("https://api.linear.app/graphql", {
       method: "POST",
@@ -10822,16 +15231,18 @@ function linearClient(key) {
     async updateIssue(identifier, change) {
       const issue = await read(identifier);
       if (!issue) throw new Error(`${identifier} is not readable`);
-      const stateId = change.state !== void 0 ? issue.teamStates.find((state) => state.name === change.state)?.id : void 0;
-      if (change.state !== void 0 && !stateId) throw new Error(`the issue team has no state named ${change.state}`);
-      const nextDescription = upsertBugControllerMetadata(issue.description, {
+      const alreadyMarked = hasDeliveryMarker(issue.description, change.marker) || issue.comments.some((body) => hasDeliveryMarker(body, change.marker));
+      const requestedState = change.state?.trim() || void 0;
+      const stateId = requestedState !== void 0 ? issue.teamStates.find((state) => state.name === requestedState)?.id : void 0;
+      if (requestedState !== void 0 && !stateId) throw new Error(`the issue team has no state named ${requestedState}`);
+      const nextDescription = writeRoutingMetadata ? upsertBugControllerMetadata(issue.description, {
         devBranch: change.branch,
         prUrl: change.prUrl,
         isFollowUp: change.isFollowUp,
         originalBranch: change.originalBranch,
         originalPrUrl: change.originalPrUrl
-      });
-      const needsState = Boolean(stateId && issue.state !== change.state);
+      }) : issue.description;
+      const needsState = Boolean(stateId && !alreadyMarked && issue.state !== requestedState);
       const needsDescription = nextDescription !== issue.description;
       if (needsState || needsDescription) {
         const updateInput = {
@@ -10847,14 +15258,16 @@ function linearClient(key) {
       const alreadyCommented = issue.comments.some((body) => hasDeliveryMarker(body, change.marker));
       if (!alreadyCommented) {
         const prSuffix = change.prUrl ? ` \xB7 PR: ${change.prUrl}` : "";
+        const commentReason = requestedState && !alreadyMarked ? `moved to **${requestedState}**` : change.isFollowUp ? "follow-up PR recorded" : "delivery recorded; state unchanged";
         const commentRes = await call(
           `mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`,
-          { input: { issueId: issue.id, body: `Delivered via \`${change.marker}\` (${change.state ? `moved to **${change.state}**` : "follow-up PR recorded"}${prSuffix}).` } }
+          { input: { issueId: issue.id, body: `Delivered via \`${change.marker}\` (${commentReason}${prSuffix}).` } }
         );
         if (!commentRes.commentCreate?.success) throw new Error(`Linear commentCreate did not succeed for ${identifier}`);
       }
     },
     async reconcileMetadata(identifier, input) {
+      if (!writeRoutingMetadata) return;
       const issue = await read(identifier);
       if (!issue) throw new Error(`${identifier} is not readable`);
       const nextDescription = upsertBugControllerMetadata(issue.description, {
@@ -11017,7 +15430,7 @@ function linearClient(key) {
 }
 
 // src/questions.ts
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash4 } from "node:crypto";
 function canonical(input) {
   return JSON.stringify({
     purpose: input.purpose,
@@ -11038,7 +15451,7 @@ function buildPacket(input) {
     if (!option.permission.trim()) throw new Error(`Option ${option.id} must state what it permits.`);
   }
   return {
-    id: createHash3("sha256").update(canonical(input)).digest("hex"),
+    id: createHash4("sha256").update(canonical(input)).digest("hex"),
     purpose: input.purpose,
     facts: [...input.facts],
     options: input.options.map((option) => ({ ...option })),
@@ -11281,12 +15694,73 @@ function approvalPacket(input) {
 function escapeHtml2(raw) {
   return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
+async function validateCandidatePrototypeForApproval(view, candidate) {
+  if (view.prototype && (view.prototype.status === "preparing" || view.prototype.status === "active" || view.prototype.status === "stopping" || view.prototype.status === "unknown")) {
+    throw new Error(`Cannot approve while prototype lifecycle is "${view.prototype.status}" (complete or discard it first).`);
+  }
+  const protoSummary = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+  if (protoSummary?.active) {
+    throw new Error(`Cannot approve while prototype is active ("${protoSummary.lifecycleState}"). Complete or discard the prototype first.`);
+  }
+  if (candidate.contentPath !== join9(dirname7(join9(view.commonDir, "omp-feat-flow", "runs", view.runId, "state.json")), "materials", `${candidate.digest}.json`)) {
+    throw new Error("A bound candidate material path does not match its digest.");
+  }
+  const raw = readFileSync6(candidate.contentPath, "utf8");
+  if (sha256Hex(raw) !== candidate.digest) {
+    throw new Error("A bound candidate material digest mismatch was detected.");
+  }
+  const sealedProtoRef = parseSealedAlignmentDoc(raw)?.productDesign?.prototype;
+  if (view.phase === "alignment") {
+    if (view.prototype?.status === "completed") {
+      if (!sealedProtoRef || sealedProtoRef.digest !== view.prototype.snapshotDigest || sealedProtoRef.selectionDigest !== view.prototype.selectionDigest || sealedProtoRef.selectedId !== view.prototype.selectedId) {
+        throw new Error("Completed prototype record must be referenced accurately in sealed candidate alignmentDoc.productDesign.prototype.");
+      }
+    }
+    if (view.prototype?.status !== "abandoned" && protoSummary?.status === "completed" && protoSummary.selectedRef) {
+      if (!sealedProtoRef || sealedProtoRef.digest !== protoSummary.selectedRef.digest || sealedProtoRef.selectionDigest !== protoSummary.selectedRef.selectionDigest || sealedProtoRef.selectedId !== protoSummary.selectedRef.selectedId) {
+        throw new Error("Completed prototype receipt must match sealed candidate alignmentDoc.productDesign.prototype.");
+      }
+    }
+    if (sealedProtoRef) {
+      const matchesStateCompleted = Boolean(
+        view.prototype?.status === "completed" && sealedProtoRef.digest === view.prototype.snapshotDigest && sealedProtoRef.selectionDigest === view.prototype.selectionDigest && sealedProtoRef.selectedId === view.prototype.selectedId
+      );
+      const matchesDirectDiskCompleted = Boolean(
+        view.prototype === null && protoSummary?.status === "completed" && protoSummary.selectedRef && sealedProtoRef.digest === protoSummary.selectedRef.digest && sealedProtoRef.selectionDigest === protoSummary.selectedRef.selectionDigest && sealedProtoRef.selectedId === protoSummary.selectedRef.selectedId
+      );
+      if (!matchesStateCompleted && !matchesDirectDiskCompleted) {
+        throw new Error("Cannot approve a discarded, superseded, or unverified prototype reference in alignment.");
+      }
+    }
+  } else if (sealedProtoRef) {
+    const approvedRef = view.approvedScope ? parseSealedAlignmentDoc(readFileSync6(view.approvedScope.contentPath, "utf8"))?.productDesign?.prototype : void 0;
+    const matchesApproved = Boolean(
+      approvedRef && sealedProtoRef.digest === approvedRef.digest && sealedProtoRef.selectionDigest === approvedRef.selectionDigest && sealedProtoRef.selectedId === approvedRef.selectedId
+    );
+    const matchesActiveCompleted = Boolean(
+      view.prototype?.status === "completed" && sealedProtoRef.digest === view.prototype.snapshotDigest && sealedProtoRef.selectionDigest === view.prototype.selectionDigest && sealedProtoRef.selectedId === view.prototype.selectedId
+    );
+    if (!matchesApproved && !matchesActiveCompleted) {
+      throw new Error("Amendment cannot cite an unapproved or invalidated prototype reference.");
+    }
+  }
+  if (sealedProtoRef) {
+    const granted = (view.prototypeCertificates ?? []).some(
+      (c) => c.snapshotDigest === sealedProtoRef.digest && c.selectionDigest === sealedProtoRef.selectionDigest && c.selectedId === sealedProtoRef.selectedId
+    );
+    if (!granted) {
+      throw new Error("Prototype reference lacks a host-settled completion certificate on this run.");
+    }
+    await verifyPrototypeReference({ commonDir: view.commonDir, runId: view.runId }, sealedProtoRef);
+  }
+}
 async function runColdReadForCandidate(rt, view, readModel) {
   const activeAmend = view.pendingAmendment && view.pendingAmendment.candidate.digest === view.candidate?.digest ? view.pendingAmendment : null;
   const candidate = activeAmend?.candidate ?? view.candidate;
   const effectiveProfile = activeAmend?.profile ?? view.profile;
   const effectivePlan = activeAmend?.plan ?? view.plan;
-  const material = JSON.parse(readFileSync5(candidate.contentPath, "utf8"));
+  await validateCandidatePrototypeForApproval(view, candidate);
+  const material = JSON.parse(readFileSync6(candidate.contentPath, "utf8"));
   const packet = approvalPacket({
     runId: view.runId,
     candidateRevision: candidate.revision,
@@ -11564,9 +16038,9 @@ ${view.plan.slices.map((s) => `- ${s.id}: ${s.behavior}`).join("\n")}` : "",
 async function executeKnowledgeApprove(rt, before) {
   const knowledge = before.knowledgeCandidate;
   if (!knowledge) throw new Error("No knowledge candidate is pending approval.");
-  const root = resolve7(before.worktree);
-  const targetAbs = resolve7(root, knowledge.path);
-  const expectedKnowledgeHash = existsSync6(targetAbs) ? sha256Hex(readFileSync5(targetAbs, "utf8")) : null;
+  const root = resolve8(before.worktree);
+  const targetAbs = resolve8(root, knowledge.path);
+  const expectedKnowledgeHash = existsSync7(targetAbs) ? sha256Hex(readFileSync6(targetAbs, "utf8")) : null;
   const proposal = await proposeKnowledge({ root, candidates: [knowledge] });
   if (!proposal.change) {
     await rt.live.kernel.apply({ kind: "knowledge.cancel" }, rt.live.binding);
@@ -11613,6 +16087,7 @@ async function executeAmendmentApprove(rt, before) {
   const amend = before.pendingAmendment;
   if (!amend) throw new Error("No pending plan amendment to approve.");
   const cand = amend.candidate;
+  await validateCandidatePrototypeForApproval(before, cand);
   let coldProof = before.coldReadProof?.candidateDigest === cand.digest ? before.coldReadProof : null;
   let coldError = null;
   if (!coldProof) {
@@ -11644,8 +16119,9 @@ async function executeAmendmentApprove(rt, before) {
   }, rt.live.binding);
   rt.host.notify(`approved plan amendment r${cand.revision} for ${rt.live.runId}.`);
 }
-async function executeApprove(rt) {
-  await rt.ensureLoaded();
+async function executeApproveInternal(rt) {
+  const loadP = rt.ensureLoaded();
+  if (loadP) await loadP;
   if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
   const before = rt.live.kernel.inspect();
   const gateKind = before.pendingGate?.kind ?? before.gateToken?.kind ?? (before.knowledgeCandidate ? "knowledge-approval" : "plan-approval");
@@ -11680,6 +16156,7 @@ async function executeApprove(rt) {
   if (readyBefore.readiness !== "ready") {
     throw new Error(`Recovery is not ready (${readyBefore.waitingReason ?? readyBefore.readiness}); approve is refused.`);
   }
+  await validateCandidatePrototypeForApproval(readyBefore, candidate);
   let coldProof = readyBefore.coldReadProof?.candidateDigest === candidate.digest ? readyBefore.coldReadProof : null;
   if (!coldProof) {
     if (rt.backgroundColdRead?.digest === candidate.digest) {
@@ -11697,6 +16174,9 @@ async function executeApprove(rt) {
     await rt.live.kernel.apply({ kind: "profile.override", profile: { ...profile, autoDeliver: false }, autoDeliverGrant: null }, rt.live.binding);
   }
   await ensureLinearIssueForApproval(rt, rt.live.kernel.inspect(), proj);
+  if (rt.prototypeInFlight) {
+    throw new Error("A prototype action is currently in flight; finish or cancel it before approving.");
+  }
   const after = rt.live.kernel.inspect();
   if (after.readiness !== "ready" || after.candidate?.digest !== candidate.digest || after.candidate.revision !== candidate.revision) {
     throw new Error("The candidate changed while you were deciding; approve the current one again.");
@@ -11717,12 +16197,34 @@ async function executeApprove(rt) {
   const highCtxSuffix = usage && usage.percent >= 55 ? `\uFF08\u5F53\u524D\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${Math.round(usage.percent)}%\uFF0C\u7A0D\u540E AI \u505A\u597D\u63A5\u7EED\u65AD\u70B9\u5373\u53EF /clear \u7EED\u8DD1\uFF09` : "";
   rt.host.notify(`approved ${rt.live.runId} r${candidate.revision}\uFF08${scopeNotice}\u6B63\u5728\u81EA\u52A8\u5F00\u59CB\u7B2C 1 \u5207\u7247\u2026\uFF09${highCtxSuffix}`);
 }
+async function executeApprove(rt) {
+  const loadP = rt.ensureLoaded();
+  if (loadP) await loadP;
+  if (rt.gateInFlight) {
+    await rt.gateInFlight.catch(() => {
+    });
+  }
+  if (rt.prototypeInFlight) {
+    throw new Error("A prototype action is currently in flight; finish or cancel it before approving.");
+  }
+  const approvePromise = executeApproveInternal(rt).then(() => true);
+  rt.gateInFlight = approvePromise;
+  try {
+    await approvePromise;
+  } finally {
+    if (rt.gateInFlight === approvePromise) rt.gateInFlight = null;
+  }
+}
 async function decideGate(rt, options) {
   if (!rt.isMainAgent() || !rt.live) return false;
   if (rt.gateInFlight) {
     if (options?.silentAuto) return false;
     await rt.gateInFlight.catch(() => {
     });
+  }
+  if (rt.prototypeInFlight) {
+    if (options?.silentAuto) return false;
+    throw new Error("A prototype action is currently in flight; finish or cancel it before approving.");
   }
   const runGate = async () => {
     if (!rt.isMainAgent() || !rt.live) return false;
@@ -11732,7 +16234,7 @@ async function decideGate(rt, options) {
     if (options?.tokenId && token.id !== options.tokenId) return false;
     if (token.kind === "plan-approval" || token.kind === "knowledge-approval" || token.kind === "checkpoint-review" || token.kind === "amendment-approval") {
       if (options?.silentAuto) return false;
-      await executeApprove(rt);
+      await executeApproveInternal(rt);
       return true;
     }
     if (token.kind === "delivery") {
@@ -11793,62 +16295,49 @@ async function decideGate(rt, options) {
 }
 
 // src/github.ts
-async function resolveGhHost(host) {
-  if (!host || host === "github.com") return void 0;
-  try {
-    const child = Bun.spawn(["ssh", "-G", host], { stdout: "pipe", stderr: "ignore" });
-    const timer = setTimeout(() => child.kill(), 2e3);
-    const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]).finally(() => clearTimeout(timer));
-    if (code === 0) {
-      const m = /^hostname\s+(\S+)/im.exec(stdout);
-      if (m?.[1]?.toLowerCase() === "github.com") return void 0;
+var REPOSITORY_PATTERN2 = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
+function githubClient(repository, host, identity) {
+  const capturedIdentity = identity ? Object.freeze({ host: String(identity.host), login: String(identity.login) }) : null;
+  async function validateBinding() {
+    const cleanRepo = repository.trim();
+    if (!cleanRepo || cleanRepo.includes("..") || !REPOSITORY_PATTERN2.test(cleanRepo)) {
+      throw new Error(`Invalid GitHub repository target: ${JSON.stringify(repository)}`);
     }
-  } catch {
+    if (!capturedIdentity) {
+      throw new Error("Missing GitHub identity for githubClient; refusing to use ambient credentials.");
+    }
+    const identityHost = await resolveGhHost(capturedIdentity.host);
+    if (host !== void 0 && host.trim() !== "") {
+      const targetHost = await resolveGhHost(host);
+      if (targetHost !== identityHost) {
+        throw new Error(`GitHub identity host '${identityHost}' does not match configured target host '${targetHost}'.`);
+      }
+    }
+    return capturedIdentity;
   }
-  return host;
-}
-async function gh(args, host) {
-  const ghHost = await resolveGhHost(host);
-  const child = Bun.spawn(["gh", ...args], {
-    stdout: "pipe",
-    stderr: "pipe",
-    env: {
-      ...process.env,
-      GH_PROMPT_DISABLED: "1",
-      GIT_TERMINAL_PROMPT: "0",
-      ...ghHost ? { GH_HOST: ghHost } : {}
-    }
-  });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    child.kill();
-  }, 6e4);
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited
-  ]).finally(() => clearTimeout(timer));
-  if (timedOut) throw new Error(`gh ${args[0]} timed out after 60s.`);
-  if (code !== 0) throw new Error(`gh ${args[0]} failed: ${stderr.slice(-400)}`);
-  return stdout;
-}
-function githubClient(repository, host) {
   return {
     async findPullRequests(headBranch) {
-      const out = await gh([
-        "pr",
-        "list",
-        "--repo",
-        repository,
-        "--head",
-        headBranch,
-        "--state",
-        "all",
-        "--json",
-        "number,url,headRefOid,body,baseRefName,state,isCrossRepository"
-      ], host);
-      return JSON.parse(out).map((pr) => ({
+      const boundIdentity = await validateBinding();
+      const res = await runGithubCommand(
+        boundIdentity,
+        [
+          "pr",
+          "list",
+          "--repo",
+          repository,
+          "--head",
+          headBranch,
+          "--state",
+          "all",
+          "--json",
+          "number,url,headRefOid,body,baseRefName,state,isCrossRepository"
+        ],
+        { repository, access: "read" }
+      );
+      if (res.code !== 0) {
+        throw new Error(`gh pr list failed: ${res.stderr.slice(-400)}`);
+      }
+      return JSON.parse(res.stdout).map((pr) => ({
         number: pr.number,
         url: pr.url,
         headRefOid: pr.headRefOid,
@@ -11859,20 +16348,29 @@ function githubClient(repository, host) {
       }));
     },
     async createPullRequest(input) {
-      const url = (await gh([
-        "pr",
-        "create",
-        "--repo",
-        repository,
-        "--head",
-        input.head,
-        "--base",
-        input.base,
-        "--title",
-        input.title,
-        "--body",
-        input.body
-      ], host)).trim();
+      const boundIdentity = await validateBinding();
+      const res = await runGithubCommand(
+        boundIdentity,
+        [
+          "pr",
+          "create",
+          "--repo",
+          repository,
+          "--head",
+          input.head,
+          "--base",
+          input.base,
+          "--title",
+          input.title,
+          "--body",
+          input.body
+        ],
+        { repository, access: "write" }
+      );
+      if (res.code !== 0) {
+        throw new Error(`gh pr create failed: ${res.stderr.slice(-400)}`);
+      }
+      const url = res.stdout.trim();
       const number = Number(/(\d+)\s*$/.exec(url)?.[1] ?? 0);
       if (!number) throw new Error(`gh pr create returned no pull request number: ${url.slice(0, 200)}`);
       return { number, url, headRefOid: "", body: input.body, base: input.base, state: "OPEN", isCrossRepository: false };
@@ -11881,12 +16379,12 @@ function githubClient(repository, host) {
 }
 
 // src/workspace.ts
-import { createHash as createHash4 } from "node:crypto";
+import { createHash as createHash5 } from "node:crypto";
 import { realpathSync as realpathSync5 } from "node:fs";
-import { basename as basename2 } from "node:path";
+import { basename as basename3 } from "node:path";
 function repoHash8(repoIdentity) {
   if (!repoIdentity) return "default0";
-  return createHash4("sha256").update(repoIdentity).digest("hex").slice(0, 8);
+  return createHash5("sha256").update(repoIdentity).digest("hex").slice(0, 8);
 }
 function ownershipMarker(runId, repoIdentity, launchNonce) {
   const prefix = repoIdentity ? `feat-flow:${repoHash8(repoIdentity)}:${runId}` : `feat-flow:${runId}`;
@@ -12026,7 +16524,7 @@ async function selectWorkspace(workspaceId, run = defaultRun) {
 }
 async function closeWorkspace(workspaceId, run = defaultRun) {
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    if (attempt > 0) await new Promise((resolve8) => setTimeout(resolve8, 150));
+    if (attempt > 0) await new Promise((resolve9) => setTimeout(resolve9, 150));
     const result = await run("cmux", ["workspace", "close", workspaceId]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
     if (result.code === 0) return true;
     if (/not found|no such|does not exist|unknown/i.test(result.stderr)) return true;
@@ -12088,7 +16586,7 @@ async function inspectWorkspaceLayout(workspaceId, run) {
 }
 async function verifyWorkspaceMarker(workspaceId, marker, run) {
   for (let attempt = 0; attempt < 20; attempt += 1) {
-    if (attempt > 0) await new Promise((resolve8) => setTimeout(resolve8, 150));
+    if (attempt > 0) await new Promise((resolve9) => setTimeout(resolve9, 150));
     const listing = await run("cmux", ["--id-format", "uuids", "workspace", "list", "--json"]);
     if (listing.code !== 0) continue;
     const records = parseWorkspaceRecords(listing.stdout);
@@ -12105,7 +16603,7 @@ async function ensureWorkspace(request, run = defaultRun) {
   if (!await cmuxAvailable(run)) return nonCmux(request, marker, continuation);
   const titleSuffix = request.displayTitle?.trim();
   const safeTitle = titleSuffix ? Array.from(titleSuffix).slice(0, 48).join("") : "";
-  const name = safeTitle ? `${safeTitle} (${request.runId})` : `${ownershipMarker(request.runId, request.repoIdentity)} ${basename2(request.worktree)}`;
+  const name = safeTitle ? `${safeTitle} (${request.runId})` : `${ownershipMarker(request.runId, request.repoIdentity)} ${basename3(request.worktree)}`;
   if (request.currentWorkspaceId) {
     const layout = await inspectWorkspaceLayout(request.currentWorkspaceId, run);
     if (layout && layout.totalSurfaces <= 1 && !(layout.description ?? "").startsWith("feat-flow:")) {
@@ -12221,9 +16719,9 @@ ${view.grilling.decided.map((b) => `- [${b.category}] ${b.answer}`).join("\n")}`
     lines2.push(`Planned slices:
 ${view.plan.slices.map((s) => `- ${s.id}: ${s.behavior} (test: ${s.test})`).join("\n")}`);
   }
-  if (view.alignmentDocPath && existsSync7(view.alignmentDocPath)) {
+  if (view.alignmentDocPath && existsSync8(view.alignmentDocPath)) {
     try {
-      const parsed = JSON.parse(readFileSync6(view.alignmentDocPath, "utf8"));
+      const parsed = JSON.parse(readFileSync7(view.alignmentDocPath, "utf8"));
       const doc = parsed.doc;
       if (doc) {
         lines2.push(
@@ -12324,8 +16822,15 @@ async function syncRun(rt) {
   if (localPre.kind === "indeterminate" && (localPre.snap.detachedHead || localPre.snap.branch !== view.branch)) {
     throw new Error(`Worktree is not on branch ${view.branch} (${localPre.reason}); restore branch before syncing.`);
   }
+  const proj = view.project?.config ?? readProject(view.commonDir)?.config;
+  const pinnedIdentity = await ensureGithubIdentity(rt, { access: "read" });
   if (unresolved.length > 0) {
-    const baseRef = await rt.gitText(view.worktree, ["ls-remote", "--heads", view.git.remote, view.git.prBase]).catch(() => "");
+    const baseRef = await rt.gitText(view.worktree, ["ls-remote", "--heads", view.git.remote, view.git.prBase], {
+      identity: pinnedIdentity,
+      ...proj?.github?.repository ? { repository: proj.github.repository } : {},
+      ...proj?.github?.host ? { host: proj.github.host } : {},
+      remote: view.git.remote
+    }).catch(() => "");
     const baseSha = view.syncContext?.targetBase ?? (/^([0-9a-f]{40,64})\s/m.exec(baseRef)?.[1] ?? null);
     const snap = localPre.snap;
     const descends = baseSha ? await probeAncestry(view.worktree, baseSha, "HEAD") === "yes" : false;
@@ -12361,7 +16866,7 @@ async function syncRun(rt) {
     }
   }
   let currentView = rt.live.kernel.inspect();
-  const intentDigest = createHash5("sha256").update(`${currentView.runId}:${currentView.currentIntegrationSha}`).digest("hex");
+  const intentDigest = createHash6("sha256").update(`${currentView.runId}:${currentView.currentIntegrationSha}`).digest("hex");
   const unsettledApplied = currentView.operations.find((operation2) => operation2.type === "git-sync" && operation2.status === "settled" && operation2.outcome === "applied" && operation2.intentDigest === intentDigest && /^[a-f0-9]{40,64}$/.test(operation2.receipt?.reference ?? "") && operation2.receipt.reference !== currentView.currentIntegrationSha);
   if (unsettledApplied) {
     await rt.live.kernel.apply({
@@ -12375,7 +16880,7 @@ async function syncRun(rt) {
     await rt.live.kernel.apply({ kind: "restore" }, rt.live.binding);
     currentView = rt.live.kernel.inspect();
   }
-  const nextIntentDigest = createHash5("sha256").update(`${currentView.runId}:${currentView.currentIntegrationSha}`).digest("hex");
+  const nextIntentDigest = createHash6("sha256").update(`${currentView.runId}:${currentView.currentIntegrationSha}`).digest("hex");
   const prepared = currentView.operations.find((operation2) => operation2.type === "git-sync" && operation2.status === "prepared" && operation2.target === currentView.git.prBase && operation2.intentDigest === nextIntentDigest);
   const operation = prepared ? { id: prepared.id, type: prepared.type, target: prepared.target, intentDigest: prepared.intentDigest } : { id: `sync-${currentView.revision + 1}`, type: "git-sync", target: currentView.git.prBase, intentDigest: nextIntentDigest };
   if (prepared) await rt.live.kernel.apply({ kind: "operation.resume", operationId: operation.id, intentDigest: operation.intentDigest }, rt.live.binding);
@@ -12385,6 +16890,9 @@ async function syncRun(rt) {
   const result = await sync({
     repo: { ...rt.known.repo, currentIntegrationSha: currentView.currentIntegrationSha },
     operationId: operation.id,
+    githubIdentity: pinnedIdentity,
+    githubRepository: proj?.github?.repository ?? null,
+    githubHost: proj?.github?.host ?? null,
     onResolvedTarget: async ({ preSyncHead, targetBase }) => {
       if (!rt.live) return;
       await rt.live.kernel.apply({ kind: "sync.context", syncContext: { preSyncHead, targetBase } }, rt.live.binding);
@@ -12456,18 +16964,9 @@ async function abortSync(rt) {
     if (gitState.kind !== "conflicted" || !gitState.flowOwned) {
       throw new Error("\u5F53\u524D\u6D3B\u8DC3 rebase \u65E0\u6CD5\u8BC1\u660E\u7531\u672C\u6D41\u672C\u8F6E\u53D1\u8D77\uFF08\u53EF\u80FD\u4E3A\u5916\u90E8\u542F\u52A8\u6216\u5347\u7EA7\u524D\u9057\u7559\uFF09\uFF1B\u8BF7\u624B\u5DE5\u8FD0\u884C `git rebase --abort` \u540E\u518D `/feat-flow-sync`\u3002");
     }
-    const abortProc = Bun.spawn(["git", "-C", view.worktree, "rebase", "--abort"], {
-      stdout: "pipe",
-      stderr: "pipe",
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }
-    });
-    const [exitCode, stdoutText, stderrText] = await Promise.all([
-      abortProc.exited,
-      new Response(abortProc.stdout).text(),
-      new Response(abortProc.stderr).text()
-    ]);
-    if (exitCode !== 0) {
-      throw new Error(`git rebase --abort \u5931\u8D25\uFF1A${(stderrText || stdoutText).trim() || `exit ${exitCode}`}`);
+    const abortRes = await runGitCommand(view.worktree, ["rebase", "--abort"]);
+    if (abortRes.code !== 0) {
+      throw new Error(`git rebase --abort \u5931\u8D25\uFF1A${(abortRes.stderr || abortRes.stdout).trim() || `exit ${abortRes.code}`}`);
     }
     const afterSnap = await readConflictGitSnapshot(view.worktree, view.git.worktreeGitDir);
     if (afterSnap.rebaseActive || afterSnap.unmergedFiles.length > 0) {
@@ -12519,7 +17018,7 @@ async function detectArchCandidateDocs(worktree, entryPaths, changedFiles, gitTe
     if (p.trim()) seen.add(p.trim());
   }
   for (const candidate of ["CLAUDE.md", "CODING_STANDARDS.md", "CONTRIBUTING.md", "README.md", "GLOSSARY.md"]) {
-    if (existsSync7(join8(worktree, candidate))) seen.add(candidate);
+    if (existsSync8(join10(worktree, candidate))) seen.add(candidate);
   }
   for (const file of changedFiles.slice(0, 40)) {
     const parts = file.split("/").filter(Boolean);
@@ -12527,7 +17026,7 @@ async function detectArchCandidateDocs(worktree, entryPaths, changedFiles, gitTe
       const dir = parts.slice(0, i).join("/");
       for (const name of ["CLAUDE.md", "README.md", "ARCHITECTURE.md"]) {
         const rel = `${dir}/${name}`;
-        if (existsSync7(join8(worktree, rel))) seen.add(rel);
+        if (existsSync8(join10(worktree, rel))) seen.add(rel);
       }
     }
   }
@@ -12558,13 +17057,13 @@ async function runPreDeliveryReviews(rt, view, head, mode) {
   const needsIndependent = !hasProof("independent");
   const needsSecPerf = (secEnabled || perfEnabled) && !hasProof("sec-perf");
   if (!needsIndependent && !needsSecPerf) return;
-  const materials = join8(view.commonDir, "omp-feat-flow", "runs", view.runId, "materials");
-  const patchPath = join8(materials, `review-${identity.head.slice(0, 12)}.patch`);
+  const materials = join10(view.commonDir, "omp-feat-flow", "runs", view.runId, "materials");
+  const patchPath = join10(materials, `review-${identity.head.slice(0, 12)}.patch`);
   rt.host.notify("\u23F3 \u6B63\u5728\u8FD0\u884C\u72EC\u7ACB CR / \u5B89\u5168\u4E0E\u6027\u80FD\u5BA1\u8BA1\u2026", "info");
   const diff = await rt.gitText(view.worktree, ["diff", "--stat", `${identity.base}..${identity.head}`]);
   const changedFilesList = await rt.gitText(view.worktree, ["diff", "--name-only", `${identity.base}..${identity.head}`]);
   const patch = await rt.gitText(view.worktree, ["diff", `${identity.base}..${identity.head}`]);
-  await mkdir4(materials, { recursive: true, mode: 448 });
+  await mkdir5(materials, { recursive: true, mode: 448 });
   await Bun.write(patchPath, patch);
   const truncatedFiles = patch.length > INLINE_PATCH_LIMIT ? findTruncatedOrOmittedFiles(patch) : [];
   const safeChangedFiles = sliceLinesWithin(changedFilesList, 4e3);
@@ -12671,25 +17170,22 @@ Use your read/grep tools. Return strict JSON: {"verdict":"ACCEPT|REJECT","findin
     }, rt.live.binding);
   }
 }
-function buildRuntimeDeliveryPorts(rt, view, repository, linearKey) {
+function buildRuntimeDeliveryPorts(rt, view, repository, linearKey, identityOverride) {
   const proj = view.project?.config ?? readProject(view.commonDir)?.config;
+  const routingMetadata = effectiveRoutingMetadata(proj);
+  const effectiveIdentity = identityOverride !== void 0 ? identityOverride : view.githubIdentity ?? null;
   const injected = rt.host.deliveryPorts?.({ worktree: view.worktree, repository, linearKey });
   return injected ?? {
     git: async (command, cwdArg) => {
-      const result = Bun.spawn(["git", "-C", cwdArg || view.worktree, ...command], {
-        stdout: "pipe",
-        stderr: "pipe",
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }
+      return runGitCommand(cwdArg || view.worktree, command, {
+        identity: effectiveIdentity,
+        repository,
+        host: proj?.github?.host,
+        remote: view.git.remote
       });
-      const [stdout, stderr, code] = await Promise.all([
-        new Response(result.stdout).text(),
-        new Response(result.stderr).text(),
-        result.exited
-      ]);
-      return { code, stdout, stderr };
     },
-    github: githubClient(repository, proj?.github?.host),
-    linear: linearKey ? linearClient(linearKey) : { getIssue: async () => null, updateIssue: async () => {
+    github: githubClient(repository, proj?.github?.host, effectiveIdentity),
+    linear: linearKey ? linearClient(linearKey, { routingMetadata }) : { getIssue: async () => null, updateIssue: async () => {
     } }
   };
 }
@@ -12700,7 +17196,7 @@ async function inspectDeliveredPrState(rt) {
   const receiptPr = view.deliveryReceipt?.pr;
   const proj = view.project?.config ?? readProject(view.commonDir)?.config;
   const repository = view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
-  if (!repository) {
+  if (!repository || !rt.host.deliveryPorts && !view.githubIdentity) {
     return { number: receiptPr?.number ?? null, url: receiptPr?.url ?? null, state: "UNKNOWN" };
   }
   try {
@@ -12752,12 +17248,13 @@ async function syncFollowUpLinearMetadata(rt, view, newPr, branch, proj, origina
       return "pending";
     }
   }
+  const routingMetadata = effectiveRoutingMetadata(proj);
   const linearKey = await resolveLinearKey();
   if (!linearKey) {
     return "pending";
   }
   try {
-    await linearClient(linearKey).updateIssue(issue, {
+    await linearClient(linearKey, { routingMetadata }).updateIssue(issue, {
       marker,
       prUrl: newPr.url,
       branch,
@@ -12775,6 +17272,11 @@ async function reconcileDeliveredReceiptMetadata(rt, view, proj, prUrlFallback) 
   const linearMode = effectiveLinearMode(proj);
   const issue = linearMode === "disabled" ? null : view.issue;
   if (!issue) return "settled";
+  const routingMetadata = effectiveRoutingMetadata(proj);
+  const stepsAlreadySettled = view.deliveryReceipt?.steps.linearState === "settled" && view.deliveryReceipt?.steps.linearComment === "settled";
+  if (!routingMetadata && stepsAlreadySettled) {
+    return "settled";
+  }
   if (process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1") return "pending";
   const targetBranch = view.deliveryReceipt?.originalBranch ?? view.deliveryReceipt?.branch ?? view.branch;
   const targetPrUrl = view.deliveryReceipt?.originalPrUrl ?? view.deliveryReceipt?.pr?.url ?? prUrlFallback;
@@ -12796,10 +17298,24 @@ async function reconcileDeliveredReceiptMetadata(rt, view, proj, prUrlFallback) 
   const linearKey = await resolveLinearKey();
   if (!linearKey) return "pending";
   try {
-    await linearClient(linearKey).reconcileMetadata?.(issue, {
-      ...targetPrUrl ? { prUrl: targetPrUrl } : {},
-      branch: targetBranch
-    });
+    const client = linearClient(linearKey, { routingMetadata });
+    const marker = deliveryMarker(view.runId);
+    const existingIssue = await client.getIssue(issue, marker);
+    if (!existingIssue) return "pending";
+    if (existingIssue.hasMarker) {
+      await client.reconcileMetadata?.(issue, {
+        ...targetPrUrl ? { prUrl: targetPrUrl } : {},
+        branch: targetBranch
+      });
+    } else {
+      const configuredReviewState = proj?.linear?.reviewState?.trim() || void 0;
+      await client.updateIssue(issue, {
+        ...configuredReviewState ? { state: configuredReviewState } : {},
+        marker,
+        ...targetPrUrl ? { prUrl: targetPrUrl } : {},
+        branch: targetBranch
+      });
+    }
     return "settled";
   } catch (error) {
     rt.host.notify(`Linear \u5143\u6570\u636E\u8865\u9F50\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`, "warning");
@@ -12832,6 +17348,27 @@ async function drainPendingLinearFollowUps(rt, view, proj, original, newItem) {
   }
   const primarySettled = Boolean(newItem && !remaining.some((item) => item.number === newItem.number));
   return { remaining, anySettled, primarySettled };
+}
+async function completeFollowUpLinearSync(rt, view, proj, origBranch, origPrUrl, newPr) {
+  const hasActiveLinear = effectiveLinearMode(proj) !== "disabled" && Boolean(view.issue);
+  let originalPrimaryVerified = !hasActiveLinear || view.deliveryReceipt?.metadataVerified === true && view.deliveryReceipt?.steps.linearState === "settled" && view.deliveryReceipt?.steps.linearComment === "settled";
+  const { remaining, primarySettled } = await drainPendingLinearFollowUps(
+    rt,
+    view,
+    proj,
+    { branch: origBranch, prUrl: origPrUrl },
+    newPr
+  );
+  if (!originalPrimaryVerified && view.deliveryReceipt) {
+    const origStatus = await reconcileDeliveredReceiptMetadata(rt, view, proj, origPrUrl);
+    originalPrimaryVerified = origStatus === "settled";
+  }
+  const linearStepStatus = remaining.length === 0 && originalPrimaryVerified ? "settled" : "not-started";
+  return {
+    remaining,
+    linearStepStatus,
+    metadataVerified: originalPrimaryVerified && primarySettled
+  };
 }
 async function executeDeliveredFollowUp(rt) {
   if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
@@ -12872,7 +17409,9 @@ async function executeDeliveredFollowUp(rt) {
   const proj = view.project?.config ?? readProject(view.commonDir)?.config;
   const repository = pendingFollowUp?.repository ?? view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
   if (!repository) throw new Error("Follow-up delivery requires github.repository configured.");
-  const ports = buildRuntimeDeliveryPorts(rt, view, repository, null);
+  const pinnedIdentity = await ensureGithubIdentity(rt, { access: "write", requireForGithubApi: true });
+  const viewWithId = rt.live.kernel.inspect();
+  const ports = buildRuntimeDeliveryPorts(rt, viewWithId, repository, null, pinnedIdentity);
   if (pendingFollowUp) {
     const viewNow = rt.live.kernel.inspect();
     const currentBranch = (await ports.git(["rev-parse", "--abbrev-ref", "HEAD"], viewNow.worktree)).stdout.trim();
@@ -12917,14 +17456,14 @@ async function executeDeliveredFollowUp(rt) {
         }
         const origBranch3 = viewNow.deliveryReceipt?.originalBranch ?? pendingFollowUp.previousBranch;
         const origPrUrl3 = viewNow.deliveryReceipt?.originalPrUrl ?? viewNow.deliveryReceipt?.pr?.url;
-        const { remaining: remaining3, primarySettled: primarySettled3 } = await drainPendingLinearFollowUps(
+        const { remaining: remaining3, linearStepStatus: linearStepStatus3, metadataVerified: metadataVerified3 } = await completeFollowUpLinearSync(
           rt,
           viewNow,
           proj,
-          { branch: origBranch3, prUrl: origPrUrl3 },
+          origBranch3,
+          origPrUrl3,
           { number: existingOpen.number, url: existingOpen.url, branch: pendingFollowUp.branch }
         );
-        const linearStepStatus3 = remaining3.length > 0 ? "not-started" : "settled";
         await rt.live.kernel.apply({
           kind: "delivery.followUpComplete",
           branch: pendingFollowUp.branch,
@@ -12940,7 +17479,7 @@ async function executeDeliveredFollowUp(rt) {
             isFollowUp: true,
             originalBranch: origBranch3,
             ...origPrUrl3 ? { originalPrUrl: origPrUrl3 } : {},
-            metadataVerified: primarySettled3,
+            metadataVerified: metadataVerified3,
             ...remaining3.length > 0 ? { pendingLinearFollowUps: remaining3 } : {}
           }
         }, rt.live.binding);
@@ -12974,6 +17513,10 @@ async function executeDeliveredFollowUp(rt) {
           }, rt.live.binding);
         }
         throw new Error(`\u8FDC\u7AEF\u5206\u652F ${pendingFollowUp.branch} \u5DF2\u6307\u5411\u610F\u5916\u63D0\u4EA4 ${remoteHead.slice(0, 12)}\uFF08\u9884\u671F ${followUpHead.slice(0, 12)}\uFF09\uFF0C\u62D2\u7EDD\u8986\u76D6\u3002`);
+      }
+      if (remoteHead === followUpHead && !rt.host.deliveryPorts) {
+        await setBranchUpstream(viewNow.worktree, pendingFollowUp.branch, viewNow.git.remote, pendingFollowUp.branch, followUpHead).catch(() => {
+        });
       }
       if (remoteHead === null) {
         const pushRes2 = await ports.git([
@@ -13057,14 +17600,14 @@ async function executeDeliveredFollowUp(rt) {
       }
       const origBranch2 = viewNow.deliveryReceipt?.originalBranch ?? pendingFollowUp.previousBranch;
       const origPrUrl2 = viewNow.deliveryReceipt?.originalPrUrl ?? viewNow.deliveryReceipt?.pr?.url;
-      const { remaining: remaining2, primarySettled: primarySettled2 } = await drainPendingLinearFollowUps(
+      const { remaining: remaining2, linearStepStatus: linearStepStatus2, metadataVerified: metadataVerified2 } = await completeFollowUpLinearSync(
         rt,
         viewNow,
         proj,
-        { branch: origBranch2, prUrl: origPrUrl2 },
+        origBranch2,
+        origPrUrl2,
         { number: newPr2.number, url: newPr2.url, branch: pendingFollowUp.branch }
       );
-      const linearStepStatus2 = remaining2.length > 0 ? "not-started" : "settled";
       await rt.live.kernel.apply({
         kind: "delivery.followUpComplete",
         branch: pendingFollowUp.branch,
@@ -13080,7 +17623,7 @@ async function executeDeliveredFollowUp(rt) {
           isFollowUp: true,
           originalBranch: origBranch2,
           ...origPrUrl2 ? { originalPrUrl: origPrUrl2 } : {},
-          metadataVerified: primarySettled2,
+          metadataVerified: metadataVerified2,
           ...remaining2.length > 0 ? { pendingLinearFollowUps: remaining2 } : {}
         }
       }, rt.live.binding);
@@ -13120,7 +17663,8 @@ async function executeDeliveredFollowUp(rt) {
     });
     if (anySettled && freshView.deliveryReceipt) {
       const { pendingLinearFollowUps: _oldPending, ...receiptBase } = freshView.deliveryReceipt;
-      const linearStepStatus2 = remaining2.length > 0 ? "not-started" : "settled";
+      const prePrimaryVerified = freshView.deliveryReceipt.metadataVerified === true;
+      const linearStepStatus2 = remaining2.length === 0 && prePrimaryVerified ? "settled" : "not-started";
       await rt.live.kernel.apply({
         kind: "delivery.followUpComplete",
         receipt: {
@@ -13137,10 +17681,11 @@ async function executeDeliveredFollowUp(rt) {
   const oldHead = latestView.deliveryReceipt?.targetHead ?? null;
   const remoteUrlRes = await ports.git(["remote", "get-url", latestView.git.remote], latestView.worktree).catch(() => ({ code: 1, stdout: "", stderr: "" }));
   const remoteUrl = remoteUrlRes.code === 0 ? remoteUrlRes.stdout.trim() : latestView.git.remote;
+  const hasActiveLinear = effectiveLinearMode(proj) !== "disabled" && Boolean(latestView.issue);
   if (prInfo.state === "OPEN" && prInfo.number !== null) {
-    const alreadyVerified = latestView.deliveryReceipt?.metadataVerified === true && latestView.deliveryReceipt?.steps.linearState === "settled" && latestView.deliveryReceipt?.steps.linearComment === "settled" && !latestView.deliveryReceipt?.pendingLinearFollowUps?.length;
+    const alreadyVerified = !hasActiveLinear || latestView.deliveryReceipt?.metadataVerified === true && latestView.deliveryReceipt?.steps.linearState === "settled" && latestView.deliveryReceipt?.steps.linearComment === "settled" && !latestView.deliveryReceipt?.pendingLinearFollowUps?.length;
     if (oldHead === head) {
-      if (!alreadyVerified && latestView.deliveryReceipt) {
+      if (hasActiveLinear && !alreadyVerified && latestView.deliveryReceipt) {
         const reconcileStatus2 = await reconcileDeliveredReceiptMetadata(rt, latestView, proj, prInfo.url ?? void 0);
         const nextLinearStatus2 = reconcileStatus2 === "settled" && !latestView.deliveryReceipt.pendingLinearFollowUps?.length ? "settled" : "not-started";
         const needsReceiptUpdate = reconcileStatus2 === "settled" ? latestView.deliveryReceipt.metadataVerified !== true || latestView.deliveryReceipt.steps.linearState !== nextLinearStatus2 : latestView.deliveryReceipt.steps.linearState !== "not-started" || latestView.deliveryReceipt.steps.linearComment !== "not-started" || latestView.deliveryReceipt.metadataVerified !== false;
@@ -13188,8 +17733,8 @@ async function executeDeliveredFollowUp(rt) {
       prBase: latestView.git.prBase,
       steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled" }
     };
-    const reconcileStatus = alreadyVerified ? "settled" : await reconcileDeliveredReceiptMetadata(rt, latestView, proj, prInfo.url ?? void 0);
-    const nextLinearStatus = reconcileStatus === "settled" && !baseReceipt.pendingLinearFollowUps?.length ? "settled" : "not-started";
+    const reconcileStatus = !hasActiveLinear ? "skipped" : alreadyVerified ? "settled" : await reconcileDeliveredReceiptMetadata(rt, latestView, proj, prInfo.url ?? void 0);
+    const nextLinearStatus = !hasActiveLinear ? baseReceipt.steps.linearState : reconcileStatus === "settled" && !baseReceipt.pendingLinearFollowUps?.length ? "settled" : "not-started";
     await rt.live.kernel.apply({
       kind: "delivery.followUpComplete",
       receipt: {
@@ -13197,20 +17742,44 @@ async function executeDeliveredFollowUp(rt) {
         targetHead: head,
         pr: { number: prInfo.number, url: prInfo.url ?? "" },
         steps: { ...baseReceipt.steps, linearState: nextLinearStatus, linearComment: nextLinearStatus },
-        metadataVerified: reconcileStatus === "settled" || baseReceipt.metadataVerified === true
+        ...hasActiveLinear ? { metadataVerified: reconcileStatus === "settled" || baseReceipt.metadataVerified === true } : {}
       }
     }, rt.live.binding);
     rt.host.notify(`\u2713 \u5DF2\u63A8\u9001\u6700\u65B0\u4FEE\u6539\u5230 PR #${prInfo.number}${prInfo.url ? ` (${prInfo.url})` : ""}`);
     return;
   }
   if (oldHead && oldHead === head) {
-    if (drainedAllPendingLinear) {
+    const stillPendingCount = latestView.deliveryReceipt?.pendingLinearFollowUps?.length ?? 0;
+    let primaryReconciledNow = false;
+    const needsPrimaryReconcile = hasActiveLinear && Boolean(latestView.deliveryReceipt) && (latestView.deliveryReceipt?.metadataVerified !== true || latestView.deliveryReceipt?.steps.linearState !== "settled" || latestView.deliveryReceipt?.steps.linearComment !== "settled");
+    if (stillPendingCount === 0 && needsPrimaryReconcile && latestView.deliveryReceipt) {
+      const origPrUrl2 = latestView.deliveryReceipt.originalPrUrl ?? latestView.deliveryReceipt.pr?.url ?? prInfo.url ?? void 0;
+      const reconcileStatus = await reconcileDeliveredReceiptMetadata(rt, latestView, proj, origPrUrl2);
+      if (reconcileStatus === "settled") {
+        await rt.live.kernel.apply({
+          kind: "delivery.followUpComplete",
+          receipt: {
+            ...latestView.deliveryReceipt,
+            steps: { ...latestView.deliveryReceipt.steps, linearState: "settled", linearComment: "settled" },
+            metadataVerified: true
+          }
+        }, rt.live.binding);
+        primaryReconciledNow = true;
+      }
+    }
+    if (drainedAllPendingLinear && (!needsPrimaryReconcile || primaryReconciledNow)) {
       rt.host.notify("\u2713 \u5DF2\u8865\u9F50\u5F85\u56DE\u5199\u7684 Linear Integration PRs\uFF1B\u5F53\u524D\u672C\u5730\u5206\u652F\u6CA1\u6709\u65B0\u7684\u63D0\u4EA4\uFF0C\u65E0\u9700\u521B\u5EFA\u65B0 PR\u3002");
       return;
     }
-    const stillPendingCount = latestView.deliveryReceipt?.pendingLinearFollowUps?.length ?? 0;
+    if (primaryReconciledNow) {
+      rt.host.notify("\u2713 \u5DF2\u8865\u9F50\u539F PR \u7684 Linear \u56DE\u5199\uFF1B\u5F53\u524D\u672C\u5730\u5206\u652F\u6CA1\u6709\u65B0\u7684\u63D0\u4EA4\uFF0C\u65E0\u9700\u521B\u5EFA\u65B0 PR\u3002");
+      return;
+    }
     if (stillPendingCount > 0) {
       throw new Error(`\u539F PR${prInfo.number ? ` #${prInfo.number}` : ""} \u5DF2\u5408\u5165\u6216\u5173\u95ED\uFF0C\u5F53\u524D\u672C\u5730\u5206\u652F\u6CA1\u6709\u65B0\u7684\u63D0\u4EA4\uFF0C\u4E14\u4ECD\u6709 ${stillPendingCount} \u4E2A\u8DDF\u8FDB PR \u7684 Linear Integration PRs \u672A\u80FD\u56DE\u5199\u3002`);
+    }
+    if (needsPrimaryReconcile) {
+      throw new Error(`\u539F PR${prInfo.number ? ` #${prInfo.number}` : ""} \u5DF2\u5408\u5165\u6216\u5173\u95ED\uFF0C\u5F53\u524D\u672C\u5730\u5206\u652F\u6CA1\u6709\u65B0\u7684\u63D0\u4EA4\uFF0C\u4E14\u539F PR \u7684 Linear \u56DE\u5199\u4ECD\u672A\u5B8C\u6210\u3002`);
     }
     throw new Error(`\u539F PR${prInfo.number ? ` #${prInfo.number}` : ""} \u5DF2\u5408\u5165\u6216\u5173\u95ED\uFF0C\u4E14\u5F53\u524D\u672C\u5730\u5206\u652F\u6CA1\u6709\u65B0\u7684\u63D0\u4EA4\u3002`);
   }
@@ -13371,14 +17940,14 @@ async function executeDeliveredFollowUp(rt) {
   const postPrView = rt.live.kernel.inspect();
   const origBranch = postPrView.deliveryReceipt?.originalBranch ?? postPrView.deliveryReceipt?.branch ?? postPrView.branch;
   const origPrUrl = postPrView.deliveryReceipt?.originalPrUrl ?? postPrView.deliveryReceipt?.pr?.url;
-  const { remaining, primarySettled } = await drainPendingLinearFollowUps(
+  const { remaining, linearStepStatus, metadataVerified } = await completeFollowUpLinearSync(
     rt,
     postPrView,
     proj,
-    { branch: origBranch, prUrl: origPrUrl },
+    origBranch,
+    origPrUrl,
     { number: newPr.number, url: newPr.url, branch: newBranch }
   );
-  const linearStepStatus = remaining.length > 0 ? "not-started" : "settled";
   await rt.live.kernel.apply({
     kind: "delivery.followUpComplete",
     branch: newBranch,
@@ -13394,7 +17963,7 @@ async function executeDeliveredFollowUp(rt) {
       isFollowUp: true,
       originalBranch: origBranch,
       ...origPrUrl ? { originalPrUrl: origPrUrl } : {},
-      metadataVerified: primarySettled,
+      metadataVerified,
       ...remaining.length > 0 ? { pendingLinearFollowUps: remaining } : {}
     }
   }, rt.live.binding);
@@ -13460,18 +18029,24 @@ async function executeFinishCore(rt, options) {
   const proj = view.project?.config ?? readProject(view.commonDir)?.config;
   const linearMode = effectiveLinearMode(proj);
   const linearOfflineEarly = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1";
-  if (linearMode !== "disabled" && view.issue && linearOfflineEarly && !rt.host.deliveryPorts) {
+  if (linearMode === "required" && view.issue && linearOfflineEarly && !rt.host.deliveryPorts) {
     throw new Error("Cannot deliver a Linear-bound run while OMP_FEAT_FLOW_LINEAR_OFFLINE=1; unset it or run with Linear credentials.");
   }
+  const earlyIdentity = await ensureGithubIdentity(rt, { access: "write" });
   if (linearMode === "required" && !view.issue) {
-    await ensureLinearIssueForApproval(rt, view, proj);
+    await ensureLinearIssueForApproval(rt, rt.live.kernel.inspect(), proj);
   }
   const initialHead = pendingDeliveryOp && view.deliveryReceipt ? view.deliveryReceipt.targetHead : rt.gitHead(view.worktree);
   let expectedRemoteTip;
   if (view.deliveryReceipt && view.deliveryReceipt.branch === view.branch && view.deliveryReceipt.targetHead === initialHead) {
     expectedRemoteTip = view.deliveryReceipt.expectedRemoteTip;
   } else {
-    const remoteLs = await rt.gitText(view.worktree, ["ls-remote", "--heads", view.git.remote, view.branch]).catch(() => "");
+    const remoteLs = await rt.gitText(view.worktree, ["ls-remote", "--heads", view.git.remote, view.branch], {
+      identity: earlyIdentity,
+      ...proj?.github?.repository ? { repository: proj.github.repository } : {},
+      ...proj?.github?.host ? { host: proj.github.host } : {},
+      remote: view.git.remote
+    }).catch(() => "");
     expectedRemoteTip = /^([0-9a-f]{40,64})\s/m.exec(remoteLs)?.[1] ?? null;
   }
   const preSyncBase = view.currentIntegrationSha;
@@ -13630,11 +18205,18 @@ Return ONLY strict JSON: {"needsUpdate":false,"targets":[],"reason":"..."} or {"
   if (!repository) throw new Error("delivery needs github.repository configured.");
   const linearOffline = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1";
   const linearKey = deliveryIssue && !linearOffline ? await resolveLinearKey() : null;
-  const skipLinearBackwrite = Boolean(deliveryIssue && !rt.host.deliveryPorts && !linearKey && !linearOffline && rt.host.hasLinearMcp?.());
-  if (deliveryIssue && !rt.host.deliveryPorts && !linearKey && !linearOffline && !skipLinearBackwrite) {
+  const hasLinearMcp = Boolean(rt.host.hasLinearMcp?.());
+  const skipLinearBackwrite = Boolean(
+    deliveryIssue && !rt.host.deliveryPorts && !linearKey && (hasLinearMcp || linearMode === "optional")
+  );
+  if (deliveryIssue && !rt.host.deliveryPorts && !linearKey && !skipLinearBackwrite) {
     throw new Error("no Linear credential is available; delivery is blocked instead of being faked.");
   }
-  const ports = buildRuntimeDeliveryPorts(rt, postReview, repository, linearKey);
+  if (skipLinearBackwrite && linearMode === "optional" && !hasLinearMcp) {
+    rt.host.notify("optional Linear \u672A\u914D\u7F6E\u51ED\u636E\uFF0C\u672C\u6B21\u4EC5\u521B\u5EFA GitHub PR\uFF0CLinear \u72B6\u6001\u4E0E\u5143\u6570\u636E\u56DE\u5199\u5DF2\u4FDD\u7559\u4E3A\u5F85\u5904\u7406\u3002", "info");
+  }
+  const deliveryIdentity = await ensureGithubIdentity(rt, { access: "write", requireForGithubApi: true });
+  const ports = buildRuntimeDeliveryPorts(rt, postReview, repository, linearKey, deliveryIdentity);
   if (!pendingDeliveryOp) {
     const prePrState = await classifyLocalSyncState(rt, postReview);
     if (prePrState.kind !== "clean" || prePrState.snap.dirty || prePrState.snap.head !== head) {
@@ -13712,8 +18294,9 @@ Return ONLY strict JSON: {"needsUpdate":false,"targets":[],"reason":"..."} or {"
       integrationBase: delivering.currentIntegrationSha,
       issue: deliveryIssue,
       skipLinearBackwrite,
+      ...skipLinearBackwrite ? { skipLinearReason: hasLinearMcp ? "mcp" : "optional-no-credentials" } : {},
       expectedRemoteTip: initialReceipt.expectedRemoteTip,
-      reviewState: proj?.linear?.reviewState ?? "In Review",
+      reviewState: proj?.linear?.reviewState?.trim() ?? "",
       title: delivering.initialTask?.replace(/\s+/g, " ").slice(0, 90) || `${delivering.branch} (${delivering.runId})`,
       proofs: delivering.proofs,
       current: {
@@ -13775,8 +18358,9 @@ Return ONLY strict JSON: {"needsUpdate":false,"targets":[],"reason":"..."} or {"
     throw new Error(`delivery blocked: ${delivered.detail}`);
   }
   const prText = delivered.pr ? `PR #${delivered.pr.number} (${delivered.pr.url})` : "PR opened";
-  const linearText = delivered.linear ? `Linear ${delivered.linear.identifier} ${delivered.linear.state}` : "GitHub-only";
-  rt.host.notify(`delivered ${rt.live.runId}: ${prText}; ${linearText}. \u6B63\u5728\u68C0\u67E5 Linear \u6536\u5C3E\u3002`);
+  const linearText = delivered.linear ? `Linear ${delivered.linear.identifier} ${delivered.linear.state}` : deliveryIssue && skipLinearBackwrite ? `Linear ${deliveryIssue} \u5F85\u56DE\u5199` : "GitHub-only";
+  const notifySuffix = deliveryIssue ? skipLinearBackwrite ? " (Linear \u56DE\u5199\u5DF2\u4FDD\u7559\u5F85\u5904\u7406)" : " \u6B63\u5728\u68C0\u67E5 Linear \u6536\u5C3E\u3002" : "";
+  rt.host.notify(`delivered ${rt.live.runId}: ${prText}; ${linearText}.${notifySuffix}`);
 }
 async function executeFinishReopen(rt) {
   if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
@@ -13816,22 +18400,24 @@ async function executeFinishClose(rt) {
 }
 
 // src/start.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
-import { existsSync as existsSync9, realpathSync as realpathSync6 } from "node:fs";
-import { mkdir as mkdir5, rm as rm4 } from "node:fs/promises";
-import { dirname as dirname7, join as join10, relative as relative3 } from "node:path";
-import { withFileLock as withFileLock4 } from "@oh-my-pi/pi-utils/file-lock";
+import { randomUUID as randomUUID4 } from "node:crypto";
+import { existsSync as existsSync10, realpathSync as realpathSync6 } from "node:fs";
+import { mkdir as mkdir6, rm as rm4 } from "node:fs/promises";
+import { dirname as dirname8, join as join12, relative as relative3 } from "node:path";
+import { withFileLock as withFileLock5 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/onboarding.ts
-import { execFile as execFile3 } from "node:child_process";
-import { existsSync as existsSync8 } from "node:fs";
-import { basename as basename3, join as join9 } from "node:path";
-import { promisify as promisify3 } from "node:util";
-var execute3 = promisify3(execFile3);
+import { existsSync as existsSync9 } from "node:fs";
+import { basename as basename4, join as join11 } from "node:path";
 var EFFORT_OPTIONS = ["low", "medium", "high", "xhigh", "minimal", "off"];
 var ALL_PROMPT_FIELDS = ["project", "milestone", "release", "labels", "priority", "cycle"];
 function escapeHtml3(raw) {
   return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function isTruthyFormValue(value) {
+  if (value === true || value === "true" || value === "on" || value === "1") return true;
+  if (Array.isArray(value)) return value.some(isTruthyFormValue);
+  return false;
 }
 function selectOptionsHtml(values, selectedValue) {
   return values.map((entry) => {
@@ -13860,9 +18446,10 @@ async function pickModelAndEffort(ui, roleTitle, models, defaultModel, defaultEf
 }
 async function checkGhCli() {
   try {
-    const { stdout } = await execute3("gh", ["auth", "status"]);
-    const m = /Logged in to [^\s]+ account ([^\s(]+)/i.exec(stdout);
-    return m?.[1] ? { ok: true, user: m[1] } : { ok: true };
+    const accounts = await listGithubAccounts("github.com");
+    if (accounts.length === 0) return { ok: false };
+    const preferred = accounts.find((a) => a.active)?.login ?? accounts[0].login;
+    return { ok: true, user: preferred };
   } catch {
     return { ok: false };
   }
@@ -13899,10 +18486,11 @@ async function ensureUserOnboarding(input) {
   const { ui, availableModels } = input;
   const existing = readUserConfig(input.configPath);
   if (existing && existing.onboarding.status === "completed" && !input.forceReconfigure) {
+    const checkLinear = input.checkLinearCredential ?? true;
     const drift = await detectUserDrift(existing, {
       resolveModel: input.resolveModel,
       hasProviderKey: input.hasProviderKey,
-      hasLinearKey: async () => Boolean(await resolveLinearKey())
+      hasLinearKey: checkLinear ? async () => Boolean(await resolveLinearKey()) : async () => true
     });
     if (!drift.drifted) return existing;
     if (!ui.hasUI) {
@@ -13952,26 +18540,29 @@ async function ensureUserOnboarding(input) {
   const fastGuess = availableModels.find((m) => /flash|mini|haiku|smol|deepseek/i.test(m.spec))?.spec ?? modelSpecs[0];
   const strongGuess = availableModels.find((m) => /glm|kimi|sonnet|opus|sol|pro/i.test(m.spec))?.spec ?? modelSpecs[0];
   if (ui.formDialog && (input.forceReconfigure || !existing || existing.onboarding.completedSteps.length === 0)) {
-    const optLinear = await detectOptionalLinear();
-    const gh2 = await checkGhCli();
+    const existingLinearEnabled = Boolean(existing?.integrations.linear.enabled);
+    let optLinear = existingLinearEnabled ? await detectOptionalLinear() : null;
+    const gh = await checkGhCli();
     const authorChoices = [
       { value: "follow-session", label: "\u8DDF\u968F\u5F53\u524D\u5BF9\u8BDD\u6A21\u578B\uFF08\u63A8\u8350\uFF0C\u76F4\u63A5\u7528\u4E3B\u7A97\u53E3 /model\uFF09" },
       ...modelSpecs
     ];
     const defaultAuthor = existing?.roles.author?.model ?? "follow-session";
-    const preferredTeam = optLinear.teams.find((t) => t.id === existing?.integrations.linear.defaultTeamId) ?? optLinear.teams[0];
-    const teamLabels = optLinear.teams.map((t) => `${t.key} \u2014 ${t.name}`);
+    const preferredTeam = optLinear ? optLinear.teams.find((t) => t.id === existing?.integrations.linear.defaultTeamId) ?? optLinear.teams[0] : void 0;
+    const teamLabels = optLinear ? optLinear.teams.map((t) => `${t.key} \u2014 ${t.name}`) : [];
     const defaultTeamLabel = preferredTeam ? `${preferredTeam.key} \u2014 ${preferredTeam.name}` : "";
-    const linearStatusText = optLinear.key ? `Linear API \u5DF2\u5C31\u7EEA${optLinear.teams.length > 0 ? ` (${optLinear.teams.length} \u4E2A\u56E2\u961F)` : ""}` : input.hasLinearMcp ? "Linear MCP \u5DF2\u8FDE\u63A5" : "\u672A\u8FDE\u63A5 Linear API\uFF08\u4EC5\u4F7F\u7528 GitHub PR\uFF09";
+    const linearStatusText = optLinear?.key ? `Linear API \u5DF2\u5C31\u7EEA${optLinear.teams.length > 0 ? ` (${optLinear.teams.length} \u4E2A\u56E2\u961F)` : ""}` : input.hasLinearMcp ? "Linear MCP \u5DF2\u8FDE\u63A5" : "\u672A\u8FDE\u63A5 Linear\uFF08\u9ED8\u8BA4\u4EC5\u4F7F\u7528 GitHub PR\uFF09";
     const html = [
       "<form>",
       "<p><strong>\u9996\u6B21\u672C\u673A\u914D\u7F6E omp-feat-flow</strong>\uFF08\u914D\u7F6E\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\uFF0C\u53EF\u968F\u65F6\u901A\u8FC7 <code>/feat-flow-start config</code> \u4FEE\u6539\uFF09</p>",
-      `<p>\u73AF\u5883\u5C31\u7EEA\uFF1A${linearStatusText} \xB7 <code>gh</code> ${gh2.ok ? `\u5DF2\u767B\u5F55 (${escapeHtml3(gh2.user ?? "ok")})` : "\u672A\u767B\u5F55"}</p>`,
-      ...optLinear.teams.length > 1 ? [
-        "<fieldset><legend>Linear \u9ED8\u8BA4\u56E2\u961F</legend>",
-        `<label>\u5E38\u7528\u56E2\u961F\uFF08\u65B0\u4ED3\u5E93\u63A5\u5165\u65F6\u9ED8\u8BA4\u9884\u9009\uFF09 <select name="linearTeam">${selectOptionsHtml(teamLabels, defaultTeamLabel)}</select></label>`,
-        "</fieldset>"
+      `<p>\u73AF\u5883\u5C31\u7EEA\uFF1A${linearStatusText} \xB7 <code>gh</code> ${gh.ok ? `\u5DF2\u767B\u5F55 (${escapeHtml3(gh.user ?? "ok")})` : "\u672A\u767B\u5F55"}</p>`,
+      "<fieldset><legend>Linear \u534F\u4F5C\u96C6\u6210\uFF08\u53EF\u9009\uFF09</legend>",
+      "<p>\u9ED8\u8BA4\u4EC5\u4F7F\u7528 GitHub PR\uFF1B\u53EA\u6709\u5F53\u4F60\u5E0C\u671B\u901A\u8FC7 Linear API \u5173\u8054/\u5EFA\u5355\u65F6\u624D\u52FE\u9009\uFF08\u52FE\u9009\u540E\u624D\u4F1A\u8BFB\u53D6\u672C\u673A <code>LINEAR_API_KEY</code> \u6216 Keychain\uFF09\u3002</p>",
+      `<label><input type="checkbox" name="linearEnabled" value="true"${existingLinearEnabled ? " checked" : ""}> \u542F\u7528\u672C\u673A Linear API \u96C6\u6210</label>`,
+      ...optLinear && optLinear.teams.length > 1 ? [
+        `<label>\u5E38\u7528\u56E2\u961F\uFF08\u65B0\u4ED3\u5E93\u63A5\u5165\u65F6\u9ED8\u8BA4\u9884\u9009\uFF09 <select name="linearTeam">${selectOptionsHtml(teamLabels, defaultTeamLabel)}</select></label>`
       ] : [],
+      "</fieldset>",
       "<fieldset><legend>\u4E3B\u529B\u5F00\u53D1\u6A21\u578B</legend>",
       "<p>\u8D1F\u8D23\u62C6\u89E3\u9700\u6C42\u3001\u5199\u4EE3\u7801\u548C\u8DD1\u6D4B\u8BD5\uFF1B\u9009\u300C\u8DDF\u968F\u5F53\u524D\u5BF9\u8BDD\u6A21\u578B\u300D\u5373\u53EF\u968F\u4E3B\u7A97\u53E3 <code>/model</code> \u81EA\u7531\u5207\u6362\u3002</p>",
       `<label>\u4E3B\u529B\u5F00\u53D1\u6A21\u578B <select name="authorModel">${selectOptionsHtml(authorChoices, defaultAuthor)}</select></label>`,
@@ -14006,12 +18597,29 @@ async function ensureUserOnboarding(input) {
       model: String(submitted.reviewerModel ?? strongGuess),
       effort: String(submitted.reviewerEffort ?? "high")
     };
+    const wantsLinear = isTruthyFormValue(submitted.linearEnabled);
+    let resolvedLinear = { key: null, credSource: "none", teams: [] };
+    let selectedTeamLabel = typeof submitted.linearTeam === "string" ? submitted.linearTeam : void 0;
+    if (wantsLinear) {
+      resolvedLinear = optLinear ?? await detectOptionalLinear();
+      if (!resolvedLinear.key) {
+        ui.notify(
+          input.hasLinearMcp ? "\u5DF2\u52FE\u9009 Linear \u96C6\u6210\uFF0C\u4F46\u672A\u68C0\u6D4B\u5230\u72EC\u7ACB Linear API Key\uFF1B\u5C06\u4FDD\u6301\u4EC5 GitHub PR / Linear MCP \u6A21\u5F0F\u3002" : "\u5DF2\u52FE\u9009 Linear \u96C6\u6210\uFF0C\u4F46\u672A\u68C0\u6D4B\u5230 LINEAR_API_KEY \u6216 Keychain \u51ED\u636E\uFF1B\u4FDD\u6301\u4EC5 GitHub PR \u6A21\u5F0F\u3002",
+          "warning"
+        );
+      } else if (resolvedLinear.teams.length > 1 && !selectedTeamLabel && ui.hasUI) {
+        selectedTeamLabel = await ui.select(
+          "\u9009\u62E9\u5E38\u7528\u9ED8\u8BA4 Linear \u56E2\u961F\uFF08\u65B0\u4ED3\u5E93\u63A5\u5165\u65F6\u5C06\u9ED8\u8BA4\u9884\u9009\uFF09",
+          resolvedLinear.teams.map((t) => `${t.key} \u2014 ${t.name}`)
+        );
+      }
+    }
     const teamInfo = pickTeamMeta(
-      optLinear.teams,
+      resolvedLinear.teams,
       existing?.integrations.linear.defaultTeamId,
-      typeof submitted.linearTeam === "string" ? submitted.linearTeam : void 0
+      selectedTeamLabel
     );
-    if (!gh2.ok) ui.notify("\u672A\u68C0\u6D4B\u5230\u5DF2\u767B\u5F55\u7684 gh CLI\uFF08\u540E\u7EED\u5F00 PR \u524D\u8BF7\u8FD0\u884C gh auth login\uFF09\u3002", "warning");
+    if (!gh.ok) ui.notify("\u672A\u68C0\u6D4B\u5230\u5DF2\u767B\u5F55\u7684 gh CLI\uFF08\u540E\u7EED\u5F00 PR \u524D\u8BF7\u8FD0\u884C gh auth login\uFF09\u3002", "warning");
     const completed = {
       schemaVersion: 1,
       onboarding: {
@@ -14022,19 +18630,19 @@ async function ensureUserOnboarding(input) {
       roles: { author: authorSpec, scout, coldReader, reviewer },
       integrations: {
         linear: {
-          enabled: Boolean(optLinear.key),
-          credentialSource: optLinear.credSource,
+          enabled: Boolean(wantsLinear && resolvedLinear.key),
+          credentialSource: wantsLinear ? resolvedLinear.credSource : "none",
           ...teamInfo.defaultTeamId ? { defaultTeamId: teamInfo.defaultTeamId } : {},
           ...teamInfo.defaultTeamKey ? { defaultTeamKey: teamInfo.defaultTeamKey } : {}
         },
-        githubCliChecked: gh2.ok,
+        githubCliChecked: gh.ok,
         cmuxPreference: "auto"
       },
       ...existing?.methods ? { methods: existing.methods } : {},
       observedEnv: {
         configuredProviders: [...new Set(availableModels.map((m) => m.spec.split("/")[0] ?? ""))],
-        ...gh2.user ? { ghUser: gh2.user } : {},
-        ...optLinear.viewerId ? { linearViewerId: optLinear.viewerId } : {},
+        ...gh.user ? { ghUser: gh.user } : {},
+        ...wantsLinear && resolvedLinear.viewerId ? { linearViewerId: resolvedLinear.viewerId } : {},
         checkedAt: (/* @__PURE__ */ new Date()).toISOString()
       }
     };
@@ -14075,13 +18683,23 @@ async function ensureUserOnboarding(input) {
     await saveUserConfig(draft, input.configPath);
   }
   if (pending.includes("linear")) {
-    const optLinear = await detectOptionalLinear();
+    const alreadyEnabled = draft.integrations.linear.enabled;
+    const wantsLinear = alreadyEnabled ? await ui.confirm("Linear \u96C6\u6210", "\u5F53\u524D\u5DF2\u542F\u7528 Linear API \u96C6\u6210\uFF0C\u662F\u5426\u7EE7\u7EED\u4FDD\u6301\u542F\u7528\uFF1F\uFF08\u9009\u300C\u5426\u300D\u5C06\u5207\u4E3A\u4EC5 GitHub PR\uFF09") : await ui.confirm(
+      "\u662F\u5426\u542F\u7528 Linear \u96C6\u6210\uFF1F\uFF08\u53EF\u9009\uFF0C\u9ED8\u8BA4\u4EC5 GitHub PR\uFF09",
+      "\u82E5\u56E2\u961F\u4F7F\u7528 Linear \u4E14\u672C\u673A\u5DF2\u914D\u7F6E LINEAR_API_KEY / Keychain \u51ED\u636E\uFF0C\u53EF\u9009\u300C\u662F\u300D\u5F00\u542F\uFF1B\u7EAF GitHub \u9879\u76EE\u9009\u300C\u5426\u300D\u5373\u53EF\uFF08\u4E0D\u4F1A\u8BFB\u53D6 Keychain\uFF09\u3002"
+    );
+    let optLinear = { key: null, credSource: "none", teams: [] };
     let selectedTeamLabel;
-    if (optLinear.teams.length > 1) {
-      const preferred = optLinear.teams.find((t) => t.id === draft.integrations.linear.defaultTeamId);
-      const ordered = preferred ? [preferred, ...optLinear.teams.filter((t) => t.id !== preferred.id)] : optLinear.teams;
-      selectedTeamLabel = await ui.select("\u9009\u62E9\u5E38\u7528\u9ED8\u8BA4 Linear \u56E2\u961F\uFF08\u65B0\u4ED3\u5E93\u63A5\u5165\u65F6\u5C06\u9ED8\u8BA4\u9884\u9009\uFF09", ordered.map((t) => `${t.key} \u2014 ${t.name}`));
-      if (!selectedTeamLabel) throw new Error("Cancelled feat-flow onboarding.");
+    if (wantsLinear) {
+      optLinear = await detectOptionalLinear();
+      if (!optLinear.key) {
+        ui.notify("\u672A\u68C0\u6D4B\u5230 LINEAR_API_KEY \u6216 Keychain \u51ED\u636E\uFF0C\u4FDD\u6301\u4EC5 GitHub PR \u6A21\u5F0F\u3002", "info");
+      } else if (optLinear.teams.length > 1) {
+        const preferred = optLinear.teams.find((t) => t.id === draft.integrations.linear.defaultTeamId);
+        const ordered = preferred ? [preferred, ...optLinear.teams.filter((t) => t.id !== preferred.id)] : optLinear.teams;
+        selectedTeamLabel = await ui.select("\u9009\u62E9\u5E38\u7528\u9ED8\u8BA4 Linear \u56E2\u961F\uFF08\u65B0\u4ED3\u5E93\u63A5\u5165\u65F6\u5C06\u9ED8\u8BA4\u9884\u9009\uFF09", ordered.map((t) => `${t.key} \u2014 ${t.name}`));
+        if (!selectedTeamLabel) throw new Error("Cancelled feat-flow onboarding.");
+      }
     }
     const teamInfo = pickTeamMeta(optLinear.teams, draft.integrations.linear.defaultTeamId, selectedTeamLabel);
     draft = {
@@ -14089,15 +18707,15 @@ async function ensureUserOnboarding(input) {
       integrations: {
         ...draft.integrations,
         linear: {
-          enabled: Boolean(optLinear.key),
-          credentialSource: optLinear.credSource,
+          enabled: Boolean(wantsLinear && optLinear.key),
+          credentialSource: wantsLinear ? optLinear.credSource : "none",
           ...teamInfo.defaultTeamId ? { defaultTeamId: teamInfo.defaultTeamId } : {},
           ...teamInfo.defaultTeamKey ? { defaultTeamKey: teamInfo.defaultTeamKey } : {}
         }
       },
       observedEnv: {
         configuredProviders: [...new Set(availableModels.map((m) => m.spec.split("/")[0] ?? ""))],
-        ...optLinear.viewerId ? { linearViewerId: optLinear.viewerId } : {},
+        ...wantsLinear && optLinear.viewerId ? { linearViewerId: optLinear.viewerId } : {},
         checkedAt: (/* @__PURE__ */ new Date()).toISOString()
       },
       onboarding: { status: "in_progress", completedSteps: [.../* @__PURE__ */ new Set([...draft.onboarding.completedSteps, "linear"])] }
@@ -14122,18 +18740,18 @@ async function ensureUserOnboarding(input) {
     await saveUserConfig(draft, input.configPath);
   }
   if (pending.includes("github") || pending.includes("cmux")) {
-    const gh2 = await checkGhCli();
-    if (!gh2.ok) ui.notify("\u672A\u68C0\u6D4B\u5230\u5DF2\u767B\u5F55\u7684 gh CLI\uFF08\u540E\u7EED\u5F00 PR \u524D\u8BF7\u8FD0\u884C gh auth login\uFF09\u3002", "warning");
+    const gh = await checkGhCli();
+    if (!gh.ok) ui.notify("\u672A\u68C0\u6D4B\u5230\u5DF2\u767B\u5F55\u7684 gh CLI\uFF08\u540E\u7EED\u5F00 PR \u524D\u8BF7\u8FD0\u884C gh auth login\uFF09\u3002", "warning");
     draft = {
       ...draft,
       integrations: {
         ...draft.integrations,
-        githubCliChecked: gh2.ok,
+        githubCliChecked: gh.ok,
         cmuxPreference: "auto"
       },
       observedEnv: {
         configuredProviders: draft.observedEnv?.configuredProviders ?? [],
-        ...gh2.user ? { ghUser: gh2.user } : {},
+        ...gh.user ? { ghUser: gh.user } : {},
         ...draft.observedEnv?.linearViewerId ? { linearViewerId: draft.observedEnv.linearViewerId } : {},
         checkedAt: (/* @__PURE__ */ new Date()).toISOString()
       },
@@ -14163,16 +18781,60 @@ function parseRepoFromRemoteUrl(url) {
   return https?.[1] ?? null;
 }
 async function gitOut(cwd, args) {
-  const { stdout } = await execute3("git", ["-C", cwd, ...args], { env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
-  return stdout.trim();
+  const res = await runGitCommand(cwd, args);
+  if (res.code !== 0) {
+    throw new Error(res.stderr.trim() || `git ${args[0] ?? ""} failed`);
+  }
+  return res.stdout.trim();
+}
+async function selectAndVerifyRepoAccount(input) {
+  const { ui, host, repository, accounts } = input;
+  if (accounts.length === 0) {
+    throw new Error(`No registered gh accounts found for ${host}. Run gh auth login -h ${host} first.`);
+  }
+  let chosenLogin = input.preselected?.trim();
+  if (!chosenLogin) {
+    if (accounts.length === 1) {
+      chosenLogin = accounts[0].login;
+    } else {
+      const ordered = input.preferredAccount ? [
+        ...accounts.filter((a) => a.login.toLowerCase() === input.preferredAccount.toLowerCase()),
+        ...accounts.filter((a) => a.login.toLowerCase() !== input.preferredAccount.toLowerCase())
+      ] : accounts;
+      const picked = await ui.select(
+        `\u9009\u62E9\u4ED3\u5E93 ${repository} (${host}) \u7684 GitHub \u6267\u884C\u8D26\u53F7`,
+        ordered.map((a) => a.login)
+      );
+      if (!picked) throw new Error("Cancelled project onboarding.");
+      chosenLogin = picked;
+    }
+  }
+  const matched = accounts.find((a) => a.login === chosenLogin) ?? accounts.find((a) => a.login.toLowerCase() === chosenLogin.toLowerCase());
+  if (!matched) {
+    throw new Error(`Selected GitHub account '${chosenLogin}' is not registered for host '${host}'.`);
+  }
+  await verifyGithubIdentity({ host, login: matched.login }, repository, "write");
+  const confirmed = await ui.confirm(
+    "\u786E\u8BA4\u4ED3\u5E93 GitHub \u8D26\u53F7\u4E0E\u5199\u5165\u6743\u9650",
+    `\u8D26\u53F7\uFF1A${matched.login}
+Host\uFF1A${host}
+\u76EE\u6807\u4ED3\u5E93\uFF1A${repository}
+\u6743\u9650\u6821\u9A8C\uFF1AGitHub API write permission verified\uFF08\u4EC5\u6821\u9A8C\u5199\u5165\u6743\u9650\uFF0C\u672A\u6267\u884C git push\uFF09`
+  );
+  if (!confirmed) throw new Error("Cancelled project onboarding.");
+  return matched.login;
 }
 async function ensureProjectOnboarding(input) {
   const { cwd, commonDir, ui, userConfig } = input;
   const existing = readProject(commonDir);
+  const remotesRaw = await gitOut(cwd, ["remote"]).catch(() => "");
+  const remotes = remotesRaw.split(/\r?\n/).filter(Boolean);
+  const remote = existing ? effectiveRemote(existing.config) : remotes.includes("origin") ? "origin" : remotes[0] ?? "origin";
+  const remoteSummary = remotes.includes(remote) ? await inspectGitRemoteTarget(cwd, remote) : null;
   if (existing && !input.forceReconfigure) {
     const drift = await detectProjectDrift(cwd, existing.config, {
-      hasRemoteBranch: async (remote2, branch) => {
-        const remoteRef = await gitOut(cwd, ["show-ref", `refs/remotes/${remote2}/${branch}`]).catch(() => "");
+      hasRemoteBranch: async (r, branch) => {
+        const remoteRef = await gitOut(cwd, ["show-ref", `refs/remotes/${r}/${branch}`]).catch(() => "");
         if (remoteRef.trim()) return true;
         const localRef = await gitOut(cwd, ["show-ref", `refs/heads/${branch}`]).catch(() => "");
         return Boolean(localRef.trim());
@@ -14188,26 +18850,66 @@ async function ensureProjectOnboarding(input) {
         return { teamExists: true, reviewStateExists: team.states.some((s) => s.name === reviewState) };
       }
     });
-    if (!drift.drifted) return existing;
+    const needsGithubAccount = remoteSummary?.kind === "remote" && !existing.config.github?.account;
+    if (!drift.drifted && !needsGithubAccount) return existing;
     if (!ui.hasUI) {
+      if (drift.drifted) {
+        throw new Error(
+          `Project config drifted (missingPrBase: ${drift.missingPrBase}, missingLinearTeam: ${drift.missingLinearTeam}, missingLinearReviewState: ${drift.missingLinearReviewState}). Reconfigure interactively.`
+        );
+      }
       throw new Error(
-        `Project config drifted (missingPrBase: ${drift.missingPrBase}, missingLinearTeam: ${drift.missingLinearTeam}, missingLinearReviewState: ${drift.missingLinearReviewState}). Reconfigure interactively.`
+        `Project config at ${projectConfigPath(commonDir)} is missing github.account for ${existing.config.github?.repository ?? (remoteSummary?.kind === "remote" ? remoteSummary.repository : "unknown")}. Run /feat-flow-start interactively to select and verify a GitHub account.`
       );
+    }
+    if (!drift.drifted && needsGithubAccount && remoteSummary?.kind === "remote") {
+      ui.notify("\u68C0\u6D4B\u5230\u5F53\u524D\u4ED3\u5E93\u5C1A\u672A\u914D\u7F6E GitHub \u6267\u884C\u8D26\u53F7\uFF08github.account\uFF09\uFF0C\u8BF7\u5148\u9009\u62E9\u5E76\u9A8C\u8BC1\u5199\u5165\u6743\u9650\u3002", "warning");
+      const targetRepo = existing.config.github?.repository ?? remoteSummary.repository;
+      if (targetRepo.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
+        throw new Error(
+          `Configured repository '${targetRepo}' does not match remote '${remote}' (${remoteSummary.repository}).`
+        );
+      }
+      const targetHost = existing.config.github?.host ? await resolveGhHost(existing.config.github.host) : remoteSummary.host;
+      if (targetHost !== remoteSummary.host) {
+        throw new Error(
+          `Configured host '${targetHost}' does not match remote '${remote}' host '${remoteSummary.host}'.`
+        );
+      }
+      const accounts = await listGithubAccounts(remoteSummary.host);
+      const chosenAccount = await selectAndVerifyRepoAccount({
+        ui,
+        host: remoteSummary.host,
+        repository: targetRepo,
+        accounts
+      });
+      const updatedConfig = {
+        ...existing.config,
+        github: {
+          ...existing.config.github ?? { repository: targetRepo },
+          account: chosenAccount
+        }
+      };
+      const saved2 = await saveProject(commonDir, updatedConfig, existing.revision);
+      ui.notify(`\u4ED3\u5E93 GitHub \u6267\u884C\u8D26\u53F7\u5DF2\u4FDD\u5B58\uFF1A${chosenAccount} @ ${remoteSummary.host} -> ${targetRepo}`);
+      return saved2;
     }
     ui.notify("\u68C0\u6D4B\u5230\u5F53\u524D\u4ED3\u5E93 feat-flow \u914D\u7F6E\u53D1\u751F\u6F02\u79FB\uFF0C\u6B63\u5728\u6253\u5F00\u4FEE\u590D\u5F15\u5BFC\u3002", "warning");
   }
   if (!ui.hasUI) {
     throw new Error(
-      `This repository has no feat-flow project.json at ${join9(commonDir, "omp-feat-flow", "project.json")}. Run /feat-flow-start interactively to configure it.`
+      `This repository has no feat-flow project.json at ${join11(commonDir, "omp-feat-flow", "project.json")}. Run /feat-flow-start interactively to configure it.`
     );
   }
   const mainRoot = await mainCheckoutRoot(cwd);
-  const remotesRaw = await gitOut(cwd, ["remote"]).catch(() => "origin");
-  const remotes = remotesRaw.split(/\r?\n/).filter(Boolean);
-  const remote = remotes.includes("origin") ? "origin" : remotes[0] ?? "origin";
   const remoteUrl = await gitOut(cwd, ["remote", "get-url", remote]).catch(() => "");
-  const inferredHost = existing?.config.github?.host ?? parseHostFromRemoteUrl(remoteUrl);
-  const inferredRepo = existing?.config.github?.repository ?? parseRepoFromRemoteUrl(remoteUrl);
+  const canonicalRemoteHost = remoteSummary?.kind === "remote" ? remoteSummary.host : void 0;
+  const inferredHost = canonicalRemoteHost ?? existing?.config.github?.host ?? parseHostFromRemoteUrl(remoteUrl);
+  const inferredRepo = existing?.config.github?.repository ?? (remoteSummary?.kind === "remote" ? remoteSummary.repository : parseRepoFromRemoteUrl(remoteUrl));
+  const remoteAccounts = remoteSummary?.kind === "remote" ? await listGithubAccounts(remoteSummary.host) : [];
+  if (remoteSummary?.kind === "remote" && remoteAccounts.length === 0) {
+    throw new Error(`No registered gh accounts found for ${remoteSummary.host}. Run gh auth login -h ${remoteSummary.host} first.`);
+  }
   const remoteBranchesRaw = await gitOut(cwd, ["for-each-ref", "--format=%(refname:short)", `refs/remotes/${remote}/`]).catch(() => "");
   const localBranchesRaw = await gitOut(cwd, ["for-each-ref", "--format=%(refname:short)", "refs/heads/"]).catch(() => "");
   const candidates = [
@@ -14222,8 +18924,8 @@ async function ensureProjectOnboarding(input) {
     ...candidates.filter((b) => !priority.includes(b))
   ];
   const defaultPrBase = existing?.config.git.prBase ?? sortedBranches[0] ?? "main";
-  const defaultWorktreeRoot = existing?.config.git.worktreeRoot ?? `../${basename3(mainRoot)}-worktrees`;
-  const detectedDocs = ["apps/desktop/GLOSSARY.md", "GLOSSARY.md", "GLOSSARY-MAP.md", "CODING_STANDARDS.md", "docs/adr", "docs/agents", ".claude/rules"].filter((rel) => existsSync8(join9(mainRoot, rel)));
+  const defaultWorktreeRoot = existing?.config.git.worktreeRoot ?? `../${basename4(mainRoot)}-worktrees`;
+  const detectedDocs = ["apps/desktop/GLOSSARY.md", "GLOSSARY.md", "GLOSSARY-MAP.md", "CODING_STANDARDS.md", "docs/adr", "docs/agents", ".claude/rules"].filter((rel) => existsSync9(join11(mainRoot, rel)));
   let teams = [];
   const linearKey = userConfig.integrations.linear.enabled ? await resolveLinearKey() : null;
   if (linearKey) {
@@ -14233,7 +18935,12 @@ async function ensureProjectOnboarding(input) {
       teams = [];
     }
   }
-  if (userConfig.integrations.linear.enabled && teams.length === 0 && !input.hasLinearMcp) {
+  const existingHasActiveLinear = Boolean(
+    existing && (existing.config.linear === void 0 || existing.config.linear !== null && existing.config.linear.mode !== "disabled")
+  );
+  if (teams.length === 0 && existingHasActiveLinear) {
+    ui.notify("\u672A\u83B7\u53D6\u5230 Linear \u56E2\u961F\u5217\u8868\uFF08\u53EF\u80FD\u79BB\u7EBF\u6216\u51ED\u636E\u4E0D\u53EF\u7528\uFF09\uFF0C\u5DF2\u9ED8\u8BA4\u4FDD\u7559\u539F Linear \u914D\u7F6E\uFF1B\u5982\u9700\u505C\u7528\u8BF7\u5728\u4E0B\u65B9\u663E\u5F0F\u9009\u62E9 disabled\u3002", "warning");
+  } else if (userConfig.integrations.linear.enabled && teams.length === 0 && !input.hasLinearMcp) {
     ui.notify("\u672A\u83B7\u53D6\u5230 Linear \u56E2\u961F\u5217\u8868\uFF0C\u672C\u4ED3\u5E93\u5C06\u9ED8\u8BA4\u4EE5 GitHub PR \u6A21\u5F0F\u4FDD\u5B58\u3002", "info");
   }
   const preferredTeam = teams.find((t) => t.id === (existing?.config.linear?.teamId ?? userConfig.integrations.linear.defaultTeamId)) ?? teams[0];
@@ -14242,33 +18949,43 @@ async function ensureProjectOnboarding(input) {
   let prBase = defaultPrBase;
   let worktreeRoot = defaultWorktreeRoot;
   let repository = inferredRepo ?? "";
+  let selectedAccount = remoteSummary?.kind === "remote" ? void 0 : existing?.config.github?.account;
   let linearBlock = null;
   if (ui.formDialog) {
     const branchList = sortedBranches.length > 0 ? sortedBranches : [defaultPrBase];
     const stateNames = preferredTeam ? preferredTeam.states.map((s) => s.name) : [defaultReviewState];
     const orderedStates = [defaultReviewState, ...stateNames.filter((s) => s !== defaultReviewState)];
+    const existingMode = existing ? existing.config.linear === null ? "disabled" : existing.config.linear?.mode ?? "required" : "disabled";
     const modeOptions = teams.length > 0 ? [
-      { value: "required", label: "\u5F3A\u5236\u5173\u8054\uFF08\u63A8\u8350\uFF1A\u5148\u7ED1\u5B9A\u6216\u65B0\u5EFA Linear \u5355\u518D\u5199\u4EE3\u7801\uFF09" },
+      { value: "disabled", label: "\u4E0D\u5173\u8054\uFF08\u4EC5\u63D0\u4EA4 GitHub PR\uFF0C\u65B0\u9879\u76EE\u9ED8\u8BA4\uFF09" },
       { value: "optional", label: "\u53EF\u9009\u5173\u8054\uFF08\u5141\u8BB8\u8DF3\u8FC7\u5EFA\u5355\u76F4\u63A5\u5F00\u53D1\uFF09" },
-      { value: "disabled", label: "\u4E0D\u5173\u8054\uFF08\u4EC5\u63D0\u4EA4 GitHub PR\uFF09" }
+      { value: "required", label: "\u5F3A\u5236\u5173\u8054\uFF08\u5148\u7ED1\u5B9A\u6216\u65B0\u5EFA Linear \u5355\u518D\u5199\u4EE3\u7801\uFF09" }
+    ] : existingHasActiveLinear ? [
+      { value: existingMode, label: `${existingMode} \u2014 \u4FDD\u7559\u73B0\u6709 Linear \u914D\u7F6E\uFF08\u5F53\u524D\u56E2\u961F\u5217\u8868\u4E0D\u53EF\u8FBE\uFF09` },
+      { value: "disabled", label: "disabled \u2014 \u663E\u5F0F\u505C\u7528 Linear\uFF08\u5207\u4E3A\u7EAF GitHub PR\uFF09" }
     ] : [{ value: "disabled", label: "\u4E0D\u5173\u8054\uFF08\u4EC5\u63D0\u4EA4 GitHub PR\uFF09" }];
-    const defaultMode = teams.length === 0 ? "disabled" : existing?.config.linear?.mode ?? "required";
+    const defaultMode = teams.length === 0 && !existingHasActiveLinear ? "disabled" : existingMode;
+    const defaultRoutingMetadata = existing?.config.linear ? existing.config.linear.routingMetadata ?? true : false;
     const teamLabels = teams.map((t) => `${t.key} \u2014 ${t.name}`);
     const defaultTeamLabel = preferredTeam ? `${preferredTeam.key} \u2014 ${preferredTeam.name}` : "";
+    const accountChoices = remoteSummary?.kind === "remote" ? remoteAccounts.length > 1 && !existing?.config.github?.account ? [{ value: "", label: "-- \u8BF7\u9009\u62E9 GitHub \u8D26\u53F7 --" }, ...remoteAccounts.map((a) => `${a.login}`)] : remoteAccounts.map((a) => `${a.login}`) : [];
+    const defaultAccountChoice = remoteSummary?.kind === "remote" ? existing?.config.github?.account && remoteAccounts.some((a) => a.login.toLowerCase() === existing.config.github.account.toLowerCase()) ? remoteAccounts.find((a) => a.login.toLowerCase() === existing.config.github.account.toLowerCase()).login : remoteAccounts.length === 1 ? remoteAccounts[0].login : "" : "";
     const html = [
       "<form>",
-      `<p><strong>\u4ED3\u5E93\u63A5\u5165\u914D\u7F6E</strong>\uFF08\u4FDD\u5B58\u81F3 <code>${escapeHtml3(join9(commonDir, "omp-feat-flow", "project.json"))}</code>\uFF09</p>`,
+      `<p><strong>\u4ED3\u5E93\u63A5\u5165\u914D\u7F6E</strong>\uFF08\u4FDD\u5B58\u81F3 <code>${escapeHtml3(join11(commonDir, "omp-feat-flow", "project.json"))}</code>\uFF09</p>`,
       "<fieldset><legend>Git \u4E0E GitHub \u8BBE\u7F6E</legend>",
       `<label>PR \u5408\u5165\u76EE\u6807\u5206\u652F <select name="prBase">${selectOptionsHtml(branchList, defaultPrBase)}</select></label>`,
       `<label>\u9700\u6C42\u9694\u79BB\u5DE5\u4F5C\u533A\u5B58\u653E\u76EE\u5F55\uFF08\u6BCF\u4E2A\u9700\u6C42\u5728\u6B64\u65B0\u5EFA\u72EC\u7ACB\u76EE\u5F55\uFF0C\u4E0D\u6C61\u67D3\u5F53\u524D\u5206\u652F\uFF09 <input type="text" name="worktreeRoot" value="${escapeHtml3(defaultWorktreeRoot)}" required></label>`,
       `<label>GitHub \u4ED3\u5E93\uFF08owner/repo\uFF09 <input type="text" name="repository" value="${escapeHtml3(repository)}" placeholder="owner/repo" required pattern="^[a-zA-Z0-9_.-]+\\/[a-zA-Z0-9_.-]+$"></label>`,
+      ...remoteSummary?.kind === "remote" ? [`<label>GitHub \u6267\u884C\u8D26\u53F7 (${escapeHtml3(remoteSummary.host)}) <select name="githubAccount">${selectOptionsHtml(accountChoices, defaultAccountChoice)}</select></label>`] : [],
       "</fieldset>",
       "<fieldset><legend>Linear \u534F\u4F5C\u7B56\u7565</legend>",
       `<label>Linear \u5173\u8054\u65B9\u5F0F <select name="linearMode">${selectOptionsHtml(modeOptions, defaultMode)}</select></label>`,
       ...teams.length > 0 ? [
         `<label>\u6240\u5C5E Linear \u56E2\u961F <select name="linearTeam">${selectOptionsHtml(teamLabels, defaultTeamLabel)}</select></label>`,
-        `<label>PR \u521B\u5EFA\u540E\u81EA\u52A8\u5C06 Linear \u5355\u6539\u5230\u54EA\u4E2A\u72B6\u6001 <select name="reviewState">${selectOptionsHtml(orderedStates, defaultReviewState)}</select></label>`
-      ] : ["<p>\u5F53\u524D\u65E0\u53EF\u7528 Linear \u56E2\u961F\uFF0C\u5C06\u53EA\u8D70 GitHub PR \u6D41\u7A0B\u3002</p>"],
+        `<label>PR \u521B\u5EFA\u540E\u81EA\u52A8\u5C06 Linear \u5355\u6539\u5230\u54EA\u4E2A\u72B6\u6001 <select name="reviewState">${selectOptionsHtml(orderedStates, defaultReviewState)}</select></label>`,
+        `<label><input type="checkbox" name="routingMetadata" value="true"${defaultRoutingMetadata ? " checked" : ""}> \u81EA\u52A8\u5199\u5165 Bug-Controller \u8DEF\u7531\u5143\u6570\u636E\uFF08\u5728 Linear \u63CF\u8FF0\u672B\u5C3E\u7EF4\u62A4 Dev Branch / Feature PR / Integration PRs\uFF09</label>`
+      ] : existingHasActiveLinear ? ["<p>\u5F53\u524D\u65E0\u6CD5\u83B7\u53D6 Linear \u56E2\u961F\u5217\u8868\uFF0C\u5DF2\u4FDD\u7559\u73B0\u6709 Linear \u914D\u7F6E\uFF08\u4EC5\u5728\u663E\u5F0F\u9009\u62E9 disabled \u65F6\u505C\u7528\uFF09\u3002</p>"] : ["<p>\u5F53\u524D\u65E0\u53EF\u7528 Linear \u56E2\u961F\uFF0C\u5C06\u53EA\u8D70 GitHub PR \u6D41\u7A0B\u3002</p>"],
       "</fieldset>",
       ...teams.length > 0 ? [
         "<fieldset><legend>\u5728\u7EC8\u7AEF\u91CC\u65B0\u5EFA Linear \u5355\u65F6\u987A\u4FBF\u6536\u96C6\u54EA\u4E9B\u5B57\u6BB5</legend>",
@@ -14284,6 +19001,22 @@ async function ensureProjectOnboarding(input) {
     repository = String(submitted.repository ?? "").trim();
     if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) {
       throw new Error(`Invalid GitHub repository "${repository}" \u2014 expected "owner/repo".`);
+    }
+    if (remoteSummary?.kind === "remote") {
+      if (repository.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
+        throw new Error(`Configured repository '${repository}' does not match remote '${remote}' (${remoteSummary.repository}).`);
+      }
+      const rawAccount = typeof submitted.githubAccount === "string" ? submitted.githubAccount.trim() : "";
+      if (!rawAccount && remoteAccounts.length > 1) {
+        throw new Error("A GitHub account selection is required when multiple gh accounts are registered.");
+      }
+      selectedAccount = await selectAndVerifyRepoAccount({
+        ui,
+        host: remoteSummary.host,
+        repository,
+        accounts: remoteAccounts,
+        preselected: rawAccount || (remoteAccounts.length === 1 ? remoteAccounts[0].login : void 0)
+      });
     }
     const chosenMode = String(submitted.linearMode ?? defaultMode);
     if (chosenMode !== "disabled" && teams.length > 0) {
@@ -14305,8 +19038,11 @@ async function ensureProjectOnboarding(input) {
         teamId: chosenTeam.id,
         teamKey: chosenTeam.key,
         reviewState,
-        promptFields: rawFields
+        promptFields: rawFields,
+        routingMetadata: isTruthyFormValue(submitted.routingMetadata)
       };
+    } else if (chosenMode !== "disabled" && teams.length === 0 && existingHasActiveLinear) {
+      linearBlock = existing.config.linear;
     }
   } else {
     const pickedBase = await ui.select("\u9009\u62E9\u76EE\u6807 PR \u5206\u652F (git.prBase)", sortedBranches.length > 0 ? sortedBranches : [defaultPrBase]);
@@ -14319,36 +19055,67 @@ async function ensureProjectOnboarding(input) {
       }
       repository = typedRepo.trim();
     }
-    if (teams.length > 0) {
-      let selectedTeam = preferredTeam;
-      if (teams.length > 1) {
-        const pickedTeam = await ui.select("\u9009\u62E9\u672C\u4ED3\u5E93\u5173\u8054\u7684 Linear \u56E2\u961F", [
-          ...teams.map((t) => `${t.key} \u2014 ${t.name}`),
-          "\u4EC5 GitHub PR\uFF08\u4E0D\u4F7F\u7528 Linear\uFF09"
-        ]);
-        if (!pickedTeam) throw new Error("Cancelled project onboarding.");
-        selectedTeam = pickedTeam.startsWith("\u4EC5 GitHub") ? void 0 : teams.find((t) => pickedTeam.startsWith(`${t.key} `));
+    if (remoteSummary?.kind === "remote") {
+      if (repository.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
+        throw new Error(`Configured repository '${repository}' does not match remote '${remote}' (${remoteSummary.repository}).`);
       }
-      if (selectedTeam) {
-        const modePick = await ui.select(`Linear \u5355\u636E\u7B56\u7565 (${selectedTeam.key})`, [
-          "required \u2014 \u6279\u51C6\u65B9\u6848\u524D\u5FC5\u987B\u5DF2\u6709\u6216\u521B\u5EFA Linear \u5355\uFF08\u63A8\u8350\uFF09",
-          "optional \u2014 \u5141\u8BB8\u8DF3\u8FC7\u5EFA\u5355\u76F4\u63A5\u5199\u4EE3\u7801",
-          "disabled \u2014 \u7EAF GitHub PR"
-        ]);
-        if (!modePick) throw new Error("Cancelled project onboarding.");
-        const mode = modePick.startsWith("disabled") ? "disabled" : modePick.startsWith("optional") ? "optional" : "required";
-        if (mode !== "disabled") {
+      selectedAccount = await selectAndVerifyRepoAccount({
+        ui,
+        host: remoteSummary.host,
+        repository,
+        accounts: remoteAccounts,
+        preferredAccount: existing?.config.github?.account
+      });
+    }
+    if (teams.length === 0 && existingHasActiveLinear) {
+      const existingMode = existing?.config.linear?.mode ?? "required";
+      const teamLabel = existing?.config.linear?.teamKey ? ` \xB7 ${existing.config.linear.teamKey}` : "";
+      const unreachablePick = await ui.select("Linear \u56E2\u961F\u5217\u8868\u4E0D\u53EF\u8FBE\uFF0C\u662F\u5426\u4FDD\u7559\u73B0\u6709 Linear \u914D\u7F6E\uFF1F", [
+        `\u4FDD\u7559\u73B0\u6709\u914D\u7F6E (${existingMode}${teamLabel})`,
+        "disabled \u2014 \u663E\u5F0F\u505C\u7528 Linear\uFF08\u5207\u4E3A\u7EAF GitHub PR\uFF09"
+      ]);
+      if (!unreachablePick) throw new Error("Cancelled project onboarding.");
+      linearBlock = unreachablePick.startsWith("disabled") ? null : existing.config.linear;
+    } else if (teams.length > 0) {
+      const existingMode = existing ? existing.config.linear === null ? "disabled" : existing.config.linear?.mode ?? "required" : "disabled";
+      const modeChoices = existingMode === "disabled" ? [
+        "disabled \u2014 \u7EAF GitHub PR\uFF08\u4E0D\u4F7F\u7528 Linear\uFF0C\u9ED8\u8BA4\uFF09",
+        "optional \u2014 \u53EF\u9009\u5173\u8054 Linear \u5355",
+        "required \u2014 \u5F3A\u5236\u5173\u8054 Linear \u5355"
+      ] : existingMode === "optional" ? [
+        "optional \u2014 \u53EF\u9009\u5173\u8054 Linear \u5355",
+        "required \u2014 \u5F3A\u5236\u5173\u8054 Linear \u5355",
+        "disabled \u2014 \u7EAF GitHub PR"
+      ] : [
+        "required \u2014 \u5F3A\u5236\u5173\u8054 Linear \u5355",
+        "optional \u2014 \u53EF\u9009\u5173\u8054 Linear \u5355",
+        "disabled \u2014 \u7EAF GitHub PR"
+      ];
+      const modePick = await ui.select("Linear \u5355\u636E\u7B56\u7565", modeChoices);
+      if (!modePick) throw new Error("Cancelled project onboarding.");
+      const mode = modePick.startsWith("disabled") ? "disabled" : modePick.startsWith("optional") ? "optional" : "required";
+      if (mode !== "disabled") {
+        let selectedTeam = preferredTeam;
+        if (teams.length > 1) {
+          const orderedTeams = preferredTeam ? [preferredTeam, ...teams.filter((t) => t.id !== preferredTeam.id)] : teams;
+          const pickedTeam = await ui.select("\u9009\u62E9\u672C\u4ED3\u5E93\u5173\u8054\u7684 Linear \u56E2\u961F", orderedTeams.map((t) => `${t.key} \u2014 ${t.name}`));
+          if (!pickedTeam) throw new Error("Cancelled project onboarding.");
+          selectedTeam = teams.find((t) => pickedTeam.startsWith(`${t.key} `)) ?? preferredTeam;
+        }
+        if (selectedTeam) {
           const stateNames = selectedTeam.states.map((s) => s.name);
-          const teamDefaultState = selectedTeam.states.find((s) => /in\s*qa|in\s*review|review/i.test(s.name))?.name ?? selectedTeam.states[0]?.name ?? defaultReviewState;
+          const teamDefaultState = existing?.config.linear?.reviewState ?? selectedTeam.states.find((s) => /in\s*qa|in\s*review|review/i.test(s.name))?.name ?? selectedTeam.states[0]?.name ?? defaultReviewState;
           const orderedStates = [teamDefaultState, ...stateNames.filter((s) => s !== teamDefaultState)];
           const reviewState = await ui.select(`\u9009\u62E9\u4EA4\u4ED8\u540E\u56DE\u5199\u7684 Linear \u72B6\u6001 (${selectedTeam.key})`, orderedStates);
           if (!reviewState) throw new Error("Cancelled project onboarding.");
+          const routingMetadata = existing?.config.linear ? existing.config.linear.routingMetadata ?? true : false;
           linearBlock = {
             mode,
             teamId: selectedTeam.id,
             teamKey: selectedTeam.key,
             reviewState,
-            promptFields: [...defaultFields]
+            promptFields: [...defaultFields],
+            routingMetadata
           };
         }
       }
@@ -14363,12 +19130,18 @@ async function ensureProjectOnboarding(input) {
       startRef: `${remote}/${prBase}`,
       worktreeRoot
     },
-    github: { ...inferredHost && inferredHost !== "github.com" ? { host: inferredHost } : {}, repository },
+    github: {
+      ...inferredHost && inferredHost !== "github.com" ? { host: inferredHost } : {},
+      ...selectedAccount ? { account: selectedAccount } : {},
+      repository
+    },
     linear: linearBlock,
-    knowledge: detectedDocs.length > 0 ? { entryPaths: detectedDocs } : void 0
+    knowledge: detectedDocs.length > 0 ? { entryPaths: detectedDocs } : existing?.config.knowledge,
+    ...existing?.config.context ? { context: existing.config.context } : {}
   };
   const saved = await saveProject(commonDir, nextConfig, existing?.revision ?? 0);
-  ui.notify(`\u4ED3\u5E93\u914D\u7F6E\u5DF2\u4FDD\u5B58\uFF1AprBase=${prBase}, repo=${repository}, linear=${linearBlock ? `${linearBlock.teamKey} (${linearBlock.mode})` : "disabled"}`);
+  const linearSummary = linearBlock === null ? "disabled" : linearBlock === void 0 ? "required (legacy)" : `${linearBlock.teamKey ?? "configured"} (${linearBlock.mode})`;
+  ui.notify(`\u4ED3\u5E93\u914D\u7F6E\u5DF2\u4FDD\u5B58\uFF1AprBase=${prBase}, repo=${repository}, linear=${linearSummary}`);
   return saved;
 }
 
@@ -14410,38 +19183,56 @@ function deriveSlugFromDescription(description) {
   if (!prefix) prefix = asciiTokens[0].slice(0, 28);
   return `${prefix}-${hash8.slice(0, 6)}`.slice(0, 48);
 }
-function parseStartTarget(raw, teamKey) {
+function parseStartTarget(raw, options) {
   const input = raw.trim();
   if (!input) {
-    throw new Error("\u8BF7\u63D0\u4F9B\u9700\u6C42\u63CF\u8FF0\u6216 Linear \u5355\u53F7/\u94FE\u63A5\uFF0C\u4F8B\u5982 /feat-flow-start \u767B\u5F55\u8D85\u65F6\u81EA\u52A8\u91CD\u8BD5 \u6216 /feat-flow-start DESK-1234\u3002");
+    throw new Error(
+      options?.linearDisabled ? "\u8BF7\u63D0\u4F9B\u9700\u6C42\u63CF\u8FF0\uFF0C\u4F8B\u5982 /feat-flow-start \u767B\u5F55\u8D85\u65F6\u81EA\u52A8\u91CD\u8BD5\u3002" : "\u8BF7\u63D0\u4F9B\u9700\u6C42\u63CF\u8FF0\u6216 Linear \u5355\u53F7/\u94FE\u63A5\uFF0C\u4F8B\u5982 /feat-flow-start \u767B\u5F55\u8D85\u65F6\u81EA\u52A8\u91CD\u8BD5 \u6216 /feat-flow-start DESK-1234\u3002"
+    );
   }
   const urlMatch = /https?:\/\/linear\.app\/[^/\s]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:\/[^\s?#]*)?(?:[?#][^\s]*)?/i.exec(input);
-  const bare = /^([A-Z][A-Z0-9]+)-(\d+)(?:\s+([\s\S]+))?$/.exec(input);
-  const lowerIssue = teamKey ? new RegExp(`^(${escapeRegExp(teamKey)})-(\\d+)(?:\\s+([\\s\\S]+))?$`, "i").exec(input) : null;
   if (urlMatch) {
+    if (options?.linearDisabled) {
+      return {
+        slug: deriveSlugFromDescription(input),
+        boundIssue: null,
+        initialTask: input.slice(0, 800),
+        explicitLinearUrl: true
+      };
+    }
     const extraNotes = input.replace(urlMatch[0], "").trim();
     return {
       slug: `${urlMatch[1].toLowerCase()}-${urlMatch[2]}`,
       boundIssue: `${urlMatch[1].toUpperCase()}-${urlMatch[2]}`,
-      initialTask: extraNotes ? extraNotes.slice(0, 800) : null
+      initialTask: extraNotes ? extraNotes.slice(0, 800) : null,
+      explicitLinearUrl: true
     };
   }
-  const idMatch = bare ?? (lowerIssue ? [input, teamKey, lowerIssue[2], lowerIssue[3]] : null);
-  if (idMatch) {
-    const extraNotes = typeof idMatch[3] === "string" ? idMatch[3].trim() : "";
-    return {
-      slug: `${idMatch[1].toLowerCase()}-${idMatch[2]}`,
-      boundIssue: `${idMatch[1].toUpperCase()}-${idMatch[2]}`,
-      initialTask: extraNotes ? extraNotes.slice(0, 800) : null
-    };
+  if (!options?.linearDisabled) {
+    const teamKey = options?.teamKey;
+    const bare = /^([A-Z][A-Z0-9]+)-(\d+)(?:\s+([\s\S]+))?$/.exec(input);
+    const lowerIssue = teamKey ? new RegExp(`^(${escapeRegExp(teamKey)})-(\\d+)(?:\\s+([\\s\\S]+))?$`, "i").exec(input) : null;
+    const idMatch = bare ?? (lowerIssue ? [input, teamKey, lowerIssue[2], lowerIssue[3]] : null);
+    if (idMatch) {
+      const extraNotes = typeof idMatch[3] === "string" ? idMatch[3].trim() : "";
+      return {
+        slug: `${idMatch[1].toLowerCase()}-${idMatch[2]}`,
+        boundIssue: `${idMatch[1].toUpperCase()}-${idMatch[2]}`,
+        initialTask: extraNotes ? extraNotes.slice(0, 800) : null,
+        explicitLinearUrl: false
+      };
+    }
   }
   return {
     slug: deriveSlugFromDescription(input),
     boundIssue: null,
-    initialTask: input.slice(0, 800)
+    initialTask: input.slice(0, 800),
+    explicitLinearUrl: false
   };
 }
 async function verifyLinearIssue(rt, issueId, commonDir) {
+  const projCfg = readProject(commonDir)?.config;
+  if (effectiveLinearMode(projCfg) === "disabled") return null;
   const key = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1" ? null : await resolveLinearKey();
   if (key) {
     const described = await linearClient(key).describe(issueId).catch(() => null);
@@ -14460,7 +19251,7 @@ async function verifyLinearIssue(rt, issueId, commonDir) {
   return null;
 }
 async function cleanupFailedProvision(repoPath, slug, worktreePath, commonDir) {
-  const runGit = (command) => Bun.spawn(["git", "-C", repoPath, ...command], { stdout: "ignore", stderr: "ignore" }).exited;
+  const runGit = (command) => runGitCommand(repoPath, command).then((r) => r.code);
   await runGit(["worktree", "remove", "--force", worktreePath]).catch(() => {
   });
   await rm4(worktreePath, { recursive: true, force: true }).catch(() => {
@@ -14469,7 +19260,7 @@ async function cleanupFailedProvision(repoPath, slug, worktreePath, commonDir) {
   });
   await runGit(["update-ref", "-d", `refs/omp-feat-flow/start/${slug}`]).catch(() => {
   });
-  await rm4(join10(commonDir, "omp-feat-flow", "runs", slug), { recursive: true, force: true }).catch(() => {
+  await rm4(join12(commonDir, "omp-feat-flow", "runs", slug), { recursive: true, force: true }).catch(() => {
   });
 }
 function fallbackUserConfig() {
@@ -14555,30 +19346,19 @@ async function executeStart(rt, arguments_) {
           `\u5DE5\u4F5C\u533A\u5C1A\u6709 ${dirtyLines.length} \u4E2A\u672A\u63D0\u4EA4\u6539\u52A8\uFF08${preview}${more}\uFF09\u3002\u5982\u9700\u5148\u4E86\u89E3\u5F71\u54CD\u8BF7\u76F4\u63A5\u95EE AI\uFF1B\u786E\u8BA4\u81EA\u52A8 git stash \u6682\u5B58\u8FD9\u4E9B\u6539\u52A8\u5E76\u9000\u56DE\u5BF9\u9F50\uFF0C\u8BF7\u8FD0\u884C /feat-flow-start reopen stash\u3002`
         );
       }
-      const stashProc = Bun.spawn(
-        [
-          "git",
-          "-C",
-          view.worktree,
-          "-c",
-          "user.name=feat-flow",
-          "-c",
-          "user.email=feat-flow@invalid",
-          "stash",
-          "push",
-          "-u",
-          "-m",
-          `feat-flow-reopen: ${view.runId}`
-        ],
-        { stdout: "pipe", stderr: "pipe" }
-      );
-      const [stashExit, stashOut, stashErr] = await Promise.all([
-        stashProc.exited,
-        new Response(stashProc.stdout).text(),
-        new Response(stashProc.stderr).text()
+      const stashRes = await runGitCommand(view.worktree, [
+        "-c",
+        "user.name=feat-flow",
+        "-c",
+        "user.email=feat-flow@invalid",
+        "stash",
+        "push",
+        "-u",
+        "-m",
+        `feat-flow-reopen: ${view.runId}`
       ]);
-      if (stashExit !== 0) {
-        const detail = (stashErr || stashOut).trim() || `exit ${stashExit}`;
+      if (stashRes.code !== 0) {
+        const detail = (stashRes.stderr || stashRes.stdout).trim() || `exit ${stashRes.code}`;
         throw new Error(`\u81EA\u52A8\u6682\u5B58\uFF08git stash\uFF09\u5931\u8D25\uFF0C\u672A\u505A\u4EFB\u4F55\u9636\u6BB5\u53D8\u66F4\uFF1A${detail}`);
       }
       const postDirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
@@ -14597,13 +19377,30 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     );
     return;
   }
+  let preInspectedLocation = null;
   if (rt.host.onboarding?.enabled) {
+    let checkLinearCredential = true;
+    if (rt.live) {
+      const liveView = rt.live.kernel.inspect();
+      const projCfg = liveView.project?.config ?? readProject(liveView.commonDir)?.config;
+      checkLinearCredential = effectiveLinearMode(projCfg) !== "disabled";
+    } else {
+      preInspectedLocation = await inspectRepository(rt.host.cwd()).catch(() => null);
+      if (preInspectedLocation) {
+        const located = locateRun(preInspectedLocation) ?? (rt.known && rt.known.repo.worktree === preInspectedLocation.repo ? rt.known : null);
+        const snapProj = located ? readRunState(join12(preInspectedLocation.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"))?.project?.config : void 0;
+        const diskProj = readProject(preInspectedLocation.commonDir)?.config;
+        const effectiveProj = snapProj ?? diskProj;
+        checkLinearCredential = effectiveProj ? effectiveLinearMode(effectiveProj) !== "disabled" : false;
+      }
+    }
     rt.cachedUserConfig = await ensureUserOnboarding({
       ui,
       availableModels: rt.host.onboarding.availableModels(),
       resolveModel: rt.host.onboarding.resolveModel,
       hasProviderKey: rt.host.onboarding.hasProviderKey,
       hasLinearMcp: rt.host.hasLinearMcp?.(),
+      checkLinearCredential,
       ...rt.host.onboarding.userConfigPath ? { configPath: rt.host.onboarding.userConfigPath } : {}
     });
   }
@@ -14611,7 +19408,13 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     let view = rt.live.kernel.inspect();
     const scope = view.approvedScope;
     if (trimmedArg) {
-      const { boundIssue: boundIssue2 } = parseStartTarget(trimmedArg, view.project?.config.linear?.teamKey);
+      const projCfg = view.project?.config ?? readProject(view.commonDir)?.config;
+      const linearDisabled2 = effectiveLinearMode(projCfg) === "disabled";
+      const parsed2 = parseStartTarget(trimmedArg, { teamKey: projCfg?.linear?.teamKey, linearDisabled: linearDisabled2 });
+      if (linearDisabled2 && parsed2.explicitLinearUrl) {
+        throw new Error("\u5F53\u524D\u4ED3\u5E93\u5DF2\u7981\u7528 Linear\uFF08GitHub-only \u6A21\u5F0F\uFF09\uFF0C\u65E0\u6CD5\u7ED1\u5B9A Linear \u94FE\u63A5\uFF1B\u8BF7\u6539\u7528\u81EA\u7136\u8BED\u8A00\u63CF\u8FF0\u9700\u6C42\uFF0C\u6216\u8FD0\u884C /feat-flow-start config project \u542F\u7528 Linear\u3002");
+      }
+      const { boundIssue: boundIssue2 } = parsed2;
       if (boundIssue2) {
         if (view.operations.some((op) => op.type === "linear-issue" && (op.status === "dispatched" || op.status === "unknown"))) {
           throw new Error("A previous Linear issue creation is unsettled; run /feat-flow-approve to reconcile before binding another issue.");
@@ -14626,7 +19429,14 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
         }
       }
     }
-    if (view.readiness !== "blocked") throw new Error(`This session already owns run ${rt.live.runId}.`);
+    const boundJustNow = !view.githubIdentity ? await ensureGithubIdentity(rt, { access: "write" }) : null;
+    if (view.readiness !== "blocked") {
+      if (boundJustNow) {
+        rt.needsRecoveryBrief = true;
+        return;
+      }
+      throw new Error(`This session already owns run ${rt.live.runId}.`);
+    }
     const hasUnsettled = view.operations.some((op) => op.status === "dispatched" || op.status === "unknown");
     if (!scope) {
       if (hasUnsettled) {
@@ -14660,7 +19470,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
   }
   const model = await rt.host.modelStatus();
   if (!model.ready) throw new Error(model.guidance ?? `No usable model: ${model.reason}.`);
-  const location = await inspectRepository(rt.host.cwd());
+  const location = preInspectedLocation ?? await inspectRepository(rt.host.cwd());
   const projResolved = await ensureProjectOnboarding({
     cwd: rt.host.cwd(),
     commonDir: location.commonDir,
@@ -14669,6 +19479,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     hasLinearMcp: rt.host.hasLinearMcp?.()
   });
   const proj = projResolved.config;
+  const linearDisabled = effectiveLinearMode(proj) === "disabled";
   let rawArg = trimmedArg;
   let selectedExistingRunId = null;
   const preCatalog = await discoverRuns(location.commonDir, location.repo);
@@ -14691,7 +19502,9 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
         return;
       }
       if (picked === newOpt) {
-        rawArg = (await ui.input("\u63CF\u8FF0\u4F60\u8981\u505A\u7684\u9700\u6C42\uFF0C\u6216\u7C98\u8D34 Linear \u5355\u53F7 / \u94FE\u63A5:"))?.trim() ?? "";
+        rawArg = (await ui.input(
+          linearDisabled ? "\u63CF\u8FF0\u4F60\u8981\u505A\u7684\u9700\u6C42:" : "\u63CF\u8FF0\u4F60\u8981\u505A\u7684\u9700\u6C42\uFF0C\u6216\u7C98\u8D34 Linear \u5355\u53F7 / \u94FE\u63A5:"
+        ))?.trim() ?? "";
       } else {
         const pickedIdx = runOptions.indexOf(picked);
         selectedExistingRunId = pickedIdx >= 0 ? preCatalog.runs[pickedIdx].runId : null;
@@ -14700,9 +19513,16 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     }
   }
   const existingHere = locateRun(location) ?? (rt.known && rt.known.repo.worktree === location.repo ? rt.known : null);
-  const parsed = !rawArg && existingHere ? null : parseStartTarget(rawArg, proj.linear?.teamKey);
+  if (!selectedExistingRunId && !existingHere && rawArg) {
+    const matchedByRunId = preCatalog.runs.find((r) => r.runId === rawArg);
+    if (matchedByRunId) selectedExistingRunId = matchedByRunId.runId;
+  }
+  const parsed = selectedExistingRunId || !rawArg && existingHere ? null : parseStartTarget(rawArg, { teamKey: proj.linear?.teamKey, linearDisabled });
+  if (linearDisabled && !selectedExistingRunId && parsed?.explicitLinearUrl) {
+    throw new Error("\u5F53\u524D\u4ED3\u5E93\u5DF2\u7981\u7528 Linear\uFF08GitHub-only \u6A21\u5F0F\uFF09\uFF0C\u65E0\u6CD5\u7ED1\u5B9A Linear \u94FE\u63A5\uFF1B\u8BF7\u6539\u7528\u81EA\u7136\u8BED\u8A00\u63CF\u8FF0\u9700\u6C42\uFF0C\u6216\u8FD0\u884C /feat-flow-start config project \u542F\u7528 Linear\u3002");
+  }
   let slug = selectedExistingRunId ?? parsed?.slug ?? existingHere?.runId ?? "";
-  const boundIssue = selectedExistingRunId ? null : parsed?.boundIssue ?? null;
+  const boundIssue = selectedExistingRunId || linearDisabled ? null : parsed?.boundIssue ?? null;
   let initialTask = selectedExistingRunId ? null : parsed?.initialTask ?? null;
   if (boundIssue) {
     const issueSummary = await verifyLinearIssue(rt, boundIssue, location.commonDir);
@@ -14734,6 +19554,15 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     });
     const scope = view.approvedScope;
     if (boundIssue && !view.issue) await kernel.apply({ kind: "bindIssue", issue: boundIssue }, binding);
+    if (!view.githubIdentity) {
+      try {
+        await ensureGithubIdentity(rt, { access: "write" });
+      } catch (err) {
+        await kernel.dispose();
+        rt.live = null;
+        throw err;
+      }
+    }
     if (view.readiness === "blocked" && scope) {
       const confirmed = await rt.host.confirm(
         `Authorize this session as owner of ${existingHere.runId}?`,
@@ -14762,14 +19591,14 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     return;
   }
   const worktreeRoot = await resolveWorktreeRoot(location.repo, proj);
-  const lockPath = join10(location.commonDir, "omp-feat-flow", "provisioning.lock");
-  await mkdir5(dirname7(lockPath), { recursive: true, mode: 448 });
-  const launchResult = await withFileLock4(lockPath, async () => {
+  const lockPath = join12(location.commonDir, "omp-feat-flow", "provisioning.lock");
+  await mkdir6(dirname8(lockPath), { recursive: true, mode: 448 });
+  const launchResult = await withFileLock5(lockPath, async () => {
     const catalog = await discoverRuns(location.commonDir, location.repo);
     let candidateSlug = slug;
-    let targetWorktree = join10(worktreeRoot, candidateSlug);
+    let targetWorktree = join12(worktreeRoot, candidateSlug);
     for (let attempt = 0; attempt <= 20; attempt += 1) {
-      targetWorktree = join10(worktreeRoot, candidateSlug);
+      targetWorktree = join12(worktreeRoot, candidateSlug);
       const match = catalog.match({ slug: candidateSlug, boundIssue, targetWorktree });
       if (match.kind === "run") {
         const exactBySelection = selectedExistingRunId === match.run.runId;
@@ -14795,7 +19624,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
       break;
     }
     slug = candidateSlug;
-    targetWorktree = join10(worktreeRoot, slug);
+    targetWorktree = join12(worktreeRoot, slug);
     const remote = effectiveRemote(proj);
     const startRef = effectiveStartRef(proj);
     const pack = await rt.ensurePack(location.commonDir);
@@ -14811,6 +19640,26 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     })();
     const rawRel = relative3(location.repo, cwdReal).replace(/\\/g, "/");
     const workSubdir = rawRel && !rawRel.startsWith("..") && rawRel !== "." ? rawRel : null;
+    let pinnedGithubIdentity = null;
+    const remoteTarget = await inspectGitRemoteTarget(location.repo, remote);
+    if (remoteTarget.kind === "remote") {
+      if (!proj.github?.account) {
+        throw new Error(`Project config is missing github.account for ${remoteTarget.repository}; run /feat-flow-start config project.`);
+      }
+      const configuredHost = proj.github?.host ? await resolveGhHost(proj.github.host) : remoteTarget.host;
+      if (configuredHost !== remoteTarget.host) {
+        throw new Error(`Configured GitHub host '${configuredHost}' does not match remote '${remote}' host '${remoteTarget.host}'.`);
+      }
+      if (proj.github.repository.toLowerCase() !== remoteTarget.repository.toLowerCase()) {
+        throw new Error(`Configured repository '${proj.github.repository}' does not match remote '${remote}' (${remoteTarget.repository}).`);
+      }
+      pinnedGithubIdentity = { host: remoteTarget.host, login: proj.github.account };
+      await verifyGithubIdentity(pinnedGithubIdentity, remoteTarget.repository, "write");
+    } else if (proj.github?.account) {
+      const configuredHost = await resolveGhHost(proj.github.host);
+      pinnedGithubIdentity = { host: configuredHost, login: proj.github.account };
+      await verifyGithubIdentity(pinnedGithubIdentity, proj.github.repository, "write");
+    }
     let repo2;
     try {
       repo2 = await prepare({
@@ -14820,7 +19669,10 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
         prBase: proj.git.prBase,
         runId: slug,
         branch: `feat/${slug}`,
-        worktree: targetWorktree
+        worktree: targetWorktree,
+        githubIdentity: pinnedGithubIdentity,
+        githubRepository: proj.github?.repository ?? null,
+        githubHost: proj.github?.host ?? null
       });
       await provisionRun({
         repo: repo2,
@@ -14832,6 +19684,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
         workSubdir,
         issue: boundIssue,
         initialTask,
+        githubIdentity: pinnedGithubIdentity,
         skipLock: true
       });
       return { kind: "provisioned", repo: repo2, slug };
@@ -14845,11 +19698,11 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
   const cmuxOn = rt.host.workspace.enabled && isCmuxEnabled(rt.cachedUserConfig?.integrations.cmuxPreference ?? "auto");
   const runCmd = cmuxOn ? rt.host.workspace.run ?? defaultRun : async () => ({ code: 127, stdout: "", stderr: "cmux disabled" });
   const activeSlug = launchResult.kind === "existing" ? launchResult.run.runId : launchResult.slug;
-  const launchLockPath = join10(location.commonDir, "omp-feat-flow", `launch-${activeSlug}.lock`);
+  const launchLockPath = join12(location.commonDir, "omp-feat-flow", `launch-${activeSlug}.lock`);
   if (launchResult.kind === "existing") {
     const foundRun = launchResult.run;
-    const launchCwd = foundRun.workSubdir && existsSync9(join10(foundRun.worktree, foundRun.workSubdir)) ? join10(foundRun.worktree, foundRun.workSubdir) : foundRun.worktree;
-    const resumed = await withFileLock4(launchLockPath, async () => {
+    const launchCwd = foundRun.workSubdir && existsSync10(join12(foundRun.worktree, foundRun.workSubdir)) ? join12(foundRun.worktree, foundRun.workSubdir) : foundRun.worktree;
+    const resumed = await withFileLock5(launchLockPath, async () => {
       if (!cmuxOn) return false;
       const ws = await findWorkspace({
         runId: foundRun.runId,
@@ -14861,7 +19714,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
         rt.host.notify(`\u9700\u6C42 ${foundRun.runId} (${foundRun.issue ?? "\u672A\u7ED1\u5355"} \xB7 ${foundRun.phase}) \u5DF2\u5B58\u5728\u4E8E ${foundRun.worktree}\uFF0C\u5DF2\u4E3A\u4F60\u5207\u6362\u5230\u5BF9\u5E94 cmux \u5DE5\u4F5C\u533A\u3002`);
         return true;
       }
-      const launchNonce = randomUUID3().slice(0, 8);
+      const launchNonce = randomUUID4().slice(0, 8);
       const recreated = await ensureWorkspace({
         runId: foundRun.runId,
         repoIdentity: location.repoIdentity,
@@ -14903,9 +19756,9 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     }
   })();
   const rawSub = relative3(location.repo, launchCwdReal).replace(/\\/g, "/");
-  const launchDir = rawSub && !rawSub.startsWith("..") && rawSub !== "." && existsSync9(join10(repo.worktree, rawSub)) ? join10(repo.worktree, rawSub) : repo.worktree;
-  const wsReceipt = await withFileLock4(launchLockPath, async () => {
-    const launchNonce = randomUUID3().slice(0, 8);
+  const launchDir = rawSub && !rawSub.startsWith("..") && rawSub !== "." && existsSync10(join12(repo.worktree, rawSub)) ? join12(repo.worktree, rawSub) : repo.worktree;
+  const wsReceipt = await withFileLock5(launchLockPath, async () => {
+    const launchNonce = randomUUID4().slice(0, 8);
     const receipt = await ensureWorkspace({
       runId: activeSlug,
       repoIdentity: repo.repoIdentity,
@@ -14947,8 +19800,8 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
 }
 
 // src/steering.ts
-import { existsSync as existsSync10, readFileSync as readFileSync7 } from "node:fs";
-import { join as join11 } from "node:path";
+import { existsSync as existsSync11, readFileSync as readFileSync8 } from "node:fs";
+import { join as join13 } from "node:path";
 
 // src/intents.ts
 var REQUEST_INTENT_KEYS = [
@@ -14962,7 +19815,9 @@ var REQUEST_INTENT_KEYS = [
   "cancelAmendment",
   "cancelDelivery",
   "cancelKnowledge",
-  "linearAck"
+  "linearAck",
+  "prototype",
+  "push"
 ];
 var REQUEST_PLAN_FIELDS = {
   proposalScope: "proposalScope",
@@ -14990,7 +19845,9 @@ var STEERING_INTENT_HINTS = {
   cancelAmendment: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[7]}: true })\``,
   cancelDelivery: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[8]}: true })\``,
   cancelKnowledge: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[9]}: true })\``,
-  linearAck: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[10]}: { prNumbers: [1] } })\``
+  linearAck: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[10]}: { prNumbers: [1] } })\``,
+  prototype: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[11]}: { action, ... } })\``,
+  push: `\`feat_flow_request({ ${REQUEST_INTENT_KEYS[12]}: true })\``
 };
 
 // src/steering.ts
@@ -15035,9 +19892,10 @@ function buildStageWidget(view, _usage, status) {
     chain = "\u2713 \u9700\u6C42\u786E\u8BA4 \u2500\u2500 \u2713 \u65B9\u6848 \u2500\u2500 \u2713 \u5F00\u53D1 \u2500\u2500 \u2713 \u5DF2\u63D0PR";
   }
   const issueSuffix = view.issue ? ` \u2502 ${view.issue}` : "";
+  const ghSuffix = view.githubIdentity ? ` \u2502 gh:${view.githubIdentity.login}` : "";
   const tierText = view.profile ? view.profile.tier === "small" ? "\u5C0F\u578B" : view.profile.tier === "medium" ? "\u4E2D\u578B" : "\u5927\u578B" : "";
   const tierSuffix = tierText ? ` \xB7 ${tierText}` : "";
-  const line1 = `${chain}${issueSuffix}${tierSuffix}`;
+  const line1 = `${chain}${issueSuffix}${ghSuffix}${tierSuffix}`;
   let line2 = "";
   if (status?.runningCommand) {
     line2 = status.runningCommand === "approve" ? "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-approve\uFF1A\u6821\u9A8C\u65B9\u6848\u51B7\u8BFB\u4E0E\u72B6\u6001\uFF0C\u8BF7\u52FF\u91CD\u590D\u8F93\u5165\u2026" : status.runningCommand === "finish" ? status.helperProgress || "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-finish\uFF1A\u540C\u6B65\u57FA\u7EBF \u2192 \u72EC\u7ACBCR \u2192 \u5EFAPR\u2026" : status.runningCommand === "finishReopen" ? "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-finish reopen\uFF1A\u89E3\u9501\u4EA4\u4ED8\u95E8\u5E76\u9000\u56DE\u5B9E\u65BD\u9636\u6BB5\u2026" : status.runningCommand === "sync" ? "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-sync\uFF1A\u62C9\u53D6\u5E76\u53D8\u57FA\u5230\u6700\u65B0\u57FA\u7EBF\u2026" : "\u23F3 \u6B63\u5728\u6267\u884C /feat-flow-start reopen\uFF1A\u6574\u7406\u5DE5\u4F5C\u533A\u5E76\u9000\u56DE\u5BF9\u9F50\u2026";
@@ -15047,7 +19905,7 @@ function buildStageWidget(view, _usage, status) {
     line2 = status.wakingStage;
   } else if (view.readiness === "blocked") {
     if (view.waitingReason === "operation-result-unknown" || view.waitingReason === "operation-in-flight") {
-      line2 = "\u26D4 \u5916\u90E8\u64CD\u4F5C\u672A\u5BF9\u8D26\uFF1A\u8F93\u5165 /feat-flow-approve \u6216 /feat-flow-sync \u5BF9\u8D26";
+      line2 = view.pendingPush ? "\u26D4 \u63A8\u9001\u7ED3\u679C\u672A\u77E5\uFF1A\u91CD\u8C03 push \u5DE5\u5177\u6216 /feat-flow-finish \u5BF9\u8D26" : "\u26D4 \u5916\u90E8\u64CD\u4F5C\u672A\u5BF9\u8D26\uFF1A\u8F93\u5165 /feat-flow-approve \u6216 /feat-flow-sync \u5BF9\u8D26";
     } else {
       line2 = `\u26D4 \u5DF2\u6682\u505C\uFF08${waitingReasonLabel(view.waitingReason)}\uFF09\uFF1A\u6062\u590D\u8BF7\u8F93\u5165 /feat-flow-start`;
     }
@@ -15065,7 +19923,13 @@ function buildStageWidget(view, _usage, status) {
     const shortPath = view.knowledgeCandidate.path.slice(-24);
     line2 = `\u23F8 \u5F85\u5BA1\u6587\u6863(${shortPath})\uFF1A\u8BA8\u8BBA\u540E\u8F93\u5165 /feat-flow-approve \u5199\u5165\u5E76\u7EE7\u7EED`;
   } else if (gateKind === "plan-approval") {
-    line2 = "\u23F8 \u65B9\u6848\u5DF2\u5C31\u7EEA\uFF1A\u53EF\u5BA1\u56FE\u6216\u8C03\u6574\uFF0C\u8BA4\u53EF\u8F93\u5165 /feat-flow-approve \u5F00\u59CB\u5F00\u53D1";
+    if (view.prototype?.status === "unknown") {
+      line2 = "\u26A0 \u539F\u578B\u8FDB\u7A0B\u72B6\u6001\u672A\u77E5\uFF1A\u8BF7\u5148\u7528 prototype(stop) \u6838\u5B9E\u540E\u518D\u7EE7\u7EED";
+    } else if (view.prototype && (view.prototype.status === "preparing" || view.prototype.status === "active" || view.prototype.status === "stopping")) {
+      line2 = "\u25C9 \u539F\u578B\u63A2\u7D22\u8FDB\u884C\u4E2D\uFF1A\u987B complete \u6216 discard \u540E\u624D\u53EF\u5BA1\u6279";
+    } else {
+      line2 = "\u23F8 \u65B9\u6848\u5DF2\u5C31\u7EEA\uFF1A\u53EF\u5BA1\u56FE\u6216\u8C03\u6574\uFF0C\u8BA4\u53EF\u8F93\u5165 /feat-flow-approve \u5F00\u59CB\u5F00\u53D1";
+    }
   } else if (gateKind === "checkpoint-review") {
     line2 = `\u23F8 \u4E2D\u6BB5\u68C0\u67E5(\u5B8C\u6210${doneSlices}\u6B65)\uFF1A\u6838\u67E5\u540E\u8F93\u5165 /feat-flow-approve \u7EE7\u7EED\u5F00\u53D1`;
   } else if (gateKind === "amendment-approval") {
@@ -15077,7 +19941,13 @@ function buildStageWidget(view, _usage, status) {
     const abortTip = view.syncConflict.provenanceVerified && view.syncConflict.attemptToken ? " \u6216 /feat-flow-sync abort" : "";
     line2 = `\u26A0 \u540C\u6B65\u51B2\u7A81\u5F85\u89E3(${files})\uFF1AAI \u6B63\u5728\u5904\u7406${abortTip}`;
   } else if (view.phase === "alignment") {
-    line2 = "\u6B63\u5728\u6838\u5BF9\u9700\u6C42\u76EE\u6807\u4E0E\u8FB9\u754C\uFF08\u652F\u6301\u53EA\u8BFB\u8C03\u7814\u4E0E\u51B7\u8BFB\uFF0C\u786E\u8BA4\u540E\u51FA\u65B9\u6848\uFF09";
+    if (view.prototype?.status === "unknown") {
+      line2 = "\u26A0 \u539F\u578B\u8FDB\u7A0B\u72B6\u6001\u672A\u77E5\uFF1A\u8BF7\u7528 prototype(stop) \u786E\u8BA4\u540E\u7EE7\u7EED";
+    } else if (view.prototype && (view.prototype.status === "preparing" || view.prototype.status === "active" || view.prototype.status === "stopping")) {
+      line2 = "\u25C9 \u539F\u578B\u63A2\u7D22\u4E2D\uFF1A\u5B8C\u6210\u540E complete \u6216 discard \u624D\u53EF\u8FDB\u5165\u5F00\u53D1";
+    } else {
+      line2 = "\u6B63\u5728\u6838\u5BF9\u9700\u6C42\u76EE\u6807\u4E0E\u8FB9\u754C\uFF08\u652F\u6301\u53EA\u8BFB\u8C03\u7814\u4E0E\u51B7\u8BFB\uFF0C\u786E\u8BA4\u540E\u51FA\u65B9\u6848\uFF09";
+    }
   } else if (view.phase === "implementation") {
     if (nextSlice) {
       const prefix = nextSlice.status === "partial" ? "\u5F85\u6536\u5C3E\uFF1A" : "\u5F53\u524D\uFF1A";
@@ -15100,9 +19970,9 @@ function buildStageWidget(view, _usage, status) {
 }
 function readAlignmentSummaryForBrief(view) {
   const docPath = view.alignmentDocPath;
-  if (!docPath || !existsSync10(docPath)) return [];
+  if (!docPath || !existsSync11(docPath)) return [];
   try {
-    const parsed = JSON.parse(readFileSync7(docPath, "utf8"));
+    const parsed = JSON.parse(readFileSync8(docPath, "utf8"));
     const doc = parsed.doc;
     if (!doc) return [];
     const lines2 = [
@@ -15115,6 +19985,11 @@ function readAlignmentSummaryForBrief(view) {
       `- Persistence/Migration: ${doc.mechanism.persistenceOrMigration.slice(0, 200)}`,
       `- Change Surface: ${doc.changeSurface.slice(0, 12).map((r) => `[${r.action}] ${r.path}`).join(", ")}`
     ];
+    if (doc.productDesign) {
+      lines2.push(
+        `- Product/UI Route: ${doc.productDesign.route}` + (doc.productDesign.prototype ? ` | Selected Prototype: ${doc.productDesign.prototype.selectedId} (${doc.productDesign.prototype.digest.slice(0, 12)})` : "")
+      );
+    }
     if (view.profile) {
       lines2.push(
         `- Reviews: Security=${view.profile.reviews.security.enabled ? "ON" : "OFF"}, Performance=${view.profile.reviews.performance.enabled ? "ON" : "OFF"}`
@@ -15126,6 +20001,12 @@ function readAlignmentSummaryForBrief(view) {
   }
 }
 function buildRecoveryBrief(view, gitSnap, packDir, options) {
+  let liveProto = null;
+  try {
+    liveProto = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+  } catch {
+    liveProto = null;
+  }
   const decided = view.grilling?.decided.map((d) => `- ${d.category}: ${d.answer}`).join("\n") || "- (none)";
   const open2 = view.grilling?.open ?? [];
   const slices = view.plan?.slices.map((s) => {
@@ -15139,6 +20020,7 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
     ...roleLine ? [roleLine] : [],
     `Phase: ${view.phase} | Readiness: ${view.readiness}${view.waitingReason ? ` (${view.waitingReason})` : ""}`,
     `Issue: ${view.issue ?? "unbound"} | Branch: ${view.branch} -> ${view.git.prBase} | HEAD: ${gitSnap.head.slice(0, 12)}`,
+    `GitHub Identity: ${view.githubIdentity ? `${view.githubIdentity.login}@${view.githubIdentity.host}` : view.project?.config.github?.repository ? "UNBOUND (UNKNOWN \u2014 owner /feat-flow-start required before GitHub remote ops)" : "none"}`,
     ...view.initialTask ? [`Initial Requirement: ${view.initialTask}`] : [],
     `Approved Scope: ${view.approvedScope?.scope ?? "(not yet approved)"}`,
     ...view.pendingGate?.kind === "checkpoint-review" && view.midCheckpointAfterSliceId ? [`Mid-Checkpoint: after ${view.midCheckpointAfterSliceId} (pending)`] : [],
@@ -15149,6 +20031,20 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
   if (open2.length > 0) lines2.push(`Open Boundaries: ${open2.join(", ")}`);
   lines2.push(...readAlignmentSummaryForBrief(view));
   const artifactLines = [];
+  if (view.prototype || liveProto) {
+    const status = view.prototype?.status ?? liveProto?.lifecycleState ?? "unknown";
+    const protoLines = [`Prototype Status: ${status}${view.prototype?.hasProcess || liveProto?.hasLiveProcess ? " (process active)" : ""}`];
+    if (liveProto?.prototypeWorktree) protoLines.push(`Prototype Worktree: ${liveProto.prototypeWorktree}`);
+    if (liveProto?.previewUrl) protoLines.push(`Prototype Preview URL: ${liveProto.previewUrl}`);
+    const selectedId = view.prototype?.selectedId ?? liveProto?.selectedId;
+    const snapDigest = view.prototype?.snapshotDigest ?? liveProto?.snapshotDigest;
+    const selDigest = view.prototype?.selectionDigest ?? liveProto?.selectionDigest;
+    if (selectedId && snapDigest && selDigest) {
+      protoLines.push(`Prototype Reference: selectedId=${selectedId}, digest=${snapDigest}, selectionDigest=${selDigest}`);
+    }
+    if (liveProto?.selectedRef?.summary) protoLines.push(`Prototype Summary: ${liveProto.selectedRef.summary}`);
+    lines2.push("", "Prototype Exploration:", ...protoLines);
+  }
   if (view.techDesignHtmlPath) artifactLines.push(`- Tech Design HTML: ${view.techDesignHtmlPath}`);
   if (view.alignmentDocPath) artifactLines.push(`- Alignment Doc JSON: ${view.alignmentDocPath}`);
   if (view.deliveryReceipt?.pr) {
@@ -15159,6 +20055,9 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
   }
   for (const p of view.deliveryReceipt?.pendingLinearFollowUps ?? []) {
     artifactLines.push(`- Follow-up PR (pending Linear): #${p.number} (${p.url})`);
+  }
+  if (view.pendingPush) {
+    artifactLines.push(`- Pending Push: ${view.pendingPush.branch} -> ${view.pendingPush.targetHead.slice(0, 12)} (op ${view.pendingPush.operationId}; re-run feat_flow_request({ push: true }) to reconcile)`);
   }
   if (artifactLines.length > 0) lines2.push("", "Artifacts & Delivery:", ...artifactLines);
   lines2.push("", "Slices:", slices);
@@ -15176,7 +20075,7 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
   }
   if (packDir) {
     const activeMethod = view.phase === "alignment" ? "grilling" : view.phase === "implementation" ? "tdd" : "code-review";
-    lines2.push("", `Private MethodPack (${activeMethod}): ${join11(packDir, activeMethod, "SKILL.md")}`);
+    lines2.push("", `Private MethodPack (${activeMethod}): ${join13(packDir, activeMethod, "SKILL.md")}`);
   }
   return lines2.join("\n");
 }
@@ -15220,19 +20119,105 @@ function buildParentContextPrompt(view) {
 }
 function jitCommandGuidance(view) {
   const prBase = view.git.prBase;
+  const linearMode = effectiveLinearMode(view.project?.config);
   const hasNonDeliveryGate = Boolean(view.pendingGate && view.pendingGate.kind !== "delivery");
   const syncHint = hasNonDeliveryGate ? `Sync branch base to latest \`origin/${prBase}\`: \`/feat-flow-sync\` refuses while a gate is pending; explain that the pending gate must be resolved/cancelled first before running \`/feat-flow-sync\`.` : `Sync branch base to latest \`origin/${prBase}\`: explain that \`/feat-flow-sync\` fetches & rebases onto latest \`origin/${prBase}\` (if conflicts occur, \`sync.conflict\` hands the conflict straight back to AI to resolve, or \`/feat-flow-sync abort\` cancels a flow-started rebase) and tell the user to run \`/feat-flow-sync\`.`;
+  const tailCmds = linearMode === "disabled" ? "- Reconfigure settings / inspect status or build: `/feat-flow-start config`, `/feat-flow-status`, `/feat-flow-update`." : "- Bind Linear issue / reconfigure settings / inspect status or build: `/feat-flow-start <DESK-123>`, `/feat-flow-start config`, `/feat-flow-status`, `/feat-flow-update`.";
   return [
     "Just-in-time user guidance (no modal hijacking \u2014 explain impact/answers first, then give the exact command):",
     `- ${syncHint}`,
     "- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`), which asks the user once via inline confirmation; (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
+    `- Intermediate feature-branch push: call ${STEERING_INTENT_HINTS.push} (owner only, requests native confirmation, uses pinned GitHub identity; no force).`,
     "- Deliver PR: `/feat-flow-finish` (syncs latest base -> architecture maintenance if needed -> pushes & opens/updates PR; quality review + self-test confirmation run before handoff).",
-    "- Bind Linear issue / reconfigure settings / inspect status or build: `/feat-flow-start <DESK-123>`, `/feat-flow-start config`, `/feat-flow-status`, `/feat-flow-update`."
+    tailCmds
   ].join("\n");
+}
+function deliveredLinearContext(view) {
+  const linearMode = effectiveLinearMode(view.project?.config);
+  const routingMetadata = view.project?.config.linear?.routingMetadata !== false;
+  const receipt = view.deliveryReceipt;
+  const pendingFollowUpList = receipt?.pendingLinearFollowUps ?? [];
+  const primaryNumber = receipt?.pr?.number;
+  const primaryUrl = receipt?.pr?.url;
+  const linearStepsUnsettled = Boolean(
+    receipt && (receipt.steps.linearState !== "settled" || receipt.steps.linearComment !== "settled")
+  );
+  const hasUnsettledLinearOp = view.operations.some(
+    (op) => (op.type === "linear-issue" || op.type === "linear-state") && (op.status === "dispatched" || op.status === "unknown")
+  );
+  const primaryUnverified = primaryNumber !== void 0 && receipt?.metadataVerified !== true;
+  const hasGenuineUnsettled = Boolean(view.issue) && (pendingFollowUpList.length > 0 || linearStepsUnsettled || hasUnsettledLinearOp);
+  const linearApplicable = Boolean(view.issue) && (linearMode !== "disabled" || hasGenuineUnsettled);
+  const needsLinear = linearApplicable && (hasGenuineUnsettled || linearMode !== "disabled" && (receipt == null || routingMetadata && primaryUnverified));
+  const pendingAckNumbers = [...pendingFollowUpList.map((p) => p.number)];
+  if (primaryNumber !== void 0 && (linearStepsUnsettled || routingMetadata && primaryUnverified) && !pendingAckNumbers.includes(primaryNumber)) {
+    pendingAckNumbers.push(primaryNumber);
+  }
+  return {
+    linearMode,
+    routingMetadata,
+    receipt,
+    pendingFollowUpList,
+    primaryNumber,
+    primaryUrl,
+    linearStepsUnsettled,
+    primaryUnverified,
+    hasGenuineUnsettled,
+    linearApplicable,
+    needsLinear,
+    pendingAckNumbers
+  };
+}
+function buildPostDeliveryWakePrompt(view, options) {
+  const ctx = deliveredLinearContext(view);
+  const prRef = ctx.primaryNumber !== void 0 ? ctx.primaryUrl ? `PR #${ctx.primaryNumber} (${ctx.primaryUrl})` : `PR #${ctx.primaryNumber}` : ctx.primaryUrl ?? "PR";
+  const ackPart = ctx.pendingAckNumbers.length > 0 ? `\uFF0C\u5E76\u5728\u9A8C\u8BC1\u540E\u8C03\u7528 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ctx.pendingAckNumbers)} } })\` \u786E\u8BA4\u5B8C\u6210` : "";
+  if (options?.afterKnowledge) {
+    if (!ctx.needsLinear) {
+      const modeNote = ctx.linearMode === "disabled" || !view.issue ? "\uFF08GitHub-only \u6A21\u5F0F\uFF0C\u65E0\u9700\u64CD\u4F5C Linear\uFF09" : "\uFF08Linear \u5DF2\u7531\u5BBF\u4E3B\u66F4\u65B0\u5B8C\u6210\uFF09";
+      return {
+        wakingStage: "\u2713 \u6587\u6863\u66F4\u65B0\u5DF2\u5408\u5165\uFF0C\u6B63\u5728\u542F\u52A8 AI \u5B8C\u6210\u4EA4\u4ED8\u6C47\u603B\u2026",
+        prompt: `\u67B6\u6784\u6587\u6863\u66F4\u65B0\u5DF2\u5BA1\u6279\u5199\u5165\u3002${prRef} \u5DF2\u4EA4\u4ED8${modeNote}\uFF0C\u8BF7\u5411\u7528\u6237\u6C47\u603B\u4EA4\u4ED8\u7ED3\u679C\u3002`,
+        needsLinear: false
+      };
+    }
+    return {
+      wakingStage: "\u2713 \u6587\u6863\u66F4\u65B0\u5DF2\u5408\u5165\uFF0C\u6B63\u5728\u542F\u52A8 AI \u5B8C\u6210 Linear \u6536\u5C3E\u4E0E\u6C47\u603B\u2026",
+      prompt: ctx.routingMetadata ? `\u67B6\u6784\u6587\u6863\u66F4\u65B0\u5DF2\u5BA1\u6279\u5199\u5165\u3002\u82E5\u5DF2\u8FDE\u63A5 Linear MCP\uFF0C\u8BF7\u786E\u8BA4 ${view.issue} \u7684 Linear \u72B6\u6001/\u8BC4\u8BBA\u4E0E bug-controller \u5143\u6570\u636E\uFF08\`Dev Branch:\` / \`Feature PR:\` / \`Integration PRs:\`\uFF09\u662F\u5426\u5DF2\u8865\u9F50${ackPart}\uFF1B\u82E5\u672A\u8FDE\u63A5 Linear MCP\uFF0C\u8BF7\u76F4\u63A5\u8BF4\u660E\u5F85\u8865\u5199\u72B6\u6001\u5E76\u6C47\u603B\u7ED3\u679C\u3002` : `\u67B6\u6784\u6587\u6863\u66F4\u65B0\u5DF2\u5BA1\u6279\u5199\u5165\u3002\u82E5\u5DF2\u8FDE\u63A5 Linear MCP\uFF0C\u8BF7\u786E\u8BA4 ${view.issue} \u7684 Linear \u72B6\u6001\u4E0E\u4EA4\u4ED8\u8BC4\u8BBA\u662F\u5426\u5DF2\u8865\u9F50${ackPart}\uFF1B\u82E5\u672A\u8FDE\u63A5 Linear MCP\uFF0C\u8BF7\u76F4\u63A5\u8BF4\u660E\u5F85\u8865\u5199\u72B6\u6001\u5E76\u6C47\u603B\u7ED3\u679C\u3002`,
+      needsLinear: true
+    };
+  }
+  if (!ctx.needsLinear) {
+    if (!ctx.linearApplicable) {
+      return {
+        wakingStage: options?.isFollowUpCommand ? "\u2713 \u8DDF\u8FDB PR \u5DF2\u66F4\u65B0\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6C47\u603B\u7ED3\u679C\u2026" : "\u2713 PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6C47\u603B\u4EA4\u4ED8\u7ED3\u679C\u2026",
+        prompt: `${options?.isFollowUpCommand ? `\u8DDF\u8FDB ${prRef} \u5DF2\u4EA4\u4ED8` : `${prRef} \u5DF2\u521B\u5EFA`}\uFF08GitHub-only \u6A21\u5F0F\uFF0C\u65E0\u9700\u5199\u5165 Linear\uFF09\u3002\u8BF7\u76F4\u63A5\u5411\u7528\u6237\u6C47\u603B\u672C\u6B21\u4EA4\u4ED8\u7684\u53D8\u66F4\u5185\u5BB9\u3001\u9A8C\u8BC1\u7ED3\u679C\u4E0E PR \u94FE\u63A5\u3002`,
+        needsLinear: false
+      };
+    }
+    return {
+      wakingStage: options?.isFollowUpCommand ? "\u2713 \u8DDF\u8FDB PR \u5DF2\u66F4\u65B0\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6C47\u603B\u7ED3\u679C\u2026" : "\u2713 PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6C47\u603B\u4EA4\u4ED8\u7ED3\u679C\u2026",
+      prompt: `${prRef} \u5DF2\u521B\u5EFA\uFF0CLinear \u5355\u636E ${view.issue} \u5DF2\u7531\u5BBF\u4E3B\u81EA\u52A8\u66F4\u65B0\u5B8C\u6210\uFF08\u65E0\u9700\u91CD\u590D\u5199\u5165\u6216\u8C03\u7528 linearAck\uFF09\u3002\u8BF7\u76F4\u63A5\u5411\u7528\u6237\u6C47\u603B\u672C\u6B21\u4EA4\u4ED8\u7684\u53D8\u66F4\u5185\u5BB9\u3001\u9A8C\u8BC1\u7ED3\u679C\u3001PR \u4E0E Linear \u72B6\u6001\u3002`,
+      needsLinear: false
+    };
+  }
+  const isFollowUpPr = options?.isFollowUpCommand === true || ctx.receipt?.isFollowUp === true || ctx.pendingFollowUpList.length > 0;
+  if (!ctx.routingMetadata) {
+    return {
+      wakingStage: isFollowUpPr ? "\u2713 \u8DDF\u8FDB PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u542F\u52A8 AI \u66F4\u65B0 Linear \u72B6\u6001\u4E0E\u6C47\u603B\u2026" : "\u2713 PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6267\u884C Linear \u72B6\u6001\u95ED\u73AF\u4E0E\u6C47\u603B\u2026",
+      prompt: isFollowUpPr ? `\u8DDF\u8FDB ${prRef} \u5DF2\u521B\u5EFA\u3002\u82E5\u5DF2\u8FDE\u63A5 Linear MCP\uFF0C\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u66F4\u65B0 ${view.issue} \u7684 Linear \u72B6\u6001\u4E0E\u4EA4\u4ED8\u8BC4\u8BBA${ackPart}\uFF1B\u82E5\u672A\u8FDE\u63A5 Linear MCP\uFF0C\u8BF7\u52FF\u4F2A\u9020\u6210\u529F\u6216\u8C03\u7528 linearAck\uFF0C\u76F4\u63A5\u5411\u7528\u6237\u8BF4\u660E Linear \u5F85\u66F4\u65B0\u5E76\u6C47\u603B\u7ED3\u679C\u3002` : `${prRef} \u5DF2\u521B\u5EFA\u3002\u82E5\u5DF2\u8FDE\u63A5 Linear MCP\uFF0C\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u66F4\u65B0 ${view.issue} \u7684 Linear \u72B6\u6001\u4E0E\u4EA4\u4ED8\u8BC4\u8BBA${ackPart}\uFF1B\u82E5\u672A\u8FDE\u63A5 Linear MCP\uFF0C\u8BF7\u52FF\u4F2A\u9020\u6210\u529F\u6216\u8C03\u7528 linearAck\uFF0C\u76F4\u63A5\u5411\u7528\u6237\u8BF4\u660E Linear \u5F85\u66F4\u65B0\u5E76\u6C47\u603B\u7ED3\u679C\u3002`,
+      needsLinear: true
+    };
+  }
+  return {
+    wakingStage: isFollowUpPr ? "\u2713 \u8DDF\u8FDB PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u5524\u9192 AI \u8865\u5145 Linear Integration PRs\u2026" : "\u2713 PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6267\u884C Linear \u6536\u5C3E\u4E0E\u6C47\u603B\u2026",
+    prompt: isFollowUpPr ? `\u8DDF\u8FDB ${prRef} \u5F85\u5199\u5165 Linear\u3002\u82E5\u5DF2\u8FDE\u63A5 Linear MCP\uFF0C\u8BF7\u8BFB\u53D6 ${view.issue} \u7684\u5F53\u524D description\uFF0C\u786E\u4FDD\u539F \`Dev Branch:\` \u4E0E \`Feature PR:\` \u5B58\u5728\u4E14\u4E0D\u88AB\u7BE1\u6539\uFF0C\u5728 \`Integration PRs:\` \u8FFD\u52A0\u5F85\u8865\u5199 PR \u94FE\u63A5\uFF0C\u5E76\u5728\u9A8C\u8BC1\u540E\u8C03\u7528 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ctx.pendingAckNumbers)} } })\` \u786E\u8BA4\u5B8C\u6210\uFF1B\u82E5\u672A\u8FDE\u63A5 Linear MCP\uFF0C\u8BF7\u52FF\u8C03\u7528 linearAck\uFF0C\u76F4\u63A5\u8BF4\u660E Linear \u5F85\u8865\u5199\u5E76\u5411\u7528\u6237\u6C47\u603B\u7ED3\u679C\u3002` : `${prRef} \u5DF2\u521B\u5EFA\u3002\u82E5\u5DF2\u8FDE\u63A5 Linear MCP\uFF0C\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 ${view.issue} \u7684 Linear \u5355\u636E\u95ED\u73AF\uFF08\u5148\u8BFB\u53D6\u73B0\u6709 description \u65E0\u635F\u8FFD\u52A0 \`Dev Branch:\` \u4E0E \`Feature PR:\` \u4F9B bug-controller \u63A5\u7EED${ackPart ? `\uFF0C\u518D\u8C03\u7528 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ctx.pendingAckNumbers)} } })\` \u786E\u8BA4\u56DE\u6267` : ""}\uFF09\uFF1B\u82E5\u672A\u8FDE\u63A5 Linear MCP\uFF0C\u8BF7\u52FF\u4F2A\u9020\u6210\u529F\u6216\u8C03\u7528 linearAck\uFF0C\u76F4\u63A5\u8BF4\u660E Linear \u5F85\u8865\u5199\u5E76\u6C47\u603B\u7ED3\u679C\u3002`,
+    needsLinear: true
+  };
 }
 function buildStagePrompt(view, usage, packDir, options) {
   const pct = usage ? `${Math.round(usage.percent)}%` : "unknown";
-  const methodFile = (name, file = "SKILL.md") => packDir ? join11(packDir, name, file) : `resources/skills/${name}/${file}`;
+  const methodFile = (name, file = "SKILL.md") => packDir ? join13(packDir, name, file) : `resources/skills/${name}/${file}`;
   const gateKind = view.pendingGate?.kind ?? view.gateToken?.kind;
   const jit = jitCommandGuidance(view);
   if (options?.isObserver && !(view.phase === "delivered" && view.readiness === "ready")) {
@@ -15250,31 +20235,39 @@ function buildStagePrompt(view, usage, packDir, options) {
     ].join("\n");
   }
   if (view.phase === "delivered") {
-    const linearDone = view.deliveryReceipt?.steps.linearState === "settled" && view.deliveryReceipt?.steps.linearComment === "settled";
-    const prUrl = view.deliveryReceipt?.pr?.url;
-    const isFollowUp = view.deliveryReceipt?.isFollowUp === true;
-    const originalBranch = view.deliveryReceipt?.originalBranch ?? view.branch;
-    const originalPrUrl = view.deliveryReceipt?.originalPrUrl;
-    const pendingFollowUpList = view.deliveryReceipt?.pendingLinearFollowUps ?? [];
-    const primaryNumber = view.deliveryReceipt?.pr?.number;
-    const primaryUnverified = primaryNumber !== void 0 && view.deliveryReceipt?.metadataVerified !== true;
-    const pendingAckNumbers = [...pendingFollowUpList.map((p) => p.number)];
-    if (primaryUnverified && !pendingAckNumbers.includes(primaryNumber)) {
-      pendingAckNumbers.push(primaryNumber);
-    }
+    const lctx = deliveredLinearContext(view);
+    const linearDone = lctx.receipt?.steps.linearState === "settled" && lctx.receipt?.steps.linearComment === "settled";
+    const prUrl = lctx.primaryUrl;
+    const isFollowUp = lctx.receipt?.isFollowUp === true;
+    const originalBranch = lctx.receipt?.originalBranch ?? view.branch;
+    const originalPrUrl = lctx.receipt?.originalPrUrl;
+    const pendingFollowUpList = lctx.pendingFollowUpList;
+    const primaryUnverified = lctx.primaryUnverified;
+    const pendingAckNumbers = lctx.pendingAckNumbers;
     const integrationTargetsList = pendingFollowUpList.map((p) => p.url);
     if (isFollowUp && primaryUnverified && prUrl && !integrationTargetsList.includes(prUrl)) {
       integrationTargetsList.push(prUrl);
     }
     const integrationPrTargets = integrationTargetsList.length > 0 ? integrationTargetsList.join(" ") : prUrl ?? "<follow_up_pr_url>";
-    const prHint = view.deliveryReceipt?.pr ? `PR #${view.deliveryReceipt.pr.number} (${prUrl})` : "PR delivered";
+    const prHint = lctx.receipt?.pr ? `PR #${lctx.receipt.pr.number} (${prUrl})` : "PR delivered";
     const bugControllerLines = isFollowUp ? `ensure \`Dev Branch: ${originalBranch}\` and \`Feature PR: ${originalPrUrl ?? "<original_pr_url>"}\` exist if missing (NEVER replace existing ones or add a second \`Dev Branch:\` / \`Feature PR:\`), and add/append ${integrationPrTargets} under \`Integration PRs:\`` : prUrl ? `\`Dev Branch: ${view.branch}\` (keep one unique branch line), \`Feature PR: ${prUrl}\` (keep 1 original PR URL; only add/append \`Integration PRs: <url>\` when a real follow-up or downstream integration PR exists)` : `\`Dev Branch: ${view.branch}\` and \`Feature PR: <pr_url>\` (or \`Integration PRs:\` for follow-up PRs)`;
     const ackHint = pendingAckNumbers.length > 0 ? ` Finally verify via \`mcp__linear_get_issue\` and acknowledge via \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(pendingAckNumbers)} } })\` so the pending queue clears.` : "";
+    let linearStatusLine;
+    if (!lctx.linearApplicable) {
+      linearStatusLine = lctx.linearMode === "disabled" ? "Linear: disabled (GitHub-only)." : "Linear: unbound.";
+    } else if (linearDone && pendingFollowUpList.length === 0) {
+      linearStatusLine = lctx.routingMetadata ? `Linear (${view.issue}): updated by host during delivery \u2014 do not duplicate. (Parent description carries ${bugControllerLines} for bug-controller routing.)` : `Linear (${view.issue}): updated by host during delivery \u2014 do not duplicate.`;
+    } else if (!lctx.routingMetadata) {
+      linearStatusLine = `Linear (${view.issue}): Linear backwrite is still pending (MCP mode, missing credential, or API write failed \u2014 do NOT assume host updated it). If Linear MCP is connected, update \`${view.issue}\` state/links via \`mcp__linear_save_issue\` when appropriate and post a concise PR comment via \`mcp__linear_save_comment\` if no delivery/follow-up comment for this PR exists yet${ackHint}; otherwise report that Linear backwrite remains pending instead of calling \`linearAck\`.`;
+    } else {
+      linearStatusLine = `Linear (${view.issue}): Linear backwrite is still pending (MCP mode, missing credential, or API write failed \u2014 do NOT assume host updated it). If Linear MCP is connected, first call \`mcp__linear_get_issue\` on \`${view.issue}\` to read its current \`description\`, preserve ALL existing content, and ${bugControllerLines} cleanly at the bottom via \`mcp__linear_save_issue\` (also setting \`state\` / \`links\` when appropriate), plus post a concise PR comment via \`mcp__linear_save_comment\` if no delivery/follow-up comment for this PR exists yet${ackHint}; otherwise report that Linear backwrite remains pending instead of calling \`linearAck\`. Do this right now at finish so bug-controller can route child bugs immediately regardless of merge/QA timing.`;
+    }
+    const followUpLinearNote = lctx.linearApplicable && lctx.routingMetadata ? ", and records it under Linear `Integration PRs:`" : "";
     return [
       `[feat-flow \xB7 Delivered \xB7 ${view.runId} \xB7 ctx ${pct}]`,
-      `Delivery finished (${prHint}). Workflow locks are retired for both main and subagent sessions: \`bash\` (CI triggers, builds, scripts), \`edit\`/\`write\`, subagents, and all \`mcp__*\` tools are unrestricted for follow-up tasks. \`/feat-flow-sync\` (rebase onto latest \`${view.git.prBase}\`) and \`/feat-flow-finish\` (push update or create follow-up PR) remain available.`,
-      view.issue ? linearDone ? `Linear (${view.issue}): updated by host during delivery \u2014 do not duplicate. (Parent description carries ${bugControllerLines} for bug-controller routing.)` : `Linear (${view.issue}): Linear backwrite is still pending (MCP mode, missing credential, or API write failed \u2014 do NOT assume host updated it). First call \`mcp__linear_get_issue\` on \`${view.issue}\` to read its current \`description\`, preserve ALL existing content, and ${bugControllerLines} cleanly at the bottom via \`mcp__linear_save_issue\` (also setting \`state\` / \`links\` when appropriate), plus post a concise PR comment via \`mcp__linear_save_comment\` if no delivery/follow-up comment for this PR exists yet.${ackHint} Do this right now at finish so bug-controller can route child bugs immediately regardless of merge/QA timing.` : "Linear: unbound.",
-      `Post-delivery push & follow-up PR rule: (1) Prefer guiding or running \`/feat-flow-finish\` once follow-up fixes are committed \u2014 it checks whether the delivered PR is OPEN (pushes to update it) or MERGED/CLOSED (creates a \`-followup-N\` branch from latest \`${view.git.prBase}\`, opens a new PR, and records it under Linear \`Integration PRs:\`). (2) If running \`git push\` or \`gh pr create\` directly via \`bash\`, do NOT ask a duplicate \`ask\` confirmation first \u2014 the feat-flow host guard will prompt the user once natively (if the delivered PR is already MERGED/CLOSED, tell the user upfront that pushing cannot modify the merged PR and a new PR is needed).`
+      `Delivery finished (${prHint}). Local workflow locks are retired for both main and subagent sessions: local \`bash\` (CI triggers, builds, scripts, read-only queries), \`edit\`/\`write\`, subagents, and \`mcp__*\` tools are unrestricted for follow-up tasks. Raw \`bash\` remote git/gh mutations (\`git push\`, \`gh pr create\`, etc.) stay blocked to preserve pinned GitHub identity; \`/feat-flow-sync\` (rebase onto latest \`${view.git.prBase}\`), ${STEERING_INTENT_HINTS.push} (owner-only branch push), and \`/feat-flow-finish\` (push update or create follow-up PR) remain available.`,
+      linearStatusLine,
+      `Post-delivery push & follow-up PR rule: (1) To update an OPEN PR or create a follow-up PR when MERGED/CLOSED, guide or run \`/feat-flow-finish\` once follow-up fixes are committed (it checks PR state and opens a \`-followup-N\` branch from latest \`${view.git.prBase}\` if needed${followUpLinearNote}). (2) For an owner-only intermediate feature-branch push without PR actions, call ${STEERING_INTENT_HINTS.push} (requests native confirmation, no force; raw \`bash\` \`git push\` / \`gh pr create\` are blocked).`
     ].join("\n");
   }
   const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
@@ -15311,7 +20304,17 @@ function buildStagePrompt(view, usage, packDir, options) {
   }
   if (view.phase === "alignment") {
     const linearMode = effectiveLinearMode(view.project?.config);
+    const protoStatus = view.prototype?.status ?? null;
+    const protoBlocked = protoStatus === "preparing" || protoStatus === "active" || protoStatus === "stopping" || protoStatus === "unknown";
     if (gateKind === "plan-approval") {
+      if (protoBlocked) {
+        return [
+          `[feat-flow \xB7 Plan Gate Blocked by Prototype (${protoStatus}) \xB7 ${view.runId}]`,
+          protoStatus === "unknown" ? `A prototype process is in state \`unknown\`. Reconcile it first via ${STEERING_INTENT_HINTS.prototype} (\`action: "stop"\`) and then \`complete\` or \`discard\` before requesting \`/feat-flow-approve\`.` : `Prototype lifecycle is \`${protoStatus}\` (NOT ready for Gate 1 approval). Finish exploration and call ${STEERING_INTENT_HINTS.prototype} with \`action: "complete"\` (then re-submit the plan carrying \`alignmentDoc.productDesign.prototype\`) or \`action: "discard"\` before asking the user to run \`/feat-flow-approve\`.`,
+          "Repo code writes stay CLOSED until Gate 1 approves.",
+          jit
+        ].join("\n");
+      }
       const missingLinearNote = linearMode === "required" && !view.issue ? " Note: this repo requires a Linear issue and none is bound yet, so tell the user `/feat-flow-approve` will prompt for an issue ID unless bound first." : "";
       return [
         `[feat-flow \xB7 Plan Gate Pending \xB7 ${view.runId}]`,
@@ -15323,19 +20326,23 @@ function buildStagePrompt(view, usage, packDir, options) {
       ].join("\n");
     }
     const open2 = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
-    const issueHint = view.issue ? `Linear issue: ${view.issue}.` : linearMode === "disabled" ? "Linear issue: disabled." : linearMode === "optional" ? `Linear issue: unbound (mode: optional). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or skip (\`/feat-flow-approve\` skips issue creation in optional mode; you can bind an ID later via \`/feat-flow-start <ID>\`), then record any existing ID with ${STEERING_INTENT_HINTS.issue}.` : `Linear issue: unbound (mode: required). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or create a new one on \`/feat-flow-approve\`, then record any existing ID with ${STEERING_INTENT_HINTS.issue}.`;
-    const hasPackMethod = (name) => !packDir || !existsSync10(packDir) || existsSync10(join11(packDir, name, "SKILL.md"));
+    const issueHint = view.issue ? linearMode === "disabled" ? "Linear issue: disabled." : `Linear issue: ${view.issue}.` : linearMode === "disabled" ? "Linear issue: disabled." : linearMode === "optional" ? `Linear issue: unbound (mode: optional). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or skip (\`/feat-flow-approve\` skips issue creation in optional mode; you can bind an ID later via \`/feat-flow-start <ID>\`), then record any existing ID with ${STEERING_INTENT_HINTS.issue}.` : `Linear issue: unbound (mode: required). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or create a new one on \`/feat-flow-approve\`, then record any existing ID with ${STEERING_INTENT_HINTS.issue}.`;
+    const hasPackMethod = (name) => !packDir || !existsSync11(packDir) || existsSync11(join13(packDir, name, "SKILL.md"));
     const alignMethodRefs = [
       methodFile("grilling"),
       methodFile("domain-modeling"),
+      ...hasPackMethod("input-maturity") ? [methodFile("input-maturity")] : [],
       ...hasPackMethod("codebase-design") ? [methodFile("codebase-design")] : [],
       ...hasPackMethod("simplify") ? [methodFile("simplify")] : []
     ];
+    const protoNote = view.prototype ? `Prototype state: ${view.prototype.status}${view.prototype.hasProcess ? " (process active)" : ""}${view.prototype.selectedId ? ` | selectedId=${view.prototype.selectedId}` : ""}${view.prototype.snapshotDigest ? ` | digest=${view.prototype.snapshotDigest.slice(0, 12)}` : ""}.` : null;
     return [
       `[feat-flow \xB7 Align Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
       ...view.initialTask ? [`Requirement goal: ${view.initialTask}`] : [],
       issueHint,
+      ...protoNote ? [protoNote] : [],
       "Repo writes and `bash`/`eval` are CLOSED in alignment. Read-only tools (`read`/`grep`/`glob`/read-only MCP), read-only/review/vision subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`) + `wait`, and `write` to `local://<name>.md` standalone scratch docs are OPEN.",
+      `For real pre-Gate 1 UI/interaction exploration when needed, use host-controlled ${STEERING_INTENT_HINTS.prototype} (actions: \`start\`/\`write\`/\`run\`/\`stop\`/\`complete\`/\`discard\`/\`status\`); record the completed prototype reference in \`alignmentDoc.productDesign.prototype\` (active/unknown prototypes block Gate 1 approval).`,
       `Method reference (read on demand, private pack): ${alignMethodRefs.join(", ")}.`,
       "Design for simplicity & reuse: search existing repo helpers/modules before proposing new files or abstractions; apply the deletion test (reject single-caller pass-through wrappers, speculative options, and duplicate conventions).",
       `Open boundaries (${open2.length}): ${open2.join(", ") || "none"}.`,
@@ -15365,7 +20372,7 @@ function buildStagePrompt(view, usage, packDir, options) {
       const autoResumeLine = (view.finishContinuation?.remainingAutoRetries ?? 0) > 0 ? "A prior `/feat-flow-finish` request is armed for auto-resume: once you finish your response, delivery will continue automatically without asking the user to re-type `/feat-flow-finish`." : "tell the user to type `/feat-flow-finish` (or `/feat-flow-approve`) when ready to sync latest base, check architecture maintenance, push, and open the PR.";
       return [
         `[feat-flow \xB7 Delivery Gate Pending \xB7 ${view.runId}]`,
-        `All slices are complete, independent review passed, and self-test was confirmed/skipped. Summarize changes and verified test output concisely, invite questions in chat, and ${autoResumeLine} Repo code writes (\`edit\`/\`write\`) stay locked, while \`bash\` commands (\`pnpm dev\`, logs, diagnostics, tests) remain allowed; \`/feat-flow-finish\` enforces a clean git tree. If the user requests any code or doc edits before opening the PR, immediately call ${STEERING_INTENT_HINTS.cancelDelivery} (or tell them \`/feat-flow-finish reopen\`) to unlock implementation without manual workarounds.`,
+        `All slices are complete, independent review passed, and self-test was confirmed/skipped. Summarize changes and verified test output concisely, invite questions in chat, and ${autoResumeLine} Repo code writes (\`edit\`/\`write\`) stay locked, while local \`bash\` commands (\`pnpm dev\`, logs, diagnostics, tests) remain allowed (raw remote git/gh mutations stay blocked; use ${STEERING_INTENT_HINTS.push} or \`/feat-flow-finish\`); \`/feat-flow-finish\` enforces a clean git tree. If the user requests any code or doc edits before opening the PR, immediately call ${STEERING_INTENT_HINTS.cancelDelivery} (or tell them \`/feat-flow-finish reopen\`) to unlock implementation without manual workarounds.`,
         jit
       ].join("\n");
     }
@@ -15399,7 +20406,7 @@ UNTRUSTED_RECOVERY_DATA>>>`,
       ].join("\n");
     }
     const nextSlice = activeSlice(view);
-    const hasSimplifyMethod = !packDir || !existsSync10(packDir) || existsSync10(join11(packDir, "simplify", "SKILL.md"));
+    const hasSimplifyMethod = !packDir || !existsSync11(packDir) || existsSync11(join13(packDir, "simplify", "SKILL.md"));
     const preDeliverySteps = `All slices are done. First run a Simplify pass over your \`git diff\` (Reuse: replace reimplemented helpers with existing repo utilities; Quality: delete single-use pass-through abstractions, dead code, and speculative options; Efficiency: drop redundant work/allocations), re-run final tests on current HEAD and ensure a clean git tree, then call ${STEERING_INTENT_HINTS.readyForDelivery} \u2014 it runs independent CR (+ sec/perf if enabled) first; once CR passes, use \`ask\` to check whether the developer's self-test passed (or can be skipped) before opening the delivery gate.`;
     return [
       `[feat-flow \xB7 Implement Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
@@ -15407,7 +20414,7 @@ UNTRUSTED_RECOVERY_DATA>>>`,
       nextSlice ? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}` : preDeliverySteps,
       `After each slice passes tests, run a quick simplify check (reuse existing helpers, remove duplication/wrappers/dead code, keep tests green), commit cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate}, and immediately advance to the next slice without stopping to ask.`,
       `Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command \u2014 edit directly and use normal chat/\`ask\` if user tradeoffs arise. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if the user explicitly decides to revise a prior boundary/decision/scope mid-implementation, do NOT refuse \u2014 explain risks first, then submit updated \`boundaries\` (+ \`signals\`, optional \`proposalScope\`/\`amendPlan\`) in \`feat_flow_request\` for one-click inline confirmation without losing completed slices.`,
-      "Workflow guard: do NOT run `git push` on your own unless the user explicitly asks to push this feature branch for intermediate CI/preview; `gh pr` and pushing to `prBase`/`main`/`--force` stay blocked (delivery runs via `/feat-flow-finish`).",
+      `Workflow guard: raw bash remote git/gh mutations (\`git push\`, \`gh pr\`, etc.) are blocked to enforce pinned GitHub identity; for intermediate CI/preview feature-branch pushes when requested, call ${STEERING_INTENT_HINTS.push} (prompts native confirmation, no force; full delivery runs via \`/feat-flow-finish\`).`,
       jit
     ].join("\n");
   }
@@ -15536,6 +20543,90 @@ function syncAlignmentDocWithDecisions(rawDoc, decided, changedCategories, previ
     verification
   };
 }
+function readApprovedSealedDoc(view) {
+  if (view.approvedScope?.contentPath && existsSync12(view.approvedScope.contentPath)) {
+    const raw = readFileSync9(view.approvedScope.contentPath, "utf8");
+    if (sha256Hex(raw) !== view.approvedScope.digest) {
+      throw new Error("Approved scope material digest mismatch; refusing unverified sealed alignmentDoc.");
+    }
+    const parsedDoc = parseSealedAlignmentDoc(raw);
+    if (parsedDoc) return parsedDoc;
+  }
+  if (view.alignmentDocPath && existsSync12(view.alignmentDocPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync9(view.alignmentDocPath, "utf8"));
+      const checked = alignmentDocumentSchema.safeParse(parsed.doc);
+      if (checked.success) return checked.data;
+    } catch {
+    }
+  }
+  return null;
+}
+function preserveProductDesignOnAmend(approvedDoc, incomingDoc, summaryFallback) {
+  if (incomingDoc) {
+    if (!incomingDoc.productDesign && approvedDoc?.productDesign) {
+      return { ...incomingDoc, productDesign: approvedDoc.productDesign };
+    }
+    if (incomingDoc.productDesign && !incomingDoc.productDesign.prototype && approvedDoc?.productDesign?.prototype) {
+      return {
+        ...incomingDoc,
+        productDesign: { ...incomingDoc.productDesign, prototype: approvedDoc.productDesign.prototype }
+      };
+    }
+    return incomingDoc;
+  }
+  if (approvedDoc) {
+    return summaryFallback ? { ...approvedDoc, tldr: summaryFallback } : approvedDoc;
+  }
+  return void 0;
+}
+async function stopLivePrototypeOnLifecycle(rt) {
+  rt.prototypeEpoch += 1;
+  if (!rt.live || rt.observed) return;
+  const view = rt.live.kernel.inspect();
+  const liveSummary = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+  if (!view.prototype?.hasProcess && !liveSummary?.hasLiveProcess) return;
+  try {
+    await stopPrototype({
+      commonDir: view.commonDir,
+      runId: view.runId,
+      onLifecycle: async (event) => {
+        if (!rt.live) return;
+        if (event.stage === "prepare") {
+          await rt.live.kernel.apply({
+            kind: "prototype.prepare",
+            action: event.action,
+            status: event.state,
+            hasProcess: event.hasProcess ?? true,
+            ...event.pid !== void 0 ? { pid: event.pid } : {}
+          }, rt.live.binding).catch(() => {
+          });
+        } else {
+          await rt.live.kernel.apply({
+            kind: "prototype.settle",
+            action: event.action,
+            status: event.state,
+            hasProcess: event.hasProcess ?? false,
+            ...event.pid !== void 0 ? { pid: event.pid } : {}
+          }, rt.live.binding).catch(() => {
+          });
+        }
+      }
+    });
+  } catch {
+    const latest = rt.live?.kernel.inspect();
+    if (rt.live && latest?.prototype && (latest.prototype.hasProcess || latest.prototype.status === "stopping")) {
+      await rt.live.kernel.apply({
+        kind: "prototype.settle",
+        action: "stop-teardown",
+        status: "unknown",
+        hasProcess: true,
+        pid: latest.prototype.pid
+      }, rt.live.binding).catch(() => {
+      });
+    }
+  }
+}
 function createFlow(host) {
   const rt = createFlowRuntime(host);
   const drainInFlightAction = async () => {
@@ -15563,11 +20654,21 @@ function createFlow(host) {
     if (obsView.readiness !== "ready" && obsView.waitingReason !== "operation-result-unknown") {
       throw new Error(`Cannot execute delivered action while recovery is blocked (${obsView.waitingReason ?? obsView.readiness}).`);
     }
+    if (!obsView.githubIdentity) {
+      const remoteTarget = await inspectGitRemoteTarget(obsView.worktree, obsView.git.remote);
+      if (remoteTarget.kind === "remote") {
+        throw new Error(
+          `Legacy run ${obsView.runId} has no pinned GitHub identity; run /feat-flow-start in the owner session first to verify and bind a GitHub account.`
+        );
+      }
+    }
+    const callerBinding = {
+      processInstanceId: host.processInstanceId,
+      sessionId: host.sessionId() || obs.binding.sessionId,
+      contextEpoch: obs.binding.contextEpoch
+    };
     const startEpoch = rt.lifecycleEpoch;
-    let releaseGate;
-    const gatePromise = new Promise((resolve8) => {
-      releaseGate = resolve8;
-    });
+    const { promise: gatePromise, resolve: releaseGate } = Promise.withResolvers();
     rt.deliveryOrSyncInFlight = gatePromise;
     let installedActionKernel = null;
     let promotedOwner = false;
@@ -15580,7 +20681,7 @@ function createFlow(host) {
             runId: obs.runId,
             buildId: host.buildId,
             mode: "owner",
-            binding: obs.binding
+            binding: callerBinding
           });
         } catch (err) {
           if (!(err instanceof RunBusyError)) throw err;
@@ -15591,7 +20692,7 @@ function createFlow(host) {
             throw new Error("Session switched or closed while opening delivered action.");
           }
           promotedOwner = true;
-          rt.live = { kernel: promoted, binding: obs.binding, runId: obs.runId };
+          rt.live = { kernel: promoted, binding: callerBinding, runId: obs.runId };
           rt.observed = null;
           rt.unavailable = null;
           return await withDeliveryOrSyncLock(rt, { holdWriteLock: true, skipInFlightGuard: true }, fn);
@@ -15602,14 +20703,14 @@ function createFlow(host) {
         runId: obs.runId,
         buildId: host.buildId,
         mode: "delivered-action",
-        binding: obs.binding
+        binding: callerBinding
       });
       if (rt.disposed || rt.lifecycleEpoch !== startEpoch) {
         await actionKernel.dispose();
         throw new Error("Session switched or closed while opening delivered action.");
       }
       installedActionKernel = actionKernel;
-      rt.live = { kernel: actionKernel, binding: obs.binding, runId: obs.runId };
+      rt.live = { kernel: actionKernel, binding: callerBinding, runId: obs.runId };
       return await withDeliveryOrSyncLock(rt, { holdWriteLock: true, skipFileActionLock: true, skipInFlightGuard: true }, fn);
     } finally {
       if (!promotedOwner && installedActionKernel && rt.live?.kernel === installedActionKernel) {
@@ -15630,7 +20731,9 @@ function createFlow(host) {
       if (event.type === "session_start") {
         await rt.ensureLoaded();
       } else if (event.type === "session_clear") {
+        rt.prototypeEpoch += 1;
         if (!rt.live || rt.observed) return;
+        await stopLivePrototypeOnLifecycle(rt);
         await drainInFlightAction();
         if (!rt.live || rt.observed) return;
         const current = rt.live.kernel.inspect();
@@ -15655,6 +20758,8 @@ function createFlow(host) {
         if (rt.live) rt.needsRecoveryBrief = true;
       } else if (event.type === "session_switch") {
         rt.lifecycleEpoch += 1;
+        rt.prototypeEpoch += 1;
+        await stopLivePrototypeOnLifecycle(rt);
         await drainInFlightAction();
         if (event.reason === "new" && rt.live) {
           const current = rt.live.kernel.inspect();
@@ -15692,6 +20797,8 @@ function createFlow(host) {
         await rt.ensureLoaded();
       } else if (event.type === "session_shutdown") {
         rt.lifecycleEpoch += 1;
+        rt.prototypeEpoch += 1;
+        await stopLivePrototypeOnLifecycle(rt);
         await drainInFlightAction();
         rt.activeWriteToolsInFlight.clear();
         rt.activeAsyncWriteJobs.clear();
@@ -15859,6 +20966,7 @@ function createFlow(host) {
       const kernel = activeKernel(rt);
       if (view.located && kernel) {
         const run = kernel.inspect();
+        const proj = run.project?.config ?? readProject(run.commonDir)?.config;
         const head = (() => {
           try {
             return rt.gitHead(run.worktree);
@@ -15876,14 +20984,16 @@ function createFlow(host) {
         });
         const installed = await host.installedRelease();
         const build = inspectUpdate({ loadedBuildId: host.buildId, installed, unresolvedEffects: 0 });
-        host.notify(`baseline ${run.currentIntegrationSha.slice(0, 12)} (start ${run.startSha.slice(0, 12)}), head ${head.slice(0, 12)}, issue ${run.issue ?? "unbound"}, proofs ${run.proofs.length}${stale.length ? ` (${stale.length} stale)` : ""}, build ${build.relation}`);
+        const githubSummary = run.githubIdentity ? `${run.githubIdentity.login}@${run.githubIdentity.host}` : proj?.github?.repository ? "unbound (UNKNOWN \u2014 run /feat-flow-start)" : "none";
+        host.notify(`baseline ${run.currentIntegrationSha.slice(0, 12)} (start ${run.startSha.slice(0, 12)}), head ${head.slice(0, 12)}, issue ${run.issue ?? "unbound"}, github ${githubSummary}, proofs ${run.proofs.length}${stale.length ? ` (${stale.length} stale)` : ""}, build ${build.relation}`);
         host.notify(`next: ${run.knowledgeCandidate ? `approve knowledge diff for ${run.knowledgeCandidate.path}` : !run.approvedScope ? "align & approve plan" : run.phase === "delivered" ? "delivered (unlocked; run /feat-flow-finish after follow-up commits to push/open PR)" : "implement slices, then finish"}`);
       }
       host.notify(view.located ? `run ${view.runId} r${view.revision} ${view.phase} ${view.readiness}${view.waitingReason ? ` (${view.waitingReason})` : ""}, owner ${view.ownerStatus}, approved ${view.approvedScopeDigest ? "yes" : "no"}` : `no run: ${view.reason}`);
     },
     async request(intent, requestId) {
       if (!rt.isMainAgent()) throw new Error("Subagents cannot submit feat_flow_request.");
-      await rt.ensureLoaded();
+      const loadP = rt.ensureLoaded();
+      if (loadP) await loadP;
       if (!rt.live) {
         if (rt.observed && intent.kind === "linear.ack") {
           return withDeliveredObserverAction(async () => {
@@ -15897,9 +21007,617 @@ function createFlow(host) {
           });
         }
         if (rt.observed) {
-          throw new Error("\u5F53\u524D\u4F1A\u8BDD\u4E3A\u53EA\u8BFB\u89C2\u5BDF\u8005\uFF08run \u7531\u53E6\u4E00\u4F1A\u8BDD\u6301\u6709\uFF09\uFF0C\u4E0D\u80FD\u4FEE\u6539\u65B9\u6848\u6216\u5207\u7247\u72B6\u6001\u3002");
+          throw new Error("\u5F53\u524D\u4F1A\u8BDD\u4E3A\u53EA\u8BFB\u89C2\u5BDF\u8005\uFF08run \u7531\u53E6\u4E00\u4F1A\u8BDD\u6301\u6709\uFF09\uFF0C\u4E0D\u80FD\u4FEE\u6539\u65B9\u6848\u3001\u63A8\u9001\u5206\u652F\u6216\u53D8\u66F4\u5207\u7247\u72B6\u6001\u3002");
         }
         throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+      }
+      if (intent.kind === "push") {
+        if (rt.live.kernel.mode !== "owner") {
+          throw new Error("Controlled branch push is only permitted in owner mode.");
+        }
+        if (rt.gateInFlight) {
+          throw new Error("Gate approval is currently in flight; wait for it to finish before pushing.");
+        }
+        if (rt.prototypeInFlight) {
+          throw new Error("A prototype action is currently in flight; finish it before pushing.");
+        }
+        const asyncCheck = reconcileAsyncWriteJobs(rt);
+        if (asyncCheck.blocked) {
+          throw new Error(asyncCheck.reason ?? "Write work is in flight; wait before pushing.");
+        }
+        return withDeliveryOrSyncLock(rt, { holdWriteLock: true }, async () => {
+          if (rt.wrapUpPersist) {
+            try {
+              await rt.wrapUpPersist;
+            } finally {
+              rt.wrapUpPersist = null;
+            }
+          }
+          const startLifecycleEpoch = rt.lifecycleEpoch;
+          const startView = rt.live.kernel.inspect();
+          const startOwnerEpoch = startView.ownerEpoch;
+          const isCurrent = () => !rt.disposed && rt.lifecycleEpoch === startLifecycleEpoch && rt.live !== null && rt.live.kernel.mode === "owner" && rt.live.kernel.inspect().ownerEpoch === startOwnerEpoch;
+          if (startView.contextWrapUp?.checkpointed) {
+            throw new Error("Checkpoint is already saved; /clear before continuing.");
+          }
+          const usage = host.contextUsage?.();
+          if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= 75) {
+            throw new Error("Context usage >= 75% hard cutoff: save checkpoint and /clear before pushing.");
+          }
+          if (startView.phase !== "implementation" && startView.phase !== "delivered") {
+            throw new Error(`Controlled branch push is only permitted during implementation or delivered phase (current: ${startView.phase}).`);
+          }
+          if (startView.pendingGate && startView.pendingGate.kind !== "delivery") {
+            throw new Error(`Cannot push while gate "${startView.pendingGate.kind}" is pending.`);
+          }
+          if (startView.syncConflict != null) {
+            throw new Error("Resolve or clear the active sync conflict before pushing.");
+          }
+          const gitState = await classifyLocalSyncState(rt, startView);
+          if (gitState.kind === "conflicted" || gitState.kind === "indeterminate") {
+            throw new Error(`Worktree Git state is ${gitState.kind}; resolve before pushing.`);
+          }
+          if (gitState.snap.branch !== startView.branch) {
+            throw new Error(`Worktree is on branch ${gitState.snap.branch ?? "none"}, expected ${startView.branch}.`);
+          }
+          const unsettled = startView.operations.filter((op) => op.status === "dispatched" || op.status === "unknown");
+          const pendingPush = startView.pendingPush ?? null;
+          const onlyPendingPushUnsettled = Boolean(
+            pendingPush && unsettled.length > 0 && unsettled.every((op) => op.type === "git-push" && op.id === pendingPush.operationId)
+          );
+          if (unsettled.length > 0 && !onlyPendingPushUnsettled) {
+            throw new Error("Unsettled non-push external operations exist; reconcile them before pushing.");
+          }
+          if (startView.readiness !== "ready" && !(startView.waitingReason === "operation-result-unknown" && onlyPendingPushUnsettled)) {
+            throw new Error(`Recovery is blocked (${startView.waitingReason ?? startView.readiness}); restore readiness before pushing.`);
+          }
+          const pinnedIdentity = await ensureGithubIdentity(rt, { access: "write" });
+          if (!isCurrent()) {
+            throw new Error("Session or owner changed while resolving GitHub identity.");
+          }
+          let viewNow = rt.live.kernel.inspect();
+          const proj = viewNow.project?.config ?? readProject(viewNow.commonDir)?.config;
+          const repository = viewNow.deliveryReceipt?.repository ?? proj?.github?.repository;
+          if (viewNow.pendingPush) {
+            const pPush = viewNow.pendingPush;
+            const op = viewNow.operations.find((item) => item.id === pPush.operationId);
+            if (!op || op.status === "settled") {
+              await rt.live.kernel.apply({ kind: "push.clear" }, rt.live.binding);
+            } else if (op.status === "prepared") {
+              await rt.live.kernel.apply({ kind: "operation.resume", operationId: op.id, intentDigest: op.intentDigest }, rt.live.binding);
+              await rt.live.kernel.apply({ kind: "operation.dispatch", operationId: op.id }, rt.live.binding);
+              await rt.live.kernel.apply({
+                kind: "operation.settle",
+                operationId: op.id,
+                outcome: "not-applied",
+                receipt: { target: op.target, intentDigest: op.intentDigest, reference: "cancelled-before-dispatch" }
+              }, rt.live.binding);
+            } else {
+              const lsRes2 = await runGitCommand(viewNow.worktree, ["ls-remote", "--heads", pPush.remote, pPush.branch], {
+                identity: pinnedIdentity,
+                repository: pPush.repository ?? repository,
+                host: proj?.github?.host,
+                remote: pPush.remote
+              });
+              if (!isCurrent()) {
+                throw new Error("Session or owner changed during push reconciliation.");
+              }
+              if (lsRes2.code !== 0) {
+                throw new Error(`Cannot reconcile unknown push for ${pPush.branch}: ls-remote failed (${lsRes2.stderr.trim().slice(0, 200) || `exit ${lsRes2.code}`}).`);
+              }
+              const remoteSha = /^([0-9a-f]{40,64})\s/m.exec(lsRes2.stdout)?.[1]?.toLowerCase() ?? null;
+              if (remoteSha === pPush.targetHead.toLowerCase()) {
+                await rt.live.kernel.apply({
+                  kind: "operation.settle",
+                  operationId: op.id,
+                  outcome: "applied",
+                  receipt: { target: op.target, intentDigest: op.intentDigest, reference: pPush.targetHead }
+                }, rt.live.binding);
+                const reconciledView = rt.live.kernel.inspect();
+                const currentHead = rt.gitHead(reconciledView.worktree).toLowerCase();
+                if (currentHead === pPush.targetHead.toLowerCase()) {
+                  return {
+                    view: reconciledView,
+                    advisory: `Reconciled interrupted push: remote ${pPush.branch} already points to ${pPush.targetHead.slice(0, 12)}.`
+                  };
+                }
+              } else if (remoteSha === (pPush.expectedRemoteTip?.toLowerCase() ?? null)) {
+                await rt.live.kernel.apply({
+                  kind: "operation.settle",
+                  operationId: op.id,
+                  outcome: "not-applied",
+                  receipt: { target: op.target, intentDigest: op.intentDigest, reference: "reconciled-not-applied" }
+                }, rt.live.binding);
+              } else {
+                const reconcileRef = `refs/feat-flow/${viewNow.runId}/push-reconcile`;
+                let outcome2;
+                let fetchedSha = null;
+                if (remoteSha === null) {
+                  await rt.live.kernel.apply({
+                    kind: "operation.settle",
+                    operationId: op.id,
+                    outcome: "not-applied",
+                    receipt: { target: op.target, intentDigest: op.intentDigest, reference: "remote-branch-absent-head-not-contained" }
+                  }, rt.live.binding);
+                  outcome2 = "not-applied";
+                } else {
+                  try {
+                    const fetchRes = await runGitCommand(
+                      viewNow.worktree,
+                      ["fetch", "--no-tags", "--no-write-fetch-head", pPush.remote, `+refs/heads/${pPush.branch}:${reconcileRef}`],
+                      {
+                        identity: pinnedIdentity,
+                        repository: pPush.repository ?? repository,
+                        host: proj?.github?.host,
+                        remote: pPush.remote
+                      }
+                    );
+                    if (!isCurrent()) {
+                      throw new Error("Session or owner changed during push reconciliation.");
+                    }
+                    if (fetchRes.code !== 0) {
+                      throw new Error(
+                        `Cannot reconcile moved remote branch ${pPush.branch}: fetch failed (${fetchRes.stderr.trim().slice(0, 200) || `exit ${fetchRes.code}`}).`
+                      );
+                    }
+                    fetchedSha = (await rt.gitText(viewNow.worktree, ["rev-parse", "--verify", `${reconcileRef}^{commit}`])).trim().toLowerCase();
+                    const targetLower = pPush.targetHead.toLowerCase();
+                    if (fetchedSha === targetLower) {
+                      await rt.live.kernel.apply({
+                        kind: "operation.settle",
+                        operationId: op.id,
+                        outcome: "applied",
+                        receipt: { target: op.target, intentDigest: op.intentDigest, reference: targetLower }
+                      }, rt.live.binding);
+                      outcome2 = "applied";
+                    } else {
+                      const ancestry = await probeAncestry(viewNow.worktree, targetLower, fetchedSha);
+                      if (ancestry === "yes") {
+                        await rt.live.kernel.apply({
+                          kind: "operation.settle",
+                          operationId: op.id,
+                          outcome: "applied",
+                          receipt: {
+                            target: op.target,
+                            intentDigest: op.intentDigest,
+                            reference: `remote-contains-${targetLower.slice(0, 12)}-at-${fetchedSha.slice(0, 12)}`
+                          }
+                        }, rt.live.binding);
+                        outcome2 = "applied";
+                      } else if (ancestry === "no") {
+                        await rt.live.kernel.apply({
+                          kind: "operation.settle",
+                          operationId: op.id,
+                          outcome: "not-applied",
+                          receipt: {
+                            target: op.target,
+                            intentDigest: op.intentDigest,
+                            reference: `remote-moved-head-not-contained:${fetchedSha.slice(0, 12)}`
+                          }
+                        }, rt.live.binding);
+                        outcome2 = "not-applied";
+                      } else {
+                        throw new Error(
+                          `Cannot verify ancestry of ${targetLower.slice(0, 12)} against remote ${pPush.branch} (${fetchedSha.slice(0, 12)}).`
+                        );
+                      }
+                    }
+                  } finally {
+                    await rt.gitText(viewNow.worktree, ["update-ref", "-d", reconcileRef]).catch(() => {
+                    });
+                  }
+                }
+                const reconciledView = rt.live.kernel.inspect();
+                if (reconciledView.readiness !== "ready") {
+                  return {
+                    view: reconciledView,
+                    advisory: outcome2 === "applied" ? `Reconciled interrupted push: remote ${pPush.branch} (${fetchedSha?.slice(0, 12) ?? pPush.targetHead.slice(0, 12)}) already contains ${pPush.targetHead.slice(0, 12)}. Run /feat-flow-start to complete recovery (${reconciledView.waitingReason ?? reconciledView.readiness}) and integrate remote feature branch.` : `Reconciled interrupted push as not-applied (remote ${pPush.branch} moved to ${fetchedSha?.slice(0, 12) ?? "absent"} without ${pPush.targetHead.slice(0, 12)}). Run /feat-flow-start to complete recovery (${reconciledView.waitingReason ?? reconciledView.readiness}), integrate remote feature branch then retry.`
+                  };
+                }
+                return {
+                  view: reconciledView,
+                  advisory: outcome2 === "applied" ? `Reconciled interrupted push: remote ${pPush.branch} (${fetchedSha?.slice(0, 12) ?? pPush.targetHead.slice(0, 12)}) already contains ${pPush.targetHead.slice(0, 12)}. Integrate remote feature branch (${pPush.remote}/${pPush.branch}) before pushing newer commits or running /feat-flow-finish.` : `Reconciled interrupted push as not-applied: remote ${pPush.branch} moved to ${fetchedSha?.slice(0, 12) ?? "absent"} and does not contain ${pPush.targetHead.slice(0, 12)}. Integrate remote feature branch then retry.`
+                };
+              }
+            }
+          }
+          const freshView = rt.live.kernel.inspect();
+          if (freshView.readiness !== "ready") {
+            return {
+              view: freshView,
+              advisory: `Reconciled interrupted push; run /feat-flow-start to complete recovery (${freshView.waitingReason ?? freshView.readiness}) before pushing.`
+            };
+          }
+          const head = rt.gitHead(freshView.worktree).toLowerCase();
+          const branch = freshView.branch;
+          const remote = freshView.git.remote;
+          if (!branch || branch === "main" || branch === "master" || branch === freshView.git.prBase || branch === "HEAD") {
+            throw new Error(`Controlled push refuses protected or base branch "${branch}".`);
+          }
+          const actualBranch = (await rt.gitText(freshView.worktree, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+          if (actualBranch !== branch) {
+            throw new Error(`Worktree is on branch ${actualBranch || "(detached)"}, expected ${branch}.`);
+          }
+          const lsRes = await runGitCommand(freshView.worktree, ["ls-remote", "--heads", remote, branch], {
+            identity: pinnedIdentity,
+            repository,
+            host: proj?.github?.host,
+            remote
+          });
+          if (!isCurrent()) {
+            throw new Error("Session or owner changed during remote check.");
+          }
+          if (lsRes.code !== 0) {
+            throw new Error(`Failed to read remote branch ${branch}: ${lsRes.stderr.trim().slice(0, 300) || `exit ${lsRes.code}`}`);
+          }
+          const expectedRemoteTip = /^([0-9a-f]{40,64})\s/m.exec(lsRes.stdout)?.[1]?.toLowerCase() ?? null;
+          if (expectedRemoteTip === head) {
+            return {
+              view: freshView,
+              advisory: `Remote branch ${branch} is already up to date at ${head.slice(0, 12)}.`
+            };
+          }
+          const remoteUrl = (await rt.gitText(freshView.worktree, ["remote", "get-url", remote]).catch(() => remote)).trim();
+          const ui = defaultUiFromHost(host);
+          if (!ui.hasUI) {
+            throw new Error("Controlled branch push requires interactive native confirmation (hasUI=true).");
+          }
+          const idDisplay = pinnedIdentity ? `${pinnedIdentity.login} @ ${pinnedIdentity.host}` : "(local repository)";
+          const confirmed = await ui.confirm(
+            `\u786E\u8BA4\u63A8\u9001\u5206\u652F ${branch} \u5230\u8FDC\u7AEF\uFF1F`,
+            `\u76EE\u6807\u4ED3\u5E93\uFF1A${repository ?? remoteUrl} (${remote})
+\u5206\u652F\uFF1A${branch} (HEAD ${head.slice(0, 12)})
+\u6267\u884C\u8EAB\u4EFD\uFF1A${idDisplay}
+\u6A21\u5F0F\uFF1Afast-forward only\uFF08\u4E0D\u4F7F\u7528 force\uFF09`
+          );
+          if (!confirmed) throw new Error("Cancelled: user cancelled branch push.");
+          if (!isCurrent()) {
+            throw new Error("Session or owner changed during push confirmation.");
+          }
+          const headAfterConfirm = rt.gitHead(freshView.worktree).toLowerCase();
+          if (headAfterConfirm !== head) {
+            throw new Error(`Worktree HEAD changed during confirmation (${head.slice(0, 12)} -> ${headAfterConfirm.slice(0, 12)}); retry push.`);
+          }
+          const targetLabel = repository ? `${repository}#${branch}` : `${remote}#${branch}`;
+          const opId = `push-${freshView.revision + 1}-${head.slice(0, 8)}`;
+          const intentDigest = sha256Hex(JSON.stringify({
+            runId: freshView.runId,
+            branch,
+            head,
+            expectedRemoteTip
+          }));
+          await rt.live.kernel.apply({
+            kind: "push.prepare",
+            operation: { id: opId, type: "git-push", target: targetLabel, intentDigest },
+            pendingPush: {
+              operationId: opId,
+              remote,
+              branch,
+              targetHead: head,
+              expectedRemoteTip,
+              repository: repository ?? null
+            }
+          }, rt.live.binding);
+          await rt.live.kernel.apply({ kind: "operation.dispatch", operationId: opId }, rt.live.binding);
+          let pushRes;
+          try {
+            pushRes = await runGitCommand(freshView.worktree, ["push", remote, `${head}:refs/heads/${branch}`], {
+              identity: pinnedIdentity,
+              repository,
+              host: proj?.github?.host,
+              remote
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (isCurrent()) {
+              await rt.live.kernel.apply({
+                kind: "operation.unknown",
+                operationId: opId,
+                reason: msg.slice(0, 1e3)
+              }, rt.live.binding).catch(() => {
+              });
+            }
+            throw err;
+          }
+          if (!isCurrent()) {
+            throw new Error("Session or owner changed while git push was running; run push again to reconcile.");
+          }
+          if (pushRes.code === 0) {
+            await rt.live.kernel.apply({
+              kind: "operation.settle",
+              operationId: opId,
+              outcome: "applied",
+              receipt: { target: targetLabel, intentDigest, reference: head }
+            }, rt.live.binding);
+            return {
+              view: rt.live.kernel.inspect(),
+              advisory: `Pushed ${branch} (${head.slice(0, 12)}) to ${remote}.`
+            };
+          }
+          const verifyRes = await runGitCommand(freshView.worktree, ["ls-remote", "--heads", remote, branch], {
+            identity: pinnedIdentity,
+            repository,
+            host: proj?.github?.host,
+            remote
+          }).catch(() => null);
+          if (!isCurrent()) {
+            throw new Error("Session or owner changed while verifying push outcome.");
+          }
+          const nowSha = verifyRes && verifyRes.code === 0 ? /^([0-9a-f]{40,64})\s/m.exec(verifyRes.stdout)?.[1]?.toLowerCase() ?? null : void 0;
+          if (nowSha === head) {
+            await rt.live.kernel.apply({
+              kind: "operation.settle",
+              operationId: opId,
+              outcome: "applied",
+              receipt: { target: targetLabel, intentDigest, reference: head }
+            }, rt.live.binding);
+            return {
+              view: rt.live.kernel.inspect(),
+              advisory: `Pushed ${branch} (${head.slice(0, 12)}) to ${remote}.`
+            };
+          }
+          if (nowSha !== void 0 && nowSha === expectedRemoteTip) {
+            await rt.live.kernel.apply({
+              kind: "operation.settle",
+              operationId: opId,
+              outcome: "not-applied",
+              receipt: { target: targetLabel, intentDigest, reference: "push-rejected-remote-unchanged" }
+            }, rt.live.binding);
+            throw new Error(`Push rejected (remote unchanged): ${pushRes.stderr.trim().slice(0, 300) || `exit ${pushRes.code}`}`);
+          }
+          if (nowSha !== void 0) {
+            if (nowSha === null) {
+              await rt.live.kernel.apply({
+                kind: "operation.settle",
+                operationId: opId,
+                outcome: "not-applied",
+                receipt: { target: targetLabel, intentDigest, reference: "remote-branch-absent-head-not-contained" }
+              }, rt.live.binding);
+              throw new Error(
+                `Push not applied: remote branch ${branch} was removed concurrently. Retry push or integrate remote feature branch then retry.`
+              );
+            }
+            const reconcileRef = `refs/feat-flow/${freshView.runId}/push-reconcile`;
+            let liveReconcile = null;
+            try {
+              const fetchRes = await runGitCommand(
+                freshView.worktree,
+                ["fetch", "--no-tags", "--no-write-fetch-head", remote, `+refs/heads/${branch}:${reconcileRef}`],
+                {
+                  identity: pinnedIdentity,
+                  ...repository ? { repository } : {},
+                  ...proj?.github?.host ? { host: proj.github.host } : {},
+                  remote
+                }
+              );
+              if (!isCurrent()) {
+                throw new Error("Session or owner changed while verifying push outcome.");
+              }
+              if (fetchRes.code === 0) {
+                const fetchedSha = (await rt.gitText(freshView.worktree, ["rev-parse", "--verify", `${reconcileRef}^{commit}`])).trim().toLowerCase();
+                if (fetchedSha === head) {
+                  await rt.live.kernel.apply({
+                    kind: "operation.settle",
+                    operationId: opId,
+                    outcome: "applied",
+                    receipt: { target: targetLabel, intentDigest, reference: head }
+                  }, rt.live.binding);
+                  liveReconcile = { outcome: "applied", fetchedSha };
+                } else {
+                  const ancestry = await probeAncestry(freshView.worktree, head, fetchedSha);
+                  if (ancestry === "yes") {
+                    await rt.live.kernel.apply({
+                      kind: "operation.settle",
+                      operationId: opId,
+                      outcome: "applied",
+                      receipt: {
+                        target: targetLabel,
+                        intentDigest,
+                        reference: `remote-contains-${head.slice(0, 12)}-at-${fetchedSha.slice(0, 12)}`
+                      }
+                    }, rt.live.binding);
+                    liveReconcile = { outcome: "applied", fetchedSha };
+                  } else if (ancestry === "no") {
+                    await rt.live.kernel.apply({
+                      kind: "operation.settle",
+                      operationId: opId,
+                      outcome: "not-applied",
+                      receipt: {
+                        target: targetLabel,
+                        intentDigest,
+                        reference: `remote-moved-head-not-contained:${fetchedSha.slice(0, 12)}`
+                      }
+                    }, rt.live.binding);
+                    liveReconcile = { outcome: "not-applied", fetchedSha };
+                  }
+                }
+              }
+            } catch (err) {
+              if (!isCurrent()) throw err;
+              liveReconcile = null;
+            } finally {
+              await rt.gitText(freshView.worktree, ["update-ref", "-d", reconcileRef]).catch(() => {
+              });
+            }
+            if (liveReconcile?.outcome === "applied") {
+              return {
+                view: rt.live.kernel.inspect(),
+                advisory: `Remote branch ${branch} (${liveReconcile.fetchedSha.slice(0, 12)}) already contains ${head.slice(0, 12)}; integrate remote feature branch before pushing newer commits.`
+              };
+            }
+            if (liveReconcile?.outcome === "not-applied") {
+              throw new Error(
+                `Push not applied: remote branch ${branch} moved concurrently to ${liveReconcile.fetchedSha.slice(0, 12)} and does not contain ${head.slice(0, 12)}. Integrate remote feature branch then retry.`
+              );
+            }
+          }
+          await rt.live.kernel.apply({
+            kind: "operation.unknown",
+            operationId: opId,
+            reason: `push status ambiguous (${pushRes.stderr.trim().slice(0, 200) || `exit ${pushRes.code}`})`
+          }, rt.live.binding);
+          throw new Error(`Push outcome unknown for ${branch}; re-run feat_flow_request({ push: true }) to reconcile.`);
+        });
+      }
+      if (intent.kind === "prototype") {
+        if (rt.gateInFlight) {
+          throw new Error("Gate approval is currently in flight; wait for it to finish before running prototype actions.");
+        }
+        if (rt.prototypeInFlight) {
+          throw new Error("Another prototype action is already in flight.");
+        }
+        const runProtoPromise = (async () => {
+          if (rt.wrapUpPersist) {
+            try {
+              await rt.wrapUpPersist;
+            } finally {
+              rt.wrapUpPersist = null;
+            }
+          }
+          const view = rt.live.kernel.inspect();
+          if (view.contextWrapUp?.checkpointed) {
+            throw new Error("Checkpoint is already saved; /clear before continuing.");
+          }
+          if (intent.action.action !== "stop" && intent.action.action !== "status") {
+            const usage = host.contextUsage?.();
+            if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= 75) {
+              throw new Error("Context usage >= 75% hard cutoff: save checkpoint and /clear before running prototype actions.");
+            }
+          }
+          if (view.readiness !== "ready") {
+            throw new Error(`Recovery is blocked (${view.waitingReason ?? view.readiness}); restore readiness before running prototype actions.`);
+          }
+          if (view.phase !== "alignment" || view.approvedScope) {
+            throw new Error("Prototype exploration is only permitted during alignment before Gate 1 approval (reopen alignment first).");
+          }
+          if (view.pendingGate && view.pendingGate.kind !== "plan-approval") {
+            throw new Error(`Cannot execute prototype action while gate "${view.pendingGate.kind}" is pending.`);
+          }
+          const ui = defaultUiFromHost(host);
+          if (!ui.hasUI && intent.action.action !== "stop" && intent.action.action !== "status") {
+            throw new Error(`Prototype action "${intent.action.action}" requires an interactive UI (hasUI=true).`);
+          }
+          const expectedEpoch = rt.lifecycleEpoch;
+          const expectedProtoEpoch = rt.prototypeEpoch;
+          const expectedOwnerEpoch = view.ownerEpoch;
+          const isCurrent = () => !rt.disposed && rt.lifecycleEpoch === expectedEpoch && rt.prototypeEpoch === expectedProtoEpoch && rt.live !== null && rt.live.kernel.inspect().ownerEpoch === expectedOwnerEpoch;
+          let sawPrepare = false;
+          let sawTerminal = false;
+          const onLifecycle = async (event) => {
+            if (!isCurrent() || !rt.live) return;
+            const shouldInvalidate = event.stage === "prepare" && (event.action === "start" || event.action === "write" || event.action === "run" || event.action === "complete" || event.action === "discard");
+            if (event.stage === "prepare") {
+              sawPrepare = true;
+              await rt.live.kernel.apply({
+                kind: "prototype.prepare",
+                action: event.action,
+                status: event.state,
+                hasProcess: event.hasProcess ?? false,
+                ...event.pid !== void 0 ? { pid: event.pid } : {},
+                ...event.command !== void 0 ? { command: event.command } : {},
+                ...shouldInvalidate ? { invalidateCandidate: true } : {}
+              }, rt.live.binding);
+              if (shouldInvalidate) rt.backgroundColdRead = null;
+              return;
+            }
+            sawTerminal = true;
+            let nextStatus = event.state;
+            let nextHasProcess = event.hasProcess ?? false;
+            let nextPid = event.pid;
+            if (event.stage === "fail" && event.state === "unknown") {
+              const diskSummary = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+              if (event.action === "start" && (!diskSummary || !diskSummary.hasLiveProcess && !diskSummary.liveProcessUnknown && !diskSummary.active)) {
+                nextStatus = "abandoned";
+                nextHasProcess = false;
+                nextPid = void 0;
+              } else if (event.action === "run" && diskSummary && !diskSummary.hasLiveProcess && !diskSummary.liveProcessUnknown && diskSummary.lifecycleState === "active") {
+                nextStatus = "active";
+                nextHasProcess = false;
+                nextPid = null;
+              }
+            }
+            await rt.live.kernel.apply({
+              kind: "prototype.settle",
+              action: event.action,
+              status: nextStatus,
+              hasProcess: nextHasProcess,
+              ...nextPid !== void 0 ? { pid: nextPid } : {},
+              ...event.command !== void 0 ? { command: event.command } : {},
+              ...event.snapshotDigest !== void 0 ? { snapshotDigest: event.snapshotDigest } : {},
+              ...event.selectionDigest !== void 0 ? { selectionDigest: event.selectionDigest } : {},
+              ...event.selectedId !== void 0 ? { selectedId: event.selectedId } : {}
+            }, rt.live.binding);
+          };
+          try {
+            const result = await executePrototypeAction({
+              commonDir: view.commonDir,
+              runId: view.runId,
+              worktree: view.worktree,
+              confirm: (title, message) => ui.confirm(title, message),
+              select: (title, options) => ui.select(title, options),
+              hasUI: ui.hasUI,
+              isCurrent,
+              onLifecycle
+            }, intent.action);
+            if (!isCurrent()) {
+              throw new Error("Session or run context changed while prototype action was executing.");
+            }
+            if (intent.action.action === "stop" && !sawTerminal && isCurrent() && rt.live) {
+              const preRepairView = rt.live.kernel.inspect();
+              const diskSummary = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+              const kernelStuck = Boolean(
+                preRepairView.prototype && (preRepairView.prototype.status === "unknown" || preRepairView.prototype.status === "stopping" || preRepairView.prototype.status === "preparing")
+              );
+              const diskClean = !diskSummary || !diskSummary.hasLiveProcess && !diskSummary.liveProcessUnknown && diskSummary.lifecycleState !== "unknown" && diskSummary.lifecycleState !== "stopping";
+              if (kernelStuck && diskClean) {
+                const sameCompletedRef = Boolean(
+                  diskSummary?.status === "completed" && diskSummary.selectedRef && preRepairView.prototype?.snapshotDigest === diskSummary.selectedRef.digest
+                );
+                await rt.live.kernel.apply({
+                  kind: "prototype.settle",
+                  action: "stop",
+                  status: sameCompletedRef ? "completed" : diskSummary?.status === "active" ? "active" : "abandoned",
+                  hasProcess: false,
+                  pid: null,
+                  ...sameCompletedRef && diskSummary?.selectedRef ? {
+                    snapshotDigest: diskSummary.selectedRef.digest,
+                    selectionDigest: diskSummary.selectedRef.selectionDigest,
+                    selectedId: diskSummary.selectedRef.selectedId,
+                    summary: diskSummary.selectedRef.summary
+                  } : {}
+                }, rt.live.binding);
+              }
+            }
+            const latestView = rt.live.kernel.inspect();
+            const advisory = result.reference ? `${result.message}
+PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
+            return {
+              view: latestView,
+              advisory,
+              prototypeReference: result.reference ?? null
+            };
+          } catch (error) {
+            if (sawPrepare && !sawTerminal && isCurrent() && rt.live) {
+              const summary = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+              const settledStatus = !summary || !summary.hasLiveProcess && !summary.liveProcessUnknown && !summary.active ? "abandoned" : summary.hasLiveProcess || summary.liveProcessUnknown || summary.lifecycleState === "unknown" || summary.lifecycleState === "stopping" || summary.lifecycleState === "preparing" ? "unknown" : "active";
+              await rt.live.kernel.apply({
+                kind: "prototype.settle",
+                action: intent.action.action,
+                status: settledStatus,
+                hasProcess: summary?.hasLiveProcess ?? false,
+                ...summary?.previewPid !== void 0 ? { pid: summary.previewPid } : {}
+              }, rt.live.binding).catch(() => {
+              });
+            }
+            throw error;
+          }
+        })();
+        rt.prototypeInFlight = runProtoPromise;
+        try {
+          return await runProtoPromise;
+        } finally {
+          if (rt.prototypeInFlight === runProtoPromise) rt.prototypeInFlight = null;
+        }
       }
       if (rt.wrapUpPersist) {
         try {
@@ -15949,23 +21667,28 @@ function createFlow(host) {
       let expectedRevision = rt.live.kernel.inspect().revision;
       let skipKernelBecauseArtifactRetry = false;
       let snapshotViewForRetry = null;
+      if (intent.kind === "plan" && rt.prototypeInFlight) {
+        throw new Error("A prototype action is currently in flight; finish it before submitting a plan.");
+      }
       if (intent.kind === "plan.amend") {
         const currentView = rt.live.kernel.inspect();
         expectedRevision = currentView.revision;
-        if (intent.profile) {
-          const adjusted = preserveAmendedReviewOverrides(currentView.profile, intent.profile);
-          normalizedIntent = { ...intent, profile: adjusted };
+        const approvedDoc = readApprovedSealedDoc(currentView);
+        if (approvedDoc) {
+          gate1FixedBoundaries = { goals: approvedDoc.goals, nonGoals: approvedDoc.nonGoals };
         }
-        if (currentView.alignmentDocPath && existsSync11(currentView.alignmentDocPath)) {
-          try {
-            const parsed = JSON.parse(readFileSync8(currentView.alignmentDocPath, "utf8"));
-            const checked = alignmentDocumentSchema.safeParse(parsed.doc);
-            if (checked.success) {
-              gate1FixedBoundaries = { goals: checked.data.goals, nonGoals: checked.data.nonGoals };
-            }
-          } catch {
-          }
-        }
+        const adjusted = intent.profile ? preserveAmendedReviewOverrides(currentView.profile, intent.profile) : void 0;
+        const preservedDoc = preserveProductDesignOnAmend(
+          approvedDoc,
+          intent.alignmentDoc,
+          intent.summary ?? approvedDoc?.tldr
+        );
+        const finalizedDoc = preservedDoc && gate1FixedBoundaries ? { ...preservedDoc, goals: gate1FixedBoundaries.goals, nonGoals: gate1FixedBoundaries.nonGoals } : preservedDoc;
+        normalizedIntent = {
+          ...intent,
+          ...adjusted ? { profile: adjusted } : {},
+          ...finalizedDoc ? { alignmentDoc: finalizedDoc } : {}
+        };
       } else if (intent.kind === "boundaries.amend") {
         const snapView = rt.live.kernel.inspect();
         expectedRevision = snapView.revision;
@@ -15985,21 +21708,8 @@ function createFlow(host) {
         if (intent.decided.length !== 5 || uniqueCats.size !== 5) {
           throw new Error("Mid-implementation boundary updates require all 5 unique boundary categories.");
         }
-        if (snapView.alignmentDocPath && existsSync11(snapView.alignmentDocPath)) {
-          try {
-            const parsed = JSON.parse(readFileSync8(snapView.alignmentDocPath, "utf8"));
-            const checked = alignmentDocumentSchema.safeParse(parsed.doc);
-            if (checked.success) existingValidDoc = checked.data;
-          } catch {
-          }
-        }
+        existingValidDoc = readApprovedSealedDoc(snapView);
         const adjustedProfile = intent.profile ? preserveAmendedReviewOverrides(snapView.profile, intent.profile) : void 0;
-        const confirmedIntent = {
-          ...intent,
-          ...adjustedProfile ? { profile: adjustedProfile } : {},
-          humanConfirmed: true
-        };
-        kernelIntent = confirmedIntent;
         boundaryPrevAnswers = new Map((snapView.grilling?.decided ?? []).map((d) => [d.category, d.answer]));
         boundaryPrevScope = snapView.approvedScope.scope;
         for (const item of intent.decided) {
@@ -16007,8 +21717,30 @@ function createFlow(host) {
             boundaryChangedCats.add(item.category);
           }
         }
+        const scopeAfterForDoc = intent.scope ?? boundaryPrevScope;
+        const baseDocForAmend = preserveProductDesignOnAmend(
+          existingValidDoc,
+          intent.alignmentDoc,
+          intent.summary ?? existingValidDoc?.tldr
+        );
+        const syncedAmendDoc = baseDocForAmend ? syncAlignmentDocWithDecisions(
+          baseDocForAmend,
+          intent.decided,
+          boundaryChangedCats,
+          boundaryPrevAnswers,
+          boundaryPrevScope,
+          scopeAfterForDoc,
+          intent.summary ?? scopeAfterForDoc
+        ) : void 0;
+        const confirmedIntent = {
+          ...intent,
+          ...adjustedProfile ? { profile: adjustedProfile } : {},
+          ...syncedAmendDoc ? { alignmentDoc: syncedAmendDoc } : {},
+          humanConfirmed: true
+        };
+        kernelIntent = confirmedIntent;
         const expectedDigest = sha256Hex(JSON.stringify(confirmedIntent));
-        const missingDesign = Boolean(snapView.candidate) && (!snapView.alignmentDocPath || !snapView.techDesignHtmlPath || !existsSync11(snapView.alignmentDocPath) || !existsSync11(snapView.techDesignHtmlPath));
+        const missingDesign = Boolean(snapView.candidate) && (!snapView.alignmentDocPath || !snapView.techDesignHtmlPath || !existsSync12(snapView.alignmentDocPath) || !existsSync12(snapView.techDesignHtmlPath));
         const alreadyConsumed = snapView.outbox?.requestId === requestId || snapView.consumedIntents.includes(expectedDigest);
         if (missingDesign && alreadyConsumed) {
           skipKernelBecauseArtifactRetry = true;
@@ -16149,7 +21881,7 @@ function createFlow(host) {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const existingView = rt.live.kernel.inspect();
-          const missingDesign = (intent.kind === "plan" || intent.kind === "plan.amend" || intent.kind === "boundaries.amend") && Boolean(existingView.candidate) && (!existingView.alignmentDocPath || !existingView.techDesignHtmlPath || !existsSync11(existingView.alignmentDocPath) || !existsSync11(existingView.techDesignHtmlPath));
+          const missingDesign = (intent.kind === "plan" || intent.kind === "plan.amend" || intent.kind === "boundaries.amend") && Boolean(existingView.candidate) && (!existingView.alignmentDocPath || !existingView.techDesignHtmlPath || !existsSync12(existingView.alignmentDocPath) || !existsSync12(existingView.techDesignHtmlPath));
           if (!missingDesign || !/already consumed/i.test(msg)) throw err;
           outcome = { view: existingView };
         }
@@ -16171,13 +21903,14 @@ function createFlow(host) {
           },
           actualSlices: activePlan?.slices.length ?? 1
         });
-        const rawDoc = intent.alignmentDoc ?? (isBoundaryAmend ? existingValidDoc : null) ?? fallbackAlignmentDoc(
+        const submittedDoc = kernelIntent && kernelIntent.kind === "boundaries.amend" ? kernelIntent.alignmentDoc : normalizedIntent.kind === "plan" || normalizedIntent.kind === "plan.amend" ? normalizedIntent.alignmentDoc : void 0;
+        const rawDoc = submittedDoc ?? (isBoundaryAmend ? existingValidDoc : null) ?? fallbackAlignmentDoc(
           cand.scope,
           intent.summary ?? cand.scope,
           v.grilling?.decided ?? [],
           activePlan?.slices ?? []
         );
-        const doc = isBoundaryAmend ? syncAlignmentDocWithDecisions(
+        const doc = isBoundaryAmend ? submittedDoc ? rawDoc : syncAlignmentDocWithDecisions(
           rawDoc,
           v.grilling?.decided ?? [],
           boundaryChangedCats,
@@ -16202,14 +21935,14 @@ function createFlow(host) {
           midCheckpointAfterSliceId: v.midCheckpointAfterSliceId,
           hasArchDocs: archCandidates.length > 0,
           isAmendment: isAmend,
-          projectionVersion: 2
+          projectionVersion: 3
         };
         const readModel = buildAlignmentReadModel(doc, profile, meta);
         rt.cachedReadModels.set(cand.digest, readModel);
-        const materials = join12(v.commonDir, "omp-feat-flow", "runs", v.runId, "materials");
-        await mkdir6(materials, { recursive: true, mode: 448 });
-        const docPath = join12(materials, `alignment-${cand.digest.slice(0, 12)}.json`);
-        const htmlPath = join12(materials, `tech-design-${cand.digest.slice(0, 12)}.html`);
+        const materials = join14(v.commonDir, "omp-feat-flow", "runs", v.runId, "materials");
+        await mkdir7(materials, { recursive: true, mode: 448 });
+        const docPath = join14(materials, `alignment-${cand.digest.slice(0, 12)}.json`);
+        const htmlPath = join14(materials, `tech-design-${cand.digest.slice(0, 12)}.html`);
         await Bun.write(docPath, JSON.stringify({ doc, profile, meta, readModelDigest: readModel.digest }, null, 2) + "\n");
         await Bun.write(htmlPath, renderTechDesignHtml(doc, profile, meta));
         const updated = await rt.live.kernel.apply({
@@ -16309,7 +22042,9 @@ function createFlow(host) {
     },
     async rebindSession() {
       rt.lifecycleEpoch += 1;
+      rt.prototypeEpoch += 1;
       await rt.loading;
+      await stopLivePrototypeOnLifecycle(rt);
       await drainInFlightAction();
       await rt.live?.kernel.dispose({ clean: true });
       rt.live = null;
@@ -16321,7 +22056,9 @@ function createFlow(host) {
     async dispose(options) {
       rt.disposed = true;
       rt.lifecycleEpoch += 1;
+      rt.prototypeEpoch += 1;
       await rt.loading;
+      await stopLivePrototypeOnLifecycle(rt);
       await drainInFlightAction();
       await rt.live?.kernel.dispose(options);
       rt.live = null;
@@ -16329,48 +22066,6 @@ function createFlow(host) {
       rt.parentContext = null;
     }
   };
-}
-
-// src/grilling.ts
-var BOUNDARY_CATEGORIES = ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
-var DECISIONS_HEADING = /^##\s+Decisions\s*$/i;
-var RULE = /^[-*]\s+([a-z-]+)\s*:\s*(.+)$/i;
-function readPrdDecisions(markdown) {
-  const decisions = [];
-  let inside = false;
-  for (const line of markdown.split("\n")) {
-    if (DECISIONS_HEADING.test(line.trim())) {
-      inside = true;
-      continue;
-    }
-    if (!inside) continue;
-    if (/^##\s+/.test(line)) break;
-    const match = RULE.exec(line.trim());
-    if (!match) continue;
-    const category = match[1];
-    if (!BOUNDARY_CATEGORIES.includes(category)) continue;
-    decisions.push({ category, answer: match[2].trim() });
-  }
-  return decisions;
-}
-function openBoundaries(decided, _facts) {
-  const answered = new Set(decided.map((decision) => decision.category));
-  return BOUNDARY_CATEGORIES.filter((category) => !answered.has(category)).map((category) => ({ category }));
-}
-function grillFromPrd(markdown, facts) {
-  const decided = readPrdDecisions(markdown);
-  return { decided, open: openBoundaries(decided, facts) };
-}
-function grillFromConversation(answers, facts) {
-  if (!Array.isArray(answers)) throw new Error("Boundary answers must be a JSON array of {category, answer} objects.");
-  const seen = /* @__PURE__ */ new Set();
-  for (const answer of answers) {
-    if (!BOUNDARY_CATEGORIES.includes(answer.category)) throw new Error(`Unknown boundary category: ${answer.category}`);
-    if (seen.has(answer.category)) throw new Error(`Duplicate boundary answer for ${answer.category}.`);
-    if (!answer.answer.trim()) throw new Error(`The ${answer.category} answer is empty.`);
-    seen.add(answer.category);
-  }
-  return { decided: answers, open: openBoundaries(answers, facts) };
 }
 
 // src/strict-params.ts
@@ -16388,7 +22083,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "ebebfb9cac4352b205f69525aef46a0da0c75f175e7161f05a41fdc5b38643bf";
+var BUILD_ID = "035ad97ad047d75137971a383be1242ecc370a3906387651fba9d37ca4ffd316";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -16433,7 +22128,7 @@ async function openFileInBrowser(path) {
 }
 async function readReleaseJsonFromDir(pluginInstallPath) {
   try {
-    const release = JSON.parse(await readFile3(join13(pluginInstallPath, "runtime", "release.json"), "utf8"));
+    const release = JSON.parse(await readFile3(join15(pluginInstallPath, "runtime", "release.json"), "utf8"));
     return typeof release.buildId === "string" && typeof release.version === "string" ? { buildId: release.buildId, version: release.version } : null;
   } catch {
     return null;
@@ -16476,7 +22171,7 @@ function blocksInteractiveInput(view, text, source) {
   return !INPUT_ESCAPE_RE.test(text.trim());
 }
 function featFlow(pi) {
-  const processInstanceId = randomUUID4();
+  const processInstanceId = randomUUID5();
   let sessionId = "";
   let context = null;
   let flow = null;
@@ -16911,43 +22606,10 @@ function featFlow(pi) {
       ctrl.noteWriteToolStart(event.toolCallId, event.toolName, input, admission);
       return;
     }
-    if (!admission.allow && admission.reason === "delivered-remote-confirm-required" && ctx.hasUI) {
-      const cmd = typeof input?.command === "string" ? input.command : "";
-      const snap = ctrl.context();
-      const prInfo = await ctrl.inspectDeliveredPrState?.() ?? { number: null, url: null, state: "UNKNOWN" };
-      const prLabel = prInfo.number ? `PR #${prInfo.number}` : snap.view?.branch ?? "\u5F53\u524D\u5206\u652F";
-      const prUrlLine = prInfo.url ? `\uFF08${prInfo.url}\uFF09` : "";
-      const isMerged = prInfo.state === "MERGED" || prInfo.state === "CLOSED";
-      const isUnknown = prInfo.state === "UNKNOWN" || prInfo.state === "NOT_FOUND";
-      const confirmed = isMerged ? await ctx.ui.confirm(
-        "\u26A0\uFE0F \u539F PR \u5DF2\u5408\u5165 \u2014 \u786E\u8BA4\u8FDC\u7A0B\u64CD\u4F5C",
-        `${prLabel}${prUrlLine} \u72B6\u6001\u4E3A ${prInfo.state}\uFF0C\u76F4\u63A5 push \u5230\u539F\u5206\u652F\u4E0D\u4F1A\u4FEE\u6539\u65E7 PR\uFF0C\u901A\u5E38\u9700\u8981\u521B\u5EFA\u65B0 PR\uFF08\u4E5F\u53EF\u76F4\u63A5\u8FD0\u884C /feat-flow-finish \u81EA\u52A8\u521B\u5EFA\u8DDF\u8FDB\u5206\u652F\u4E0E\u65B0 PR\uFF09\u3002
-
-\u4ECD\u8981\u5141\u8BB8\u6267\u884C\u4EE5\u4E0B\u547D\u4EE4\u5417\uFF1F
-${cmd}`
-      ) : isUnknown ? await ctx.ui.confirm(
-        "\u26A0\uFE0F \u539F PR \u72B6\u6001\u672A\u77E5 \u2014 \u786E\u8BA4\u8FDC\u7A0B\u64CD\u4F5C",
-        `\u65E0\u6CD5\u4ECE GitHub \u83B7\u53D6 ${prLabel}${prUrlLine} \u7684\u5F53\u524D\u72B6\u6001\uFF08${prInfo.state}\uFF09\u3002\u5982\u679C\u539F PR \u5DF2\u5408\u5165\uFF0C\u76F4\u63A5 push \u4E0D\u4F1A\u66F4\u65B0\u65E7 PR\u3002
-
-\u4ECD\u8981\u5141\u8BB8\u6267\u884C\u4EE5\u4E0B\u547D\u4EE4\u5417\uFF1F
-${cmd}`
-      ) : await ctx.ui.confirm(
-        "\u786E\u8BA4\u63A8\u9001\u5230\u8FDC\u7A0B\u4EE5\u66F4\u65B0 PR\uFF1F",
-        `${prLabel}${prUrlLine} \u5F53\u524D\u72B6\u6001\u4E3A OPEN\u3002
-\u662F\u5426\u5141\u8BB8\u6267\u884C\u4EE5\u4E0B\u8FDC\u7A0B\u547D\u4EE4\uFF1F
-
-${cmd}`
-      );
-      if (confirmed) {
-        ctrl.noteWriteToolStart(event.toolCallId, event.toolName, input, { ...admission, allow: true, reason: "allowed-post-delivery-confirmed" });
-        return;
-      }
-      if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
-      return { block: true, reason: "\u7528\u6237\u53D6\u6D88\u4E86\u8FDC\u7A0B\u63A8\u9001 / PR \u64CD\u4F5C\u3002" };
-    }
     if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
     pi.logger.info(`denied ${event.toolName} (${effectOf(event.toolName, input)}): ${admission.reason}`);
-    return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}` };
+    const hintSuffix = admission.reason === "delivered-remote-mutation-blocked" ? " (raw bash remote git/gh mutations are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)" : admission.reason === "workflow-guard" ? " (raw bash remote git/gh mutations are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)" : "";
+    return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}${hintSuffix}` };
   });
   pi.on("tool_execution_end", (event, ctx) => {
     if (agentKindOf(ctx) !== "main" || !flow) return;
@@ -17053,13 +22715,14 @@ ${cmd}`
           const afterSnap = activeCtrl.context();
           const afterView = afterSnap.view;
           if (afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "delivered") {
-            wakingStage = "\u2713 PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6267\u884C Linear \u6536\u5C3E\u4E0E\u6C47\u603B\u2026";
+            const wake = buildPostDeliveryWakePrompt(afterView);
+            wakingStage = wake.wakingStage;
             scheduleWakeTurn(
               ctx,
               activeCtrl,
               `post-delivery:${afterSnap.runId}:${afterView.revision}`,
               "feat-flow-post-delivery",
-              "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\uFF08\u5148\u8BFB\u53D6\u73B0\u6709 description \u65E0\u635F\u8FFD\u52A0 `Dev Branch:` \u4E0E `Feature PR:` \u4F9B bug-controller \u63A5\u7EED\uFF0C\u518D\u8C03\u7528 `feat_flow_request({ linearAck: { prNumbers: [...] } })` \u786E\u8BA4\u56DE\u6267\uFF09\u4E0E\u7ED3\u679C\u6C47\u603B\u3002",
+              wake.prompt,
               { allowDelivered: true }
             );
           }
@@ -17136,23 +22799,25 @@ ${cmd}`
           if (name === "approve" && afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate) {
             lastApprovedAt = Date.now();
             if (beforeSnap.phase !== "delivered" && afterView?.phase === "delivered") {
-              wakingStage = "\u2713 \u5DF2\u786E\u8BA4\u4EA4\u4ED8\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6267\u884C Linear \u6536\u5C3E\u4E0E\u6C47\u603B\u2026";
+              const wake = buildPostDeliveryWakePrompt(afterView);
+              wakingStage = wake.wakingStage;
               scheduleWakeTurn(
                 ctx,
                 activeCtrl,
                 `post-delivery:${afterSnap.runId}:${afterView.revision}`,
                 "feat-flow-post-delivery",
-                "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\uFF08\u5148\u8BFB\u53D6\u73B0\u6709 description \u65E0\u635F\u8FFD\u52A0 `Dev Branch:` \u4E0E `Feature PR:` \u4F9B bug-controller \u63A5\u7EED\uFF0C\u518D\u8C03\u7528 `feat_flow_request({ linearAck: { prNumbers: [...] } })` \u786E\u8BA4\u56DE\u6267\uFF09\u4E0E\u7ED3\u679C\u6C47\u603B\u3002",
+                wake.prompt,
                 { allowDelivered: true }
               );
             } else if (beforeGateKind === "knowledge-approval" && afterView?.phase === "delivered") {
-              wakingStage = "\u2713 \u6587\u6863\u66F4\u65B0\u5DF2\u5408\u5165\uFF0C\u6B63\u5728\u542F\u52A8 AI \u5B8C\u6210\u4EA4\u4ED8\u6C47\u603B\u2026";
+              const wake = buildPostDeliveryWakePrompt(afterView, { afterKnowledge: true });
+              wakingStage = wake.wakingStage;
               scheduleWakeTurn(
                 ctx,
                 activeCtrl,
                 `post-delivery-knowledge:${afterSnap.runId}:${afterView.revision}`,
                 "feat-flow-post-delivery",
-                "\u67B6\u6784\u6587\u6863\u66F4\u65B0\u5DF2\u5BA1\u6279\u5199\u5165\u3002\u8BF7\u786E\u8BA4\u4EA4\u4ED8\u6536\u5C3E\u662F\u5426\u8FD8\u6709\u672A\u5B8C\u4E8B\u9879\uFF08\u5982 Linear \u72B6\u6001\uFF09\u3002",
+                wake.prompt,
                 { allowDelivered: true }
               );
             } else if (afterView?.phase !== "delivered") {
@@ -17163,30 +22828,32 @@ ${cmd}`
               }
             }
           } else if (name === "finish" && finishSub !== "close" && finishSub !== "reopen" && beforeSnap.phase !== "delivered" && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "delivered") {
-            wakingStage = "\u2713 PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u542F\u52A8 AI \u6267\u884C Linear \u6536\u5C3E\u4E0E\u6C47\u603B\u2026";
+            const wake = buildPostDeliveryWakePrompt(afterView);
+            wakingStage = wake.wakingStage;
             scheduleWakeTurn(
               ctx,
               activeCtrl,
               `post-delivery:${afterSnap.runId}:${afterView.revision}`,
               "feat-flow-post-delivery",
-              "PR \u5DF2\u521B\u5EFA\u3002\u8BF7\u6309\u4EA4\u4ED8\u6536\u5C3E\u6E05\u5355\u5B8C\u6210 Linear \u5355\u636E\u95ED\u73AF\uFF08\u5148\u8BFB\u53D6\u73B0\u6709 description \u65E0\u635F\u8FFD\u52A0 `Dev Branch:` \u4E0E `Feature PR:` \u4F9B bug-controller \u63A5\u7EED\uFF0C\u518D\u8C03\u7528 `feat_flow_request({ linearAck: { prNumbers: [...] } })` \u786E\u8BA4\u56DE\u6267\uFF09\u4E0E\u7ED3\u679C\u6C47\u603B\u3002",
+              wake.prompt,
               { allowDelivered: true }
             );
-          } else if (name === "finish" && finishSub !== "close" && finishSub !== "reopen" && beforeSnap.phase === "delivered" && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "delivered" && afterView.deliveryReceipt?.pr?.number !== void 0 && Boolean(afterView.issue) && afterView.deliveryReceipt.steps.linearState !== "settled" && (afterView.deliveryReceipt.pr.number !== beforeSnap.view?.deliveryReceipt?.pr?.number || beforeSnap.view?.deliveryReceipt?.steps.linearState === "settled" || (afterView.deliveryReceipt.pendingLinearFollowUps?.length ?? 0) > 0)) {
-            const ackNums = [...afterView.deliveryReceipt.pendingLinearFollowUps?.map((p) => p.number) ?? []];
-            if (afterView.deliveryReceipt.metadataVerified !== true && !ackNums.includes(afterView.deliveryReceipt.pr.number)) {
-              ackNums.push(afterView.deliveryReceipt.pr.number);
+          } else if (name === "finish" && finishSub !== "close" && finishSub !== "reopen" && beforeSnap.phase === "delivered" && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "delivered" && afterView.deliveryReceipt?.pr?.number !== void 0) {
+            const wake = buildPostDeliveryWakePrompt(afterView, { isFollowUpCommand: true });
+            const prChanged = afterView.deliveryReceipt.pr.number !== beforeSnap.view?.deliveryReceipt?.pr?.number;
+            const headChanged = afterView.deliveryReceipt.targetHead !== beforeSnap.view?.deliveryReceipt?.targetHead;
+            const linearTrigger = wake.needsLinear && (prChanged || beforeSnap.view?.deliveryReceipt?.steps.linearState === "settled" || (afterView.deliveryReceipt.pendingLinearFollowUps?.length ?? 0) > 0);
+            if (prChanged || headChanged || linearTrigger) {
+              wakingStage = wake.wakingStage;
+              scheduleWakeTurn(
+                ctx,
+                activeCtrl,
+                `post-followup:${afterSnap.runId}:${afterView.revision}`,
+                "feat-flow-post-delivery",
+                wake.prompt,
+                { allowDelivered: true }
+              );
             }
-            const isFollowUpPr = afterView.deliveryReceipt.isFollowUp === true || (afterView.deliveryReceipt.pendingLinearFollowUps?.length ?? 0) > 0;
-            wakingStage = isFollowUpPr ? "\u2713 \u8DDF\u8FDB PR \u5DF2\u521B\u5EFA\uFF0C\u6B63\u5728\u5524\u9192 AI \u8865\u5145 Linear Integration PRs\u2026" : "\u2713 \u68C0\u6D4B\u5230 Linear \u5143\u6570\u636E\u5F85\u8865\u9F50\uFF0C\u6B63\u5728\u5524\u9192 AI \u6267\u884C MCP \u56DE\u5199\u2026";
-            scheduleWakeTurn(
-              ctx,
-              activeCtrl,
-              `post-followup:${afterSnap.runId}:${afterView.revision}`,
-              "feat-flow-post-delivery",
-              isFollowUpPr ? `\u8DDF\u8FDB PR #${afterView.deliveryReceipt.pr.number} (${afterView.deliveryReceipt.pr.url}) \u5F85\u5199\u5165 Linear\u3002\u8BF7\u8BFB\u53D6 ${afterView.issue} \u7684\u5F53\u524D description\uFF0C\u786E\u4FDD\u539F \`Dev Branch:\` \u4E0E \`Feature PR:\` \u5B58\u5728\u4E14\u4E0D\u88AB\u7BE1\u6539\uFF0C\u5728 \`Integration PRs:\` \u8FFD\u52A0\u5F85\u8865\u5199 PR \u94FE\u63A5\uFF0C\u5E76\u5728\u9A8C\u8BC1\u540E\u8C03\u7528 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ackNums)} } })\` \u786E\u8BA4\u5B8C\u6210\u3002` : `\u8BF7\u8BFB\u53D6 ${afterView.issue} \u7684\u5F53\u524D description\uFF0C\u65E0\u635F\u8865\u9F50 \`Dev Branch:\` \u4E0E \`Feature PR: ${afterView.deliveryReceipt.pr.url}\`\uFF08\u4E0D\u7BE1\u6539\u5DF2\u6709\u5185\u5BB9\u4E0E\u72B6\u6001\uFF09\uFF0C\u5E76\u5728\u9A8C\u8BC1\u540E\u8C03\u7528 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ackNums)} } })\` \u786E\u8BA4\u5B8C\u6210\u3002`,
-              { allowDelivered: true }
-            );
           } else if (name === "finish" && finishSub === "reopen" && (beforeSnap.view?.pendingGate?.kind === "delivery" || beforeSnap.phase === "delivery") && afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "implementation" && !afterView?.pendingGate) {
             wakingStage = "\u2713 \u5DF2\u9000\u56DE\u5B9E\u65BD\u9636\u6BB5\uFF0C\u6B63\u5728\u5524\u9192 AI \u7EE7\u7EED\u4FEE\u6539\u2026";
             scheduleWakeTurn(
@@ -17288,7 +22955,7 @@ ${cmd}`
     label: "Feat Flow Request",
     loadMode: "essential",
     strict: true,
-    description: "Submit a structured intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), sliceUpdate, checkpoint, readyForDelivery, knowledge, or task. Pass null for unused fields. Small-tier runs may submit boundaries + plan together. Never write temp JSON files in alignment.",
+    description: "Submit a structured intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), prototype, sliceUpdate, push, checkpoint, readyForDelivery, knowledge, or task. Pass null for unused fields. Small-tier runs may submit boundaries + plan together. Never write temp JSON files in alignment.",
     parameters: pi.zod.object({
       task: pi.zod.string().min(1).optional().describe("Standalone task-description update ONLY; do not combine with boundaries, plan, or other intents."),
       prdPath: pi.zod.string().min(1).optional().describe("Optional local markdown PRD file path with ## Decisions (never a Linear URL/ID, and do not combine with boundaries)."),
@@ -17366,7 +23033,25 @@ ${cmd}`
           impact: pi.zod.string().min(1)
         }).strict()).optional(),
         risksAndAssumptions: pi.zod.array(pi.zod.string().min(1)).optional(),
-        verification: pi.zod.string().min(1)
+        verification: pi.zod.string().min(1),
+        productDesign: pi.zod.object({
+          route: pi.zod.enum(PRODUCT_DESIGN_ROUTES),
+          evidence: pi.zod.array(pi.zod.object({
+            claim: pi.zod.string().min(1).max(500),
+            basis: pi.zod.enum(PRODUCT_DESIGN_EVIDENCE_BASES),
+            reference: pi.zod.string().min(1).max(300)
+          }).strict()).max(16).optional(),
+          existingComponents: pi.zod.array(pi.zod.string().min(1).max(200)).max(24).optional(),
+          userTasks: pi.zod.array(pi.zod.string().min(1).max(300)).max(16).optional(),
+          states: pi.zod.array(pi.zod.string().min(1).max(200)).max(16).optional(),
+          handoff: pi.zod.array(pi.zod.string().min(1).max(300)).max(16).optional(),
+          prototype: pi.zod.object({
+            digest: pi.zod.string().regex(/^[a-f0-9]{64}$/),
+            selectionDigest: pi.zod.string().regex(/^[a-f0-9]{64}$/),
+            selectedId: pi.zod.string().min(1).max(64),
+            summary: pi.zod.string().min(1).max(4e3)
+          }).strict().optional()
+        }).strict().optional().describe("Optional product & UI alignment summary (route, evidence, existingComponents, userTasks, states, handoff, and completed prototype reference).")
       }).strict().optional().describe("Technical alignment content; write prose and diagram node/edge labels in the user's conversation language."),
       sliceUpdate: pi.zod.object({
         sliceId: pi.zod.string().min(1),
@@ -17401,7 +23086,28 @@ ${cmd}`
       }).strict().optional().describe("Acknowledge after verifying and writing Linear issue metadata/comments via Linear MCP for the listed PR numbers."),
       knowledgePath: pi.zod.string().min(1).optional(),
       knowledgeReason: pi.zod.string().min(1).optional(),
-      knowledgeProposed: pi.zod.string().optional()
+      knowledgeProposed: pi.zod.string().optional(),
+      prototype: pi.zod.object({
+        action: pi.zod.enum(["start", "write", "run", "stop", "complete", "discard", "status"]).describe("Action: start(question,variants) | write(files) | run(argv,preview?,port?) | stop | complete(notes,componentRefs,states,assumptions) | discard | status"),
+        question: pi.zod.string().min(1).max(2e3).optional().describe("Required for start (1..2000 chars): product/design question the prototype evaluates."),
+        variants: pi.zod.array(pi.zod.object({
+          id: pi.zod.string().min(1).max(64),
+          name: pi.zod.string().min(1).max(120),
+          rationale: pi.zod.string().min(1).max(1e3)
+        }).strict()).min(1).max(8).optional().describe("Required for start (1..8 items): distinct variants to compare."),
+        files: pi.zod.array(pi.zod.object({
+          path: pi.zod.string().min(1).max(512),
+          content: pi.zod.string().max(262144)
+        }).strict()).min(1).max(64).optional().describe("Required for write (1..64 files, <=256KB each, <=1MB total): relative files inside prototype worktree."),
+        argv: pi.zod.array(pi.zod.string().min(1).max(2e3)).min(1).max(64).optional().describe("Required for run (1..64 args, <=2000 chars each): executable and arguments (shell:false)."),
+        preview: pi.zod.boolean().optional().describe("Optional for run: true starts a single managed loopback preview process."),
+        port: pi.zod.number().int().min(1).max(65535).optional().describe("Optional for run with preview=true: preferred loopback port."),
+        notes: pi.zod.string().min(1).max(8e3).optional().describe("Required for complete (1..8000 chars): summary of findings and selected variant notes."),
+        componentRefs: pi.zod.array(pi.zod.string().min(1).max(512)).max(128).optional().describe("Required for complete (0..128 items, <=512 chars): reused component/module references."),
+        states: pi.zod.array(pi.zod.string().min(1).max(512)).max(64).optional().describe("Required for complete (0..64 items, <=512 chars): inspected UI states."),
+        assumptions: pi.zod.array(pi.zod.string().min(1).max(512)).max(64).optional().describe("Required for complete (0..64 items, <=512 chars): mocked/stubbed data or assumptions.")
+      }).strict().optional().describe("Host-controlled pre-Gate 1 prototype activity; standalone single intent. Required fields depend on action: start={question,variants}, write={files}, run={argv,preview?,port?}, complete={notes,componentRefs,states,assumptions}, stop/discard/status={}."),
+      push: pi.zod.literal(true).optional().describe("Controlled intermediate feature-branch push (owner only, explicit native confirmation, no force).")
     }).strict(),
     async execute(toolCallId, rawParams) {
       const params = stripStrictNulls(rawParams);
@@ -17420,18 +23126,23 @@ ${cmd}`
         cancelAmendment: params.cancelAmendment,
         cancelDelivery: params.cancelDelivery,
         cancelKnowledge: params.cancelKnowledge,
-        linearAck: params.linearAck
+        linearAck: params.linearAck,
+        prototype: params.prototype,
+        push: params.push
       });
       const extraIntents = [params.task !== void 0, hasPropose].filter(Boolean).length;
       if (extraIntents > 0) {
         if (extraIntents !== 1 || providedIntents.length > 0) {
-          throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, linearAck, or knowledgePath.");
+          throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, prototype, push, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, linearAck, or knowledgePath.");
         }
       } else if (!isAllowedIntentCombination(providedIntents)) {
-        throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, linearAck, or knowledgePath.");
+        throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, prototype, push, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, linearAck, or knowledgePath.");
       }
       if (params.readyForDelivery === false) {
         throw new Error("readyForDelivery cannot be false; pass true or { summary } when ready.");
+      }
+      if (params.push === false) {
+        throw new Error("push cannot be false; pass true when requesting a controlled branch push.");
       }
       const boundarySources = [
         params.prdPath !== void 0,
@@ -17441,7 +23152,7 @@ ${cmd}`
       if (boundarySources > 1) {
         throw new Error("Provide only one boundary source: prdPath, boundaries, or boundariesPath (cannot combine prdPath with inline boundaries).");
       }
-      const resolveBoundaries = async () => {
+      const resolveIncomingBoundaries = async () => {
         if (params.prdPath !== void 0) {
           const prd = params.prdPath.trim();
           if (/^https?:\/\//i.test(prd) || /^[A-Z][A-Z0-9]+-\d+$/i.test(prd)) {
@@ -17453,12 +23164,16 @@ ${cmd}`
           } catch {
             throw new Error(`prdPath '${prd}' is not a readable local file; pass confirmed decisions in boundaries instead.`);
           }
-          return grillFromPrd(text, []);
+          return grillFromPrd(text, []).decided;
         }
         if (params.boundaries !== void 0) {
-          return grillFromConversation(params.boundaries.decided, []);
+          return params.boundaries.decided;
         }
-        return grillFromConversation(recordedAnswers(parseJson(await readFile3(params.boundariesPath, "utf8"), "boundariesPath")), []);
+        return recordedAnswers(parseJson(await readFile3(params.boundariesPath, "utf8"), "boundariesPath"));
+      };
+      const resolveBoundaries = async () => {
+        const existing = controller().context().view?.grilling?.decided ?? [];
+        return mergeBoundaryDecisions(existing, await resolveIncomingBoundaries());
       };
       const currentPhase = controller().context().phase;
       const inImplementation = currentPhase === "implementation";
@@ -17483,15 +23198,7 @@ ${cmd}`
         if (!params.signals) {
           throw new Error("Updating boundaries or scope during implementation requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices) so security/performance review requirements stay up to date.");
         }
-        let grilled;
-        if (params.boundaries !== void 0) {
-          const submitted = params.boundaries.decided;
-          const existing = controller().context().view?.grilling?.decided ?? [];
-          const merged = existing.length > 0 && submitted.length > 0 && submitted.length < 5 ? [...submitted, ...existing.filter((e) => !submitted.some((s) => s.category === e.category))] : submitted;
-          grilled = grillFromConversation(merged, []);
-        } else {
-          grilled = await resolveBoundaries();
-        }
+        const grilled = await resolveBoundaries();
         intent = {
           kind: "boundaries.amend",
           decided: grilled.decided,
@@ -17504,15 +23211,25 @@ ${cmd}`
         };
       } else {
         if (hasBoundaries && hasPlan) {
+          const existingGrilling = controller().context().view?.grilling;
           const grilled = await resolveBoundaries();
-          await controller().request({
-            kind: "boundaries",
-            decided: grilled.decided,
-            open: grilled.open.map((b) => b.category)
-          }, `${toolCallId}:b`);
+          const openCats = grilled.open.map((b) => b.category);
+          const sameDecided = existingGrilling !== null && existingGrilling !== void 0 && existingGrilling.decided.length === grilled.decided.length && existingGrilling.decided.every((d, idx) => d.category === grilled.decided[idx]?.category && d.answer === grilled.decided[idx]?.answer);
+          const sameOpen = existingGrilling !== null && existingGrilling !== void 0 && existingGrilling.open.length === openCats.length && existingGrilling.open.every((c, idx) => c === openCats[idx]);
+          if (!sameDecided || !sameOpen) {
+            await controller().request({
+              kind: "boundaries",
+              decided: grilled.decided,
+              open: openCats
+            }, `${toolCallId}:b`);
+          }
         }
         if (params.task !== void 0) {
           intent = { kind: "task", task: params.task };
+        } else if (params.prototype !== void 0) {
+          intent = { kind: "prototype", action: prototypeActionSchema.parse(params.prototype) };
+        } else if (params.push === true) {
+          intent = { kind: "push" };
         } else if (params.issue !== void 0) {
           const rawIssue = params.issue.trim();
           const urlHit = /https?:\/\/linear\.app\/[^/\s]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:[/?#\s]|$)/i.exec(rawIssue);
@@ -17593,7 +23310,13 @@ ADVISORY: ${outcome.advisory}` : "";
           type: "text",
           text: `accepted: ${receipt}${view.techDesignHtmlPath ? `; html: ${view.techDesignHtmlPath}` : ""}${advisorySuffix}`
         }],
-        details: { runId: view.runId, revision: view.revision, phase: view.phase, gateToken: view.gateToken?.id ?? null }
+        details: {
+          runId: view.runId,
+          revision: view.revision,
+          phase: view.phase,
+          gateToken: view.gateToken?.id ?? null,
+          ...outcome.prototypeReference ? { prototypeReference: outcome.prototypeReference } : {}
+        }
       };
     }
   });

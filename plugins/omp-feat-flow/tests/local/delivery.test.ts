@@ -327,3 +327,28 @@ test("deliver when hasMarker=true invokes reconcileMetadata to backfill v0.4.0 d
 	expect(updateCalls).toBe(0);
 	expect(backfillCalls).toEqual([{ prUrl: "https://github.com/acme/app/pull/17", branch: "feat/desk-17" }]);
 });
+
+test("deliver with skipLinearBackwrite=true and skipLinearReason=optional-no-credentials reports pending without claiming Linear MCP", async () => {
+	const { worktree, head } = await localRemote();
+	const ports: DeliveryPorts = {
+		git: gitPort(),
+		github: {
+			findPullRequests: async () => [{ number: 18, url: "https://github.com/acme/app/pull/18", headRefOid: head, body: "", base: "staging", state: "OPEN" }],
+			createPullRequest: async () => { throw new Error("must not create"); },
+		},
+		linear: {
+			getIssue: async () => { throw new Error("must not call API"); },
+			updateIssue: async () => { throw new Error("must not call API"); },
+		},
+	};
+	const receipt = await deliver({
+		runId: "r18", worktree, remote: "origin", prBase: "staging", branch: "feat/desk-18",
+		head, integrationBase: head, issue: "DESK-18", title: "t", reviewState: "",
+		skipLinearBackwrite: true,
+		skipLinearReason: "optional-no-credentials",
+		proofs: [{ ...proof, worktree, head, base: head }], current: { ...current, worktree, head, base: head },
+	}, ports);
+	expect(receipt.outcome).toBe("delivered");
+	expect(receipt.detail).toContain("backwrite pending: no credentials");
+	expect(receipt.detail).not.toContain("via Linear MCP");
+});

@@ -4,6 +4,7 @@ import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { lstat, readdir, realpath, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { runGitCommand, type GithubIdentity } from "./github-auth";
 const execute = promisify(execFile);
 
 export interface PrepareInput {
@@ -14,6 +15,9 @@ export interface PrepareInput {
   runId: string;
   branch: string;
   worktree: string;
+  githubIdentity?: GithubIdentity | null;
+  githubRepository?: string | null;
+  githubHost?: string | null;
 }
 
 export interface PreparedWorktree {
@@ -31,13 +35,21 @@ export interface PreparedWorktree {
   privateStartRef: string;
 }
 
-async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execute("git", args, {
-    cwd,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-    maxBuffer: 16 * 1024 * 1024,
+async function git(
+  cwd: string,
+  args: string[],
+  options?: { identity?: GithubIdentity | null; repository?: string | null; host?: string | null; remote?: string },
+): Promise<string> {
+  const res = await runGitCommand(cwd, args, {
+    ...(options?.identity !== undefined ? { identity: options.identity } : {}),
+    ...(options?.repository ? { repository: options.repository } : {}),
+    ...(options?.host ? { host: options.host } : {}),
+    ...(options?.remote ? { remote: options.remote } : {}),
   });
-  return stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
+  if (res.code !== 0) {
+    throw new Error(res.stderr.trim() || res.stdout.trim() || `git ${args[0] ?? ""} failed (exit ${res.code})`);
+  }
+  return res.stdout.endsWith("\n") ? res.stdout.slice(0, -1) : res.stdout;
 }
 
 export async function gitNoLock(cwd: string, args: string[], timeoutMs = 5000): Promise<string> {
@@ -218,7 +230,12 @@ export async function prepare(input: PrepareInput): Promise<PreparedWorktree> {
   // Every refusal above happens before this fetch; rollback cleans ONLY refs/worktrees created by this attempt.
   let createdWorktree = false;
   try {
-    await git(repo, ["fetch", "--no-tags", "--no-write-fetch-head", "--", input.remote, `${sourceRef}:${privateStartRef}`]);
+    await git(repo, ["fetch", "--no-tags", "--no-write-fetch-head", "--", input.remote, `${sourceRef}:${privateStartRef}`], {
+      ...(input.githubIdentity !== undefined ? { identity: input.githubIdentity } : {}),
+      ...(input.githubRepository !== undefined ? { repository: input.githubRepository } : {}),
+      ...(input.githubHost !== undefined ? { host: input.githubHost } : {}),
+      remote: input.remote,
+    });
     const startSha = await git(repo, ["rev-parse", "--verify", `${privateStartRef}^{commit}`]);
     await git(repo, ["worktree", "add", "-b", input.branch, "--", worktree, startSha]);
     createdWorktree = true;
@@ -275,6 +292,9 @@ export interface SyncInput {
   operationId: string;
   /** Persists the exact fetched targetBase & preSyncHead before mutating the worktree. */
   onResolvedTarget?: (info: { preSyncHead: string; targetBase: string }) => Promise<void>;
+  githubIdentity?: GithubIdentity | null;
+  githubRepository?: string | null;
+  githubHost?: string | null;
 }
 
 export type SyncOutcome = "synced" | "unchanged" | "conflict" | "foreign-dirt" | "unknown";
@@ -304,7 +324,12 @@ export async function sync(input: SyncInput): Promise<SyncResult> {
   const result: SyncResult = { outcome: "unknown", startSha: repo.startSha,
     previousIntegrationSha: repo.currentIntegrationSha, newIntegrationSha: repo.currentIntegrationSha, baseRef, detail: "" };
   try {
-    await git(repo.repo, ["fetch", "--no-tags", repo.remote, `+refs/heads/${repo.prBase}:${baseRef}`]);
+    await git(repo.repo, ["fetch", "--no-tags", repo.remote, `+refs/heads/${repo.prBase}:${baseRef}`], {
+      ...(input.githubIdentity !== undefined ? { identity: input.githubIdentity } : {}),
+      ...(input.githubRepository !== undefined ? { repository: input.githubRepository } : {}),
+      ...(input.githubHost !== undefined ? { host: input.githubHost } : {}),
+      remote: repo.remote,
+    });
   } catch (error) {
     return { ...result, detail: `fetch failed: ${error instanceof Error ? error.message : String(error)}` };
   }

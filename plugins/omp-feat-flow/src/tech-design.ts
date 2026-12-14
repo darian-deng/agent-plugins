@@ -12,7 +12,7 @@ export interface AlignmentMeta {
 	midCheckpointAfterSliceId?: string | null;
 	hasArchDocs?: boolean;
 	isAmendment?: boolean;
-	projectionVersion?: 1 | 2 | undefined;
+	projectionVersion?: 1 | 2 | 3 | undefined;
 }
 export interface ReadModelSection {
 	sectionId: string;
@@ -97,7 +97,9 @@ function buildWorkflowSteps(profile: RequirementProfile, meta: AlignmentMeta): A
 			? (isLegacyV1 ? "Delivery (Pre-Authorized if Scope Unchanged)" : "Auto-Deliver (Unchanged Scope)")
 			: "Gate 2: Delivery Approve",
 		kind: profile.autoDeliver ? "auto" : "gate",
-		detail: "Sync base -> Code review -> Push -> 1 PR -> Linear update",
+		detail: meta.linearMode === "disabled" && (meta.projectionVersion ?? 1) >= 3
+			? "Sync base -> Code review -> Push -> 1 PR"
+			: "Sync base -> Code review -> Push -> 1 PR -> Linear update",
 	});
 	if (isLegacyV1) {
 		steps.push({ id: "retro", label: "Optional Retro & Workspace Close", kind: "auto", tag: "OPTIONAL", detail: "Optional rule distillation after delivery receipt" });
@@ -108,7 +110,7 @@ function buildWorkflowSteps(profile: RequirementProfile, meta: AlignmentMeta): A
 export function buildAlignmentReadModel(doc: AlignmentDocument, profile: RequirementProfile, meta: AlignmentMeta): AlignmentReadModel {
 	const workflowSteps = buildWorkflowSteps(profile, meta);
 	const workflowText = [
-		`Tier: ${profile.tier.toUpperCase()} (${profile.tierSource}); Auto-deliver: ${profile.autoDeliver ? "ON" : "OFF"}; Linear: ${meta.linearMode}${meta.issue ? ` (${meta.issue})` : ""}`,
+		`Tier: ${profile.tier.toUpperCase()} (${profile.tierSource}); Auto-deliver: ${profile.autoDeliver ? "ON" : "OFF"}; Linear: ${meta.linearMode}${meta.issue && ((meta.projectionVersion ?? 1) < 3 || meta.linearMode !== "disabled") ? ` (${meta.issue})` : ""}`,
 		`Security review: ${profile.reviews.security.enabled ? "ON" : "OFF"} (${profile.reviews.security.reason})`,
 		`Performance review: ${profile.reviews.performance.enabled ? "ON" : "OFF"} (${profile.reviews.performance.reason})`,
 		...workflowSteps.map(s => `- [${s.tag ?? s.kind.toUpperCase()}] ${s.label}: ${s.detail}`),
@@ -179,6 +181,32 @@ export function buildAlignmentReadModel(doc: AlignmentDocument, profile: Require
 			text: doc.risksAndAssumptions.length > 0 ? doc.risksAndAssumptions.map(r => `- ${r}`).join("\n") : "No extra assumptions recorded.",
 		},
 	];
+	if (doc.productDesign) {
+		const pd = doc.productDesign;
+		const pdLines = [
+			`Route: ${pd.route}`,
+			...(pd.existingComponents.length > 0 ? [`Existing components: ${pd.existingComponents.join(", ")}`] : []),
+			...(pd.userTasks.length > 0 ? pd.userTasks.map(t => `User task: ${t}`) : []),
+			...(pd.states.length > 0 ? pd.states.map(s => `UI state: ${s}`) : []),
+			...(pd.evidence.length > 0 ? pd.evidence.map(e => `Evidence [${e.basis}] (${e.reference}): ${e.claim}`) : []),
+			...(pd.handoff.length > 0 ? pd.handoff.map(h => `Handoff: ${h}`) : []),
+			...(pd.prototype
+				? [
+					`Prototype selected: ${pd.prototype.selectedId}`,
+					`Prototype snapshot: ${pd.prototype.digest}`,
+					`Prototype selection certificate: ${pd.prototype.selectionDigest}`,
+					`Prototype summary: ${pd.prototype.summary}`,
+					"Prototype provenance: real-component isolated prototype from base HEAD (not merged into production branch).",
+				]
+				: []),
+		];
+		appendixSections.push({
+			sectionId: "product-design",
+			title: "Product & UI Design Alignment",
+			disclosure: "appendix",
+			text: pdLines.join("\n"),
+		});
+	}
 
 	const coreText = coreSections.map(s => `## [${s.sectionId}] ${s.title}\n${s.text}`).join("\n\n");
 	const fullText = [...coreSections, ...appendixSections].map(s => `## [${s.sectionId}] ${s.title}\n${s.text}`).join("\n\n");
@@ -292,7 +320,13 @@ function localizeWorkflowStep(
 		case "plan-gate":
 			return {
 				label: meta.isAmendment ? "审批：调整计划" : (profile.autoDeliver ? "关卡 1：审批方案（+自动交付）" : "关卡 1：审批方案"),
-				detail: meta.issue ? `已绑单 ${meta.issue}` : meta.linearMode === "required" ? "待绑定/新建 Linear 单" : "Linear 可选/未绑单",
+				detail: meta.linearMode === "disabled"
+					? "仅 GitHub PR（未启用 Linear）"
+					: meta.issue
+						? `已绑单 ${meta.issue}`
+						: meta.linearMode === "required"
+							? "待绑定/新建 Linear 单"
+							: "Linear 可选/未绑单",
 				badge,
 			};
 		case "implement":
@@ -493,7 +527,9 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
       <span class="badge ${profile.reviews.security.enabled ? "on" : ""}" title="${escapeHtml(profile.reviews.security.reason)}">${isZh ? `安全审计：${profile.reviews.security.enabled ? "开启" : "关闭"}` : `Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}`}</span>
       <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}" title="${escapeHtml(profile.reviews.performance.reason)}">${isZh ? `性能审计：${profile.reviews.performance.enabled ? "开启" : "关闭"}` : `Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}`}</span>
       <span class="badge ${profile.autoDeliver ? "gate" : ""}">${isZh ? `交付模式：${profile.autoDeliver ? "自动交付（小改动免二次卡点）" : "需关卡 2 确认"}` : `Auto-Deliver: ${profile.autoDeliver ? "ON (bounded small)" : "OFF (Gate 2 required)"}`}</span>
-      <span class="badge">${isZh ? `Linear：${meta.issue ? escapeHtml(meta.issue) : meta.linearMode === "required" ? "必选（待绑定）" : meta.linearMode === "optional" ? "可选" : "未启用"}` : `Linear: ${escapeHtml(meta.linearMode)}${meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}`}</span>
+      <span class="badge">${isZh
+      	? `Linear：${meta.linearMode === "disabled" ? "未启用" : meta.issue ? escapeHtml(meta.issue) : meta.linearMode === "required" ? "必选（待绑定）" : "可选"}`
+      	: `Linear: ${escapeHtml(meta.linearMode)}${meta.linearMode !== "disabled" && meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}`}</span>
       <span class="badge">${isZh ? "基线" : "Base"}: <code>${escapeHtml(meta.baseSha.slice(0, 12))}</code></span>
     </div>
     <p><b>${isZh ? "一句话概览：" : "TL;DR:"}</b> ${escapeHtml(doc.tldr)}</p>
@@ -552,6 +588,20 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     </table>
   </section>
 
+${doc.productDesign ? `  <section>
+    <h2>${isZh ? "产品与交互对齐（Product &amp; UI Design）" : "Product &amp; UI Design Alignment"}</h2>
+    <div class="badges">
+      <span class="badge on">${isZh ? `路线：${escapeHtml(doc.productDesign.route)}` : `Route: ${escapeHtml(doc.productDesign.route)}`}</span>
+      ${doc.productDesign.prototype ? `<span class="badge on">${isZh ? `已选原型方案：${escapeHtml(doc.productDesign.prototype.selectedId)}` : `Selected Prototype: ${escapeHtml(doc.productDesign.prototype.selectedId)}`}</span>` : ""}
+    </div>
+    ${doc.productDesign.existingComponents.length > 0 ? `<p><b>${isZh ? "复用现有组件" : "Existing Components"}:</b> ${doc.productDesign.existingComponents.map(c => `<code>${escapeHtml(c)}</code>`).join(", ")}</p>` : ""}
+    ${doc.productDesign.userTasks.length > 0 ? `<p><b>${isZh ? "核心用户任务" : "User Tasks"}</b></p><ul>${doc.productDesign.userTasks.map(t => `<li>${escapeHtml(t)}</li>`).join("")}</ul>` : ""}
+    ${doc.productDesign.states.length > 0 ? `<p><b>${isZh ? "关键状态覆盖" : "UI States"}</b></p><ul>${doc.productDesign.states.map(s => `<li>${escapeHtml(s)}</li>`).join("")}</ul>` : ""}
+    ${doc.productDesign.evidence.length > 0 ? `<p><b>${isZh ? "依据与假设分类" : "Evidence &amp; Assumptions"}</b></p><table><tr><th>${isZh ? "来源" : "Basis"}</th><th>${isZh ? "引用" : "Reference"}</th><th>${isZh ? "结论" : "Claim"}</th></tr>${doc.productDesign.evidence.map(e => `<tr><td><code>${escapeHtml(e.basis)}</code></td><td><code>${escapeHtml(e.reference)}</code></td><td>${escapeHtml(e.claim)}</td></tr>`).join("")}</table>` : ""}
+    ${doc.productDesign.handoff.length > 0 ? `<p><b>${isZh ? "工程交付要点" : "Handoff Notes"}</b></p><ul>${doc.productDesign.handoff.map(h => `<li>${escapeHtml(h)}</li>`).join("")}</ul>` : ""}
+    ${doc.productDesign.prototype ? `<p><b>${isZh ? "原生验证原型凭证" : "Native Verified Prototype Record"}</b> <span class="muted">(${isZh ? "基于基线 HEAD 的独立真实组件原型，未合入生产分支" : "real-component isolated prototype from base HEAD, not merged"})</span></p><ul><li><b>${isZh ? "选定方案" : "Selected Variant"}:</b> <code>${escapeHtml(doc.productDesign.prototype.selectedId)}</code></li><li><b>${isZh ? "摘要" : "Summary"}:</b> ${escapeHtml(doc.productDesign.prototype.summary)}</li><li><b>${isZh ? "快照指纹" : "Snapshot"}:</b> <code>${escapeHtml(doc.productDesign.prototype.digest)}</code></li><li><b>${isZh ? "选型证书" : "Selection Certificate"}:</b> <code>${escapeHtml(doc.productDesign.prototype.selectionDigest)}</code></li></ul>` : ""}
+  </section>
+` : ""}
   <section>
     <h2>${isZh ? "7. 关键决策与风险假设（附录）" : "7. Decision Ledger &amp; Risks (Appendix)"}</h2>
     <details>

@@ -201,3 +201,79 @@ test("detectArchCandidateDocs returns empty on docless repo and finds root/subdi
 		await rm(dir, { recursive: true, force: true });
 	}
 });
+
+test("productDesign renders in HTML and read-model only when present (keeping old digest stable) and disabled mode hides stale issue labels", () => {
+	const profile = deriveRequirementProfile({
+		signals: { expectedFiles: 2, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+	});
+	const metaStaleDisabledV2 = {
+		runId: "gh-only",
+		candidateRevision: 1,
+		baseSha: "abc1234",
+		linearMode: "disabled" as const,
+		issue: "DESK-999",
+		slices: [{ id: "s1", behavior: "Ship button", test: "bun test", dependsOn: [] }],
+		projectionVersion: 2 as const,
+	};
+	const rmV2 = buildAlignmentReadModel(baseDoc, profile, metaStaleDisabledV2);
+	expect(rmV2.coreText).toContain("Linear: disabled (DESK-999)");
+	expect(rmV2.workflowSteps.find(s => s.id === "delivery-gate")?.detail).toContain("-> Linear update");
+
+	const metaStaleDisabled = {
+		...metaStaleDisabledV2,
+		projectionVersion: 3 as const,
+	};
+
+	const rmWithoutPd = buildAlignmentReadModel(baseDoc, profile, metaStaleDisabled);
+	expect(rmWithoutPd.appendixSections.some(s => s.sectionId === "product-design")).toBe(false);
+	expect(rmWithoutPd.coreText).toContain("Linear: disabled");
+	expect(rmWithoutPd.coreText).not.toContain("DESK-999");
+	expect(rmWithoutPd.workflowSteps.find(s => s.id === "delivery-gate")?.detail).not.toContain("Linear update");
+	const htmlEnDisabled = renderTechDesignHtml(baseDoc, profile, metaStaleDisabled);
+	expect(htmlEnDisabled).toContain("Linear: disabled");
+	expect(htmlEnDisabled).not.toContain("DESK-999");
+	expect(htmlEnDisabled).not.toContain("Product &amp; UI Design Alignment");
+
+	const zhDocNoPd = {
+		...baseDoc,
+		tldr: "仅在禁用 Linear 模式下展示 GitHub 交付路径",
+		problem: "旧单号残留时不应误显示已绑定 Linear 单",
+		goals: ["严格保持 GitHub-only 标签"],
+		mechanism: { ...baseDoc.mechanism, overview: "先判断模式再渲染标签" },
+	};
+	const htmlZhDisabled = renderTechDesignHtml(zhDocNoPd, profile, metaStaleDisabled);
+	expect(htmlZhDisabled).toContain("Linear：未启用");
+	expect(htmlZhDisabled).toContain("仅 GitHub PR（未启用 Linear）");
+	expect(htmlZhDisabled).not.toContain("DESK-999");
+
+	const docWithPd: AlignmentDocument = {
+		...baseDoc,
+		productDesign: {
+			route: "design",
+			evidence: [{ claim: "Existing button uses PrimaryButton", basis: "source", reference: "src/components/Button.tsx" }],
+			existingComponents: ["PrimaryButton", "FilterDrawer"],
+			userTasks: ["Filter backlog by status"],
+			states: ["loading", "empty", "error"],
+			handoff: ["Preserve keyboard escape focus trap"],
+			prototype: {
+				digest: "a".repeat(64),
+				selectionDigest: "b".repeat(64),
+				selectedId: "compact-drawer",
+				summary: "Selected compact-drawer from 2 variants",
+			},
+		},
+	};
+	const rmWithPd = buildAlignmentReadModel(docWithPd, profile, metaStaleDisabled);
+	expect(rmWithPd.digest).not.toBe(rmWithoutPd.digest);
+	expect(rmWithPd.appendixSections.some(s => s.sectionId === "product-design")).toBe(true);
+	expect(rmWithPd.fullText).toContain("compact-drawer");
+	expect(rmWithPd.fullText).toContain("PrimaryButton");
+	expect(rmWithPd.fullText).toContain("Filter backlog by status");
+
+	const htmlWithPd = renderTechDesignHtml(docWithPd, profile, metaStaleDisabled);
+	expect(htmlWithPd).toContain("Product &amp; UI Design Alignment");
+	expect(htmlWithPd).toContain("PrimaryButton");
+	expect(htmlWithPd).toContain("compact-drawer");
+	expect(htmlWithPd).toContain("a".repeat(64));
+	expect(htmlWithPd).toContain("b".repeat(64));
+});

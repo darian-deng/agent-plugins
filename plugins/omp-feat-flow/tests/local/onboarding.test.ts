@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readProject, readUserConfig } from "../../src/config";
@@ -140,8 +140,43 @@ test("ensureUserOnboarding and ensureProjectOnboarding support single-shot ui.fo
 	const cfgPath = join(dir, "user.json");
 	const models = [{ spec: "proxy/fast", label: "proxy/fast" }, { spec: "proxy/strong", label: "proxy/strong" }];
 
+	const binDir = await mkdtemp(join(tmpdir(), "omp-ff-onboard-gh-"));
+	tempDirs.push(binDir);
+	const fakeGhPath = join(binDir, "gh");
+	await writeFile(
+		fakeGhPath,
+		`#!/usr/bin/env bun
+const args = process.argv.slice(2);
+if (args[0] === "auth" && args[1] === "status") {
+  console.log(JSON.stringify({ hosts: { "github.com": [{ login: "acme-dev", active: true, state: "success" }] } }));
+  process.exit(0);
+}
+if (args[0] === "auth" && args[1] === "token") {
+  const userIdx = args.indexOf("--user");
+  const user = userIdx >= 0 ? args[userIdx + 1] : "";
+  if (user !== "acme-dev") process.exit(1);
+  console.log("gho_fake_acme_dev_token");
+  process.exit(0);
+}
+if (args[0] === "api") {
+  const endpoint = args.find(a => a.startsWith("/")) ?? "";
+  if (endpoint === "/user") {
+    console.log(JSON.stringify({ login: "acme-dev" }));
+    process.exit(0);
+  }
+  if (endpoint === "/repos/acme/demo-repo") {
+    console.log(JSON.stringify({ full_name: "acme/demo-repo", permissions: { pull: true, push: true } }));
+    process.exit(0);
+  }
+}
+process.exit(1);
+`,
+	);
+	await Bun.spawn(["chmod", "+x", fakeGhPath]).exited;
+	const prevPath = process.env.PATH ?? "";
 	const prevLin = process.env.LINEAR_API_KEY;
 	const prevOffline = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
+	process.env.PATH = `${binDir}:${prevPath}`;
 	process.env.LINEAR_API_KEY = "lin_api_test_form";
 	process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = "1";
 	process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN = "1";
@@ -157,10 +192,12 @@ test("ensureUserOnboarding and ensureProjectOnboarding support single-shot ui.fo
 				formDialog: async html => {
 					userFormCalls += 1;
 					expect(html).toContain("<form>");
+					expect(html).toContain('name="linearEnabled"');
 					expect(html).not.toContain("cmuxPreference");
 					expect(html).not.toContain("allowUserOverrides");
 					expect(html).not.toContain("linearMode");
 					return {
+						linearEnabled: "true",
 						authorModel: "follow-session",
 						authorEffort: "high",
 						scoutModel: "proxy/fast",
@@ -203,17 +240,26 @@ test("ensureUserOnboarding and ensureProjectOnboarding support single-shot ui.fo
 					formDialog: async html => {
 						projectFormCalls += 1;
 						expect(html).toContain("acme/demo-repo");
-						return { prBase: "staging", worktreeRoot: "../wts", repository: "acme/demo-repo", linearMode: "disabled" };
+						expect(html).toContain("acme-dev");
+						return {
+							prBase: "staging",
+							worktreeRoot: "../wts",
+							repository: "acme/demo-repo",
+							githubAccount: "acme-dev",
+							linearMode: "disabled",
+						};
 					},
 				},
 			});
 			expect(projectFormCalls).toBe(1);
 			expect(proj.config.github?.repository).toBe("acme/demo-repo");
+			expect(proj.config.github?.account).toBe("acme-dev");
 			expect(readProject(loc.commonDir)?.config.git.prBase).toBe("staging");
 		} finally {
 			await fixture.cleanup();
 		}
 	} finally {
+		process.env.PATH = prevPath;
 		if (prevLin !== undefined) process.env.LINEAR_API_KEY = prevLin;
 		else delete process.env.LINEAR_API_KEY;
 		if (prevOffline === undefined) delete process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;

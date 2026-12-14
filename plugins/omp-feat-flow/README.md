@@ -1,6 +1,9 @@
-# omp-feat-flow (v0.4.1)
+# omp-feat-flow (v0.5.1)
 
-An oh-my-pi requirement-delivery extension: one owned run per requirement worktree, with two-tier onboarding, private bundled methods (`MethodPack`), adaptive small/medium/large workflows, offline `tech-design.html` alignment reviews, calibrated cold reads, optional independent Security/Performance audits, context-budget handoff, and resumable PR + Linear delivery.
+An oh-my-pi requirement-delivery extension: one owned run per requirement worktree,
+with optional Linear integration, conditional product/design alignment, isolated
+real-component prototypes before implementation approval, private bundled methods,
+offline technical reviews, and resumable GitHub PR delivery.
 
 Full visual guide (User Story, internal architecture, role isolation, and troubleshooting): [`docs/feat-flow-design.html`](./docs/feat-flow-design.html).
 
@@ -13,16 +16,101 @@ omp plugin install omp-feat-flow                       # user scope
 
 Restart the host after installing or updating. (`/reload-plugins` does not replace already-loaded extension code.)
 
+## Where to start a session
+
+Run `/feat-flow-start` from a Git checkout's root or any of its subdirectories.
+For example, both `my-app/` and `my-app/apps/web/` work. A subdirectory launch
+preserves that relative working directory in the new requirement worktree.
+Configuration and run discovery use the shared Git common directory.
+
+- From the main checkout or another ordinary linked worktree, a new requirement
+  gets its own branch and worktree. The current branch is not the implementation
+  branch, and its uncommitted files are not copied into the new worktree.
+- From an existing feat-flow worktree or its subdirectories, start resumes that
+  run rather than nesting another requirement inside it. Another live owner
+  prevents a second session from acquiring write authority.
+  If this session already owns the run, another start is refused as redundant;
+  continue the conversation or use `/feat-flow-status`.
+- A symlink into a checkout resolves to its real Git location. A nested independent
+  repository belongs to that inner repository, not to the enclosing project.
+- An empty non-Git directory, a bare repository, and a newly initialized repository
+  with no published starting branch are not new-run entry points. First create or
+  clone a working checkout and publish its initial branch.
+
+New runs fetch the configured remote starting branch. The remote must be reachable,
+the branch must exist there, and the configured GitHub repository and PR base must
+be correct. Use the GitHub identity that can read and push that repository; `gh`
+must be authenticated to create PRs. First-time setup needs an interactive session
+and usable models. Linear and cmux are optional.
+
+`/feat-flow-start config user` changes machine configuration. Project configuration
+and new requirements need a Git checkout. No command argument selects an unrelated
+repository path: start the session in the intended checkout.
+
+
 ## First-Time Setup (Interactive, Zero Manual JSON)
 
-1. **User-level onboarding (`~/.omp/agent/omp-feat-flow.json`)**: On your first `/feat-flow-start`, `omp-feat-flow` opens an interactive `ui.formDialog` (with sequential fallback) to configure models & thinking effort for isolated roles (`scout`, `coldReader`, `reviewer`, plus optional `author` default), Linear API key (`LINEAR_API_KEY` or macOS Keychain `omp-linear-api-key`), explicit opt-in for global skill overrides, and `gh` / `cmux` preferences. Interrupted onboarding resumes cleanly at the next unfinished step, and missing/unauthenticated role models are caught via drift detection.
-2. **Project-level onboarding (`<git-common-dir>/omp-feat-flow/project.json`, v2)**: On the first `/feat-flow-start` in a Git repository, `omp-feat-flow` opens a single `ui.formDialog` pre-populated with inferred `remote`, `owner/repo`, local `prBase` candidates, `worktreeRoot` (relative to main checkout root), `knowledge.entryPaths`, and Linear team/reviewState (`mode: "required" | "optional" | "disabled"`). No manual SHA-256 `digest` is stored on disk; legacy v1 configs auto-migrate in memory.
+1. **User-level onboarding (`~/.omp/agent/omp-feat-flow.json`)**: Choose the author,
+   scout, cold-reader, and reviewer models. Linear is an explicit opt-in; a personal
+   project does not inherit company collaboration merely because company
+   credentials exist on the machine. GitHub uses your existing `gh` authentication.
+   cmux and global method overrides are optional.
+2. **Project-level onboarding (`<git-common-dir>/omp-feat-flow/project.json`, v2)**:
+   Confirm the Git remote, GitHub `owner/repo`, account, PR base, and worktree root.
+   The selected account must have access to that repository; an organization name
+   is not a login. New repositories default to GitHub-only. Enable Linear
+   explicitly as `required` or `optional`; existing configurations retain their
+   policy. Bug-controller metadata is a separate opt-in for new configurations.
 
 Reconfigure anytime with `/feat-flow-start config [user|project|all]` (or choose `⚙ 修改个人 / 当前仓库配置...` inside `/feat-flow-start`).
 
+Project policy is pinned into a run. Reconfiguration configures subsequent runs;
+it does not silently rewrite an existing run's policy or approval. Omitted Linear
+settings in legacy configurations retain their existing required semantics; use an
+explicit disabled mode or `linear: null` for GitHub-only configuration.
+
+## GitHub account isolation
+
+Authorize accounts with `gh` on this machine, then confirm the account for each
+repository. The plugin verifies the selected login and repository permissions;
+it does not use the global active account as an implicit binding. Each run keeps
+its own host/login, including across restarts and later project reconfiguration.
+An older run without a binding needs explicit confirmation by its owning session
+before remote operations. Read-only observers cannot establish that binding.
+
+Plugin-managed Git and GitHub API operations use the same selected identity.
+Credentials are retrieved per operation and passed only to child processes.
+Tokens are not stored in project/run JSON, placed in command arguments, or shown
+in diagnostics. Missing accounts, invalid credentials, denied permissions, and
+remote targets that no longer match the configured repository stop the operation;
+the plugin does not fall back to another account.
+
+Git network operations use command-scoped HTTPS credentials, including when the
+stored remote uses SSH. The remote and SSH configuration stay unchanged, as does
+the commit author. Global `gh` account switching is unnecessary. A normal
+set-upstream push still records its original named remote for that feature branch.
+
+To push intermediate commits for CI, ask the agent to submit
+`feat_flow_request({ push: true })`; the host confirms the pinned identity, target,
+branch, and HEAD. This pushes only the run's feature branch and does not open a PR.
+Use `/feat-flow-finish` for delivery or post-delivery PR updates. Direct remote
+mutations through ordinary `bash` are refused instead of being allowed with ambient
+credentials. Local post-delivery work remains available.
+
+This is workflow-level credential isolation, not an operating-system sandbox:
+arbitrary user-run programs still have normal local permissions. The plugin does
+not promise to contain every custom script or daemon.
+
+
+
 ## Private Bundled Methods (`resources/skills/`)
 
-Curated methods (`grilling`, `tdd`, `code-review`, `domain-modeling`, `research`, `prototype`, `codebase-design`, `diagnosing-bugs`, `retro`, `simplify`) are bundled privately under `resources/skills/` (never top-level `skills/`), so `omp-feat-flow` **never** pollutes your `/` menu with duplicate `/skill:<name>` commands. On run creation, active methods (plus `~/.omp/agent/skills/<name>` or `~/.claude/skills/<name>` only when explicitly opted in via `methods.allowUserOverrides`) are snapshotted into `<commonDir>/omp-feat-flow/packs/<methodDigest>/`, and existing runs always verify and load their pinned `methodDigest`.
+Curated methods (`grilling`, `input-maturity`, `tdd`, `code-review`,
+`domain-modeling`, `research`, `prototype`, `codebase-design`, `diagnosing-bugs`,
+`retro`, `simplify`) are bundled privately under `resources/skills/`, never
+top-level `skills/`, so the plugin doesn't register duplicate skill commands.
+Methods are content-addressed and pinned per run. Existing runs keep their original
+packs; a plugin update doesn't silently replace their methods.
 
 ## Commands
 
@@ -35,6 +123,37 @@ Curated methods (`grilling`, `tdd`, `code-review`, `domain-modeling`, `research`
 | `/feat-flow-finish [reopen \| close]` | Delivery Gate: syncs latest `prBase` (carries forward pre-delivery CR proof on clean identical-diff rebases) -> runs Scheme A architecture-maintenance check -> pushes & opens 1 PR (or when already `delivered`, pushes updates to an `OPEN` PR or cherry-picks follow-up commits onto a fresh branch for a new PR if the prior PR is `MERGED`, always with explicit confirmation). |
 | `/feat-flow-update` | Verifies bundled private method integrity, upstream ref (`resources/skills-manifest.json`), and loaded vs installed build identity. |
 
+## Product and design alignment
+
+Grilling remains the single alignment host. Existing PRD and approved UI are
+reviewed for consequential gaps, not recreated. A screenshot doesn't establish
+workflow behavior. Missing product decisions trigger evidence-based discovery;
+missing UI triggers interaction exploration. Engineering-only changes skip UI.
+Source evidence, human decisions, and assumptions stay distinct.
+
+For uncertain UI, the prototype activity creates a detached, retained worktree
+before Gate 1. It uses the repository's real components, theme, and page context,
+not a generic wireframe renderer. The host confirms creation and every executable
+command. Ordinary alignment `bash`, `eval`, and repository writes remain locked.
+Dependencies must be prepared explicitly; prototype files are not merged.
+
+The activity is **not an operating-system sandbox**. Commands run with your local
+permissions. Review each command, use sample data, and disconnect real mutations.
+The preview is temporary. Session cleanup stops owned processes; retained files
+remain available for inspection instead of being automatically deleted.
+Use foreground preview commands. Cleanup tracks POSIX process groups; programs
+that daemonize into a new session can escape that tracking. Windows doesn't have
+the same process-group/watchdog guarantees. Unknown processes require explicit
+reconciliation rather than an automatic kill based on a saved PID.
+
+Inspect the alternatives in the browser. Completion asks you to select one and
+confirm the snapshot files, stops the preview, and binds a content-addressed
+snapshot to the plan. Gate 1 refuses unfinished activities or invalid references,
+including for small changes. Selection survives plan amendments. Prototype code
+is design evidence, not tested production code; the handoff records tasks, key
+states, interaction/accessibility rules, component reuse, and remaining unknowns.
+
+
 ## Workflow, Gates, & Context Continuity
 
 - **Two Human Gates + Autonomous Execution**:
@@ -42,7 +161,12 @@ Curated methods (`grilling`, `tdd`, `code-review`, `domain-modeling`, `research`
   - **Plan Gate (Gate 1)**: Host builds offline `tech-design.html` (showing this run's exact tier `small|medium|large`, scrollable Workflow Map SVG displaying ONLY steps active for this requirement — enabled Security/Performance audits and conditional Architecture Maintenance check when repo/directory candidate docs exist — plus Placement SVG, review badges with trigger reasons, change surface, and decision ledger) and **auto-opens it in the browser once generated** in interactive sessions. Fixed approval packets are validated deterministically by the host; calibrated JSON cold-read runs once on variable model-authored content (`AlignmentReadModel` for Medium/Large, knowledge diff for Knowledge Gate).
   - **Implement `k/N` + Simplify Pass + Pre-Delivery Quality Chain**: Serial TDD slices with `realpath` worktree containment (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`, and `local://<name>.md` remain available), fail-closed MCP admission, and workflow-guard protection for remote git/gh mutations (`GIT_EDITOR=true git rebase --continue` allowed for conflict continuation; `async`/`notify` background `bash` jobs and `name`/`ready` supervised services like `pnpm dev` are allowed). After each slice goes green and across the full `git diff` before `readyForDelivery`, AI runs a `simplify` pass (Reuse, Quality/Deletion Test, Efficiency); `readyForDelivery` then runs independent Code Review (explicitly auditing Spec, Standards, and Simplify/Anti-Rot + Security/Performance when triggered) with live progress heartbeats and inactivity/max watchdogs **before** opening the Delivery Gate, then advises prompting via `ask` to confirm/skip developer self-testing (`selfTest: "passed" | "skipped"`). During pending Delivery Gate, repo `edit`/`write` stay locked while `bash` remains open.
   - **Context Budget & Zero-Friction Continuity**: Latches `FINALIZING_SLICE` / `WRAP_UP` at `55%` (with an independent hard cutoff at `75%` that atomically creates/marks `contextWrapUp` on `checkpoint`), preserves authority across same-process `/clear`, `compact`, and clean local sessions (`cleanRelease: true`), re-mints durable `pendingGate` tokens across restarts, injects a full **Recovery Brief** via `before_agent_start`, and automatically triggers the continuation turn after `/clear`.
-  - **Delivery Gate (Gate 2) & Post-Delivery Freedom**: `/feat-flow-finish` runs Git preflight -> syncs to `prBase` (handing conflicts to AI via `syncConflict` + `finishContinuation` auto-resume, and carrying forward pre-delivery CR proof on clean identical-diff rebases) -> runs Scheme A post-sync architecture maintenance check (zero interruption if no doc updates are warranted; wakes AI with `finishContinuation` if stale docs need updating) -> pushes with pinned expected remote tip, opens 1 PR, and maintains `bug-controller` routing metadata (`Dev Branch:`, `Feature PR:`, and `Integration PRs:` only for real follow-up/integration PRs) on the Linear parent issue right at `finish` (via host GraphQL API, or `feat-flow-post-delivery` Linear MCP guidance followed by `feat_flow_request({ linearAck: { prNumbers } })` once verified, with durable retry queues across follow-up PRs and `v0.4.0` OPEN-PR backfill). Once `phase === "delivered"`, workflow locks retire completely for both the main session and spawned subagents (`bash` such as `gh workflow run`, `edit`/`write`, and all `mcp__*` tools are unrestricted, with no `/feat-flow-finish close` nagging), while remote `git push` / `git remote` / `git config` alias writes / mutating `gh pr` / PR-or-refs-or-GraphQL `gh api` / `gh repo create|delete` / `gh alias` commands prompt explicit confirmation, fail closed if PR state is `UNKNOWN`, and warn to create a crash-safe follow-up branch & new PR if the delivered PR is already `MERGED`. Note: `syncConflict` / `lastRecoveryNotice` / `finishContinuation` / `selfTestConfirmation` / `archMaintenance` / `pendingFollowUp` / `pendingLinearFollowUps` / `metadataVerified` fields in `v0.4.x` are forward-compatible from `v0.2.x`/`v0.3.x`.
+  - **Delivery Gate (Gate 2) & post-delivery freedom**: `/feat-flow-finish` syncs the
+    configured base, checks review and architecture evidence, pushes the feature
+    branch, and opens or updates its PR. GitHub-only runs need no Linear backwrite.
+    Enabled Linear integrations maintain their configured state/comments;
+    bug-controller routing metadata follows its separate policy. Missing optional
+    backwrites remain visible for retry rather than being reported as completed.
 
 ## Development
 

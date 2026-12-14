@@ -1299,7 +1299,7 @@ test("v0.4.0: pre-delivery CR carries forward across clean rebase, Scheme A arch
 	]) {
 		expect(wtFlow.beforeTool({ toolCallId: `d-block-${bypassCmd}`, toolName: "bash", input: { command: bypassCmd } })).toMatchObject({
 			allow: false,
-			reason: "delivered-remote-confirm-required",
+			reason: "delivered-remote-mutation-blocked",
 		});
 	}
 	expect(wtFlow.beforeTool({
@@ -1327,7 +1327,7 @@ test("v0.4.0: pre-delivery CR carries forward across clean rebase, Scheme A arch
 	expect(subFlow.beforeTool({ toolCallId: "sub-w", toolName: "write", input: { path: "sub.txt", content: "ok" } })).toMatchObject({ allow: true, reason: "subagent-post-delivery" });
 	expect(subFlow.beforeTool({ toolCallId: "sub-ci", toolName: "bash", input: { command: "gh workflow run alpha.yml" } })).toMatchObject({ allow: true, reason: "subagent-post-delivery" });
 	expect(subFlow.beforeTool({ toolCallId: "sub-req", toolName: "feat_flow_request", input: {} })).toMatchObject({ allow: false, reason: "subagent-read-only" });
-	expect(subFlow.beforeTool({ toolCallId: "sub-push", toolName: "bash", input: { command: "git push origin HEAD" } })).toMatchObject({ allow: false, reason: "delivered-remote-confirm-required" });
+	expect(subFlow.beforeTool({ toolCallId: "sub-push", toolName: "bash", input: { command: "git push origin HEAD" } })).toMatchObject({ allow: false, reason: "delivered-remote-mutation-blocked" });
 
 	// 6c) Must-fix 2: transient PR lookup failure fails closed (state=UNKNOWN) without branching or fake-claiming OPEN!
 	failFindPrOnce = true;
@@ -1396,7 +1396,7 @@ test("v0.4.0: pre-delivery CR carries forward across clean rebase, Scheme A arch
 	await expect(wtFlow.command("finish", "")).rejects.toThrow(/merge commit/);
 });
 
-test("v0.4.0: tool_call hook intercepts git push/gh pr in delivered phase with confirm and allows gh workflow run", async () => {
+test("v0.4.0: tool_call hook blocks raw git push/gh pr in delivered phase without confirm bypass and allows gh workflow run", async () => {
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
 	const { loc, wt } = await setupRepoAndStartRun(fixture, "v040-hook");
@@ -1508,15 +1508,23 @@ test("v0.4.0: tool_call hook intercepts git push/gh pr in delivered phase with c
 		// gh workflow run passes immediately with zero confirmation popup
 		expect(await toolCall({ toolCallId: "tc-wf", toolName: "bash", input: { command: "gh workflow run alpha.yml" } }, ctx)).toBeUndefined();
 		expect(confirms).toHaveLength(0);
-		// git push asks confirmation -> declined blocks
-		const declined = await toolCall({ toolCallId: "tc-push-no", toolName: "bash", input: { command: "git push origin feat/v040-hook" } }, ctx);
-		expect(declined?.block).toBe(true);
-		expect(confirms[0]).toContain("PR #78");
-		expect(confirms[0]).toContain("状态未知");
-		// git push asks confirmation -> accepted passes
-		confirmOutcome = true;
-		expect(await toolCall({ toolCallId: "tc-push-yes", toolName: "bash", input: { command: "git push origin feat/v040-hook" } }, ctx)).toBeUndefined();
-		expect(confirms).toHaveLength(2);
+		// git push, gh pr, and git aliases (defined after session_start) are blocked without confirm bypass, hinting controlled host actions
+		await git(wt, ["config", "alias.p", "push"]);
+		await git(wt, ["config", "alias.ship", "!git push origin HEAD"]);
+		const blockedPush = await toolCall({ toolCallId: "tc-push-no", toolName: "bash", input: { command: "git push origin feat/v040-hook" } }, ctx);
+		expect(blockedPush?.block).toBe(true);
+		expect(blockedPush?.reason).toContain("feat_flow_request({ push: true })");
+		expect(blockedPush?.reason).toContain("/feat-flow-finish");
+		const blockedAlias = await toolCall({ toolCallId: "tc-alias-no", toolName: "bash", input: { command: "git p origin feat/v040-hook" } }, ctx);
+		expect(blockedAlias?.block).toBe(true);
+		expect(blockedAlias?.reason).toContain("feat_flow_request({ push: true })");
+		const blockedBangAlias = await toolCall({ toolCallId: "tc-bang-no", toolName: "bash", input: { command: "git ship" } }, ctx);
+		expect(blockedBangAlias?.block).toBe(true);
+		expect(await toolCall({ toolCallId: "tc-status-ok", toolName: "bash", input: { command: "git status" } }, ctx)).toBeUndefined();
+		const blockedPr = await toolCall({ toolCallId: "tc-pr-no", toolName: "bash", input: { command: "gh pr create --title test --body body" } }, ctx);
+		expect(blockedPr?.block).toBe(true);
+		expect(blockedPr?.reason).toContain("/feat-flow-finish");
+		expect(confirms).toHaveLength(0);
 		await (handlers.get("session_shutdown") as (e: unknown, c: unknown) => Promise<void>)({ type: "session_shutdown" }, ctx);
 	} finally {
 		process.chdir(origCwd);
@@ -1992,7 +2000,7 @@ test("v0.4.1: follow-up Linear backwrite passes originalBranch/originalPrUrl, dr
 	expect(activeFlowMixed.context().view?.deliveryReceipt?.steps.linearState).toBe("settled");
 	expect(activeFlowMixed.context().view?.deliveryReceipt?.steps.linearComment).toBe("settled");
 	expect(activeFlowMixed.context().view?.deliveryReceipt?.metadataVerified).toBe(true);
-});
+}, 20_000);
 
 test("v0.4.1: loadAlignmentReadModel validates legacy v0.4.0 artifacts without coldReadProof across Plan Gate and Amendment Gate restarts", async () => {
 	const fixture = await gitFixture();
@@ -2349,13 +2357,12 @@ test("v0.4.1+: unfinished 2nd tab is read-only observer with full docs/brief; fi
 	expect(briefAfter).toContain("Session Role: Post-Delivery Collaborator");
 	expect(briefAfter).toContain("https://github.com/acme/app/pull/50");
 	expect(tab2After.stagePrompt()).toContain("/feat-flow-sync");
-	expect(tab2After.stagePrompt()).toContain("do NOT ask a duplicate `ask` confirmation");
+	expect(tab2After.stagePrompt()).toContain("feat_flow_request({ push: true })");
 	expect(tab2After.stageWidget()?.lines[1]).toContain("协同会话");
 	expect(tab2After.beforeTool({ toolCallId: "t2-write", toolName: "write", input: { path: "bugfix.ts", content: "1" } }).reason).toBe("allowed-post-delivery-observer");
 	expect(tab2After.beforeTool({ toolCallId: "t2-bash", toolName: "bash", input: { command: "git status" } }).reason).toBe("allowed-post-delivery-observer");
 	expect(tab2After.beforeTool({ toolCallId: "t2-task", toolName: "task", input: { context: "c", tasks: [{ agent: "task", task: "fix", solutionSpace: "bug" }] } }).reason).toBe("allowed-post-delivery-observer");
-	expect(tab2After.beforeTool({ toolCallId: "t2-push", toolName: "bash", input: { command: "git push origin feat/multi-tab" } })).toMatchObject({ allow: false, reason: "delivered-remote-confirm-required" });
-
+	expect(tab2After.beforeTool({ toolCallId: "t2-push", toolName: "bash", input: { command: "git push origin feat/multi-tab" } })).toMatchObject({ allow: false, reason: "delivered-remote-mutation-blocked" });
 	// Tab 2 cannot call /feat-flow-finish close or reopen as observer
 	await expect(tab2After.command("finish", "close")).rejects.toThrow("旁路协同会话");
 	await expect(tab2After.command("finish", "reopen")).rejects.toThrow("旁路协同会话");

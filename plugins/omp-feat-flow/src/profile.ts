@@ -1,3 +1,4 @@
+import { prototypeReferenceSchema, type PrototypeReference } from "./prototype";
 import { z } from "zod";
 
 export const RISK_FLAGS = [
@@ -229,6 +230,32 @@ export const alignmentDecisionRowSchema = z.object({
 	impact: z.string().min(1),
 }).strict();
 
+export const PRODUCT_DESIGN_ROUTES = ["engineering", "review", "discovery", "design"] as const;
+export const productDesignRouteSchema = z.enum(PRODUCT_DESIGN_ROUTES);
+export type ProductDesignRoute = z.infer<typeof productDesignRouteSchema>;
+
+export const PRODUCT_DESIGN_EVIDENCE_BASES = ["source", "user", "assumption"] as const;
+export type ProductDesignEvidenceBasis = typeof PRODUCT_DESIGN_EVIDENCE_BASES[number];
+
+export const productDesignEvidenceSchema = z.object({
+	claim: z.string().min(1).max(500),
+	basis: z.enum(PRODUCT_DESIGN_EVIDENCE_BASES),
+	reference: z.string().min(1).max(300),
+}).strict();
+export type ProductDesignEvidence = z.infer<typeof productDesignEvidenceSchema>;
+
+export const alignmentProductDesignSchema = z.object({
+	route: productDesignRouteSchema,
+	evidence: z.array(productDesignEvidenceSchema).max(16).default([]),
+	existingComponents: z.array(z.string().min(1).max(200)).max(24).default([]),
+	userTasks: z.array(z.string().min(1).max(300)).max(16).default([]),
+	states: z.array(z.string().min(1).max(200)).max(16).default([]),
+	handoff: z.array(z.string().min(1).max(300)).max(16).default([]),
+	prototype: prototypeReferenceSchema.optional(),
+}).strict();
+export type AlignmentProductDesign = z.infer<typeof alignmentProductDesignSchema>;
+export { prototypeReferenceSchema, type PrototypeReference };
+
 export const alignmentDocumentSchema = z.object({
 	tldr: z.string().min(1),
 	problem: z.string().min(1),
@@ -251,5 +278,25 @@ export const alignmentDocumentSchema = z.object({
 	decisions: z.array(alignmentDecisionRowSchema).default([]),
 	risksAndAssumptions: z.array(z.string().min(1)).default([]),
 	verification: z.string().min(1),
+	productDesign: alignmentProductDesignSchema.optional(),
 }).strict();
 export type AlignmentDocument = z.infer<typeof alignmentDocumentSchema>;
+
+export function parseSealedAlignmentDoc(raw: string): AlignmentDocument | null {
+	const parsed = JSON.parse(raw) as { content?: unknown; alignmentDoc?: unknown };
+	let rawDoc = parsed.alignmentDoc;
+	if (rawDoc === undefined && typeof parsed.content === "string") {
+		try {
+			const inner = JSON.parse(parsed.content) as { alignmentDoc?: unknown };
+			rawDoc = inner.alignmentDoc;
+		} catch {
+			// Legacy plain-text proposal content without JSON alignmentDoc
+		}
+	}
+	if (rawDoc === undefined || rawDoc === null) return null;
+	const checked = alignmentDocumentSchema.safeParse(rawDoc);
+	if (!checked.success) {
+		throw new Error("Sealed candidate alignmentDoc failed schema validation.");
+	}
+	return checked.data;
+}

@@ -73,6 +73,16 @@
         }
       }
     },
+    "input-maturity": {
+      "role": "conditional",
+      "upstream": "bundled/input-maturity",
+      "files": {
+        "SKILL.md": {
+          "bytes": 6885,
+          "sha256": "5167d6dbe3ea765096b4e9745aaf7bdc708e5f1c6db94a075e3c07698219cc77"
+        }
+      }
+    },
     "prototype": {
       "role": "conditional",
       "upstream": "skills/engineering/prototype",

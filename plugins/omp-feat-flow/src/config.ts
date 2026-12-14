@@ -71,6 +71,7 @@ export const projectConfigSchemaV2 = z.object({
 	}).strict(),
 	github: z.object({
 		host: z.string().min(1).optional(),
+		account: z.string().min(1).optional(),
 		repository: z.string().regex(/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/),
 	}).strict().optional(),
 	linear: z.object({
@@ -79,6 +80,7 @@ export const projectConfigSchemaV2 = z.object({
 		teamKey: z.string().regex(/^[A-Z][A-Z0-9]+$/).optional(),
 		reviewState: z.string().min(1).optional(),
 		promptFields: z.array(linearPromptFieldSchema).optional(),
+		routingMetadata: z.boolean().optional(),
 	}).strict().nullable().optional(),
 	knowledge: z.object({
 		entryPaths: z.array(z.string().min(1)).max(64),
@@ -260,7 +262,14 @@ export function projectConfigPath(commonDir: string): string {
 }
 
 function policyDigestFor(config: ProjectConfigV2): string {
-	const { revision: _rev, ...policy } = config;
+	const { revision: _rev, github, ...rest } = config;
+	const sanitizedGithub = github
+		? (() => {
+			const { account: _account, ...githubRest } = github;
+			return githubRest;
+		})()
+		: undefined;
+	const policy = sanitizedGithub !== undefined ? { ...rest, github: sanitizedGithub } : rest;
 	return sha256Hex(canonicalJson(policy));
 }
 
@@ -348,6 +357,10 @@ export function effectiveRemote(config: ProjectConfigV2): string {
 
 export function effectiveStartRef(config: ProjectConfigV2): string {
 	return config.git.startRef ?? `${effectiveRemote(config)}/${config.git.prBase}`;
+}
+
+export function effectiveRoutingMetadata(config: ProjectConfigV2 | undefined): boolean {
+	return config?.linear?.routingMetadata ?? true;
 }
 
 export interface ProjectDriftProbe {

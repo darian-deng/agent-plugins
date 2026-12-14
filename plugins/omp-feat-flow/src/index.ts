@@ -13,11 +13,13 @@ import {
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { readUserConfigSafe, type RoleEffort, type UserConfigV1 } from "./config";
 import { createFlow, effectOf, FeatFlowRecoveryError, flowCommandDescription, READ_ONLY_SUBAGENTS, recoveryReceipt, type FlowController, type ModelStatus, type RecoveryWakeKind } from "./flow";
-import { grillFromConversation, grillFromPrd, type BoundaryDecision } from "./grilling";
+import { grillFromPrd, mergeBoundaryDecisions, type BoundaryDecision } from "./grilling";
 import { countProvidedIntents, isAllowedIntentCombination } from "./intents";
 import type { ImplementationPlan } from "./plan";
-import { alignmentDocumentSchema, deriveRequirementProfile, type RiskFlag } from "./profile";
+import { alignmentDocumentSchema, deriveRequirementProfile, PRODUCT_DESIGN_EVIDENCE_BASES, PRODUCT_DESIGN_ROUTES, type RiskFlag } from "./profile";
+import { prototypeActionSchema } from "./prototype";
 import type { FlowRequestIntent } from "./run";
+import { buildPostDeliveryWakePrompt } from "./steering";
 import { stripStrictNulls } from "./strict-params";
 import { isCmuxEnabled } from "./workspace";
 
@@ -609,38 +611,14 @@ export default function featFlow(pi: ExtensionAPI): void {
 			ctrl.noteWriteToolStart(event.toolCallId, event.toolName, input, admission);
 			return;
 		}
-		if (!admission.allow && admission.reason === "delivered-remote-confirm-required" && ctx.hasUI) {
-			const cmd = typeof input?.command === "string" ? input.command : "";
-			const snap = ctrl.context();
-			const prInfo = await ctrl.inspectDeliveredPrState?.() ?? { number: null, url: null, state: "UNKNOWN" as const };
-			const prLabel = prInfo.number ? `PR #${prInfo.number}` : snap.view?.branch ?? "当前分支";
-			const prUrlLine = prInfo.url ? `（${prInfo.url}）` : "";
-			const isMerged = prInfo.state === "MERGED" || prInfo.state === "CLOSED";
-			const isUnknown = prInfo.state === "UNKNOWN" || prInfo.state === "NOT_FOUND";
-			const confirmed = isMerged
-				? await ctx.ui.confirm(
-					"⚠️ 原 PR 已合入 — 确认远程操作",
-					`${prLabel}${prUrlLine} 状态为 ${prInfo.state}，直接 push 到原分支不会修改旧 PR，通常需要创建新 PR（也可直接运行 /feat-flow-finish 自动创建跟进分支与新 PR）。\n\n仍要允许执行以下命令吗？\n${cmd}`,
-				)
-				: isUnknown
-					? await ctx.ui.confirm(
-						"⚠️ 原 PR 状态未知 — 确认远程操作",
-						`无法从 GitHub 获取 ${prLabel}${prUrlLine} 的当前状态（${prInfo.state}）。如果原 PR 已合入，直接 push 不会更新旧 PR。\n\n仍要允许执行以下命令吗？\n${cmd}`,
-					)
-					: await ctx.ui.confirm(
-						"确认推送到远程以更新 PR？",
-						`${prLabel}${prUrlLine} 当前状态为 OPEN。\n是否允许执行以下远程命令？\n\n${cmd}`,
-					);
-			if (confirmed) {
-				ctrl.noteWriteToolStart(event.toolCallId, event.toolName, input, { ...admission, allow: true, reason: "allowed-post-delivery-confirmed" });
-				return;
-			}
-			if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
-			return { block: true, reason: "用户取消了远程推送 / PR 操作。" };
-		}
 		if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
 		pi.logger.info(`denied ${event.toolName} (${effectOf(event.toolName, input)}): ${admission.reason}`);
-		return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}` };
+		const hintSuffix = admission.reason === "delivered-remote-mutation-blocked"
+			? " (raw bash remote git/gh mutations are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)"
+			: admission.reason === "workflow-guard"
+				? " (raw bash remote git/gh mutations are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)"
+				: "";
+		return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}${hintSuffix}` };
 	});
 
 	pi.on("tool_execution_end", (event, ctx) => {
@@ -759,13 +737,14 @@ export default function featFlow(pi: ExtensionAPI): void {
 						const afterSnap = activeCtrl.context();
 						const afterView = afterSnap.view;
 						if (afterSnap.located && afterSnap.readiness === "ready" && afterView?.phase === "delivered") {
-							wakingStage = "✓ PR 已创建，正在启动 AI 执行 Linear 收尾与汇总…";
+							const wake = buildPostDeliveryWakePrompt(afterView);
+							wakingStage = wake.wakingStage;
 							scheduleWakeTurn(
 								ctx,
 								activeCtrl,
 								`post-delivery:${afterSnap.runId}:${afterView.revision}`,
 								"feat-flow-post-delivery",
-								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环（先读取现有 description 无损追加 `Dev Branch:` 与 `Feature PR:` 供 bug-controller 接续，再调用 `feat_flow_request({ linearAck: { prNumbers: [...] } })` 确认回执）与结果汇总。",
+								wake.prompt,
 								{ allowDelivered: true },
 							);
 						}
@@ -864,23 +843,25 @@ export default function featFlow(pi: ExtensionAPI): void {
 					if (name === "approve" && afterSnap.located && afterSnap.readiness === "ready" && !afterView?.pendingGate) {
 						lastApprovedAt = Date.now();
 						if (beforeSnap.phase !== "delivered" && afterView?.phase === "delivered") {
-							wakingStage = "✓ 已确认交付，正在启动 AI 执行 Linear 收尾与汇总…";
+							const wake = buildPostDeliveryWakePrompt(afterView);
+							wakingStage = wake.wakingStage;
 							scheduleWakeTurn(
 								ctx,
 								activeCtrl,
 								`post-delivery:${afterSnap.runId}:${afterView.revision}`,
 								"feat-flow-post-delivery",
-								"PR 已创建。请按交付收尾清单完成 Linear 单据闭环（先读取现有 description 无损追加 `Dev Branch:` 与 `Feature PR:` 供 bug-controller 接续，再调用 `feat_flow_request({ linearAck: { prNumbers: [...] } })` 确认回执）与结果汇总。",
+								wake.prompt,
 								{ allowDelivered: true },
 							);
 						} else if (beforeGateKind === "knowledge-approval" && afterView?.phase === "delivered") {
-							wakingStage = "✓ 文档更新已合入，正在启动 AI 完成交付汇总…";
+							const wake = buildPostDeliveryWakePrompt(afterView, { afterKnowledge: true });
+							wakingStage = wake.wakingStage;
 							scheduleWakeTurn(
 								ctx,
 								activeCtrl,
 								`post-delivery-knowledge:${afterSnap.runId}:${afterView.revision}`,
 								"feat-flow-post-delivery",
-								"架构文档更新已审批写入。请确认交付收尾是否还有未完事项（如 Linear 状态）。",
+								wake.prompt,
 								{ allowDelivered: true },
 							);
 						} else if (afterView?.phase !== "delivered") {
@@ -907,13 +888,14 @@ export default function featFlow(pi: ExtensionAPI): void {
 						&& afterSnap.readiness === "ready"
 						&& afterView?.phase === "delivered"
 					) {
-						wakingStage = "✓ PR 已创建，正在启动 AI 执行 Linear 收尾与汇总…";
+						const wake = buildPostDeliveryWakePrompt(afterView);
+						wakingStage = wake.wakingStage;
 						scheduleWakeTurn(
 							ctx,
 							activeCtrl,
 							`post-delivery:${afterSnap.runId}:${afterView.revision}`,
 							"feat-flow-post-delivery",
-							"PR 已创建。请按交付收尾清单完成 Linear 单据闭环（先读取现有 description 无损追加 `Dev Branch:` 与 `Feature PR:` 供 bug-controller 接续，再调用 `feat_flow_request({ linearAck: { prNumbers: [...] } })` 确认回执）与结果汇总。",
+							wake.prompt,
 							{ allowDelivered: true },
 						);
 					} else if (
@@ -925,32 +907,26 @@ export default function featFlow(pi: ExtensionAPI): void {
 						&& afterSnap.readiness === "ready"
 						&& afterView?.phase === "delivered"
 						&& afterView.deliveryReceipt?.pr?.number !== undefined
-						&& Boolean(afterView.issue)
-						&& afterView.deliveryReceipt.steps.linearState !== "settled"
-						&& (
-							afterView.deliveryReceipt.pr.number !== beforeSnap.view?.deliveryReceipt?.pr?.number
+					) {
+						const wake = buildPostDeliveryWakePrompt(afterView, { isFollowUpCommand: true });
+						const prChanged = afterView.deliveryReceipt.pr.number !== beforeSnap.view?.deliveryReceipt?.pr?.number;
+						const headChanged = afterView.deliveryReceipt.targetHead !== beforeSnap.view?.deliveryReceipt?.targetHead;
+						const linearTrigger = wake.needsLinear && (
+							prChanged
 							|| beforeSnap.view?.deliveryReceipt?.steps.linearState === "settled"
 							|| (afterView.deliveryReceipt.pendingLinearFollowUps?.length ?? 0) > 0
-						)
-					) {
-						const ackNums = [...(afterView.deliveryReceipt.pendingLinearFollowUps?.map(p => p.number) ?? [])];
-						if (afterView.deliveryReceipt.metadataVerified !== true && !ackNums.includes(afterView.deliveryReceipt.pr.number)) {
-							ackNums.push(afterView.deliveryReceipt.pr.number);
-						}
-						const isFollowUpPr = afterView.deliveryReceipt.isFollowUp === true || (afterView.deliveryReceipt.pendingLinearFollowUps?.length ?? 0) > 0;
-						wakingStage = isFollowUpPr
-							? "✓ 跟进 PR 已创建，正在唤醒 AI 补充 Linear Integration PRs…"
-							: "✓ 检测到 Linear 元数据待补齐，正在唤醒 AI 执行 MCP 回写…";
-						scheduleWakeTurn(
-							ctx,
-							activeCtrl,
-							`post-followup:${afterSnap.runId}:${afterView.revision}`,
-							"feat-flow-post-delivery",
-							isFollowUpPr
-								? `跟进 PR #${afterView.deliveryReceipt.pr.number} (${afterView.deliveryReceipt.pr.url}) 待写入 Linear。请读取 ${afterView.issue} 的当前 description，确保原 \`Dev Branch:\` 与 \`Feature PR:\` 存在且不被篡改，在 \`Integration PRs:\` 追加待补写 PR 链接，并在验证后调用 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ackNums)} } })\` 确认完成。`
-								: `请读取 ${afterView.issue} 的当前 description，无损补齐 \`Dev Branch:\` 与 \`Feature PR: ${afterView.deliveryReceipt.pr.url}\`（不篡改已有内容与状态），并在验证后调用 \`feat_flow_request({ linearAck: { prNumbers: ${JSON.stringify(ackNums)} } })\` 确认完成。`,
-							{ allowDelivered: true },
 						);
+						if (prChanged || headChanged || linearTrigger) {
+							wakingStage = wake.wakingStage;
+							scheduleWakeTurn(
+								ctx,
+								activeCtrl,
+								`post-followup:${afterSnap.runId}:${afterView.revision}`,
+								"feat-flow-post-delivery",
+								wake.prompt,
+								{ allowDelivered: true },
+							);
+						}
 					} else if (
 						name === "finish"
 						&& finishSub === "reopen"
@@ -1066,7 +1042,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 		label: "Feat Flow Request",
 		loadMode: "essential",
 		strict: true,
-		description: "Submit a structured intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), sliceUpdate, checkpoint, readyForDelivery, knowledge, or task. "
+		description: "Submit a structured intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), prototype, sliceUpdate, push, checkpoint, readyForDelivery, knowledge, or task. "
 			+ "Pass null for unused fields. Small-tier runs may submit boundaries + plan together. Never write temp JSON files in alignment.",
 		parameters: pi.zod.object({
 			task: pi.zod.string().min(1).optional().describe("Standalone task-description update ONLY; do not combine with boundaries, plan, or other intents."),
@@ -1146,6 +1122,24 @@ export default function featFlow(pi: ExtensionAPI): void {
 				}).strict()).optional(),
 				risksAndAssumptions: pi.zod.array(pi.zod.string().min(1)).optional(),
 				verification: pi.zod.string().min(1),
+				productDesign: pi.zod.object({
+					route: pi.zod.enum(PRODUCT_DESIGN_ROUTES),
+					evidence: pi.zod.array(pi.zod.object({
+						claim: pi.zod.string().min(1).max(500),
+						basis: pi.zod.enum(PRODUCT_DESIGN_EVIDENCE_BASES),
+						reference: pi.zod.string().min(1).max(300),
+					}).strict()).max(16).optional(),
+					existingComponents: pi.zod.array(pi.zod.string().min(1).max(200)).max(24).optional(),
+					userTasks: pi.zod.array(pi.zod.string().min(1).max(300)).max(16).optional(),
+					states: pi.zod.array(pi.zod.string().min(1).max(200)).max(16).optional(),
+					handoff: pi.zod.array(pi.zod.string().min(1).max(300)).max(16).optional(),
+					prototype: pi.zod.object({
+						digest: pi.zod.string().regex(/^[a-f0-9]{64}$/),
+						selectionDigest: pi.zod.string().regex(/^[a-f0-9]{64}$/),
+						selectedId: pi.zod.string().min(1).max(64),
+						summary: pi.zod.string().min(1).max(4000),
+					}).strict().optional(),
+				}).strict().optional().describe("Optional product & UI alignment summary (route, evidence, existingComponents, userTasks, states, handoff, and completed prototype reference)."),
 			}).strict().optional().describe("Technical alignment content; write prose and diagram node/edge labels in the user's conversation language."),
 			sliceUpdate: pi.zod.object({
 				sliceId: pi.zod.string().min(1),
@@ -1181,6 +1175,38 @@ export default function featFlow(pi: ExtensionAPI): void {
 			knowledgePath: pi.zod.string().min(1).optional(),
 			knowledgeReason: pi.zod.string().min(1).optional(),
 			knowledgeProposed: pi.zod.string().optional(),
+			prototype: pi.zod.object({
+				action: pi.zod.enum(["start", "write", "run", "stop", "complete", "discard", "status"])
+					.describe("Action: start(question,variants) | write(files) | run(argv,preview?,port?) | stop | complete(notes,componentRefs,states,assumptions) | discard | status"),
+				question: pi.zod.string().min(1).max(2000).optional()
+					.describe("Required for start (1..2000 chars): product/design question the prototype evaluates."),
+				variants: pi.zod.array(pi.zod.object({
+					id: pi.zod.string().min(1).max(64),
+					name: pi.zod.string().min(1).max(120),
+					rationale: pi.zod.string().min(1).max(1000),
+				}).strict()).min(1).max(8).optional()
+					.describe("Required for start (1..8 items): distinct variants to compare."),
+				files: pi.zod.array(pi.zod.object({
+					path: pi.zod.string().min(1).max(512),
+					content: pi.zod.string().max(262144),
+				}).strict()).min(1).max(64).optional()
+					.describe("Required for write (1..64 files, <=256KB each, <=1MB total): relative files inside prototype worktree."),
+				argv: pi.zod.array(pi.zod.string().min(1).max(2000)).min(1).max(64).optional()
+					.describe("Required for run (1..64 args, <=2000 chars each): executable and arguments (shell:false)."),
+				preview: pi.zod.boolean().optional()
+					.describe("Optional for run: true starts a single managed loopback preview process."),
+				port: pi.zod.number().int().min(1).max(65535).optional()
+					.describe("Optional for run with preview=true: preferred loopback port."),
+				notes: pi.zod.string().min(1).max(8000).optional()
+					.describe("Required for complete (1..8000 chars): summary of findings and selected variant notes."),
+				componentRefs: pi.zod.array(pi.zod.string().min(1).max(512)).max(128).optional()
+					.describe("Required for complete (0..128 items, <=512 chars): reused component/module references."),
+				states: pi.zod.array(pi.zod.string().min(1).max(512)).max(64).optional()
+					.describe("Required for complete (0..64 items, <=512 chars): inspected UI states."),
+				assumptions: pi.zod.array(pi.zod.string().min(1).max(512)).max(64).optional()
+					.describe("Required for complete (0..64 items, <=512 chars): mocked/stubbed data or assumptions."),
+			}).strict().optional().describe("Host-controlled pre-Gate 1 prototype activity; standalone single intent. Required fields depend on action: start={question,variants}, write={files}, run={argv,preview?,port?}, complete={notes,componentRefs,states,assumptions}, stop/discard/status={}."),
+			push: pi.zod.literal(true).optional().describe("Controlled intermediate feature-branch push (owner only, explicit native confirmation, no force)."),
 		}).strict(),
 		async execute(toolCallId, rawParams) {
 			const params = stripStrictNulls(rawParams) as typeof rawParams;
@@ -1200,18 +1226,23 @@ export default function featFlow(pi: ExtensionAPI): void {
 				cancelDelivery: params.cancelDelivery,
 				cancelKnowledge: params.cancelKnowledge,
 				linearAck: params.linearAck,
+				prototype: params.prototype,
+				push: params.push,
 			});
 			const extraIntents = [params.task !== undefined, hasPropose].filter(Boolean).length;
 
 			if (extraIntents > 0) {
 				if (extraIntents !== 1 || providedIntents.length > 0) {
-					throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, linearAck, or knowledgePath.");
+					throw new Error("Provide a single intent: task, proposalContent+proposalScope, issue, boundaries, plan, boundaries+plan, prototype, push, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, linearAck, or knowledgePath.");
 				}
 			} else if (!isAllowedIntentCombination(providedIntents)) {
-				throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, linearAck, or knowledgePath.");
+				throw new Error("Provide exactly one intent (or boundaries+plan together): task, issue, boundaries/prdPath, plan, prototype, push, sliceUpdate, checkpoint, cancelAmendment, cancelDelivery, cancelKnowledge, readyForDelivery, linearAck, or knowledgePath.");
 			}
 			if ((params.readyForDelivery as unknown) === false) {
 				throw new Error("readyForDelivery cannot be false; pass true or { summary } when ready.");
+			}
+			if ((params.push as unknown) === false) {
+				throw new Error("push cannot be false; pass true when requesting a controlled branch push.");
 			}
 			const boundarySources = [
 				params.prdPath !== undefined,
@@ -1221,7 +1252,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 			if (boundarySources > 1) {
 				throw new Error("Provide only one boundary source: prdPath, boundaries, or boundariesPath (cannot combine prdPath with inline boundaries).");
 			}
-			const resolveBoundaries = async () => {
+			const resolveIncomingBoundaries = async (): Promise<BoundaryDecision[]> => {
 				if (params.prdPath !== undefined) {
 					const prd = params.prdPath.trim();
 					if (/^https?:\/\//i.test(prd) || /^[A-Z][A-Z0-9]+-\d+$/i.test(prd)) {
@@ -1233,12 +1264,16 @@ export default function featFlow(pi: ExtensionAPI): void {
 					} catch {
 						throw new Error(`prdPath '${prd}' is not a readable local file; pass confirmed decisions in boundaries instead.`);
 					}
-					return grillFromPrd(text, []);
+					return grillFromPrd(text, []).decided;
 				}
 				if (params.boundaries !== undefined) {
-					return grillFromConversation(params.boundaries.decided as BoundaryDecision[], []);
+					return params.boundaries.decided as BoundaryDecision[];
 				}
-				return grillFromConversation(recordedAnswers(parseJson(await readFile(params.boundariesPath!, "utf8"), "boundariesPath")), []);
+				return recordedAnswers(parseJson(await readFile(params.boundariesPath!, "utf8"), "boundariesPath"));
+			};
+			const resolveBoundaries = async () => {
+				const existing = controller().context().view?.grilling?.decided ?? [];
+				return mergeBoundaryDecisions(existing, await resolveIncomingBoundaries());
 			};
 
 			const currentPhase = controller().context().phase;
@@ -1269,17 +1304,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 				if (!params.signals) {
 					throw new Error("Updating boundaries or scope during implementation requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices) so security/performance review requirements stay up to date.");
 				}
-				let grilled;
-				if (params.boundaries !== undefined) {
-					const submitted = params.boundaries.decided as BoundaryDecision[];
-					const existing = controller().context().view?.grilling?.decided ?? [];
-					const merged = existing.length > 0 && submitted.length > 0 && submitted.length < 5
-						? [...submitted, ...existing.filter(e => !submitted.some(s => s.category === e.category))]
-						: submitted;
-					grilled = grillFromConversation(merged, []);
-				} else {
-					grilled = await resolveBoundaries();
-				}
+				const grilled = await resolveBoundaries();
 				intent = {
 					kind: "boundaries.amend",
 					decided: grilled.decided,
@@ -1293,16 +1318,32 @@ export default function featFlow(pi: ExtensionAPI): void {
 			} else {
 				// Atomic boundaries + plan submission during alignment when both are passed in one call.
 				if (hasBoundaries && hasPlan) {
+					const existingGrilling = controller().context().view?.grilling;
 					const grilled = await resolveBoundaries();
-					await controller().request({
-						kind: "boundaries",
-						decided: grilled.decided,
-						open: grilled.open.map(b => b.category),
-					}, `${toolCallId}:b`);
+					const openCats = grilled.open.map(b => b.category);
+					const sameDecided = existingGrilling !== null
+						&& existingGrilling !== undefined
+						&& existingGrilling.decided.length === grilled.decided.length
+						&& existingGrilling.decided.every((d, idx) => d.category === grilled.decided[idx]?.category && d.answer === grilled.decided[idx]?.answer);
+					const sameOpen = existingGrilling !== null
+						&& existingGrilling !== undefined
+						&& existingGrilling.open.length === openCats.length
+						&& existingGrilling.open.every((c, idx) => c === openCats[idx]);
+					if (!sameDecided || !sameOpen) {
+						await controller().request({
+							kind: "boundaries",
+							decided: grilled.decided,
+							open: openCats,
+						}, `${toolCallId}:b`);
+					}
 				}
 
 				if (params.task !== undefined) {
 					intent = { kind: "task", task: params.task };
+				} else if (params.prototype !== undefined) {
+					intent = { kind: "prototype", action: prototypeActionSchema.parse(params.prototype) };
+				} else if (params.push === true) {
+					intent = { kind: "push" };
 				} else if (params.issue !== undefined) {
 					const rawIssue = params.issue.trim();
 					const urlHit = /https?:\/\/linear\.app\/[^/\s]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:[/?#\s]|$)/i.exec(rawIssue);
@@ -1383,7 +1424,13 @@ export default function featFlow(pi: ExtensionAPI): void {
 					type: "text" as const,
 					text: `accepted: ${receipt}${view.techDesignHtmlPath ? `; html: ${view.techDesignHtmlPath}` : ""}${advisorySuffix}`,
 				}],
-				details: { runId: view.runId, revision: view.revision, phase: view.phase, gateToken: view.gateToken?.id ?? null },
+				details: {
+					runId: view.runId,
+					revision: view.revision,
+					phase: view.phase,
+					gateToken: view.gateToken?.id ?? null,
+					...(outcome.prototypeReference ? { prototypeReference: outcome.prototypeReference } : {}),
+				},
 			};
 		},
 	});

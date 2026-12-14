@@ -130,7 +130,7 @@ test("natural-language /feat-flow-start derives slug, resolves collisions, prese
 	try {
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
-	const loc = await setupProject(fixture);
+	const loc = await setupProject(fixture, { mode: "optional" });
 
 	let reconfigured = 0;
 	const launcher = createFlow(makeHost(fixture.source, {
@@ -164,7 +164,7 @@ test("natural-language /feat-flow-start derives slug, resolves collisions, prese
 
 	// 3) Differing NL sharing ASCII prefix gets -2 collision suffix rather than adopting unrelated run
 	await launcher.command("start", "Fix login");
-	// Also test lowercase Linear URL normalization and URL + trailing natural-language notes
+	// Enabled optional Linear supports URL normalization and trailing natural-language notes.
 	await launcher.command("start", "https://linear.app/acme/issue/desk-42/fix-bug");
 	await launcher.command("start", "https://linear.app/acme/issue/desk-99/upgrade 补充说明：注意时区兼容");
 	const catalog3 = await discoverRuns(loc.commonDir, fixture.source);

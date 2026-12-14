@@ -184,12 +184,12 @@ test("implementation enforces bash workflow guard, FINALIZING_SLICE wrap-up, hos
 	await flow.command("approve", "");
 	expect(flow.context().phase).toBe("implementation");
 
-	// Bash workflow guard allows non-force push ONLY to this run's own feature branch, while blocking prBase, force, bare HEAD, chaining, remote mutations, and PR/API writes.
-	expect(flow.beforeTool({ toolCallId: "b-push-ok", toolName: "bash", input: { command: "git push origin feat/guard-test" } }).allow).toBe(true);
-	expect(flow.beforeTool({ toolCallId: "b-push-u-ok", toolName: "bash", input: { command: "git push -u origin HEAD:feat/guard-test" } }).allow).toBe(true);
-	expect(flow.beforeTool({ toolCallId: "b-push-dry-ok", toolName: "bash", input: { command: "git push --dry-run origin feat/guard-test" } }).allow).toBe(true);
-	expect(flow.beforeTool({ toolCallId: "b-push-atom-ok", toolName: "bash", input: { command: "git push --atomic origin feat/guard-test" } }).allow).toBe(true);
+	// Bash workflow guard blocks ALL raw bash remote git/gh mutations (including feature-branch push); route to feat_flow_request({ push: true }) or /feat-flow-finish.
 	for (const blockedCmd of [
+		"git push origin feat/guard-test",
+		"git push -u origin HEAD:feat/guard-test",
+		"git push --dry-run origin feat/guard-test",
+		"git push --atomic origin feat/guard-test",
 		"git push",
 		"git push origin",
 		"git push origin HEAD",
@@ -814,13 +814,12 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 	await git(wt, ["add", "a.txt"]);
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: a"]);
 	wtFlow.recordToolOutcome("bt2", "bash", { command: "bun test" }, false);
-	// Implementation fail-closed MCP policy: bound-issue Linear comment is allowed without wiping sawPassingCheck, while other issues/mutators stay blocked!
+	// Disabled integration rejects Linear writes even when a legacy issue remains bound.
 	expect(wtFlow.beforeTool({
-		toolCallId: "impl-lin-cmt-ok",
+		toolCallId: "impl-lin-cmt-disabled",
 		toolName: "mcp__linear_save_comment",
 		input: { issueId: "DESK-77", body: "QA checklist ready" },
-	})).toMatchObject({ allow: true, reason: "allowed-implementation-linear-comment" });
-	wtFlow.recordToolOutcome("impl-lin-cmt-ok", "mcp__linear_save_comment", { issueId: "DESK-77", body: "QA checklist ready" }, false);
+	})).toMatchObject({ allow: false, reason: "workflow-guard" });
 	expect(wtFlow.beforeTool({
 		toolCallId: "impl-lin-cmt-other",
 		toolName: "mcp__linear_save_comment",
@@ -893,8 +892,7 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 		toolCallId: "post-deliv-push",
 		toolName: "bash",
 		input: { command: "git push origin HEAD" },
-	})).toMatchObject({ allow: false, reason: "delivered-remote-confirm-required" });
-
+	})).toMatchObject({ allow: false, reason: "delivered-remote-mutation-blocked" });
 	// Context wrap-up does NOT latch or lock post-delivery follow-up work.
 	pct = 65;
 	expect((await wtFlow.onContextSample()).latched).toBe(false);
@@ -1562,8 +1560,7 @@ test("v0.2.19: /feat-flow-finish reopen unlocks delivery gate without creating a
 		toolCallId: "deliv-gh-pr",
 		toolName: "bash",
 		input: { command: "gh pr create --base staging" },
-	})).toMatchObject({ allow: false, reason: "delivered-remote-confirm-required" });
-	pct = 78;
+	})).toMatchObject({ allow: false, reason: "delivered-remote-mutation-blocked" });
 	expect((await wtFlow.onContextSample()).latched).toBe(false);
 	expect(wtFlow.beforeTool({
 		toolCallId: "deliv-bash-after-78",

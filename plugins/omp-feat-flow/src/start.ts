@@ -11,12 +11,13 @@ import {
 	sha256Hex,
 	type UserConfigV1,
 } from "./config";
-import { defaultUiFromHost, type FlowRuntime } from "./flow-context";
-import { discoverRuns, inspectRepository, prepare, type PreparedWorktree } from "./git";
+import { defaultUiFromHost, effectiveLinearMode, ensureGithubIdentity, type FlowRuntime } from "./flow-context";
+import { discoverRuns, inspectRepository, prepare, type PreparedWorktree, type RepositoryLocation } from "./git";
+import { inspectGitRemoteTarget, resolveGhHost, runGitCommand, verifyGithubIdentity, type GithubIdentity } from "./github-auth";
 import { linearClient, resolveLinearKey } from "./linear";
 import { verifyBundledMethods } from "./methods";
 import { ensureProjectOnboarding, ensureUserOnboarding } from "./onboarding";
-import { locateRun, openRun, provisionRun, recordProvisionedWorkspace, type HostBinding } from "./run";
+import { locateRun, openRun, provisionRun, readRunState, recordProvisionedWorkspace, type HostBinding } from "./run";
 import {
 	closeWorkspace,
 	continuationCommand,
@@ -71,39 +72,62 @@ function deriveSlugFromDescription(description: string): string {
 	return `${prefix}-${hash8.slice(0, 6)}`.slice(0, 48);
 }
 
-function parseStartTarget(raw: string, teamKey?: string): { slug: string; boundIssue: string | null; initialTask: string | null } {
+function parseStartTarget(
+	raw: string,
+	options?: { teamKey?: string | undefined; linearDisabled?: boolean | undefined },
+): { slug: string; boundIssue: string | null; initialTask: string | null; explicitLinearUrl: boolean } {
 	const input = raw.trim();
 	if (!input) {
-		throw new Error("请提供需求描述或 Linear 单号/链接，例如 /feat-flow-start 登录超时自动重试 或 /feat-flow-start DESK-1234。");
+		throw new Error(
+			options?.linearDisabled
+				? "请提供需求描述，例如 /feat-flow-start 登录超时自动重试。"
+				: "请提供需求描述或 Linear 单号/链接，例如 /feat-flow-start 登录超时自动重试 或 /feat-flow-start DESK-1234。",
+		);
 	}
 	const urlMatch = /https?:\/\/linear\.app\/[^/\s]+\/issue\/([a-z][a-z0-9]+)-(\d+)(?:\/[^\s?#]*)?(?:[?#][^\s]*)?/i.exec(input);
-	const bare = /^([A-Z][A-Z0-9]+)-(\d+)(?:\s+([\s\S]+))?$/.exec(input);
-	const lowerIssue = teamKey ? new RegExp(`^(${escapeRegExp(teamKey)})-(\\d+)(?:\\s+([\\s\\S]+))?$`, "i").exec(input) : null;
 	if (urlMatch) {
+		if (options?.linearDisabled) {
+			return {
+				slug: deriveSlugFromDescription(input),
+				boundIssue: null,
+				initialTask: input.slice(0, 800),
+				explicitLinearUrl: true,
+			};
+		}
 		const extraNotes = input.replace(urlMatch[0], "").trim();
 		return {
 			slug: `${urlMatch[1]!.toLowerCase()}-${urlMatch[2]}`,
 			boundIssue: `${urlMatch[1]!.toUpperCase()}-${urlMatch[2]}`,
 			initialTask: extraNotes ? extraNotes.slice(0, 800) : null,
+			explicitLinearUrl: true,
 		};
 	}
-	const idMatch = bare ?? (lowerIssue ? [input, teamKey!, lowerIssue[2]!, lowerIssue[3]] : null);
-	if (idMatch) {
-		const extraNotes = typeof idMatch[3] === "string" ? idMatch[3].trim() : "";
-		return {
-			slug: `${idMatch[1]!.toLowerCase()}-${idMatch[2]}`,
-			boundIssue: `${idMatch[1]!.toUpperCase()}-${idMatch[2]}`,
-			initialTask: extraNotes ? extraNotes.slice(0, 800) : null,
-		};
+	if (!options?.linearDisabled) {
+		const teamKey = options?.teamKey;
+		const bare = /^([A-Z][A-Z0-9]+)-(\d+)(?:\s+([\s\S]+))?$/.exec(input);
+		const lowerIssue = teamKey ? new RegExp(`^(${escapeRegExp(teamKey)})-(\\d+)(?:\\s+([\\s\\S]+))?$`, "i").exec(input) : null;
+		const idMatch = bare ?? (lowerIssue ? [input, teamKey!, lowerIssue[2]!, lowerIssue[3]] : null);
+		if (idMatch) {
+			const extraNotes = typeof idMatch[3] === "string" ? idMatch[3].trim() : "";
+			return {
+				slug: `${idMatch[1]!.toLowerCase()}-${idMatch[2]}`,
+				boundIssue: `${idMatch[1]!.toUpperCase()}-${idMatch[2]}`,
+				initialTask: extraNotes ? extraNotes.slice(0, 800) : null,
+				explicitLinearUrl: false,
+			};
+		}
 	}
 	return {
 		slug: deriveSlugFromDescription(input),
 		boundIssue: null,
 		initialTask: input.slice(0, 800),
+		explicitLinearUrl: false,
 	};
 }
 
 async function verifyLinearIssue(rt: FlowRuntime, issueId: string, commonDir: string): Promise<string | null> {
+	const projCfg = readProject(commonDir)?.config;
+	if (effectiveLinearMode(projCfg) === "disabled") return null;
 	const key = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1" ? null : await resolveLinearKey();
 	if (key) {
 		const described = await linearClient(key).describe(issueId).catch(() => null);
@@ -123,8 +147,7 @@ async function verifyLinearIssue(rt: FlowRuntime, issueId: string, commonDir: st
 }
 
 async function cleanupFailedProvision(repoPath: string, slug: string, worktreePath: string, commonDir: string): Promise<void> {
-	const runGit = (command: string[]) =>
-		Bun.spawn(["git", "-C", repoPath, ...command], { stdout: "ignore", stderr: "ignore" }).exited;
+	const runGit = (command: string[]) => runGitCommand(repoPath, command).then(r => r.code);
 	await runGit(["worktree", "remove", "--force", worktreePath]).catch(() => {});
 	await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
 	await runGit(["branch", "-D", `feat/${slug}`]).catch(() => {});
@@ -220,22 +243,13 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 					`工作区尚有 ${dirtyLines.length} 个未提交改动（${preview}${more}）。如需先了解影响请直接问 AI；确认自动 git stash 暂存这些改动并退回对齐，请运行 /feat-flow-start reopen stash。`,
 				);
 			}
-			const stashProc = Bun.spawn(
-				[
-					"git", "-C", view.worktree,
-					"-c", "user.name=feat-flow",
-					"-c", "user.email=feat-flow@invalid",
-					"stash", "push", "-u", "-m", `feat-flow-reopen: ${view.runId}`,
-				],
-				{ stdout: "pipe", stderr: "pipe" },
-			);
-			const [stashExit, stashOut, stashErr] = await Promise.all([
-				stashProc.exited,
-				new Response(stashProc.stdout).text(),
-				new Response(stashProc.stderr).text(),
+			const stashRes = await runGitCommand(view.worktree, [
+				"-c", "user.name=feat-flow",
+				"-c", "user.email=feat-flow@invalid",
+				"stash", "push", "-u", "-m", `feat-flow-reopen: ${view.runId}`,
 			]);
-			if (stashExit !== 0) {
-				const detail = (stashErr || stashOut).trim() || `exit ${stashExit}`;
+			if (stashRes.code !== 0) {
+				const detail = (stashRes.stderr || stashRes.stdout).trim() || `exit ${stashRes.code}`;
 				throw new Error(`自动暂存（git stash）失败，未做任何阶段变更：${detail}`);
 			}
 			const postDirty = (await rt.gitText(view.worktree, ["status", "--porcelain"])).trim();
@@ -255,13 +269,33 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		);
 		return;
 	}
+	let preInspectedLocation: RepositoryLocation | null = null;
 	if (rt.host.onboarding?.enabled) {
+		let checkLinearCredential = true;
+		if (rt.live) {
+			const liveView = rt.live.kernel.inspect();
+			const projCfg = liveView.project?.config ?? readProject(liveView.commonDir)?.config;
+			checkLinearCredential = effectiveLinearMode(projCfg) !== "disabled";
+		} else {
+			preInspectedLocation = await inspectRepository(rt.host.cwd()).catch(() => null);
+			if (preInspectedLocation) {
+				const located = locateRun(preInspectedLocation)
+					?? (rt.known && rt.known.repo.worktree === preInspectedLocation.repo ? rt.known : null);
+				const snapProj = located
+					? readRunState(join(preInspectedLocation.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"))?.project?.config
+					: undefined;
+				const diskProj = readProject(preInspectedLocation.commonDir)?.config;
+				const effectiveProj = snapProj ?? diskProj;
+				checkLinearCredential = effectiveProj ? effectiveLinearMode(effectiveProj) !== "disabled" : false;
+			}
+		}
 		rt.cachedUserConfig = await ensureUserOnboarding({
 			ui,
 			availableModels: rt.host.onboarding.availableModels(),
 			resolveModel: rt.host.onboarding.resolveModel,
 			hasProviderKey: rt.host.onboarding.hasProviderKey,
 			hasLinearMcp: rt.host.hasLinearMcp?.(),
+			checkLinearCredential,
 			...(rt.host.onboarding.userConfigPath ? { configPath: rt.host.onboarding.userConfigPath } : {}),
 		});
 	}
@@ -270,7 +304,13 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		let view = rt.live.kernel.inspect();
 		const scope = view.approvedScope;
 		if (trimmedArg) {
-			const { boundIssue } = parseStartTarget(trimmedArg, view.project?.config.linear?.teamKey);
+			const projCfg = view.project?.config ?? readProject(view.commonDir)?.config;
+			const linearDisabled = effectiveLinearMode(projCfg) === "disabled";
+			const parsed = parseStartTarget(trimmedArg, { teamKey: projCfg?.linear?.teamKey, linearDisabled });
+			if (linearDisabled && parsed.explicitLinearUrl) {
+				throw new Error("当前仓库已禁用 Linear（GitHub-only 模式），无法绑定 Linear 链接；请改用自然语言描述需求，或运行 /feat-flow-start config project 启用 Linear。");
+			}
+			const { boundIssue } = parsed;
 			if (boundIssue) {
 				if (view.operations.some(op => op.type === "linear-issue" && (op.status === "dispatched" || op.status === "unknown"))) {
 					throw new Error("A previous Linear issue creation is unsettled; run /feat-flow-approve to reconcile before binding another issue.");
@@ -285,7 +325,16 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 				}
 			}
 		}
-		if (view.readiness !== "blocked") throw new Error(`This session already owns run ${rt.live.runId}.`);
+		const boundJustNow = !view.githubIdentity
+			? await ensureGithubIdentity(rt, { access: "write" })
+			: null;
+		if (view.readiness !== "blocked") {
+			if (boundJustNow) {
+				rt.needsRecoveryBrief = true;
+				return;
+			}
+			throw new Error(`This session already owns run ${rt.live.runId}.`);
+		}
 		const hasUnsettled = view.operations.some(op => op.status === "dispatched" || op.status === "unknown");
 		if (!scope) {
 			if (hasUnsettled) {
@@ -317,7 +366,7 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 	const model = await rt.host.modelStatus();
 	if (!model.ready) throw new Error(model.guidance ?? `No usable model: ${model.reason}.`);
 
-	const location = await inspectRepository(rt.host.cwd());
+	const location = preInspectedLocation ?? await inspectRepository(rt.host.cwd());
 	const projResolved = await ensureProjectOnboarding({
 		cwd: rt.host.cwd(),
 		commonDir: location.commonDir,
@@ -326,7 +375,7 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		hasLinearMcp: rt.host.hasLinearMcp?.(),
 	});
 	const proj = projResolved.config;
-
+	const linearDisabled = effectiveLinearMode(proj) === "disabled";
 	let rawArg = trimmedArg;
 	let selectedExistingRunId: string | null = null;
 	const preCatalog = await discoverRuns(location.commonDir, location.repo);
@@ -349,7 +398,11 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 				return;
 			}
 			if (picked === newOpt) {
-				rawArg = (await ui.input("描述你要做的需求，或粘贴 Linear 单号 / 链接:"))?.trim() ?? "";
+				rawArg = (await ui.input(
+					linearDisabled
+						? "描述你要做的需求:"
+						: "描述你要做的需求，或粘贴 Linear 单号 / 链接:",
+				))?.trim() ?? "";
 			} else {
 				const pickedIdx = runOptions.indexOf(picked);
 				selectedExistingRunId = pickedIdx >= 0 ? preCatalog.runs[pickedIdx]!.runId : null;
@@ -359,9 +412,18 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 	}
 
 	const existingHere = locateRun(location) ?? (rt.known && rt.known.repo.worktree === location.repo ? rt.known : null);
-	const parsed = !rawArg && existingHere ? null : parseStartTarget(rawArg, proj.linear?.teamKey);
+	if (!selectedExistingRunId && !existingHere && rawArg) {
+		const matchedByRunId = preCatalog.runs.find(r => r.runId === rawArg);
+		if (matchedByRunId) selectedExistingRunId = matchedByRunId.runId;
+	}
+	const parsed = selectedExistingRunId || (!rawArg && existingHere)
+		? null
+		: parseStartTarget(rawArg, { teamKey: proj.linear?.teamKey, linearDisabled });
+	if (linearDisabled && !selectedExistingRunId && parsed?.explicitLinearUrl) {
+		throw new Error("当前仓库已禁用 Linear（GitHub-only 模式），无法绑定 Linear 链接；请改用自然语言描述需求，或运行 /feat-flow-start config project 启用 Linear。");
+	}
 	let slug = selectedExistingRunId ?? parsed?.slug ?? existingHere?.runId ?? "";
-	const boundIssue = selectedExistingRunId ? null : (parsed?.boundIssue ?? null);
+	const boundIssue = selectedExistingRunId || linearDisabled ? null : (parsed?.boundIssue ?? null);
 	let initialTask = selectedExistingRunId ? null : (parsed?.initialTask ?? null);
 	if (boundIssue) {
 		const issueSummary = await verifyLinearIssue(rt, boundIssue, location.commonDir);
@@ -390,6 +452,15 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		await rt.ensurePack(location.commonDir, view.methodDigest).catch(() => { rt.cachedPack = null; });
 		const scope = view.approvedScope;
 		if (boundIssue && !view.issue) await kernel.apply({ kind: "bindIssue", issue: boundIssue }, binding);
+		if (!view.githubIdentity) {
+			try {
+				await ensureGithubIdentity(rt, { access: "write" });
+			} catch (err) {
+				await kernel.dispose();
+				rt.live = null;
+				throw err;
+			}
+		}
 		if (view.readiness === "blocked" && scope) {
 			const confirmed = await rt.host.confirm(`Authorize this session as owner of ${existingHere.runId}?`,
 				`The saved design is unchanged: scope ${scope.scope}.`);
@@ -463,11 +534,34 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		const cwdReal = (() => { try { return realpathSync(rt.host.cwd()); } catch { return rt.host.cwd(); } })();
 		const rawRel = relative(location.repo, cwdReal).replace(/\\/g, "/");
 		const workSubdir = rawRel && !rawRel.startsWith("..") && rawRel !== "." ? rawRel : null;
+		let pinnedGithubIdentity: GithubIdentity | null = null;
+		const remoteTarget = await inspectGitRemoteTarget(location.repo, remote);
+		if (remoteTarget.kind === "remote") {
+			if (!proj.github?.account) {
+				throw new Error(`Project config is missing github.account for ${remoteTarget.repository}; run /feat-flow-start config project.`);
+			}
+			const configuredHost = proj.github?.host ? await resolveGhHost(proj.github.host) : remoteTarget.host;
+			if (configuredHost !== remoteTarget.host) {
+				throw new Error(`Configured GitHub host '${configuredHost}' does not match remote '${remote}' host '${remoteTarget.host}'.`);
+			}
+			if (proj.github.repository.toLowerCase() !== remoteTarget.repository.toLowerCase()) {
+				throw new Error(`Configured repository '${proj.github.repository}' does not match remote '${remote}' (${remoteTarget.repository}).`);
+			}
+			pinnedGithubIdentity = { host: remoteTarget.host, login: proj.github.account };
+			await verifyGithubIdentity(pinnedGithubIdentity, remoteTarget.repository, "write");
+		} else if (proj.github?.account) {
+			const configuredHost = await resolveGhHost(proj.github.host);
+			pinnedGithubIdentity = { host: configuredHost, login: proj.github.account };
+			await verifyGithubIdentity(pinnedGithubIdentity, proj.github.repository, "write");
+		}
 		let repo: PreparedWorktree | undefined;
 		try {
 			repo = await prepare({
 				repo: location.repo, remote, startRef,
 				prBase: proj.git.prBase, runId: slug, branch: `feat/${slug}`, worktree: targetWorktree,
+				githubIdentity: pinnedGithubIdentity,
+				githubRepository: proj.github?.repository ?? null,
+				githubHost: proj.github?.host ?? null,
 			});
 			// P0-1 & P0-2: provision state.json & locator BEFORE launching cmux/omp (and with owner: null in non-cmux too!).
 			await provisionRun({
@@ -480,6 +574,7 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 				workSubdir,
 				issue: boundIssue,
 				initialTask,
+				githubIdentity: pinnedGithubIdentity,
 				skipLock: true,
 			});
 			return { kind: "provisioned", repo, slug };

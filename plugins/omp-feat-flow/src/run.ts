@@ -16,9 +16,11 @@ import {
 import type { DeliveryStepStates } from "./delivery";
 import type { ProofKind } from "./evidence";
 import { boundConflictedFiles, boundSchemaText, probeAncestry, readConflictGitSnapshot, type PreparedWorktree, type RepositoryLocation } from "./git";
-import type { BoundaryCategory, BoundaryDecision } from "./grilling";
+import { githubIdentitySchema, type GithubIdentity } from "./github-auth";
+import { fillMissingBoundaries, mergeBoundaryDecisions, type BoundaryCategory, type BoundaryDecision } from "./grilling";
 import { validatePlan, type ImplementationPlan, type SliceStatus } from "./plan";
-import { alignmentDocumentSchema, preserveAmendedReviewOverrides, requirementProfileSchema, type AlignmentDocument, type RequirementProfile } from "./profile";
+import { alignmentDocumentSchema, parseSealedAlignmentDoc, preserveAmendedReviewOverrides, requirementProfileSchema, type AlignmentDocument, type RequirementProfile } from "./profile";
+import { inspectPrototype, verifyPrototypeReference, type PrototypeAction, type PrototypeReference } from "./prototype";
 import { reconcileInterruptedSync } from "./reconcile";
 export { readProject, saveProject, type ProjectConfigV2, type ResolvedProject };
 const OPERATION_TYPES = ["git-sync", "git-commit", "git-push", "github-pr", "linear-issue", "linear-state", "dependency-update"] as const;
@@ -48,6 +50,7 @@ export interface RunContext {
 	methodDigest?: string | null;
 	mode: "owner" | "inspect" | "delivered-action";
 	binding: HostBinding;
+	githubIdentity?: GithubIdentity | null;
 }
 export interface RunOwner extends HostBinding {
 	epoch: number;
@@ -233,7 +236,26 @@ export type RequestIntent =
 	| { kind: "linear.ack"; prNumbers: number[] };
 export type FlowRequestIntent =
 	| Exclude<RequestIntent, { kind: "boundaries.amend" }>
-	| Omit<Extract<RequestIntent, { kind: "boundaries.amend" }>, "humanConfirmed">;
+	| Omit<Extract<RequestIntent, { kind: "boundaries.amend" }>, "humanConfirmed">
+	| { kind: "prototype"; action: PrototypeAction }
+	| { kind: "push" };
+export type PrototypeLifecycleStatus = "preparing" | "active" | "stopping" | "completed" | "abandoned" | "unknown";
+export interface PrototypeState {
+	status: PrototypeLifecycleStatus;
+	hasProcess: boolean;
+	pid: number | null;
+	command: string | null;
+	snapshotDigest: string | null;
+	selectionDigest: string | null;
+	selectedId: string | null;
+	summary: string | null;
+}
+export interface PrototypeCertificate {
+	snapshotDigest: string;
+	selectionDigest: string;
+	selectedId: string;
+}
+
 export interface OutboxRecord {
 	runId: string;
 	requestId: string;
@@ -281,6 +303,14 @@ export interface PendingFollowUpState {
 	repository: string;
 	prBase: string;
 }
+export interface PendingPushState {
+	operationId: string;
+	remote: string;
+	branch: string;
+	targetHead: string;
+	expectedRemoteTip: string | null;
+	repository: string | null;
+}
 export interface RunView {
 	schemaVersion: 2;
 	runId: string;
@@ -315,6 +345,7 @@ export interface RunView {
 	consumedRequestIds: string[];
 	deliveryGateEpoch: number;
 	knowledgeGateEpoch: number;
+	alignmentCandidateEpoch?: number;
 	outbox: OutboxRecord | null;
 	grilling: GrillingRecord | null;
 	boundaryRevisions: BoundaryRevision[];
@@ -338,6 +369,10 @@ export interface RunView {
 	selfTestConfirmation?: SelfTestConfirmationState | null;
 	archMaintenance?: ArchMaintenanceState | null;
 	pendingFollowUp?: PendingFollowUpState | null;
+	pendingPush?: PendingPushState | null;
+	githubIdentity?: GithubIdentity | null;
+	prototype?: PrototypeState | null;
+	prototypeCertificates?: PrototypeCertificate[];
 	contextWrapUp: ContextWrapUp | null;
 	handoff: RunHandoff | null;
 	proofs: ProofRecord[];
@@ -418,8 +453,42 @@ export type RunInput =
 	| { kind: "delivery.followUpClear" }
 	| { kind: "delivery.followUpComplete"; branch?: string; integrationBase?: string; receipt: DeliveryReceiptState; deliveredAt?: string }
 	| { kind: "reopenAlignment" }
+	| { kind: "alignment.invalidate" }
+	| {
+		kind: "prototype.prepare";
+		action: "start" | "write" | "run" | "stop" | "complete" | "discard" | "status" | "stop-teardown";
+		status: "preparing" | "active" | "stopping";
+		hasProcess: boolean;
+		pid?: number | null;
+		command?: string | null;
+		invalidateCandidate?: boolean;
+	}
+	| {
+		kind: "prototype.settle";
+		action: "start" | "write" | "run" | "stop" | "complete" | "discard" | "status" | "stop-teardown";
+		status: "active" | "completed" | "abandoned" | "unknown";
+		hasProcess: boolean;
+		pid?: number | null;
+		command?: string | null;
+		snapshotDigest?: string | null;
+		selectionDigest?: string | null;
+		selectedId?: string | null;
+		summary?: string | null;
+		invalidateCandidate?: boolean;
+	}
 	| { kind: "sync"; previousIntegrationSha: string; newIntegrationSha: string }
-	| { kind: "restore" };
+	| { kind: "restore" }
+	| {
+		kind: "githubIdentity.bind";
+		source: "native-ui";
+		runId: string;
+		expectedRevision: number;
+		ownerEpoch: number;
+		githubIdentity: GithubIdentity;
+	}
+	| { kind: "push.prepare"; operation: OperationDefinition; pendingPush: PendingPushState }
+	| { kind: "push.checkpoint"; pendingPush: PendingPushState }
+	| { kind: "push.clear" };
 export interface RunOutcome { view: Readonly<RunView> }
 
 const runIdSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
@@ -701,6 +770,29 @@ const pendingFollowUpSchema: z.ZodType<PendingFollowUpState> = z.object({
 	repository: z.string().min(1),
 	prBase: z.string().min(1),
 }).strict();
+const pendingPushSchema: z.ZodType<PendingPushState> = z.object({
+	operationId: z.string().min(1),
+	remote: z.string().min(1),
+	branch: z.string().min(1),
+	targetHead: z.string().regex(/^[a-f0-9]{40,64}$/),
+	expectedRemoteTip: z.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
+	repository: z.string().min(1).nullable(),
+}).strict();
+const prototypeStateSchema: z.ZodType<PrototypeState, z.ZodTypeDef, unknown> = z.object({
+	status: z.enum(["preparing", "active", "stopping", "completed", "abandoned", "unknown"]),
+	hasProcess: z.boolean(),
+	pid: z.number().int().positive().nullable().default(null),
+	command: z.string().max(1000).nullable().default(null),
+	snapshotDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable().default(null),
+	selectionDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable().default(null),
+	selectedId: z.string().min(1).max(64).nullable().default(null),
+	summary: z.string().max(4000).nullable().default(null),
+}).strict();
+const prototypeCertificateSchema: z.ZodType<PrototypeCertificate> = z.object({
+	snapshotDigest: z.string().regex(/^[a-f0-9]{64}$/),
+	selectionDigest: z.string().regex(/^[a-f0-9]{64}$/),
+	selectedId: z.string().min(1).max(64),
+}).strict();
 const resolvedProjectSchema: z.ZodType<ResolvedProject, z.ZodTypeDef, unknown> = z.object({
 	config: projectConfigSchemaV2,
 	revision: z.number().int().nonnegative(),
@@ -740,6 +832,7 @@ const stateSchemaV2: z.ZodType<RunState, z.ZodTypeDef, unknown> = z.object({
 	consumedRequestIds: z.array(requestIdSchema).max(64).default([]),
 	deliveryGateEpoch: z.number().int().nonnegative().default(0),
 	knowledgeGateEpoch: z.number().int().nonnegative().default(0),
+	alignmentCandidateEpoch: z.number().int().nonnegative().optional().default(0),
 	outbox: outboxSchema.nullable(),
 	grilling: grillingSchema.nullable(),
 	boundaryRevisions: z.array(boundaryRevisionSchema).max(32).default([]),
@@ -771,6 +864,10 @@ const stateSchemaV2: z.ZodType<RunState, z.ZodTypeDef, unknown> = z.object({
 	selfTestConfirmation: selfTestConfirmationSchema.nullable().optional().default(null),
 	archMaintenance: archMaintenanceSchema.nullable().optional().default(null),
 	pendingFollowUp: pendingFollowUpSchema.nullable().optional().default(null),
+	pendingPush: pendingPushSchema.nullable().optional().default(null),
+	githubIdentity: githubIdentitySchema.nullable().optional().default(null),
+	prototype: prototypeStateSchema.nullable().optional().default(null),
+	prototypeCertificates: z.array(prototypeCertificateSchema).max(32).optional().default([]),
 	contextWrapUp: contextWrapUpSchema.nullable(),
 	handoff: handoffSchema.nullable(),
 	proofs: z.array(proofSchema).max(64),
@@ -880,10 +977,44 @@ const inputSchema = z.discriminatedUnion("kind", [
 		deliveredAt: z.string().optional(),
 	}).strict(),
 	z.object({ kind: z.literal("reopenAlignment") }).strict(),
+	z.object({ kind: z.literal("alignment.invalidate") }).strict(),
+	z.object({
+		kind: z.literal("prototype.prepare"),
+		action: z.enum(["start", "write", "run", "stop", "complete", "discard", "status", "stop-teardown"]),
+		status: z.enum(["preparing", "active", "stopping"]),
+		hasProcess: z.boolean(),
+		pid: z.number().int().positive().nullable().optional(),
+		command: z.string().max(1000).nullable().optional(),
+		invalidateCandidate: z.boolean().optional(),
+	}).strict(),
+	z.object({
+		kind: z.literal("prototype.settle"),
+		action: z.enum(["start", "write", "run", "stop", "complete", "discard", "status", "stop-teardown"]),
+		status: z.enum(["active", "completed", "abandoned", "unknown"]),
+		hasProcess: z.boolean(),
+		pid: z.number().int().positive().nullable().optional(),
+		command: z.string().max(1000).nullable().optional(),
+		snapshotDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
+		selectionDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
+		selectedId: z.string().min(1).max(64).nullable().optional(),
+		summary: z.string().max(4000).nullable().optional(),
+		invalidateCandidate: z.boolean().optional(),
+	}).strict(),
 	z.object({ kind: z.literal("bindIssue"), issue: z.string().regex(/^[A-Z][A-Z0-9]+-\d+$/), issueId: z.string().nullable().optional() }).strict(),
 	z.object({ kind: z.literal("workspace.record"), workspace: workspaceSchema.nullable() }).strict(),
 	z.object({ kind: z.literal("sync"), previousIntegrationSha: z.string().regex(/^[a-f0-9]{40,64}$/), newIntegrationSha: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
 	z.object({ kind: z.literal("restore") }).strict(),
+	z.object({
+		kind: z.literal("githubIdentity.bind"),
+		source: z.literal("native-ui"),
+		runId: z.string().min(1),
+		expectedRevision: z.number().int().nonnegative(),
+		ownerEpoch: z.number().int().positive(),
+		githubIdentity: githubIdentitySchema,
+	}).strict(),
+	z.object({ kind: z.literal("push.prepare"), operation: operationDefinitionSchema, pendingPush: pendingPushSchema }).strict(),
+	z.object({ kind: z.literal("push.checkpoint"), pendingPush: pendingPushSchema }).strict(),
+	z.object({ kind: z.literal("push.clear") }).strict(),
 ]);
 
 export class RunBusyError extends Error {
@@ -1003,6 +1134,7 @@ function migrateV1ToV2(raw: Record<string, unknown>): RunState {
 		lastIntentDigest: raw.lastIntentDigest ?? null,
 		consumedIntents: raw.consumedIntents ?? [],
 		outbox: raw.outbox ?? null,
+		alignmentCandidateEpoch: 0,
 		grilling: raw.grilling ?? null,
 		boundaryRevisions: [],
 		plan: migratedPlan,
@@ -1025,6 +1157,8 @@ function migrateV1ToV2(raw: Record<string, unknown>): RunState {
 		selfTestConfirmation: null,
 		archMaintenance: null,
 		pendingFollowUp: null,
+		prototype: null,
+		prototypeCertificates: [],
 		contextWrapUp: null,
 		handoff: null,
 		proofs: (raw.proofs as ProofRecord[] | undefined) ?? [],
@@ -1047,7 +1181,7 @@ export function readRunState(path: string): RunState | null {
 	return stateSchemaV2.parse(raw);
 }
 
-function sameBinding(owner: RunOwner | null, binding: HostBinding): boolean {
+function sameBinding(owner: HostBinding | null, binding: HostBinding): boolean {
 	return owner !== null && owner.processInstanceId === binding.processInstanceId
 		&& owner.sessionId === binding.sessionId && owner.contextEpoch === binding.contextEpoch;
 }
@@ -1113,6 +1247,7 @@ export interface ProvisionInput {
 	issue?: string | null;
 	issueId?: string | null;
 	initialTask?: string | null;
+	githubIdentity?: GithubIdentity | null;
 	skipLock?: boolean;
 }
 /**
@@ -1173,6 +1308,7 @@ export async function provisionRun(input: ProvisionInput): Promise<RunState> {
 			consumedRequestIds: [],
 			deliveryGateEpoch: 0,
 			knowledgeGateEpoch: 0,
+			alignmentCandidateEpoch: 0,
 			outbox: null,
 			grilling: null,
 			plan: null,
@@ -1195,6 +1331,10 @@ export async function provisionRun(input: ProvisionInput): Promise<RunState> {
 			selfTestConfirmation: null,
 			archMaintenance: null,
 			pendingFollowUp: null,
+			pendingPush: null,
+			githubIdentity: input.githubIdentity ? { host: input.githubIdentity.host, login: input.githubIdentity.login } : null,
+			prototype: null,
+			prototypeCertificates: [],
 			contextWrapUp: null,
 			handoff: null,
 			proofs: [],
@@ -1237,6 +1377,10 @@ export class RunKernel {
 	#storageFailed = false;
 	#authorizedScopeDigest: string | null = null;
 	#binding: HostBinding;
+
+	get mode(): "owner" | "inspect" | "delivered-action" {
+		return this.#context.mode;
+	}
 
 	private constructor(context: RunContext, statePath: string, ownerPath: string, lease: FileLockHandle | null) {
 		this.#context = context; this.#statePath = statePath; this.#ownerPath = ownerPath; this.#lease = lease;
@@ -1424,12 +1568,10 @@ export class RunKernel {
 							}
 						}
 						const hasUnsettled = state.operations.some(op => op.status === "dispatched" || op.status === "unknown");
-						// Decision B: On a dedicated single-user feat-flow worktree, any clean release with 0 unsettled ops
-						// and intact materials auto-claims implementation authority regardless of sessionId.
-						const isCleanResume = previous.owner !== null
-							&& previous.owner.cleanRelease === true
-							&& !hasUnsettled;
-						const awaitingClaim = previous.owner === null && !hasUnsettled;
+						// Decision B: On a dedicated single-user feat-flow worktree, any clean release (or awaiting claim)
+						// with intact materials authorizes scope; if an unsettled op remains, readiness stays blocked on
+						// operation-result-unknown until that op settles.
+						const cleanOwnershipTransfer = previous.owner === null || previous.owner.cleanRelease === true;
 						let materialOk = true;
 						try {
 							if (state.candidate) kernel.#verifyMaterial(state.candidate);
@@ -1440,10 +1582,23 @@ export class RunKernel {
 						} catch {
 							materialOk = false;
 						}
-						if ((awaitingClaim || isCleanResume) && materialOk) {
-							state.readiness = "ready";
-							state.waitingReason = null;
+						// Never kill persisted PID blindly on reload; mark preparing/stopping/active-process without live handle as unknown.
+						if (state.prototype && (state.prototype.hasProcess || state.prototype.status === "preparing" || state.prototype.status === "stopping")) {
+							state.prototype = {
+								...state.prototype,
+								status: "unknown",
+								hasProcess: false,
+							};
+						}
+						if (cleanOwnershipTransfer && materialOk) {
 							if (state.approvedScope) autoAuthorizedScope = state.approvedScope.digest;
+							if (!hasUnsettled) {
+								state.readiness = "ready";
+								state.waitingReason = null;
+							} else {
+								state.readiness = "blocked";
+								state.waitingReason = "operation-result-unknown";
+							}
 						} else {
 							state.readiness = "blocked";
 							state.waitingReason = hasUnsettled ? "operation-result-unknown" : "owner-recovery";
@@ -1539,6 +1694,7 @@ export class RunKernel {
 			consumedRequestIds: [],
 			deliveryGateEpoch: 0,
 			knowledgeGateEpoch: 0,
+			alignmentCandidateEpoch: 0,
 			knowledgeCandidate: null,
 			outbox: null,
 			grilling: null,
@@ -1563,6 +1719,10 @@ export class RunKernel {
 			selfTestConfirmation: null,
 			archMaintenance: null,
 			pendingFollowUp: null,
+			pendingPush: null,
+			githubIdentity: this.#context.githubIdentity ? { host: this.#context.githubIdentity.host, login: this.#context.githubIdentity.login } : null,
+			prototype: null,
+			prototypeCertificates: [],
 			contextWrapUp: null,
 			handoff: null,
 			proofs: [],
@@ -1596,7 +1756,7 @@ export class RunKernel {
 
 	#owned(state: RunState, binding: HostBinding): void {
 		if (this.#context.mode === "delivered-action") {
-			if (!this.#lease || this.#storageFailed || state.phase !== "delivered") {
+			if (!this.#lease || this.#storageFailed || state.phase !== "delivered" || !sameBinding(this.#binding, binding)) {
 				throw new RunOwnershipError();
 			}
 			return;
@@ -1673,6 +1833,114 @@ export class RunKernel {
 		if (candidate.contentPath !== join(dirname(this.#statePath), "materials", candidate.digest + ".json")
 			|| digest(readFileSync(candidate.contentPath, "utf8")) !== candidate.digest) {
 			throw new Error("A bound candidate material is missing or changed.");
+		}
+	}
+
+	#invalidateUnapprovedCandidate(state: RunState): void {
+		state.candidate = null;
+		state.plan = null;
+		state.profile = null;
+		state.alignmentDocPath = null;
+		state.techDesignHtmlPath = null;
+		state.coldReadProof = null;
+		state.autoDeliverGrant = null;
+		if (state.pendingGate?.kind === "plan-approval") state.pendingGate = null;
+		if (state.gateToken?.kind === "plan-approval") state.gateToken = null;
+		state.alignmentCandidateEpoch = (state.alignmentCandidateEpoch ?? 0) + 1;
+	}
+
+	async #verifyPrototypeCertificate(state: RunState, ref: PrototypeReference): Promise<void> {
+		const granted = (state.prototypeCertificates ?? []).some(
+			c => c.snapshotDigest === ref.digest && c.selectionDigest === ref.selectionDigest && c.selectedId === ref.selectedId,
+		);
+		if (!granted) {
+			throw new Error("Prototype reference lacks a host-settled completion certificate on this run.");
+		}
+		await verifyPrototypeReference({ commonDir: state.commonDir, runId: state.runId }, ref);
+	}
+
+	async #verifyAmendmentPrototypeRef(state: RunState, ref: PrototypeReference): Promise<void> {
+		await this.#verifyPrototypeCertificate(state, ref);
+		const approvedRef = state.approvedScope
+			? parseSealedAlignmentDoc(readFileSync(state.approvedScope.contentPath, "utf8"))?.productDesign?.prototype
+			: undefined;
+		const matchesApproved = Boolean(
+			approvedRef
+			&& ref.digest === approvedRef.digest
+			&& ref.selectionDigest === approvedRef.selectionDigest
+			&& ref.selectedId === approvedRef.selectedId,
+		);
+		const matchesActiveCompleted = Boolean(
+			state.prototype?.status === "completed"
+			&& ref.digest === state.prototype.snapshotDigest
+			&& ref.selectionDigest === state.prototype.selectionDigest
+			&& ref.selectedId === state.prototype.selectedId,
+		);
+		if (!matchesApproved && !matchesActiveCompleted) {
+			throw new Error("Amendment cannot cite an unapproved or invalidated prototype reference.");
+		}
+	}
+
+	async #revalidatePrototypeForCandidate(state: RunState, candidate: RunCandidate): Promise<void> {
+		if (state.prototype && (
+			state.prototype.status === "preparing"
+			|| state.prototype.status === "active"
+			|| state.prototype.status === "stopping"
+			|| state.prototype.status === "unknown"
+		)) {
+			throw new Error(`Cannot approve while prototype lifecycle is "${state.prototype.status}" (complete or discard it first).`);
+		}
+		const protoSummary = inspectPrototype({ commonDir: state.commonDir, runId: state.runId });
+		if (protoSummary?.active) {
+			throw new Error(`Cannot approve while prototype is active ("${protoSummary.lifecycleState}").`);
+		}
+		const rawMaterial = readFileSync(candidate.contentPath, "utf8");
+		const sealedProtoRef = parseSealedAlignmentDoc(rawMaterial)?.productDesign?.prototype;
+		if (state.phase === "alignment") {
+			if (state.prototype?.status === "completed") {
+				if (
+					!sealedProtoRef
+					|| sealedProtoRef.digest !== state.prototype.snapshotDigest
+					|| sealedProtoRef.selectionDigest !== state.prototype.selectionDigest
+					|| sealedProtoRef.selectedId !== state.prototype.selectedId
+				) {
+					throw new Error("Completed prototype record must be referenced accurately in sealed candidate alignmentDoc.productDesign.prototype.");
+				}
+			}
+			if (state.prototype?.status !== "abandoned" && protoSummary?.status === "completed" && protoSummary.selectedRef) {
+				if (
+					!sealedProtoRef
+					|| sealedProtoRef.digest !== protoSummary.selectedRef.digest
+					|| sealedProtoRef.selectionDigest !== protoSummary.selectedRef.selectionDigest
+					|| sealedProtoRef.selectedId !== protoSummary.selectedRef.selectedId
+				) {
+					throw new Error("Completed prototype receipt must match sealed candidate alignmentDoc.productDesign.prototype.");
+				}
+			}
+			if (sealedProtoRef) {
+				const matchesStateCompleted = Boolean(
+					state.prototype?.status === "completed"
+					&& sealedProtoRef.digest === state.prototype.snapshotDigest
+					&& sealedProtoRef.selectionDigest === state.prototype.selectionDigest
+					&& sealedProtoRef.selectedId === state.prototype.selectedId,
+				);
+				const matchesDirectDiskCompleted = Boolean(
+					state.prototype === null
+					&& protoSummary?.status === "completed"
+					&& protoSummary.selectedRef
+					&& sealedProtoRef.digest === protoSummary.selectedRef.digest
+					&& sealedProtoRef.selectionDigest === protoSummary.selectedRef.selectionDigest
+					&& sealedProtoRef.selectedId === protoSummary.selectedRef.selectedId,
+				);
+				if (!matchesStateCompleted && !matchesDirectDiskCompleted) {
+					throw new Error("Cannot approve a discarded, superseded, or unverified prototype reference in alignment.");
+				}
+				await this.#verifyPrototypeCertificate(state, sealedProtoRef);
+			}
+			return;
+		}
+		if (sealedProtoRef) {
+			await this.#verifyAmendmentPrototypeRef(state, sealedProtoRef);
 		}
 	}
 
@@ -1780,14 +2048,16 @@ export class RunKernel {
 						? { intent, gateEpoch: state.deliveryGateEpoch }
 						: intent.kind === "knowledge" || intent.kind === "knowledge.cancel"
 							? { intent, gateEpoch: state.knowledgeGateEpoch }
-							: intent.kind === "linear.ack"
-								? {
-									intent,
-									targetHead: state.deliveryReceipt?.targetHead ?? null,
-									linearState: state.deliveryReceipt?.steps.linearState ?? null,
-									pendingNumbers: (state.deliveryReceipt?.pendingLinearFollowUps ?? []).map(x => x.number),
-								}
-								: intent;
+							: intent.kind === "plan" || intent.kind === "propose"
+								? { intent, alignmentCandidateEpoch: state.alignmentCandidateEpoch ?? 0 }
+								: intent.kind === "linear.ack"
+									? {
+										intent,
+										targetHead: state.deliveryReceipt?.targetHead ?? null,
+										linearState: state.deliveryReceipt?.steps.linearState ?? null,
+										pendingNumbers: (state.deliveryReceipt?.pendingLinearFollowUps ?? []).map(x => x.number),
+									}
+									: intent;
 					const intentDigest = digest(JSON.stringify(digestPayload));
 					const repeat = intent.kind === "task" ? state.currentTask === intent.task
 						: intent.kind === "propose"
@@ -1839,6 +2109,18 @@ export class RunKernel {
 						if (!state.issue) {
 							throw new Error("No Linear issue is bound to this run.");
 						}
+						const linearMode = !state.project?.config || state.project.config.linear === undefined
+							? "required"
+							: state.project.config.linear === null
+								? "disabled"
+								: state.project.config.linear.mode;
+						const existingPendingCheck = state.deliveryReceipt.pendingLinearFollowUps ?? [];
+						const hasGenuinePending = existingPendingCheck.length > 0
+							|| state.deliveryReceipt.steps.linearState !== "settled"
+							|| state.deliveryReceipt.steps.linearComment !== "settled";
+						if (linearMode === "disabled" && !hasGenuinePending) {
+							throw new Error("Linear is disabled on this run and no pending Linear backwrite exists.");
+						}
 						const ackSet = new Set(intent.prNumbers);
 						const existingPending = state.deliveryReceipt.pendingLinearFollowUps ?? [];
 						const primaryPrNum = state.deliveryReceipt.pr?.number;
@@ -1884,7 +2166,12 @@ export class RunKernel {
 					} else if (intent.kind === "boundaries") {
 						if (state.phase !== "alignment" || state.approvedScope) throw new Error("Boundaries can only change while the design is unapproved.");
 						if (state.pendingGate) throw new Error(`Cannot change boundaries while gate "${state.pendingGate.kind}" is pending.`);
-						state.grilling = { decided: intent.decided, open: intent.open };
+						const merged = mergeBoundaryDecisions(state.grilling?.decided ?? [], intent.decided);
+						const decidedSet = new Set(merged.decided.map(d => d.category));
+						state.grilling = {
+							decided: merged.decided,
+							open: intent.open.filter(cat => !decidedSet.has(cat)),
+						};
 						state.plan = null;
 					} else if (intent.kind === "boundaries.amend") {
 						if (state.phase !== "implementation" || !state.approvedScope || !state.plan) {
@@ -1962,6 +2249,9 @@ export class RunKernel {
 						const stagedProfile = intent.profile
 							? preserveAmendedReviewOverrides(state.profile, intent.profile)
 							: state.profile;
+						if (intent.alignmentDoc?.productDesign?.prototype) {
+							await this.#verifyAmendmentPrototypeRef(state, intent.alignmentDoc.productDesign.prototype);
+						}
 						const summaryStr = intent.summary ?? intent.alignmentDoc?.tldr ?? scopeAfter;
 						const payloadContent = JSON.stringify({
 							amendment: true,
@@ -2015,18 +2305,40 @@ export class RunKernel {
 						if (state.pendingGate && state.pendingGate.kind !== "plan-approval") {
 							throw new Error(`Cannot submit plan while gate "${state.pendingGate.kind}" is pending.`);
 						}
+						if (intent.alignmentDoc?.productDesign?.prototype) {
+							const ref = intent.alignmentDoc.productDesign.prototype;
+							await this.#verifyPrototypeCertificate(state, ref);
+							if (
+								state.prototype?.status !== "completed"
+								|| ref.digest !== state.prototype.snapshotDigest
+								|| ref.selectionDigest !== state.prototype.selectionDigest
+								|| ref.selectedId !== state.prototype.selectedId
+							) {
+								throw new Error("A prototype reference in a new alignment plan must match the current un-discarded completed prototype selection.");
+							}
+						}
+						if (state.prototype?.status === "completed") {
+							const ref = intent.alignmentDoc?.productDesign?.prototype;
+							if (
+								!ref
+								|| ref.digest !== state.prototype.snapshotDigest
+								|| ref.selectionDigest !== state.prototype.selectionDigest
+								|| ref.selectedId !== state.prototype.selectedId
+							) {
+								throw new Error("A completed prototype record must be referenced accurately in alignmentDoc.productDesign.prototype.");
+							}
+						}
 						if (!state.grilling || state.grilling.open.length > 0) {
 							if (intent.profile?.tier === "small") {
-								state.grilling = {
-									decided: [
-										{ category: "goals", answer: intent.summary ?? intent.plan.invariant },
-										{ category: "non-goals", answer: "Scoped strictly to declared small fix files." },
-										{ category: "business-boundary", answer: intent.scope ?? "Single small requirement" },
-										{ category: "error-path", answer: "Preserve existing fail-closed guards." },
-										{ category: "acceptance", answer: intent.plan.slices.map(s => s.test).join("; ") },
-									],
-									open: [],
+								const proposedDefaults: Record<BoundaryCategory, string> = {
+									goals: `[Small-tier proposed default] ${intent.summary ?? intent.plan.invariant}`,
+									"non-goals": "[Small-tier proposed default] Scoped strictly to declared small fix files.",
+									"business-boundary": `[Small-tier proposed default] ${intent.scope ?? "Single small requirement"}`,
+									"error-path": "[Small-tier proposed default] Preserve existing fail-closed guards.",
+									acceptance: `[Small-tier proposed default] ${intent.plan.slices.map(s => s.test).join("; ")}`,
 								};
+								const filled = fillMissingBoundaries(state.grilling?.decided ?? [], proposedDefaults);
+								state.grilling = { decided: filled.decided, open: [] };
 							} else {
 								throw new Error("A plan needs every boundary resolved first.");
 							}
@@ -2047,7 +2359,7 @@ export class RunKernel {
 						if (intent.scope && (intent.summary || intent.alignmentDoc)) {
 							const payloadContent = JSON.stringify({
 								summary: intent.summary ?? intent.alignmentDoc?.tldr ?? "",
-								decisions: state.grilling.decided,
+								decisions: state.grilling!.decided,
 								plan: state.plan,
 								profile: state.profile,
 								alignmentDoc: intent.alignmentDoc ?? null,
@@ -2107,6 +2419,9 @@ export class RunKernel {
 						const stagedProfile = intent.profile
 							? preserveAmendedReviewOverrides(state.profile, intent.profile)
 							: state.profile;
+						if (intent.alignmentDoc?.productDesign?.prototype) {
+							await this.#verifyAmendmentPrototypeRef(state, intent.alignmentDoc.productDesign.prototype);
+						}
 						// Keep Gate 1 human-approved scope verbatim; mid-flight plan updates never relax approved scope or non-goals.
 						const scopeStr = state.approvedScope.scope;
 						const summaryStr = intent.summary ?? intent.alignmentDoc?.tldr ?? scopeStr;
@@ -2295,6 +2610,7 @@ export class RunKernel {
 							throw new Error("This amendment approval is stale or missing.");
 						}
 						this.#verifyMaterial(amend.candidate);
+						await this.#revalidatePrototypeForCandidate(state, amend.candidate);
 						state.approvedScope = amend.candidate;
 						state.candidate = amend.candidate;
 						state.plan = amend.plan;
@@ -2327,6 +2643,7 @@ export class RunKernel {
 						throw new Error("This native approval is stale or recovery is blocked.");
 					}
 					this.#verifyMaterial(state.candidate);
+					await this.#revalidatePrototypeForCandidate(state, state.candidate);
 					state.approvedScope = state.candidate;
 					state.phase = "implementation";
 					if (request.clearAutoDeliverGrant) state.autoDeliverGrant = null;
@@ -2476,7 +2793,132 @@ export class RunKernel {
 					state.lastRecoveryNotice = null;
 					state.finishContinuation = null;
 					state.contextWrapUp = null;
+					if (state.prototype) {
+						state.prototype = {
+							status: "abandoned",
+							hasProcess: false,
+							pid: null,
+							command: null,
+							snapshotDigest: null,
+							selectionDigest: null,
+							selectedId: null,
+							summary: null,
+						};
+					}
+					state.pendingPush = null;
 					state.currentTask = null;
+					break;
+				}
+				case "alignment.invalidate": {
+					if (state.phase !== "alignment" || state.approvedScope) {
+						throw new Error("Alignment candidate invalidation is only permitted during unapproved alignment.");
+					}
+					if (state.pendingGate && state.pendingGate.kind !== "plan-approval") {
+						throw new Error(`Cannot invalidate alignment candidate while gate "${state.pendingGate.kind}" is pending.`);
+					}
+					this.#invalidateUnapprovedCandidate(state);
+					break;
+				}
+				case "prototype.prepare": {
+					if (state.phase !== "alignment" || state.approvedScope) {
+						throw new Error("Prototype lifecycle transitions are only permitted during alignment before Gate 1 approval.");
+					}
+					if (state.pendingGate && state.pendingGate.kind !== "plan-approval") {
+						throw new Error(`Cannot modify prototype while gate "${state.pendingGate.kind}" is pending.`);
+					}
+					if (request.invalidateCandidate) {
+						this.#invalidateUnapprovedCandidate(state);
+					}
+					state.prototype = {
+						status: request.status,
+						hasProcess: request.hasProcess,
+						pid: request.pid !== undefined ? request.pid : (state.prototype?.pid ?? null),
+						command: request.command !== undefined ? request.command : (state.prototype?.command ?? null),
+						snapshotDigest: request.invalidateCandidate ? null : (state.prototype?.snapshotDigest ?? null),
+						selectionDigest: request.invalidateCandidate ? null : (state.prototype?.selectionDigest ?? null),
+						selectedId: request.invalidateCandidate ? null : (state.prototype?.selectedId ?? null),
+						summary: request.invalidateCandidate ? null : (state.prototype?.summary ?? null),
+					};
+					break;
+				}
+				case "prototype.settle": {
+					const isLateProcessExit = request.action === "run" && request.status === "active" && !request.hasProcess;
+					if (
+						isLateProcessExit
+						&& (state.phase !== "alignment" || (state.prototype && state.prototype.status !== "active" && state.prototype.status !== "preparing" && state.prototype.status !== "stopping"))
+					) {
+						break;
+					}
+					if (request.action === "stop-teardown" && state.phase !== "alignment" && !state.prototype?.hasProcess && state.prototype?.status !== "stopping") {
+						break;
+					}
+					if (request.action !== "stop-teardown" && (state.phase !== "alignment" || state.approvedScope)) {
+						throw new Error("Prototype lifecycle transitions are only permitted during alignment before Gate 1 approval.");
+					}
+					if (request.invalidateCandidate && state.phase === "alignment" && !state.approvedScope) {
+						this.#invalidateUnapprovedCandidate(state);
+					}
+					if (request.status === "completed") {
+						if (!request.snapshotDigest || !request.selectionDigest || !request.selectedId) {
+							throw new Error("Completed prototype settle requires snapshotDigest, selectionDigest, and selectedId.");
+						}
+						const cert: PrototypeCertificate = {
+							snapshotDigest: request.snapshotDigest,
+							selectionDigest: request.selectionDigest,
+							selectedId: request.selectedId,
+						};
+						const existingCerts = state.prototypeCertificates ?? [];
+						if (!existingCerts.some(c =>
+							c.snapshotDigest === cert.snapshotDigest
+							&& c.selectionDigest === cert.selectionDigest
+							&& c.selectedId === cert.selectedId
+						)) {
+							state.prototypeCertificates = [...existingCerts, cert].slice(-32);
+						}
+						state.prototype = {
+							status: "completed",
+							hasProcess: false,
+							pid: null,
+							command: null,
+							snapshotDigest: request.snapshotDigest,
+							selectionDigest: request.selectionDigest,
+							selectedId: request.selectedId,
+							summary: request.summary ?? state.prototype?.summary ?? null,
+						};
+					} else if (request.status === "abandoned") {
+						state.prototype = {
+							status: "abandoned",
+							hasProcess: false,
+							pid: null,
+							command: null,
+							snapshotDigest: null,
+							selectionDigest: null,
+							selectedId: null,
+							summary: null,
+						};
+					} else if (request.status === "unknown") {
+						state.prototype = {
+							status: "unknown",
+							hasProcess: request.hasProcess,
+							pid: request.pid !== undefined ? request.pid : (state.prototype?.pid ?? null),
+							command: request.command !== undefined ? request.command : (state.prototype?.command ?? null),
+							snapshotDigest: null,
+							selectionDigest: null,
+							selectedId: null,
+							summary: null,
+						};
+					} else {
+						state.prototype = {
+							status: "active",
+							hasProcess: request.hasProcess,
+							pid: request.pid !== undefined ? request.pid : null,
+							command: request.command !== undefined ? request.command : (state.prototype?.command ?? null),
+							snapshotDigest: null,
+							selectionDigest: null,
+							selectedId: null,
+							summary: null,
+						};
+					}
 					break;
 				}
 				case "rebind": {
@@ -2574,6 +3016,9 @@ export class RunKernel {
 						throw new Error("Settlement does not identify the outstanding owned operation.");
 					}
 					operation.status = "settled"; operation.outcome = request.outcome; operation.receipt = request.receipt; operation.failureReason = null;
+					if (state.pendingPush?.operationId === request.operationId) {
+						state.pendingPush = null;
+					}
 					if (request.boundIssue && request.outcome === "applied") {
 						if (state.issue && state.issue !== request.boundIssue.identifier) {
 							throw new Error(`This run already delivers ${state.issue}.`);
@@ -2850,6 +3295,105 @@ export class RunKernel {
 					state.deliveryReceipt = request.receipt;
 					state.pendingFollowUp = null;
 					state.deliveredAt = request.deliveredAt ?? new Date().toISOString();
+					break;
+				}
+				case "githubIdentity.bind": {
+					if (this.#context.mode !== "owner") {
+						throw new Error("githubIdentity.bind is only permitted in owner mode.");
+					}
+					if (
+						request.runId !== state.runId
+						|| request.ownerEpoch !== state.ownerEpoch
+						|| request.expectedRevision !== state.revision
+					) {
+						throw new Error("GitHub identity binding is stale (run, revision, or ownerEpoch mismatch).");
+					}
+					if (state.githubIdentity !== null && state.githubIdentity !== undefined) {
+						throw new Error("GitHub identity is already pinned on this run and cannot be overwritten.");
+					}
+					state.githubIdentity = {
+						host: request.githubIdentity.host,
+						login: request.githubIdentity.login,
+					};
+					break;
+				}
+				case "push.prepare": {
+					if (this.#context.mode !== "owner") {
+						throw new Error("push.prepare is only permitted in owner mode.");
+					}
+					if (state.phase !== "implementation" && state.phase !== "delivered") {
+						throw new Error("Controlled branch push is only permitted during implementation or delivered phase.");
+					}
+					if (state.readiness !== "ready") {
+						throw new Error("Restore readiness before preparing a controlled branch push.");
+					}
+					if (state.pendingPush) {
+						throw new Error("A controlled branch push checkpoint already exists; reconcile it first.");
+					}
+					if (request.operation.type !== "git-push" || request.pendingPush.operationId !== request.operation.id) {
+						throw new Error("push.prepare requires a matching git-push operation and pendingPush checkpoint.");
+					}
+					if (state.operations.length >= 128) {
+						throw new Error("Run operation budget exhausted; no history was discarded.");
+					}
+					for (const op of state.operations) {
+						if (op.type === "git-push" && op.status === "prepared") {
+							op.status = "settled";
+							op.outcome = "not-applied";
+							op.failureReason = null;
+							op.receipt = { target: op.target, intentDigest: op.intentDigest, reference: "cancelled-before-dispatch" };
+						}
+					}
+					if (state.operations.some(operation => operation.id === request.operation.id || (operation.type === request.operation.type
+						&& operation.target === request.operation.target && (operation.status !== "settled"
+							|| (operation.outcome === "applied" && operation.intentDigest === request.operation.intentDigest))))) {
+						throw new Error("This operation already exists or requires reconciliation.");
+					}
+					state.operations.push({
+						...request.operation,
+						status: "prepared",
+						ownerEpoch: state.ownerEpoch,
+						configDigest: state.scopePolicyDigest,
+						inputRevision: state.inputRevision,
+						approvalDigest: state.approvedScope?.digest ?? null,
+						failureReason: null,
+						outcome: null,
+						receipt: null,
+					});
+					state.pendingPush = { ...request.pendingPush };
+					break;
+				}
+				case "push.checkpoint": {
+					if (this.#context.mode !== "owner") {
+						throw new Error("push.checkpoint is only permitted in owner mode.");
+					}
+					if (state.phase !== "implementation" && state.phase !== "delivered") {
+						throw new Error("Controlled branch push is only permitted during implementation or delivered phase.");
+					}
+					if (state.readiness !== "ready") {
+						throw new Error("Restore readiness before checkpointing a controlled branch push.");
+					}
+					if (state.pendingPush) {
+						throw new Error("A controlled branch push checkpoint already exists; reconcile it first.");
+					}
+					const targetOp = state.operations.find(op => op.id === request.pendingPush.operationId);
+					if (!targetOp || targetOp.type !== "git-push" || targetOp.status !== "prepared") {
+						throw new Error("push.checkpoint requires an owned prepared git-push operation.");
+					}
+					state.pendingPush = { ...request.pendingPush };
+					break;
+				}
+				case "push.clear": {
+					if (this.#context.mode !== "owner") {
+						throw new Error("push.clear is only permitted in owner mode.");
+					}
+					if (state.pendingPush) {
+						const pendingOp = state.operations.find(op => op.id === state.pendingPush!.operationId);
+						if (pendingOp && (pendingOp.status === "dispatched" || pendingOp.status === "unknown")) {
+							throw new Error("Cannot clear pendingPush while its git-push operation remains unsettled.");
+						}
+					}
+					state.pendingPush = null;
 					break;
 				}
 			}

@@ -1,9 +1,9 @@
-import { existsSync, realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import { isFileLockHeld } from "@oh-my-pi/pi-utils/file-lock";
 import {
 	activeKernel,
 	effectOf,
+	effectiveLinearMode,
 	isActionLockHeld,
 	READ_ONLY_SUBAGENTS,
 	resolveContainedWorktreePath,
@@ -245,12 +245,22 @@ function isAllowedMcpBashWrapper(cmd: string, rt: FlowRuntime, view: ReturnType<
 	if (ENV_ASSIGN_RE.test(head) || !STRICT_MCP_TOOL_HEAD_RE.test(head)) return false;
 	const isReadOnly = rt.host.isReadOnlyMcpTool?.(head) === true;
 	let isDeliveredLinear = false;
+	const linearPendingInDisabled = Boolean(
+		view.issue
+		&& (
+			(view.deliveryReceipt?.pendingLinearFollowUps?.length ?? 0) > 0
+			|| view.deliveryReceipt?.steps.linearState !== "settled"
+			|| view.deliveryReceipt?.steps.linearComment !== "settled"
+		),
+	);
+	const linearAllowedForDelivered = effectiveLinearMode(view.project?.config) !== "disabled" || linearPendingInDisabled;
 	if (
 		!isReadOnly
 		&& view.phase === "delivered"
 		&& !view.pendingGate
 		&& view.readiness === "ready"
 		&& Boolean(view.issue)
+		&& linearAllowedForDelivered
 		&& rt.host.hasLinearMcp?.() === true
 		&& (head === "mcp__linear_save_comment" || head === "mcp__linear_save_issue")
 	) {
@@ -384,7 +394,6 @@ function isAllowedPostDeliveryLinearCall(
 	}
 	return false;
 }
-const ALLOWED_FEATURE_PUSH_FLAGS: Record<string, true> = { "-u": true, "--set-upstream": true, "-v": true, "--verbose": true, "-q": true, "--quiet": true, "--porcelain": true, "-n": true, "--dry-run": true, "--atomic": true };
 const GH_PR_READ_ONLY_SUBCOMMANDS: Record<string, true> = { list: true, ls: true, view: true, diff: true, status: true, checks: true };
 const MUTATING_HTTP_METHODS: Record<string, true> = { POST: true, PUT: true, PATCH: true, DELETE: true };
 const BLOCKED_GIT_REMOTE_SUBCOMMANDS: Record<string, true> = { add: true, "set-url": true, rename: true, remove: true, rm: true };
@@ -435,7 +444,7 @@ const IONICE_VALUE_FLAGS: Record<string, true> = { "-c": true, "--class": true, 
 const STDBUF_VALUE_FLAGS: Record<string, true> = { "-i": true, "--input": true, "-o": true, "--output": true, "-e": true, "--error": true };
 const WATCH_VALUE_FLAGS: Record<string, true> = { "-n": true, "--interval": true, "-d": true, "--differences": true };
 const WATCH_BOOL_FLAGS: Record<string, true> = { "-b": true, "--beep": true, "-c": true, "--color": true, "-e": true, "--errexit": true, "-g": true, "--chgexit": true, "-p": true, "--precise": true, "-t": true, "--no-title": true, "-x": true, "--exec": true };
-const DELIVERED_GH_API_TARGET_RE = /(?:^|\/)(?:pulls|git\/refs|merges|merge-updates|graphql)(?:[/?#]|$)/i;
+const DELIVERED_GH_API_TARGET_RE = /(?:^|\/)(?:pulls|git\/|merges|merge-updates|contents|branches|tags|releases|graphql)(?:[/?#]|$)/i;
 const SHELL_GROUPING_HEADS: Record<string, true> = {
 	"{": true, "}": true, "(": true, ")": true,
 	if: true, then: true, elif: true, else: true, fi: true,
@@ -443,7 +452,7 @@ const SHELL_GROUPING_HEADS: Record<string, true> = {
 	for: true, case: true, in: true, esac: true,
 };
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const DANGEROUS_ENV_ASSIGN_RE = /^(?:GIT_(?:[A-Z0-9_]*(?:EDITOR|PAGER|DIFF|SSH_COMMAND|CONFIG)[A-Z0-9_]*|SSH|EXEC_PATH|TEMPLATE_DIR|ASKPASS)|SSH_ASKPASS|EDITOR|VISUAL|PAGER|BASH_ENV)=/i;
+const DANGEROUS_ENV_ASSIGN_RE = /^(?:GIT_(?:[A-Z0-9_]*(?:EDITOR|PAGER|DIFF|SSH_COMMAND|CONFIG|CREDENTIAL)[A-Z0-9_]*|SSH|EXEC_PATH|TEMPLATE_DIR|ASKPASS)|GH_(?:TOKEN|HOST|REPO|ENTERPRISE_TOKEN)|GITHUB_(?:TOKEN|ENTERPRISE_TOKEN)|SSH_ASKPASS|EDITOR|VISUAL|PAGER|BASH_ENV)=/i;
 const SAFE_GIT_EDITOR_ASSIGN_RE = /^GIT_EDITOR=(?:true|:)$/i;
 const isDangerousEnvAssign = (tok: string): boolean => DANGEROUS_ENV_ASSIGN_RE.test(tok) && !SAFE_GIT_EDITOR_ASSIGN_RE.test(tok);
 const GIT_CONFIG_VALUE_FLAGS: Record<string, true> = { "-f": true, "--file": true, "--blob": true, "--type": true };
@@ -471,82 +480,98 @@ const GH_READ_ONLY_FAMILY_SUBCOMMANDS: Record<string, Record<string, true> | und
 	cache: { list: true },
 	secret: { list: true },
 	variable: { list: true },
-	auth: { status: true, token: true },
+	auth: { status: true },
 };
-interface AllowedFeaturePushScope {
-	remote: string;
-	branch: string;
-	prBase: string;
-	worktree: string;
-	writeBaseDir: string;
-}
+const ALLOWED_GIT_SUBCOMMANDS: Record<string, true> = {
+	add: true,
+	am: true,
+	apply: true,
+	bisect: true,
+	blame: true,
+	branch: true,
+	"cat-file": true,
+	"check-attr": true,
+	"check-ignore": true,
+	"check-mailmap": true,
+	"check-ref-format": true,
+	checkout: true,
+	cherry: true,
+	"cherry-pick": true,
+	clean: true,
+	column: true,
+	commit: true,
+	"commit-tree": true,
+	"count-objects": true,
+	describe: true,
+	diff: true,
+	"diff-files": true,
+	"diff-index": true,
+	"diff-tree": true,
+	fetch: true,
+	"fmt-merge-msg": true,
+	"for-each-ref": true,
+	"format-patch": true,
+	fsck: true,
+	gc: true,
+	grep: true,
+	"hash-object": true,
+	help: true,
+	init: true,
+	"interpret-trailers": true,
+	log: true,
+	"ls-files": true,
+	"ls-remote": true,
+	"ls-tree": true,
+	merge: true,
+	"merge-base": true,
+	mktree: true,
+	mktag: true,
+	mv: true,
+	"name-rev": true,
+	notes: true,
+	"pack-refs": true,
+	prune: true,
+	pull: true,
+	"range-diff": true,
+	"read-tree": true,
+	rebase: true,
+	reflog: true,
+	repack: true,
+	replace: true,
+	rerere: true,
+	reset: true,
+	restore: true,
+	"rev-list": true,
+	"rev-parse": true,
+	revert: true,
+	rm: true,
+	shortlog: true,
+	show: true,
+	"show-ref": true,
+	"sparse-checkout": true,
+	stash: true,
+	status: true,
+	stripspace: true,
+	switch: true,
+	"symbolic-ref": true,
+	tag: true,
+	"update-index": true,
+	"update-ref": true,
+	var: true,
+	"verify-commit": true,
+	"verify-pack": true,
+	"verify-tag": true,
+	version: true,
+	whatchanged: true,
+	worktree: true,
+	"write-tree": true,
+};
+
 
 function commandBase(raw: string): string {
 	const lower = raw.toLowerCase();
-	return lower.includes("/") ? lower.slice(lower.lastIndexOf("/") + 1) : lower;
-}
-
-function hasNestedGitRepo(worktree: string, targetDir: string): boolean {
-	try {
-		const root = realpathSync(resolve(worktree));
-		let probe = realpathSync(resolve(targetDir));
-		while (probe !== root && probe !== dirname(probe)) {
-			if (existsSync(join(probe, ".git"))) return true;
-			probe = dirname(probe);
-		}
-	} catch {
-		return true;
-	}
-	return false;
-}
-
-function isAllowedSingleFeaturePushSegment(tokens: string[], allowed?: AllowedFeaturePushScope): boolean {
-	if (!allowed || !allowed.branch || !allowed.remote) return false;
-	if (allowed.branch === allowed.prBase || allowed.branch === "main" || allowed.branch === "master" || allowed.branch === "HEAD") {
-		return false;
-	}
-	if (tokens.length === 0 || commandBase(tokens[0]!) !== "git") return false;
-
-	let i = 1;
-	while (i < tokens.length) {
-		const t = tokens[i]!;
-		if (t === "-C") {
-			const dir = tokens[i + 1];
-			if (!dir) return false;
-			const contained = resolveContainedWorktreePath(allowed.worktree, dir, allowed.writeBaseDir);
-			if (!contained || hasNestedGitRepo(allowed.worktree, contained)) return false;
-			i += 2;
-			continue;
-		}
-		if (t.startsWith("-")) return false;
-		break;
-	}
-
-	const sub = tokens[i]?.toLowerCase();
-	if (sub !== "push") return false;
-
-	const positionals: string[] = [];
-	for (let j = i + 1; j < tokens.length; j += 1) {
-		const arg = tokens[j]!;
-		if (arg === "--" || arg.startsWith("-")) {
-			if (ALLOWED_FEATURE_PUSH_FLAGS[arg] !== true) return false;
-			continue;
-		}
-		positionals.push(arg);
-	}
-	if (positionals.length !== 2) return false;
-	const [remote, refspec] = positionals as [string, string];
-	if (remote !== allowed.remote) return false;
-	const branch = allowed.branch;
-	const allowedRefspecs = new Set([
-		branch,
-		`refs/heads/${branch}`,
-		`HEAD:${branch}`,
-		`HEAD:refs/heads/${branch}`,
-		`${branch}:${branch}`,
-		`${branch}:refs/heads/${branch}`,
-	]);
-	return allowedRefspecs.has(refspec);
+	const slash = lower.lastIndexOf("/");
+	return slash >= 0 ? lower.slice(slash + 1) : lower;
 }
 
 function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0, mode: "full" | "delivered" = "full"): boolean {
@@ -561,7 +586,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0, mode: 
 		const wrapper = commandBase(tokens[idx]!);
 		if (wrapper === "eval") {
 			const script = tokens.slice(idx + 1).join(" ").replace(/["'`\\]/g, "");
-			if (hintRe.test(script) || isRemoteGitOrGhCommand(script, undefined, depth + 1, mode)) return true;
+			if (hintRe.test(script) || isRemoteGitOrGhCommand(script, depth + 1, mode)) return true;
 		} else if (wrapper === "sh" || wrapper === "bash" || wrapper === "zsh" || wrapper === "dash" || wrapper === "ksh") {
 			const args = tokens.slice(idx + 1);
 			let script: string | undefined;
@@ -572,7 +597,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0, mode: 
 				if (arg.startsWith("-c") && arg.length > 2) { script = arg[2] === "=" ? arg.slice(3) : arg.slice(2); break; }
 			}
 			if (script !== undefined) {
-				if (!script || isRemoteGitOrGhCommand(script, undefined, depth + 1, mode)) return true;
+				if (!script || isRemoteGitOrGhCommand(script, depth + 1, mode)) return true;
 			} else {
 				// No -c: the wrapper runs a file, stdin, or an env assignment; keep the raw hint scan.
 				const restText = args.join(" ").replace(/["'`\\]/g, "");
@@ -582,7 +607,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0, mode: 
 		if (wrapper === "coproc") {
 			const coprocArgs = tokens.slice(idx + 1);
 			const coprocText = coprocArgs.join(" ");
-			if (hintRe.test(coprocText.replace(/["'`\\]/g, "")) || isRemoteGitOrGhCommand(coprocText, undefined, depth + 1, mode)) {
+			if (hintRe.test(coprocText.replace(/["'`\\]/g, "")) || isRemoteGitOrGhCommand(coprocText, depth + 1, mode)) {
 				return true;
 			}
 			idx += 1;
@@ -678,7 +703,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0, mode: 
 		if (wrapper === "watch") {
 			const watchArgs = tokens.slice(idx).join(" ");
 			const restText = watchArgs.replace(/["'`\\]/g, "");
-			if (hintRe.test(restText) || isRemoteGitOrGhCommand(watchArgs, undefined, depth + 1, mode)) return true;
+			if (hintRe.test(restText) || isRemoteGitOrGhCommand(watchArgs, depth + 1, mode)) return true;
 		}
 		if (wrapper === "xargs") {
 			const tailHead = commandBase(tokens[idx] ?? "");
@@ -719,6 +744,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0, mode: 
 				j += 2;
 				continue;
 			}
+			if (t === "--exec-path" || t.startsWith("--exec-path=")) return true;
 			if (t.startsWith("-")) {
 				j += 1;
 				continue;
@@ -728,6 +754,7 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0, mode: 
 			if (sub === "remote") {
 				const remoteSub = tokens.slice(j + 1).find(a => !a.startsWith("-"))?.toLowerCase() ?? "";
 				if (remoteSub && (hasDynamicToken(remoteSub) || BLOCKED_GIT_REMOTE_SUBCOMMANDS[remoteSub] === true)) return true;
+				break;
 			}
 			if (sub === "config") {
 				const cfgSlice = tokens.slice(j + 1);
@@ -751,10 +778,17 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0, mode: 
 					|| nonFlags[0] === "list"
 				);
 				if (!readOnly) {
+					if (cfgSlice.some(a => a === "--global" || a === "--system")) return true;
 					const key = (nonFlags[0] === "set" || nonFlags[0] === "unset" ? nonFlags[1] : nonFlags[0])?.toLowerCase() ?? "";
 					if (GIT_SAFE_CONFIG_KEYS[key] !== true) return true;
 				}
+				break;
 			}
+			if ((sub === "fetch" || sub === "pull" || sub === "ls-remote")
+				&& tokens.slice(j + 1).some(a => a === "--upload-pack" || a.startsWith("--upload-pack="))) {
+				return true;
+			}
+			if (ALLOWED_GIT_SUBCOMMANDS[sub] !== true) return true;
 			break;
 		}
 		return false;
@@ -872,6 +906,10 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0, mode: 
 			if (subCmd === "repo") {
 				const repoSub = pos[1] ?? "";
 				return !repoSub || hasDynamicToken(repoSub) || DELIVERED_SAFE_GH_REPO_SUBS[repoSub] !== true;
+			}
+			if (subCmd === "auth") {
+				const authSub = pos[1] ?? "";
+				return !authSub || hasDynamicToken(authSub) || authSub !== "status";
 			}
 			return false;
 		}
@@ -1049,14 +1087,14 @@ function splitShellSegmentsAndSubstitutions(raw: string): { unextractable: boole
 }
 
 /**
- * Workflow guardrail (not an OS sandbox): blocks autonomous implementation turns from running
+ * Workflow guardrail (not an OS sandbox): blocks bound sessions from running raw bash
  * remote git/gh mutations (`push`, `send-pack`, `remote` writes, executable `git -c`/`config`,
  * `gh` mutations, shell-wrapper/`xargs`/`$()`/`$var` spoofing, and piped shell sinks) while
- * keeping read-only queries, local dev commands, and single-branch feature pushes open.
+ * keeping read-only queries and local dev commands open. Arbitrary shell scripts are not OS-sandboxed;
+ * remote pushes and PR creation must go through host-controlled `feat_flow_request({ push: true })` or `/feat-flow-finish`.
  */
 function isRemoteGitOrGhCommand(
 	cmd: string,
-	allowedFeaturePush?: AllowedFeaturePushScope,
 	depth = 0,
 	mode: "full" | "delivered" = "full",
 ): boolean {
@@ -1070,9 +1108,6 @@ function isRemoteGitOrGhCommand(
 		return REMOTE_MUTATION_HINT_RE.test(cmd)
 			|| split.unquotedBacktick
 			|| /\b(?:git\b[^;&|\n]*(?:push|send-pack|remote|config|\$)|gh\b)/i.test(cmd);
-	}
-	if (mode === "full" && depth === 0 && split.segments.length === 1 && isAllowedSingleFeaturePushSegment(split.segments[0]!.tokens, allowedFeaturePush)) {
-		return false;
 	}
 	for (const seg of split.segments) {
 		if (seg.pipedFromPrev) {
@@ -1090,7 +1125,7 @@ function isRemoteGitOrGhCommand(
 		if (segmentHasDisallowedGitOrGhMutation(seg.tokens, depth, mode)) return true;
 	}
 	for (const sub of split.substitutions) {
-		if (isRemoteGitOrGhCommand(sub, undefined, depth + 1, mode)) return true;
+		if (isRemoteGitOrGhCommand(sub, depth + 1, mode)) return true;
 	}
 	return false;
 }
@@ -1143,8 +1178,8 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			}
 			if (call.toolName === "bash") {
 				const cmd = typeof call.input?.command === "string" ? call.input.command : "";
-				if (cmd && isRemoteGitOrGhCommand(cmd, undefined, 0, "delivered")) {
-					return { allow: false, reason: "delivered-remote-confirm-required", runId: "", revision: null, ownerEpoch: null };
+				if (cmd && isRemoteGitOrGhCommand(cmd, 0, "delivered")) {
+					return { allow: false, reason: "delivered-remote-mutation-blocked", runId: "", revision: null, ownerEpoch: null };
 				}
 			}
 			return { allow: true, reason: "subagent-post-delivery", runId: "", revision: null, ownerEpoch: null };
@@ -1160,8 +1195,20 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		if (live?.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
 		const usage = rt.host.contextUsage?.();
 		const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
-		if (hasValidUsage && usage!.percent >= 75 && call.input?.readyForDelivery !== undefined && call.input?.readyForDelivery !== null) {
-			return rt.deny("context-hard-cutoff-checkpoint-required");
+		if (hasValidUsage && usage!.percent >= 75) {
+			if (call.input?.readyForDelivery !== undefined && call.input?.readyForDelivery !== null) {
+				return rt.deny("context-hard-cutoff-checkpoint-required");
+			}
+			if (call.input?.push !== undefined && call.input?.push !== null) {
+				return rt.deny("context-hard-cutoff-checkpoint-required");
+			}
+			const protoInput = call.input?.prototype;
+			if (protoInput !== undefined && protoInput !== null && typeof protoInput === "object") {
+				const protoAction = "action" in protoInput ? protoInput.action : undefined;
+				if (protoAction !== "stop" && protoAction !== "status") {
+					return rt.deny("context-hard-cutoff-checkpoint-required");
+				}
+			}
 		}
 	}
 	if (effect === "read") {
@@ -1185,10 +1232,10 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			}
 			if (call.toolName === "bash") {
 				const cmd = typeof call.input?.command === "string" ? call.input.command : "";
-				if (cmd && isRemoteGitOrGhCommand(cmd, undefined, 0, "delivered")) {
+				if (cmd && isRemoteGitOrGhCommand(cmd, 0, "delivered")) {
 					return {
 						allow: false,
-						reason: "delivered-remote-confirm-required",
+						reason: "delivered-remote-mutation-blocked",
 						runId: initialView.runId,
 						revision: initialView.revision,
 						ownerEpoch: initialView.ownerEpoch,
@@ -1222,10 +1269,10 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		}
 		if (call.toolName === "bash") {
 			const cmd = typeof call.input?.command === "string" ? call.input.command : "";
-			if (cmd && isRemoteGitOrGhCommand(cmd, undefined, 0, "delivered")) {
+			if (cmd && isRemoteGitOrGhCommand(cmd, 0, "delivered")) {
 				return {
 					allow: false,
-					reason: "delivered-remote-confirm-required",
+					reason: "delivered-remote-mutation-blocked",
 					runId: initialView.runId,
 					revision: initialView.revision,
 					ownerEpoch: initialView.ownerEpoch,
@@ -1251,6 +1298,7 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			mcpView.phase === "implementation"
 			&& mcpView.readiness === "ready"
 			&& !mcpView.pendingGate
+			&& effectiveLinearMode(mcpView.project?.config) !== "disabled"
 			&& mcpView.issue
 			&& call.toolName === "mcp__linear_save_comment"
 			&& isAllowedPostDeliveryLinearCall(call.toolName, call.input, mcpView.issue, mcpView.issueId)
@@ -1281,16 +1329,8 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	}
 	if (call.toolName === "bash") {
 		const cmd = typeof call.input?.command === "string" ? call.input.command : "";
-		if (view.phase === "implementation" && cmd) {
-			const writeBaseDir = effectiveWriteBaseDir(rt, view.worktree, view.workSubdir);
-			const allowedPush: AllowedFeaturePushScope = {
-				remote: view.git.remote,
-				branch: view.branch,
-				prBase: view.git.prBase,
-				worktree: view.worktree,
-				writeBaseDir,
-			};
-			if (isRemoteGitOrGhCommand(cmd, allowedPush)) return rt.deny("workflow-guard");
+		if (view.phase === "implementation" && cmd && isRemoteGitOrGhCommand(cmd)) {
+			return rt.deny("workflow-guard");
 		}
 	}
 	// Validate EVERY target path across path/file_path/paths[]/edit patch headers; resolve relative paths from session cwd (monorepo workSubdir) within worktree containment.

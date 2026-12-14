@@ -72,4 +72,43 @@ export function grillFromConversation(answers: BoundaryDecision[], facts: string
 	return { decided: answers, open: openBoundaries(answers, facts) };
 }
 
+/** Merge incoming boundary answers onto existing ones by category, retaining prior answers for omitted categories. */
+export function mergeBoundaryDecisions(
+	existing: readonly BoundaryDecision[],
+	incoming: readonly BoundaryDecision[],
+): GrillResult {
+	const validatedIncoming = grillFromConversation([...incoming], []);
+	const byCategory = new Map<BoundaryCategory, BoundaryDecision>();
+	for (const item of existing) {
+		if (!BOUNDARY_CATEGORIES.includes(item.category) || !item.answer.trim()) continue;
+		byCategory.set(item.category, { category: item.category, answer: item.answer });
+	}
+	for (const item of validatedIncoming.decided) {
+		byCategory.set(item.category, item);
+	}
+	const decided = BOUNDARY_CATEGORIES
+		.map(category => byCategory.get(category))
+		.filter((item): item is BoundaryDecision => item !== undefined);
+	return { decided, open: openBoundaries(decided, []) };
+}
+
+/** Fill ONLY missing boundary categories with labeled defaults, preserving all user/PRD decisions verbatim. */
+export function fillMissingBoundaries(
+	existing: readonly BoundaryDecision[],
+	defaults: Readonly<Record<BoundaryCategory, string>>,
+): GrillResult {
+	const byCategory = new Map<BoundaryCategory, BoundaryDecision>();
+	for (const item of existing) {
+		if (!BOUNDARY_CATEGORIES.includes(item.category) || !item.answer.trim()) continue;
+		byCategory.set(item.category, { category: item.category, answer: item.answer });
+	}
+	for (const category of BOUNDARY_CATEGORIES) {
+		if (!byCategory.has(category)) {
+			byCategory.set(category, { category, answer: defaults[category] });
+		}
+	}
+	const decided = BOUNDARY_CATEGORIES.map(category => byCategory.get(category)!);
+	return { decided, open: [] };
+}
+
 

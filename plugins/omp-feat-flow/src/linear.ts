@@ -47,7 +47,7 @@ export async function resolveLinearKey(): Promise<string | null> {
 	if (process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN === "1") return null;
 	if (process.platform !== "darwin") return null;
 	try {
-		const child = Bun.spawn(["security", "find-generic-password", "-s", "omp-linear-api-key", "-w"], { stdout: "pipe", stderr: "pipe" });
+		const child = Bun.spawn(["security", "find-generic-password", "-s", "omp-linear-api-key", "-w"], { stdout: "pipe", stderr: "pipe", env: { ...process.env } });
 		const [stdout, , code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
 		return code === 0 && stdout.trim() ? stdout.trim() : null;
 	} catch {
@@ -124,8 +124,13 @@ export function upsertBugControllerMetadata(
 	}
 	return `${nextLines.join(eol)}${eol}`;
 }
-export function linearClient(key: string): LinearClient {
+export interface LinearClientOptions {
+	routingMetadata?: boolean | undefined;
+}
+
+export function linearClient(key: string, options?: LinearClientOptions): LinearClient {
 	const authKey = key.trim();
+	const writeRoutingMetadata = options?.routingMetadata ?? true;
 	const call = async (query: string, variables: Record<string, unknown> = {}): Promise<Record<string, unknown>> => {
 		const response = await fetch("https://api.linear.app/graphql", {
 			method: "POST",
@@ -208,18 +213,23 @@ export function linearClient(key: string): LinearClient {
 		async updateIssue(identifier, change) {
 			const issue = await read(identifier);
 			if (!issue) throw new Error(`${identifier} is not readable`);
-			const stateId = change.state !== undefined
-				? issue.teamStates.find(state => state.name === change.state)?.id
+			const alreadyMarked = hasDeliveryMarker(issue.description, change.marker)
+				|| issue.comments.some(body => hasDeliveryMarker(body, change.marker));
+			const requestedState = change.state?.trim() || undefined;
+			const stateId = requestedState !== undefined
+				? issue.teamStates.find(state => state.name === requestedState)?.id
 				: undefined;
-			if (change.state !== undefined && !stateId) throw new Error(`the issue team has no state named ${change.state}`);
-			const nextDescription = upsertBugControllerMetadata(issue.description, {
-				devBranch: change.branch,
-				prUrl: change.prUrl,
-				isFollowUp: change.isFollowUp,
-				originalBranch: change.originalBranch,
-				originalPrUrl: change.originalPrUrl,
-			});
-			const needsState = Boolean(stateId && issue.state !== change.state);
+			if (requestedState !== undefined && !stateId) throw new Error(`the issue team has no state named ${requestedState}`);
+			const nextDescription = writeRoutingMetadata
+				? upsertBugControllerMetadata(issue.description, {
+					devBranch: change.branch,
+					prUrl: change.prUrl,
+					isFollowUp: change.isFollowUp,
+					originalBranch: change.originalBranch,
+					originalPrUrl: change.originalPrUrl,
+				})
+				: issue.description;
+			const needsState = Boolean(stateId && !alreadyMarked && issue.state !== requestedState);
 			const needsDescription = nextDescription !== issue.description;
 			if (needsState || needsDescription) {
 				const updateInput: Record<string, unknown> = {
@@ -236,14 +246,20 @@ export function linearClient(key: string): LinearClient {
 			const alreadyCommented = issue.comments.some(body => hasDeliveryMarker(body, change.marker));
 			if (!alreadyCommented) {
 				const prSuffix = change.prUrl ? ` · PR: ${change.prUrl}` : "";
+				const commentReason = requestedState && !alreadyMarked
+					? `moved to **${requestedState}**`
+					: change.isFollowUp
+						? "follow-up PR recorded"
+						: "delivery recorded; state unchanged";
 				const commentRes = await call(
 					`mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`,
-					{ input: { issueId: issue.id, body: `Delivered via \`${change.marker}\` (${change.state ? `moved to **${change.state}**` : "follow-up PR recorded"}${prSuffix}).` } },
+					{ input: { issueId: issue.id, body: `Delivered via \`${change.marker}\` (${commentReason}${prSuffix}).` } },
 				) as { commentCreate?: { success?: boolean } };
 				if (!commentRes.commentCreate?.success) throw new Error(`Linear commentCreate did not succeed for ${identifier}`);
 			}
 		},
 		async reconcileMetadata(identifier, input) {
+			if (!writeRoutingMetadata) return;
 			const issue = await read(identifier);
 			if (!issue) throw new Error(`${identifier} is not readable`);
 			const nextDescription = upsertBugControllerMetadata(issue.description, {

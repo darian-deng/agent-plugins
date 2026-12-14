@@ -1,6 +1,9 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
 import type { RunView } from "../../src/run";
-import { buildRecoveryBrief, buildStagePrompt, buildStageWidget } from "../../src/steering";
+import { buildPostDeliveryWakePrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget } from "../../src/steering";
 import { displayWidth } from "../../src/tech-design";
 
 function baseView(overrides: Partial<RunView> = {}): RunView {
@@ -120,6 +123,22 @@ test("buildStageWidget renders 2-line above-editor guidance across all stages wi
 	expect(implWidget.lines[1]).not.toContain("第 2/2 步");
 	expect(displayWidth(implWidget.lines[1])).toBeLessThanOrEqual(78);
 
+	const idWidget = buildStageWidget(baseView({ githubIdentity: { host: "github.com", login: "darian-deng" } }), undefined);
+	expect(idWidget.lines[0]).toContain("gh:darian-deng");
+
+	const pushUnknownWidget = buildStageWidget(baseView({
+		readiness: "blocked",
+		waitingReason: "operation-result-unknown",
+		pendingPush: {
+			operationId: "push-1",
+			remote: "origin",
+			branch: "feat/desk-805",
+			targetHead: "1".repeat(40),
+			expectedRemoteTip: null,
+			repository: "acme/app",
+		},
+	}), undefined);
+	expect(pushUnknownWidget.lines[1]).toContain("推送结果未知");
 	const partialWidget = buildStageWidget(baseView({
 		plan: {
 			activities: [],
@@ -240,6 +259,23 @@ test("buildRecoveryBrief includes decided boundaries, approved scope, slice prog
 	expect(brief).toContain("/packs/m/tdd/SKILL.md");
 	expect(brief).not.toContain("Mid-Checkpoint:");
 
+	const idBrief = buildRecoveryBrief(
+		baseView({
+			githubIdentity: { host: "github.com", login: "darian-deng" },
+			pendingPush: {
+				operationId: "push-1",
+				remote: "origin",
+				branch: "feat/desk-805",
+				targetHead: "1".repeat(40),
+				expectedRemoteTip: null,
+				repository: "acme/app",
+			},
+		}),
+		{ head: "1111111", logOneline: [], dirtyFiles: [] },
+		null,
+	);
+	expect(idBrief).toContain("GitHub Identity: darian-deng@github.com");
+	expect(idBrief).toContain("Pending Push: feat/desk-805 -> 111111111111");
 	const activeCkBrief = buildRecoveryBrief(
 		baseView({
 			midCheckpointAfterSliceId: "s1",
@@ -331,6 +367,7 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 
 	const implPrompt = buildStagePrompt(baseView(), undefined, "/packs/m");
 	expect(implPrompt).toContain("need NO `amendPlan` or approval command");
+	expect(implPrompt).toContain("feat_flow_request({ push: true })");
 	const allDoneImplPrompt = buildStagePrompt(baseView({
 		plan: {
 			activities: [],
@@ -404,6 +441,7 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	expect(deliveredPrompt).not.toContain("Architecture maintenance");
 	expect(deliveredPrompt).not.toContain("/feat-flow-finish close");
 	expect(deliveredPrompt).toContain("MERGED");
+	expect(deliveredPrompt).toContain("feat_flow_request({ push: true })");
 	expect(buildStageWidget(baseView({ phase: "delivered" }), undefined).lines[1]).not.toContain("/feat-flow-finish close");
 	const deliveredHighCtxPrompt = buildStagePrompt(baseView({ phase: "delivered", issue: "DESK-1328" }), { tokens: 80_000, contextWindow: 100_000, percent: 80 }, "/packs/m");
 	expect(deliveredHighCtxPrompt).toContain("[feat-flow · Delivered ·");
@@ -434,4 +472,148 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	expect(followUpDeliveredPrompt).toContain("still pending");
 	expect(followUpDeliveredPrompt).toContain("if missing");
 	expect(followUpDeliveredPrompt).toContain("linearAck");
+});
+
+test("steering guards input-maturity by pack presence, shows prototype blocking, and adapts post-delivery prompts by mode and routingMetadata", async () => {
+	const packRoot = mkdtempSync(join(tmpdir(), "omp-ff-pack-"));
+	try {
+		const oldPack = join(packRoot, "old");
+		mkdirSync(join(oldPack, "grilling"), { recursive: true });
+		writeFileSync(join(oldPack, "grilling", "SKILL.md"), "# grilling");
+		const oldAlign = buildStagePrompt(baseView({ phase: "alignment", approvedScope: null, grilling: { decided: [], open: ["goals"] } }), undefined, oldPack);
+		expect(oldAlign).not.toContain("input-maturity");
+
+		const newPack = join(packRoot, "new");
+		mkdirSync(join(newPack, "input-maturity"), { recursive: true });
+		writeFileSync(join(newPack, "input-maturity", "SKILL.md"), "# input-maturity");
+		const newAlign = buildStagePrompt(baseView({ phase: "alignment", approvedScope: null, grilling: { decided: [], open: ["goals"] } }), undefined, newPack);
+		expect(newAlign).toContain("input-maturity/SKILL.md");
+	} finally {
+		rmSync(packRoot, { recursive: true, force: true });
+	}
+
+	const protoBlockedGatePrompt = buildStagePrompt(baseView({
+		phase: "alignment",
+		approvedScope: null,
+		pendingGate: { kind: "plan-approval", candidateDigest: "c".repeat(64), afterSliceId: null, summary: "p" },
+		prototype: { status: "active", hasProcess: false, pid: null, command: null, snapshotDigest: null, selectionDigest: null, selectedId: null, summary: null },
+	}), undefined, null);
+	expect(protoBlockedGatePrompt).toContain("Blocked by Prototype (active)");
+	expect(protoBlockedGatePrompt).toContain("complete");
+	expect(buildStageWidget(baseView({
+		phase: "alignment",
+		approvedScope: null,
+		prototype: { status: "unknown", hasProcess: false, pid: 123, command: "node dev", snapshotDigest: null, selectionDigest: null, selectedId: null, summary: null },
+	}), undefined).lines[1]).toContain("未知");
+
+	// GitHub-only (disabled with stale issue + settled steps): no Linear/bug-controller instructions.
+	const ghOnlyView = baseView({
+		phase: "delivered",
+		issue: "DESK-999",
+		project: {
+			revision: 1,
+			policyDigest: "0".repeat(64),
+			legacyV1: false,
+			config: { schemaVersion: 2, revision: 1, git: { prBase: "main", remote: "origin" }, github: { repository: "me/repo" }, linear: { mode: "disabled" } },
+		},
+		deliveryReceipt: {
+			expectedRemoteTip: null,
+			targetHead: "a".repeat(40),
+			repository: "me/repo",
+			branch: "feat/x",
+			prBase: "main",
+			pr: { number: 7, url: "https://github.com/me/repo/pull/7" },
+			steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled" },
+		},
+	});
+	const ghOnlyWake = buildPostDeliveryWakePrompt(ghOnlyView);
+	expect(ghOnlyWake.needsLinear).toBe(false);
+	expect(ghOnlyWake.prompt).not.toContain("linearAck");
+	expect(ghOnlyWake.prompt).not.toContain("Dev Branch:");
+	expect(ghOnlyWake.prompt).not.toContain("Feature PR:");
+	const ghOnlyDeliveredPrompt = buildStagePrompt(ghOnlyView, undefined, null);
+	expect(ghOnlyDeliveredPrompt).toContain("Linear: disabled (GitHub-only).");
+	expect(ghOnlyDeliveredPrompt).not.toContain("Integration PRs:");
+
+	// Genuine unsettled Linear work in disabled mode IS preserved (never fake settled).
+	const genuineUnsettledDisabled = baseView({
+		...ghOnlyView,
+		deliveryReceipt: {
+			...ghOnlyView.deliveryReceipt!,
+			steps: { push: "settled", pr: "settled", linearState: "not-started", linearComment: "not-started" },
+		},
+	});
+	const unsettledWake = buildPostDeliveryWakePrompt(genuineUnsettledDisabled);
+	expect(unsettledWake.needsLinear).toBe(true);
+	expect(unsettledWake.prompt).toContain("linearAck");
+
+	// routingMetadata: false emits Linear status/comment + linearAck WITHOUT bug-controller metadata lines.
+	const noRoutingView = baseView({
+		phase: "delivered",
+		issue: "DESK-500",
+		project: {
+			revision: 1,
+			policyDigest: "0".repeat(64),
+			legacyV1: false,
+			config: {
+				schemaVersion: 2,
+				revision: 1,
+				git: { prBase: "main", remote: "origin" },
+				github: { repository: "acme/app" },
+				linear: { mode: "required", routingMetadata: false },
+			},
+		},
+		deliveryReceipt: {
+			expectedRemoteTip: null,
+			targetHead: "a".repeat(40),
+			repository: "acme/app",
+			branch: "feat/x",
+			prBase: "main",
+			pr: { number: 12, url: "https://github.com/acme/app/pull/12" },
+			steps: { push: "settled", pr: "settled", linearState: "not-started", linearComment: "not-started" },
+		},
+	});
+	const noRoutingWake = buildPostDeliveryWakePrompt(noRoutingView);
+	expect(noRoutingWake.needsLinear).toBe(true);
+	expect(noRoutingWake.prompt).toContain("linearAck");
+	expect(noRoutingWake.prompt).not.toContain("Dev Branch:");
+	expect(noRoutingWake.prompt).not.toContain("Feature PR:");
+	expect(noRoutingWake.prompt).not.toContain("Integration PRs:");
+	expect(noRoutingWake.prompt).not.toContain("bug-controller");
+	const noRoutingStagePrompt = buildStagePrompt(noRoutingView, undefined, null);
+	expect(noRoutingStagePrompt).not.toContain("Dev Branch:");
+	expect(noRoutingStagePrompt).not.toContain("Integration PRs:");
+	expect(noRoutingStagePrompt).toContain("linearAck");
+
+	const optionalMissingCredView = baseView({
+		phase: "delivered",
+		issue: "DESK-600",
+		project: {
+			revision: 1,
+			policyDigest: "0".repeat(64),
+			legacyV1: false,
+			config: {
+				schemaVersion: 2,
+				revision: 1,
+				git: { prBase: "main", remote: "origin" },
+				github: { repository: "acme/app" },
+				linear: { mode: "optional", routingMetadata: false },
+			},
+		},
+		deliveryReceipt: {
+			expectedRemoteTip: null,
+			targetHead: "a".repeat(40),
+			repository: "acme/app",
+			branch: "feat/x",
+			prBase: "main",
+			pr: { number: 15, url: "https://github.com/acme/app/pull/15" },
+			steps: { push: "settled", pr: "settled", linearState: "not-started", linearComment: "not-started" },
+		},
+	});
+	const optionalWake = buildPostDeliveryWakePrompt(optionalMissingCredView);
+	expect(optionalWake.prompt).toContain("若已连接 Linear MCP");
+	expect(optionalWake.prompt).toContain("请勿伪造成功或调用 linearAck");
+	const optionalPrompt = buildStagePrompt(optionalMissingCredView, undefined, null);
+	expect(optionalPrompt).toContain("If Linear MCP is connected");
+	expect(optionalPrompt).toContain("instead of calling `linearAck`");
 });

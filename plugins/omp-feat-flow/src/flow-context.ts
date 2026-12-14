@@ -5,6 +5,7 @@ import { isFileLockHeld, tryAcquireFileLock, type FileLockHandle } from "@oh-my-
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ContextUsage, ModelRegistry } from "@oh-my-pi/pi-coding-agent";
 import {
+	readProject,
 	readUserConfigSafe,
 	type ProjectConfigV2,
 	type RoleEffort,
@@ -12,6 +13,15 @@ import {
 } from "./config";
 import type { DeliveryPorts } from "./delivery";
 import { inspectRepository, type PreparedWorktree, type RepositoryLocation } from "./git";
+import {
+	inspectGitRemoteTarget,
+	listGithubAccounts,
+	resolveGhHost,
+	runGitCommand,
+	verifyGithubIdentity,
+	type GithubIdentity,
+	type RemoteTargetSummary,
+} from "./github-auth";
 import type { HelperSdk } from "./helpers";
 import {
 	materializeMethodPack,
@@ -20,6 +30,7 @@ import {
 } from "./methods";
 import type { AvailableModelChoice, OnboardingUI } from "./onboarding";
 import type { AlignmentDocument, RequirementProfile } from "./profile";
+import type { PrototypeReference } from "./prototype";
 import {
 	locateParentContext,
 	locateRun,
@@ -145,7 +156,7 @@ export interface FlowController {
 	recordToolOutcome(toolCallId: string, toolName: string, input: Record<string, unknown> | undefined, isError: boolean, details?: unknown): void;
 	reconcileAsyncJobs(snapshot?: AsyncJobSnapshotLike | null): void;
 	onContextSample(): Promise<{ latched: boolean; mode?: "finalizing_slice" | "wrap_up"; advisory?: string }>;
-	request(intent: FlowRequestIntent, requestId: string): Promise<RunOutcome & { advisory?: string | null }>;
+	request(intent: FlowRequestIntent, requestId: string): Promise<RunOutcome & { advisory?: string | null; prototypeReference?: PrototypeReference | null }>;
 	decideGate(options?: { tokenId?: string; silentAuto?: boolean }): Promise<boolean>;
 	stagePrompt(): string | null;
 	recoveryBrief(consumeTurnFlag?: boolean): Promise<string | null>;
@@ -196,6 +207,16 @@ export function recoveryReceipt(projection: RecoveryProjection): string {
 	if (projection.unknownOperations > 0) facts.push(`${projection.unknownOperations} effect(s) of unknown outcome`);
 	if (projection.openBoundaries.length > 0) facts.push(`open boundaries: ${projection.openBoundaries.join(", ")}`);
 	if (projection.planSlices > 0) facts.push(`${projection.planSlices} planned slice(s)`);
+	if (projection.view?.githubIdentity) {
+		facts.push(`github ${projection.view.githubIdentity.login}@${projection.view.githubIdentity.host}`);
+	} else if (projection.view?.project?.config.github?.repository) {
+		facts.push("github unbound");
+	}
+	if (projection.view?.prototype) {
+		const p = projection.view.prototype;
+		const refPart = p.selectedId && p.snapshotDigest ? ` (${p.selectedId} @ ${p.snapshotDigest.slice(0, 12)})` : "";
+		facts.push(`prototype ${p.status}${p.hasProcess ? " [process]" : ""}${refPart}`);
+	}
 	return facts.join("; ");
 }
 
@@ -276,6 +297,7 @@ export interface FlowRuntime {
 	unavailable: string | null;
 	disposed: boolean;
 	lifecycleEpoch: number;
+	prototypeEpoch: number;
 	needsRecoveryBrief: boolean;
 	activeWriteToolsInFlight: Set<string>;
 	activeAsyncWriteJobs: Set<string>;
@@ -285,11 +307,16 @@ export interface FlowRuntime {
 	wrapUpPersist: Promise<void> | null;
 	backgroundColdRead: { digest: string; promise: Promise<ColdReadProof> } | null;
 	gateInFlight: Promise<boolean> | null;
+	prototypeInFlight: Promise<unknown> | null;
 	isMainAgent(): boolean;
 	deny(reason: string): Admission;
 	roleModelAndEffort(role: "scout" | "coldReader" | "reviewer"): { model?: Model; thinkingLevel?: RoleEffort; modelRegistry?: ModelRegistry };
 	gitHead(worktree: string): string;
-	gitText(worktree: string, command: string[]): Promise<string>;
+	gitText(
+		worktree: string,
+		command: string[],
+		options?: { identity?: GithubIdentity | null; repository?: string; host?: string; remote?: string },
+	): Promise<string>;
 	ensurePack(commonDir: string, expectedMethodDigest?: string | null): Promise<MaterializedMethodPack | null>;
 	ensureLoaded(): Promise<void> | null;
 	checkSubagentWorkspace(): Promise<void>;
@@ -319,6 +346,7 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 		unavailable: null,
 		disposed: false,
 		lifecycleEpoch: 0,
+		prototypeEpoch: 0,
 		needsRecoveryBrief: false,
 		activeWriteToolsInFlight: new Set<string>(),
 		activeAsyncWriteJobs: new Set<string>(),
@@ -328,6 +356,7 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 		wrapUpPersist: null,
 		backgroundColdRead: null,
 		gateInFlight: null,
+		prototypeInFlight: null,
 		isMainAgent: () => (host.agentKind ? host.agentKind() === "main" : true),
 
 		deny: (reason: string): Admission => ({
@@ -362,19 +391,25 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 			return result.stdout.toString().trim();
 		},
 
-		gitText: async (worktree: string, command: string[]): Promise<string> => {
-			const result = Bun.spawn(["git", "-C", worktree, "--no-optional-locks", "-c", "core.fsmonitor=false", ...command], {
-				stdout: "pipe",
-				stderr: "pipe",
-				env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+		gitText: async (
+			worktree: string,
+			command: string[],
+			options?: { identity?: GithubIdentity | null; repository?: string; host?: string; remote?: string },
+		): Promise<string> => {
+			const view = activeKernel(rt)?.inspect();
+			const proj = view?.project?.config ?? (view ? readProject(view.commonDir)?.config : undefined);
+			const isNetwork = command[0] === "fetch" || command[0] === "ls-remote" || command[0] === "push";
+			const args = isNetwork ? command : ["--no-optional-locks", "-c", "core.fsmonitor=false", ...command];
+			const res = await runGitCommand(worktree, args, {
+				identity: options?.identity !== undefined ? options.identity : (view?.githubIdentity ?? null),
+				repository: options?.repository ?? proj?.github?.repository,
+				host: options?.host ?? proj?.github?.host,
+				remote: options?.remote ?? view?.git.remote,
 			});
-			const [stdout, , code] = await Promise.all([
-				new Response(result.stdout).text(),
-				new Response(result.stderr).text(),
-				result.exited,
-			]);
-			if (code !== 0) throw new Error(`git ${command[0]} failed in ${worktree}`);
-			return stdout;
+			if (res.code !== 0) {
+				throw new Error(res.stderr.trim() || `git ${command[0]} failed in ${worktree}`);
+			}
+			return res.stdout;
 		},
 
 		ensurePack: async (commonDir: string, expectedMethodDigest?: string | null): Promise<MaterializedMethodPack | null> => {
@@ -537,10 +572,12 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 					return rebuilt;
 				}
 				if (parsed.meta.projectionVersion === undefined) {
-					const legacyV1 = buildAlignmentReadModel(parsed.doc, parsed.profile, { ...parsed.meta, projectionVersion: 1 });
-					if (matchesExpected(legacyV1.digest)) {
-						rt.cachedReadModels.set(cand.digest, legacyV1);
-						return legacyV1;
+					for (const legacyVersion of [1, 2] as const) {
+						const legacy = buildAlignmentReadModel(parsed.doc, parsed.profile, { ...parsed.meta, projectionVersion: legacyVersion });
+						if (matchesExpected(legacy.digest)) {
+							rt.cachedReadModels.set(cand.digest, legacy);
+							return legacy;
+						}
 					}
 				}
 				return undefined;
@@ -649,4 +686,115 @@ export async function withDeliveryOrSyncLock<T>(
 		if (lockPromise && rt.deliveryOrSyncInFlight === lockPromise) rt.deliveryOrSyncInFlight = null;
 		if (lockPromise) releaseLock();
 	}
+}
+
+export async function ensureGithubIdentity(
+	rt: FlowRuntime,
+	options: { access: "read" | "write"; requireForGithubApi?: boolean },
+): Promise<GithubIdentity | null> {
+	if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
+	const kernel = rt.live.kernel;
+	const view = kernel.inspect();
+	if (view.githubIdentity) {
+		return { host: view.githubIdentity.host, login: view.githubIdentity.login };
+	}
+
+	const remoteSummary: RemoteTargetSummary = await inspectGitRemoteTarget(view.worktree, view.git.remote);
+	if (remoteSummary.kind === "local" && (!options.requireForGithubApi || Boolean(rt.host.deliveryPorts))) {
+		return null;
+	}
+
+	if (kernel.mode !== "owner") {
+		throw new Error(
+			`Legacy run ${view.runId} has no pinned GitHub identity; run /feat-flow-start in the owner session first to verify and bind a GitHub account.`,
+		);
+	}
+
+	const proj = view.project?.config ?? readProject(view.commonDir)?.config;
+	const repository = remoteSummary.kind === "remote"
+		? remoteSummary.repository
+		: (view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "");
+	if (
+		remoteSummary.kind === "remote"
+		&& proj?.github?.repository
+		&& proj.github.repository.toLowerCase() !== remoteSummary.repository.toLowerCase()
+	) {
+		throw new Error(
+			`Remote '${view.git.remote}' repository '${remoteSummary.repository}' does not match project repository '${proj.github.repository}'.`,
+		);
+	}
+	if (!repository) {
+		throw new Error("GitHub repository is not configured for this run; run /feat-flow-start config project.");
+	}
+
+	const canonicalHost = remoteSummary.kind === "remote"
+		? remoteSummary.host
+		: await resolveGhHost(proj?.github?.host);
+	if (remoteSummary.kind === "remote" && proj?.github?.host) {
+		const configuredHost = await resolveGhHost(proj.github.host);
+		if (configuredHost !== remoteSummary.host) {
+			throw new Error(
+				`Remote '${view.git.remote}' host '${remoteSummary.host}' does not match configured host '${configuredHost}'.`,
+			);
+		}
+	}
+
+	const ui = defaultUiFromHost(rt.host);
+	if (!ui.hasUI) {
+		throw new Error(
+			`Legacy run ${view.runId} has no pinned GitHub identity for ${repository} (${canonicalHost}); run /feat-flow-start interactively as owner to select and bind one.`,
+		);
+	}
+
+	const accounts = await listGithubAccounts(canonicalHost);
+	if (accounts.length === 0) {
+		throw new Error(`No registered gh accounts found for ${canonicalHost}. Run gh auth login -h ${canonicalHost} first.`);
+	}
+
+	const recommended = proj?.github?.account;
+	const orderedAccounts = recommended
+		? [
+			...accounts.filter(a => a.login.toLowerCase() === recommended.toLowerCase()),
+			...accounts.filter(a => a.login.toLowerCase() !== recommended.toLowerCase()),
+		]
+		: accounts;
+	let selectedLogin: string;
+	if (orderedAccounts.length === 1) {
+		selectedLogin = orderedAccounts[0]!.login;
+	} else {
+		const picked = await ui.select(
+			`选择绑定到此 run (${view.runId} · ${repository} @ ${canonicalHost}) 的 GitHub 账号`,
+			orderedAccounts.map(a => a.login),
+		);
+		if (!picked) throw new Error("Cancelled: GitHub identity selection was cancelled.");
+		selectedLogin = picked;
+	}
+
+	const candidateIdentity: GithubIdentity = { host: canonicalHost, login: selectedLogin };
+	await verifyGithubIdentity(candidateIdentity, repository, "write");
+
+	const confirmed = await ui.confirm(
+		"确认绑定 GitHub 执行账号",
+		`将为 run ${view.runId} 永久绑定以下 GitHub 账号（绑定后不可更改）：\n`
+		+ `账号：${selectedLogin}\n`
+		+ `Host：${canonicalHost}\n`
+		+ `仓库：${repository}\n`
+		+ `权限：GitHub API write permission verified（仅校验写入权限，未执行 git push）`,
+	);
+	if (!confirmed) throw new Error("Cancelled: GitHub identity binding was not confirmed.");
+
+	const latest = kernel.inspect();
+	if (latest.githubIdentity) {
+		return { host: latest.githubIdentity.host, login: latest.githubIdentity.login };
+	}
+	await kernel.apply({
+		kind: "githubIdentity.bind",
+		source: "native-ui",
+		runId: latest.runId,
+		expectedRevision: latest.revision,
+		ownerEpoch: latest.ownerEpoch,
+		githubIdentity: candidateIdentity,
+	}, rt.live.binding);
+	rt.host.notify(`已为 run ${latest.runId} 绑定 GitHub 账号 ${selectedLogin} @ ${canonicalHost}。`);
+	return { host: candidateIdentity.host, login: candidateIdentity.login };
 }
