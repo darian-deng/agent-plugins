@@ -390,7 +390,7 @@ test("implementation enforces bash workflow guard, FINALIZING_SLICE wrap-up, hos
 	expect(flow.beforeTool({ toolCallId: "w-after-clear", toolName: "write" }).allow).toBe(true);
 });
 
-test("omitted linear section defaults consistently to required at Plan Gate and failed background cold-read does not crash", async () => {
+test("omitted linear section defaults consistently to required at Plan Gate while background advisory cold-read persists non-blocking verdicts and never swallows failures", async () => {
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
 	await git(fixture.seed, ["push", "origin", "main:staging"]);
@@ -404,7 +404,8 @@ test("omitted linear section defaults consistently to required at Plan Gate and 
 	}, 0);
 
 	let coldJson = "PROSE NOT JSON";
-	const progress: Array<string | null> = [];
+	let advisoryNotified = Promise.withResolvers<void>();
+	const notices: string[] = [];
 	const launcher = createFlow(makeHost(fixture.source));
 	flows.push(launcher);
 	await launcher.lifecycle({ type: "session_start" });
@@ -412,7 +413,10 @@ test("omitted linear section defaults consistently to required at Plan Gate and 
 	const wt = join(fixture.source, "..", "wts", "omitted-linear");
 
 	const flow = createFlow(makeHost(wt, {
-		setProgress: (text: string | null) => { progress.push(text); },
+		notify: (text: string) => {
+			notices.push(text);
+			if (text.includes("[advisory cold-read")) advisoryNotified.resolve();
+		},
 		helperSdk: () => ({
 			SessionManager: { inMemory: () => ({}) },
 			createAgentSession: async () => ({
@@ -454,53 +458,44 @@ test("omitted linear section defaults consistently to required at Plan Gate and 
 			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
 		},
 	}, "p1");
-	await Promise.resolve();
+	await advisoryNotified.promise;
 	expect(planned.view.techDesignHtmlPath).toBeTruthy();
 	const html = await Bun.file(planned.view.techDesignHtmlPath!).text();
 	expect(html).toContain("Linear: required");
-	await expect(flow.command("approve", "")).rejects.toThrow(/cold reader|JSON/i);
+	expect(notices.some(text => text.includes("advisory cold-read skipped"))).toBe(true);
+	// Deterministic Linear gate still blocks when required, while broken advisory cold-read does not block on JSON error.
+	await expect(flow.command("approve", "")).rejects.toThrow(/Linear issue required/i);
 
-	for (const field of ["missing", "contradictions", "bloat"] as const) {
+	for (const [idx, field] of (["missing", "contradictions", "bloat"] as const).entries()) {
+		advisoryNotified = Promise.withResolvers<void>();
 		coldJson = JSON.stringify({
 			verdict: field === "bloat" ? "FAIL_BLOAT" : "FAIL_MISSING",
 			questionResults: [], missing: [], contradictions: [], bloat: [],
-			[field]: [{ sectionId: "mechanism", quote: "Do a", reason: `Concrete ${field} evidence` }],
+			[field]: [{ sectionId: "mechanism", quote: `Do a ${field}`, reason: `Concrete ${field} evidence` }],
 			summary: "The plan needs correction.",
 		});
-		await expect(flow.command("approve", "")).rejects.toThrow(`Concrete ${field} evidence`);
+		const sub = await flow.request({
+			kind: "plan",
+			scope: "src/a.ts",
+			summary: `Do a ${field}`,
+			profile: medProfile,
+			plan: {
+				activities: [],
+				slices: [{ id: "s1", behavior: "b1", test: "t1", dependsOn: [] }],
+				invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
+			},
+		}, `p-${idx + 2}`);
+		await advisoryNotified.promise;
+		expect(flow.context().view?.coldReadProof?.candidateDigest).toBe(sub.view.candidate!.digest);
+		expect(flow.context().view?.coldReadProof?.verdict).toBe(field === "bloat" ? "FAIL_BLOAT" : "FAIL_MISSING");
+		expect(flow.context().view?.coldReadProof?.summary).toContain(`Concrete ${field} evidence`);
+		expect(flow.stagePrompt()).toContain(`Concrete ${field} evidence`);
+		// Still blocked by required Linear issue (deterministic host gate), NOT by advisory cold-read.
+		await expect(flow.command("approve", "")).rejects.toThrow(/Linear issue required/i);
 		expect(flow.context().phase).toBe("alignment");
 		expect(flow.context().view?.approvedScope).toBeNull();
-		expect(flow.context().view?.pendingGate?.kind).toBe("plan-approval");
 		expect(flow.beforeTool({ toolCallId: `blocked-${field}`, toolName: "write" }).allow).toBe(false);
-		expect(progress.some(text => text?.includes("cold-read"))).toBe(true);
-		expect(progress.at(-1)).toBeNull();
 	}
-
-	coldJson = JSON.stringify({
-		verdict: "PASS",
-		questionResults: [
-			{ questionId: "tldr", status: "ANSWERED", sectionId: "tldr", quote: "Do a v2" },
-			{ questionId: "workflow", status: "ANSWERED", sectionId: "workflow", quote: "Gate 1" },
-			{ questionId: "goals", status: "ANSWERED", sectionId: "goals", quote: "g" },
-			{ questionId: "placement", status: "ANSWERED", sectionId: "placement", quote: "src/a.ts" },
-			{ questionId: "mechanism", status: "ANSWERED", sectionId: "mechanism", quote: "Do a v2" },
-			{ questionId: "change-surface", status: "ANSWERED", sectionId: "change-surface", quote: "src/a.ts" },
-			{ questionId: "verification", status: "ANSWERED", sectionId: "verification", quote: "t1" },
-		],
-		missing: [], contradictions: [], bloat: [], summary: "clear",
-	});
-	await flow.request({
-		kind: "plan",
-		scope: "src/a.ts",
-		summary: "Do a v2",
-		profile: medProfile,
-		plan: {
-			activities: [],
-			slices: [{ id: "s1", behavior: "b1", test: "t1", dependsOn: [] }],
-			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
-		},
-	}, "p2");
-	await expect(flow.command("approve", "")).rejects.toThrow(/Linear issue required/i);
 });
 
 for (const reason of ["new", "resume"] as const) {
@@ -510,41 +505,24 @@ for (const reason of ["new", "resume"] as const) {
 		await saveProject(loc.commonDir, {
 			schemaVersion: 2,
 			git: { prBase: "main", remote: "origin", startRef: "origin/main", worktreeRoot: "../wts" },
-			github: { repository: "acme/app" }, linear: { mode: "disabled" },
+			github: { repository: "acme/app" }, linear: { mode: "required", teamId: "TEAM-1" },
 		}, 0);
 		const launcher = createFlow(makeHost(fixture.source)); flows.push(launcher);
 		await launcher.lifecycle({ type: "session_start" });
 		await launcher.command("start", "scoped-approval");
 		let sessionId = "session-A";
-		const helper = Promise.withResolvers<void>();
-		const helperStarted = Promise.withResolvers<void>();
-		let foreground = false;
+		const inputGate = Promise.withResolvers<string | undefined>();
+		const inputStarted = Promise.withResolvers<void>();
+		process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = "1";
 		const flow = createFlow(makeHost(join(fixture.source, "..", "wts", "scoped-approval"), {
 			sessionId: () => sessionId,
-			helperSdk: () => ({
-				SessionManager: { inMemory: () => ({}) },
-				createAgentSession: async () => {
-					const pause = foreground;
-					return { session: {
-					model: { provider: "p", id: "cold" },
-					prompt: async () => { if (pause) helperStarted.resolve(); return true; },
-					waitForIdle: () => pause ? helper.promise : Promise.resolve(),
-					getLastAssistantText: () => !pause ? "PROSE NOT JSON" : JSON.stringify({
-						verdict: "PASS",
-						questionResults: [
-							{ questionId: "tldr", status: "ANSWERED", sectionId: "tldr", quote: "Scoped approval" },
-							{ questionId: "workflow", status: "ANSWERED", sectionId: "workflow", quote: "Gate 1" },
-							{ questionId: "goals", status: "ANSWERED", sectionId: "goals", quote: "g" },
-							{ questionId: "placement", status: "ANSWERED", sectionId: "placement", quote: "src/a.ts" },
-							{ questionId: "mechanism", status: "ANSWERED", sectionId: "mechanism", quote: "Scoped approval" },
-							{ questionId: "change-surface", status: "ANSWERED", sectionId: "change-surface", quote: "src/a.ts" },
-							{ questionId: "verification", status: "ANSWERED", sectionId: "verification", quote: "t1" },
-						], missing: [], contradictions: [], bloat: [], summary: "Clear.",
-					}),
-					dispose: () => {},
-					} };
-				},
-			}),
+			ui: {
+				hasUI: true,
+				notify: () => {},
+				confirm: async () => true,
+				select: async () => undefined,
+				input: async () => { inputStarted.resolve(); return await inputGate.promise; },
+			},
 		})); flows.push(flow);
 		try {
 			await flow.lifecycle({ type: "session_start" });
@@ -560,21 +538,20 @@ for (const reason of ["new", "resume"] as const) {
 				} }),
 				plan: { activities: [], slices: [{ id: "s1", behavior: "read", test: "t1", dependsOn: [] }], invariant: "single writer" },
 			}, "p1");
-			await expect(flow.command("approve", "")).rejects.toThrow(/invalid JSON verdict/);
-			foreground = true;
 			const result = flow.command("approve", "").then(() => null, error => error);
-			await helperStarted.promise;
+			await inputStarted.promise;
 			sessionId = "session-B";
 			await flow.lifecycle({ type: "session_switch", reason });
-			helper.resolve();
+			inputGate.resolve("DESK-99");
 			const error = await result;
 			expect(error).toBeInstanceOf(Error);
 			expect(error.message).toContain("Approval context changed");
 			expect(flow.context().view?.approvedScope).toBeNull();
-			expect(flow.context().view?.coldReadProof).toBeNull();
+			expect(flow.context().issue).toBeNull();
 			expect(flow.beforeTool({ toolCallId: "old-approve-write", toolName: "write" }).allow).toBe(false);
 		} finally {
-			helper.resolve();
+			delete process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
+			inputGate.resolve(undefined);
 		}
 	});
 }

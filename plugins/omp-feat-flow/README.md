@@ -217,7 +217,7 @@ packs; a plugin update doesn't silently replace their methods.
 |---|---|
 | `/feat-flow-start [需求描述 \| Linear ID/URL \| config]` | Starts AI-led preparation when local prerequisites are missing. Otherwise discovers/resumes a requirement or provisions its worktree and unclaimed run, then attaches OMP through optional Orca integration or reports the plain-terminal continuation. `config` keeps the explicit reconfiguration entry. |
 | `/feat-flow-status` | Reports real phase, readiness, wait reason, owner, baseline/HEAD, proof freshness, and build identity. |
-| `/feat-flow-approve` | Plan Gate / Knowledge Gate (and legacy mid-checkpoint/amendment recovery): runs calibrated cold-read on Medium/Large docs or knowledge diffs, enforces Linear issue creation/binding when `linear.mode === "required"`, and unlocks implementation. |
+| `/feat-flow-approve` | Plan Gate / Knowledge Gate (and legacy mid-checkpoint/amendment recovery): runs deterministic host integrity checks, enforces Linear issue creation/binding when `linear.mode === "required"`, and unlocks implementation (LLM cold-read is advisory only and never blocks explicit human approval). |
 | `/feat-flow-sync [abort]` | Rebases the owned worktree onto the latest `prBase` (atomically handing conflicts to AI via `syncConflict` without locking repo writes, or use `abort` for a flow-started rebase). |
 | `/feat-flow-finish [reopen \| close]` | Delivery Gate: syncs latest `prBase` (carries forward pre-delivery CR proof on clean identical-diff rebases) -> runs Scheme A architecture-maintenance check -> pushes & opens 1 PR (or when already `delivered`, pushes updates to an `OPEN` PR or cherry-picks follow-up commits onto a fresh branch for a new PR if the prior PR is `MERGED`, always with explicit confirmation). |
 | `/feat-flow-update` | Verifies bundled private method integrity, upstream ref (`resources/skills-manifest.json`), and loaded vs installed build identity. |
@@ -309,15 +309,19 @@ A plan submission receipt links its HTML and names `/feat-flow-approve`. Until
 you approve through that command, implementation remains locked. Discussion,
 task changes, and boundary changes aren't approval.
 
-Approval commands persist acknowledgement, cold-read progress, cancellation and
-failure messages without starting an AI turn. OMP 19.6.0's ACP transport does not
-forward these custom messages live to Orca Chat; the transcript can show them on
-reload. Live display requires an upstream OMP fix. Until then, use the terminal
-UI or inspect the session log when a Chat command appears silent; do not assume
-it succeeded or repeatedly approve.
-A rejected cold-read retains its evidence and keeps the gate closed; review and
-revise the candidate before approving again. Structured findings retain their
-quoted evidence. A `PASS` with outstanding findings or a missing answer is refused.
+In ACP hosts such as Orca Chat (`supportsEditor === false`), real command failures
+and post-approval/post-delivery wakeups dispatch through `pi.sendUserMessage(...)`
+before the slash-command handler returns so the ACP turn stays subscribed and
+streams the response live to Chat (instead of relying on ACP-dropped custom
+notifications or deferred `sendMessage({ triggerTurn: true })` wakes). Terminal
+TUI keeps `ui.notify` and scheduled `sendMessage` wakes. Duplicate in-flight
+commands and explicit user cancellations do not start an AI turn.
+For Medium/Large plans, background LLM cold-read runs asynchronously on submission,
+persists its verdict (`PASS`, `FAIL_MISSING`, or `FAIL_BLOAT`) for that candidate,
+and surfaces non-PASS findings as advisory context in the alignment stage prompt.
+It never hard-blocks explicit human `/feat-flow-approve`; deterministic host checks
+(prototype certificates, sealed packet/read-model integrity, Linear requirements,
+and owner/candidate binding) remain fail-closed.
 Concurrent commands, including automatic delivery, are fenced from startup;
 after a failure, you can retry.
 Clearing or switching the session during approval invalidates that in-flight
@@ -356,7 +360,7 @@ this does not mean every newly written plain-terminal state is unreadable.
 
 - **Two Human Gates + Autonomous Execution**:
   - **Align (non-gate)**: Read-only exploration (`scout` allowed in both flat and batch `tasks[]` forms) + `ask` rounds + `knowledge` diff proposals for `GLOSSARY.md` / ADRs, paired with `codebase-design` & `simplify` guidance (reuse existing repo utilities and apply the deletion test before locking new abstractions). Small-tier fixes may submit `plan` (or `boundaries` + `plan`) concisely in one call; Medium/Large converge 5 boundaries then submit inline `plan` + `signals` + `alignmentDoc` (no temp JSON files needed).
-  - **Plan Gate (Gate 1)**: Host builds offline `tech-design.html` (showing this run's exact tier `small|medium|large`, scrollable Workflow Map SVG displaying ONLY steps active for this requirement — enabled Security/Performance audits and conditional Architecture Maintenance check when repo/directory candidate docs exist — plus Placement SVG, review badges with trigger reasons, change surface, and decision ledger) and **auto-opens it in the browser once generated** in interactive sessions. Fixed approval packets are validated deterministically by the host; calibrated JSON cold-read runs once on variable model-authored content (`AlignmentReadModel` for Medium/Large, knowledge diff for Knowledge Gate).
+  - **Plan Gate (Gate 1)**: Host builds offline `tech-design.html` (showing this run's exact tier `small|medium|large`, scrollable Workflow Map SVG displaying ONLY steps active for this requirement — enabled Security/Performance audits and conditional Architecture Maintenance check when repo/directory candidate docs exist — plus Placement SVG, review badges with trigger reasons, change surface, and decision ledger) and **auto-opens it in the browser once generated** in interactive sessions. Approval enforces deterministic host integrity checks (packet, sealed read-model, prototype certificates, Linear binding); background JSON cold-read runs on Medium/Large plans as a persisted, non-blocking advisory check.
   - **Implement `k/N` + Simplify Pass + Pre-Delivery Quality Chain**: Serial TDD slices with `realpath` worktree containment (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`, and `local://<name>.md` remain available), fail-closed MCP admission, and workflow-guard protection for remote git/gh mutations (`GIT_EDITOR=true git rebase --continue` allowed for conflict continuation; `async`/`notify` background `bash` jobs and `name`/`ready` supervised services like `pnpm dev` are allowed). After each slice goes green and across the full `git diff` before `readyForDelivery`, AI runs a `simplify` pass (Reuse, Quality/Deletion Test, Efficiency); `readyForDelivery` then runs independent Code Review (explicitly auditing Spec, Standards, and Simplify/Anti-Rot + Security/Performance when triggered) with live progress heartbeats and inactivity/max watchdogs **before** opening the Delivery Gate, then advises prompting via `ask` to confirm/skip developer self-testing (`selfTest: "passed" | "skipped"`). During pending Delivery Gate, repo `edit`/`write` stay locked while `bash` remains open.
   - **Context budget and continuity**: Latches `FINALIZING_SLICE` / `WRAP_UP` at `55%` (with an independent hard cutoff at `75%` that atomically creates/marks `contextWrapUp` on `checkpoint`), preserves authority across same-process `/clear`, `compact`, and clean local sessions (`cleanRelease: true`), re-mints durable `pendingGate` tokens across restarts, and injects a **Recovery Brief** via `before_agent_start`. After `/clear`, send **continue** in Orca Chat; the terminal TUI continues automatically.
   - **Delivery Gate (Gate 2) & post-delivery freedom**: `/feat-flow-finish` syncs the

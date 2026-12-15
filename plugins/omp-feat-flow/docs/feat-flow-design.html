@@ -194,7 +194,7 @@
       <p style="margin:6px 0;"><span class="tag a">goals 目标</span><span class="tag">non-goals 非目标</span><span class="tag">business-boundary 业务边界</span><span class="tag">error-path 错误路径</span><span class="tag s">acceptance 验收标准</span></p>
       AI 基于仓库真实代码，用带推荐答案的提问帮小王拍板未决边界（若小王直接丢来一份带 <code>## Decisions</code> 的 PRD 文件路径 <code>prdPath</code>，插件会先读出已决条目，只问空白项）。
     </li>
-    <li><b>顺手沉淀术语/架构决策（<code>knowledge</code> 通道）：</b>对话里如果明确了一项团队术语（<code>GLOSSARY.md</code>）或不可逆架构决定（<code>docs/adr/</code>），AI 通过 <code>feat_flow_request</code> 提交单文件知识提案，经冷读校验与小王点击确认后<b>只落盘那一个文档</b>，绝不顺带敞开代码写权。</li>
+    <li><b>顺手沉淀术语/架构决策（<code>knowledge</code> 通道）：</b>对话里如果明确了一项团队术语（<code>GLOSSARY.md</code>）或不可逆架构决定（<code>docs/adr/</code>），AI 通过 <code>feat_flow_request</code> 提交单文件知识提案，经宿主确定性 diff 校验与小王点击确认后<b>只落盘那一个文档</b>，绝不顺带敞开代码写权。</li>
     <li><b>按规模自适应提交方案（零临时 JSON 文件）：</b>AI 直接内联调用 <code>feat_flow_request</code> 提交 <code>plan</code>（含严格串行切片 <code>slices</code>、行为与测试描述、不变式 <code>invariant</code>）、必填的风险/规模画像 <code>signals</code>、<code>declaredFiles</code> 与结构化技术方案 <code>alignmentDoc</code>（不再允许写入临时 JSON 文件）：
       <table>
         <tr><th>宿主判定的需求等级</th><th>判定尺度</th><th>对齐与审批节奏差异</th></tr>
@@ -242,8 +242,8 @@
       浏览器自动弹出的 <code>tech-design.html</code> 第一屏就是由宿主按本次真实画像生成的 SVG 流程图与徽章（长流程支持横向平滑滚动）——小王一眼能看清：哪些节点自动跑、哪几步是 <code>HUMAN GATE</code>、以及 <b>Security Review: ON/OFF</b> 和 <b>Performance Review: ON/OFF</b> 为什么开或关。
       <div class="check"><b>通用插件原则（不硬编码仓库私有路径）：</b>插件不会用僵硬的路径规则替你的团队乱猜；<code>signals.riskFlags</code>（<code>auth</code>、<code>crypto</code>、<code>secrets</code>、<code>untrusted-input</code>、<code>network-protocol</code>、<code>ipc</code>、<code>db-schema</code>、<code>data-migration</code>、<code>payment</code>、<code>lockfile-change</code>、<code>permissions</code>、<code>hot-path</code>、<code>memory-sensitive</code>）由模型在提交方案时必填并透明展示，而小王在 Gate 1 的原生 <code>ui.formDialog</code> 里可以直接做<b>人工覆写（强制开启 / 豁免关闭）</b>，提交后插件会立即重绘更新 <code>tech-design.html</code>。</div>
     </li>
-    <li><b>前置校准冷读检验（仅对可变模型内容）：</b>
-      对于固定不变的宿主审批权限模板，宿主直接做确定性校验（零延迟）；对于 Medium / Large 的模型编写方案正文（<code>AlignmentReadModel</code>）及知识变更 diff，插件在后台派发零工具的 <code>coldReader</code> 会话跑一次严格 JSON 校准冷读（具体如何防漏防废话见 <a href="#ch-b">第 B 章</a>），未通过则拒绝进入确认框，明确指出哪一核心节缺失或冗余。
+    <li><b>后台辅助冷读查漏（持久化提醒，不硬拦人工审批）：</b>
+      对于 Medium / Large 方案正文（<code>AlignmentReadModel</code>），提交后插件在后台派发零工具的 <code>coldReader</code> 会话跑一次严格 JSON 查漏（见 <a href="#ch-b">第 B 章</a>）：有效结论随候选持久化并在对齐阶段上下文透出，助手或解析异常则记录非阻断警告；<b>明确的人工 <code>/feat-flow-approve</code> 只受宿主确定性完整性校验、原型证书、owner 绑定与 Linear 必填约束，不会被 LLM 冷读结果一票否决。</b>
     </li>
     <li><b>Gate 1 原生表单决策（<code>ui.formDialog</code>）：</b>
       在一个交互框里呈现摘要、范围、分级、安全/性能状态、切片清单与 HTML 路径，小王可选择：
@@ -431,11 +431,11 @@
     <li><b>零外部依赖离线可用（不用装 <code>mmdc</code> / 无外网脚本 / 无 XSS 风险）：</b>
       <br>全部图表由宿主 TypeScript 渲染器转义输出为原生内联 SVG，不依赖 <code>mermaid-cli</code>、Chromium 或 CDN。HTML 是只读视图，不授予权限；最终拍板使用当前宿主的原生 <code>ui.formDialog</code>，终端 TUI 和支持原生表单的 Orca Chat 各走自己的交互通道。
     </li>
-    <li><b>反事实 + 消融实验驱动的「全 7 节逐字冷读门禁」：</b>
-      <br>为了防止冷读员变成「读两行就喊 PASS 的橡皮图章」，<code>src/questions.ts</code> 执行三道硬防线：
-      <br>• <b>防空洞糊弄（反事实MISSING）：</b>冷读员必须站在「没有对话历史、没有仓库工具的新入职开发者」视角，判定是否存在两种合理理解会导致截然不同的审批或实现结果；
-      <br>• <b>防长文注水（消融测试BLOAT）：</b>要求冷读员做消融论证——如果删掉某段引用后所有核心答案、风险与导航都不受影响，即判 <code>FAIL_BLOAT</code> 退回瘦身；
-      <br>• <b>宿主机逐字原文核验：</b>返回必须满足严格 JSON Schema，<b>必须同时覆盖全部 7 个核心 <code>sectionId</code></b>（<code>tldr</code>、<code>workflow</code>、<code>goals</code>、<code>placement</code>、<code>mechanism</code>、<code>change-surface</code>、<code>verification</code>），且每条回答引用的 <code>quote</code> 必须在对应章节原文中<b>逐字存在</b>，否则宿主直接报错拦截！
+    <li><b>反事实 + 消融实验驱动的「全 7 节逐字辅助冷读」：</b>
+      <br>为了防止冷读员沦为流于形式的泛泛点评，<code>src/questions.ts</code> 仍要求严格 JSON 与逐字引文校验：
+      <br>• <b>查缺口（反事实 MISSING）：</b>站在无对话历史的新入职开发者视角，指出是否存在两种合理理解会导致截然不同的审批或实现结果；
+      <br>• <b>查注水（消融测试 BLOAT）：</b>指出删去后仍保留所有核心答案与风险导航的冗余片段；
+      <br>• <b>宿主机逐字原文核验与非阻断落盘：</b><code>PASS</code> 必须覆盖全部 7 个核心 <code>sectionId</code> 且逐字引用存在；最终结论随候选持久化并展示在对齐阶段上下文中，<b>仅供人机审阅参考，不阻断人类显式执行 <code>/feat-flow-approve</code>。</b>
     </li>
   </ol>
 </section>
@@ -446,7 +446,7 @@
   <table>
     <tr><th>命令</th><th>常用参数</th><th>何时使用与效果</th></tr>
     <tr><td><code>/feat-flow-start</code></td><td>任意需求描述 / Linear ID 或 URL / <code>config</code> / 空</td><td>从目标项目 cwd 启动：首次引导、查重恢复或新建 worktree/run，按条件接入 Orca；传 <code>config</code> 修改配置，不按需求文字切换项目</td></tr>
-    <tr><td><code>/feat-flow-approve</code></td><td>无</td><td>手动呼出 Gate 1 / Mid-Checkpoint / Plan Amendment / 知识变更审批（正常空闲时也会自动弹窗），触发冷读、安全/性能覆写与 Linear 建/绑单</td></tr>
+    <tr><td><code>/feat-flow-approve</code></td><td>无</td><td>手动呼出 Gate 1 / Mid-Checkpoint / Plan Amendment / 知识变更审批，执行宿主确定性完整性校验与 Linear 建/绑单并解锁实施（ACP 宿主下通过 <code>sendUserMessage</code> 实时展示报错或自动开工）</td></tr>
     <tr><td><code>/feat-flow-finish</code></td><td>无 / <code>reopen</code> / <code>close</code></td><td>触发 Gate 2 交付；传 <code>reopen</code> 可在开 PR 前退回实施；<code>close</code> 仅关闭核实属于 run 且非调用者的终端，不删 Orca checkout、不关闭所有终端，也不自动关闭原生 Chat 或未核实会话。关闭失败保留记录。</td></tr>
     <tr><td><code>/feat-flow-sync</code></td><td>无 / <code>abort</code></td><td>拉取最新 <code>prBase</code> 并变基到当前分支（遇冲突时原子交还 AI 解决，传 <code>abort</code> 可中止本轮由流控发起的活跃变基冲突）</td></tr>
     <tr><td><code>/feat-flow-status</code></td><td>无</td><td>查看实时阶段、<code>readiness</code>、阻塞原因、基线/HEAD、proof 新鲜度与构建版本</td></tr>

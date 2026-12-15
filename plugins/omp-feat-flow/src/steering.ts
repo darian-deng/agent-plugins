@@ -664,10 +664,17 @@ export function buildStagePrompt(
 			const missingLinearNote = linearMode === "required" && !view.issue
 				? " Note: this repo requires a Linear issue and none is bound yet, so tell the user `/feat-flow-approve` will prompt for an issue ID unless bound first."
 				: "";
+			const advisoryColdRead = view.coldReadProof
+				&& view.candidate
+				&& view.coldReadProof.candidateDigest === view.candidate.digest
+				&& view.coldReadProof.verdict !== "PASS"
+				? `Advisory cold-read (${view.coldReadProof.verdict}, non-blocking): ${view.coldReadProof.summary.slice(0, 600)}. Mention real gaps to the user or revise if warranted; human \`/feat-flow-approve\` is never blocked by this advisory.`
+				: null;
 			return [
 				`[feat-flow · Plan Gate Pending · ${view.runId}]`,
 				"Plan candidate is submitted and awaiting human review. Repo code writes stay CLOSED, while read-only tools, allowed review/vision subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`), and `write` to `local://<name>.md` scratch docs remain OPEN.",
 				`Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, share the HTML alignment doc path if present, then clearly tell the user: ask/discuss any impacts or changes directly in chat, or type \`/feat-flow-approve\` to enter the implementation stage.${missingLinearNote}`,
+				...(advisoryColdRead ? [advisoryColdRead] : []),
 				`If the user changes the requirement, record it using feat_flow_request({ task }); this withdraws the old candidate and reopens boundaries. To revise decided boundaries, submit boundaries with changed answers or explicit open categories; this also withdraws the old candidate. For presentation-only changes, re-submit ${STEERING_INTENT_HINTS.alignFastOrFull} with updated plan + signals + alignmentDoc. Never edit the generated .html directly.`,
 				jit,
 				...(view.techDesignHtmlPath ? [`HTML alignment doc generated at: ${view.techDesignHtmlPath}`] : []),

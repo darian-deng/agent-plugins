@@ -506,6 +506,45 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	expect(deliveryPendingPrompt).toContain("cancelDelivery");
 	expect(deliveryPendingPrompt).toContain("/feat-flow-finish reopen");
 
+	const planCandidate = {
+		digest: "c".repeat(64),
+		revision: 1,
+		scope: "src/sync/*",
+		contentPath: "/tmp/c.json",
+		configDigest: "d".repeat(64),
+		inputRevision: 1,
+	};
+	const planAdvisoryPrompt = buildStagePrompt(baseView({
+		phase: "alignment",
+		approvedScope: null,
+		candidate: planCandidate,
+		pendingGate: { kind: "plan-approval", candidateDigest: "c".repeat(64), afterSliceId: null, summary: "plan" },
+		coldReadProof: {
+			kind: "alignment-doc",
+			candidateDigest: "c".repeat(64),
+			readModelDigest: "r".repeat(64),
+			verdict: "FAIL_MISSING",
+			summary: "reported-by-operator unlock rule unclear",
+		},
+	}), undefined, "/packs/m");
+	expect(planAdvisoryPrompt).toContain("Advisory cold-read (FAIL_MISSING, non-blocking)");
+	expect(planAdvisoryPrompt).toContain("reported-by-operator unlock rule unclear");
+	expect(planAdvisoryPrompt).toContain("never blocked");
+	const staleAdvisoryPrompt = buildStagePrompt(baseView({
+		phase: "alignment",
+		approvedScope: null,
+		candidate: planCandidate,
+		pendingGate: { kind: "plan-approval", candidateDigest: "c".repeat(64), afterSliceId: null, summary: "plan" },
+		coldReadProof: {
+			kind: "alignment-doc",
+			candidateDigest: "e".repeat(64),
+			readModelDigest: "r".repeat(64),
+			verdict: "FAIL_MISSING",
+			summary: "stale finding from older candidate",
+		},
+	}), undefined, "/packs/m");
+	expect(staleAdvisoryPrompt).not.toContain("stale finding from older candidate");
+
 	const knowledgePendingPrompt = buildStagePrompt(baseView({
 		phase: "alignment",
 		approvedScope: null,

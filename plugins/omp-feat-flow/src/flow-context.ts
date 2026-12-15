@@ -314,7 +314,7 @@ export interface FlowRuntime {
 	syncOrFinishHoldingLock: boolean;
 	pendingWrapUpMode: "finalizing_slice" | "wrap_up" | null;
 	wrapUpPersist: Promise<void> | null;
-	backgroundColdRead: { digest: string; promise: Promise<ColdReadProof> } | null;
+	backgroundColdRead: { digest: string; promise: Promise<ColdReadProof | null> } | null;
 	gateInFlight: Promise<boolean> | null;
 	prototypeInFlight: Promise<unknown> | null;
 	isMainAgent(): boolean;

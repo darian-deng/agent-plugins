@@ -29,7 +29,7 @@ import {
 	type RecoveryProjection,
 	type ToolEffect,
 } from "./flow-context";
-import { decideGate, executeApprove, runColdReadForCandidate } from "./gates";
+import { decideGate, executeApprove, runAdvisoryColdReadForCandidate } from "./gates";
 import { probeAncestry } from "./git";
 import { inspectGitRemoteTarget, runGitCommand } from "./github-auth";
 import { verifyBundledMethods } from "./methods";
@@ -1689,12 +1689,46 @@ export function createFlow(host: NativeHost): FlowController {
 						host.notify(opened ? `已自动打开设计视图: ${htmlPath}` : `设计视图已生成: ${htmlPath}`);
 					}
 
-					// Start background cold-read strictly on Medium/Large plans (Small tier uses instant host check).
+					// Start non-blocking advisory cold-read on Medium/Large plans; persist every verdict instead of swallowing failures.
 					if (profile.tier !== "small") {
-						const bgPromise = runColdReadForCandidate(rt, updated.view, readModel);
-						bgPromise.catch(() => {
-							if (rt.backgroundColdRead?.promise === bgPromise) rt.backgroundColdRead = null;
-						});
+						const liveAtStart = rt.live;
+						const startBinding = liveAtStart.binding;
+						const startEpoch = rt.lifecycleEpoch;
+						const candDigest = cand.digest;
+						const isSamePendingCandidate = (): boolean => {
+							if (rt.disposed || rt.live !== liveAtStart || liveAtStart.binding !== startBinding || rt.lifecycleEpoch !== startEpoch) {
+								return false;
+							}
+							const current = liveAtStart.kernel.inspect();
+							return current.phase === "alignment" && !current.approvedScope && current.candidate?.digest === candDigest;
+						};
+						const bgPromise = runAdvisoryColdReadForCandidate(rt, updated.view, readModel)
+							.then(async proof => {
+								if (!proof || !isSamePendingCandidate()) return proof;
+								try {
+									await liveAtStart.kernel.apply({ kind: "coldRead.record", proof }, startBinding);
+								} catch (recordErr) {
+									const recordMsg = recordErr instanceof Error ? recordErr.message : String(recordErr);
+									if (isSamePendingCandidate()) {
+										host.notify(`[advisory cold-read] 未能持久化结果：${recordMsg.slice(0, 300)}`, "warning");
+									}
+									return proof;
+								}
+								if (proof.verdict !== "PASS") {
+									host.notify(`[advisory cold-read ${proof.verdict}] 方案查漏提醒（不阻断 /feat-flow-approve）：${proof.summary.slice(0, 400)}`, "warning");
+								}
+								return proof;
+							})
+							.catch(err => {
+								const msg = err instanceof Error ? err.message : String(err);
+								if (isSamePendingCandidate()) {
+									host.notify(`[advisory cold-read skipped] 后台方案查漏未完成（不阻断 /feat-flow-approve）：${msg.slice(0, 300)}`, "warning");
+								}
+								return null;
+							})
+							.finally(() => {
+								if (rt.backgroundColdRead?.promise === bgPromise) rt.backgroundColdRead = null;
+							});
 						rt.backgroundColdRead = { digest: cand.digest, promise: bgPromise };
 					}
 				}

@@ -428,7 +428,7 @@ test("knowledge approval succeeds during alignment and is rejected during implem
 	delete process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
 });
 
-test("cold-read BLOCKED verdict is rejected and slug-started run can bind an issue later", async () => {
+test("advisory cold-read FAIL_MISSING is persisted and surfaced without blocking human approve, and slug-started run can bind an issue later", async () => {
 	process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = "1";
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
@@ -436,6 +436,8 @@ test("cold-read BLOCKED verdict is rejected and slug-started run can bind an iss
 	await git(fixture.source, ["fetch", "origin"]);
 	await withDefaults(fixture);
 	const { deriveRequirementProfile } = await import("../../src/profile");
+	const notices: string[] = [];
+	const advisoryNotified = Promise.withResolvers<void>();
 	const fakeSdk = {
 		SessionManager: { inMemory: () => ({}) as never },
 		createAgentSession: async () => ({
@@ -451,7 +453,15 @@ test("cold-read BLOCKED verdict is rejected and slug-started run can bind an iss
 	await launcher.lifecycle({ type: "session_start" });
 	await launcher.command("start", "slug-only");
 	const wt = join(fixture.source, "..", "source-worktrees", "slug-only");
-	const flow = createFlow({ ...host(wt), confirm: async () => true, helperSdk: () => fakeSdk as never });
+	const flow = createFlow({
+		...host(wt),
+		notify: text => {
+			notices.push(text);
+			if (text.includes("advisory cold-read FAIL_MISSING")) advisoryNotified.resolve();
+		},
+		confirm: async () => true,
+		helperSdk: () => fakeSdk as never,
+	});
 	flows.push(flow);
 	await flow.lifecycle({ type: "session_start" });
 	expect(flow.context().issue).toBeNull();
@@ -470,7 +480,16 @@ test("cold-read BLOCKED verdict is rejected and slug-started run can bind an iss
 		profile: deriveRequirementProfile({ signals: { expectedFiles: 4, distinctModules: 2, riskFlags: [], externalEffects: false, estimatedSlices: 1 } }),
 		plan: { activities: [], slices: [{ id: "s1", behavior: "b", test: "t", dependsOn: [] }], invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers" },
 	}, "p1");
-	await expect(flow.command("approve", "")).rejects.toThrow(/cold-read failed/);
+	await advisoryNotified.promise;
+	expect(flow.context().view?.coldReadProof?.verdict).toBe("FAIL_MISSING");
+	expect(flow.context().view?.coldReadProof?.summary).toContain("missing acceptance criteria");
+	expect(notices.some(text => text.includes("advisory cold-read FAIL_MISSING"))).toBe(true);
+	expect(flow.stagePrompt()).toContain("Advisory cold-read (FAIL_MISSING, non-blocking)");
+	// Explicit human approval must succeed despite the non-blocking advisory verdict.
+	await flow.command("approve", "");
+	expect(flow.context().phase).toBe("implementation");
+	expect(flow.context().view?.approvedScope).not.toBeNull();
+	expect(flow.context().view?.coldReadProof?.verdict).toBe("FAIL_MISSING");
 	delete process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
 });
 

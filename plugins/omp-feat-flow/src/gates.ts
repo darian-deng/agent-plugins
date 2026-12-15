@@ -10,9 +10,7 @@ import { linearClient, resolveLinearKey } from "./linear";
 import {
 	alignmentColdReadPrompt,
 	approvalPacket,
-	knowledgeColdReadPrompt,
 	parseAlignmentColdReadVerdict,
-	parseKnowledgeColdReadVerdict,
 	validateApprovalPacket,
 } from "./questions";
 import { parseSealedAlignmentDoc } from "./profile";
@@ -137,7 +135,11 @@ export async function validateCandidatePrototypeForApproval(view: RunView, candi
 		await verifyPrototypeReference({ commonDir: view.commonDir, runId: view.runId }, sealedProtoRef);
 	}
 }
-export async function runColdReadForCandidate(rt: FlowRuntime, view: RunView, readModel?: AlignmentReadModel): Promise<ColdReadProof> {
+export async function validateCandidateHostGate(
+	rt: FlowRuntime,
+	view: RunView,
+	readModel?: AlignmentReadModel,
+): Promise<ColdReadProof> {
 	const activeAmend = view.pendingAmendment;
 	const candidate = activeAmend?.candidate ?? view.candidate!;
 	const effectiveProfile = activeAmend?.profile ?? view.profile;
@@ -151,10 +153,9 @@ export async function runColdReadForCandidate(rt: FlowRuntime, view: RunView, re
 		scope: String(material.scope),
 		base: view.currentIntegrationSha,
 	});
-	// Decision D1: deterministic host check on the fixed approval packet template (no redundant LLM call).
+	// Deterministic host validation on the approval packet and sealed alignment artifact.
 	validateApprovalPacket(packet);
 
-	// Small tier fast path (Decision A1): skip LLM cold-read and rely on crisp host-rendered Gate 1 summary.
 	if (effectiveProfile?.tier === "small") {
 		return {
 			kind: "packet",
@@ -167,7 +168,7 @@ export async function runColdReadForCandidate(rt: FlowRuntime, view: RunView, re
 
 	const modelToRead = readModel ?? rt.loadAlignmentReadModel(view);
 	if (!modelToRead) {
-		if (view.profile) {
+		if (effectiveProfile) {
 			throw new Error("Alignment document read-model is missing on disk; re-submit the plan before approving.");
 		}
 		return {
@@ -179,36 +180,48 @@ export async function runColdReadForCandidate(rt: FlowRuntime, view: RunView, re
 		};
 	}
 
-	const helperCfg = rt.roleModelAndEffort("coldReader");
-	const binding = rt.live?.binding;
-	const setProgress = (text: string | null) => {
-		if (rt.live?.binding === binding) rt.host.setProgress?.(text);
+	return {
+		kind: "packet",
+		candidateDigest: candidate.digest,
+		readModelDigest: modelToRead.digest,
+		verdict: "PASS",
+		summary: "Host-validated approval gate (LLM cold-read is advisory).",
 	};
-	setProgress("⏳ cold-read：正在初始化方案冷读…");
-	try {
-		const docCold = await runHelper(rt.host.helperSdk(), {
-			kind: "cold-read",
-			cwd: view.worktree,
-			prompt: alignmentColdReadPrompt(modelToRead),
-			...helperCfg,
-			binding: { taskId: view.runId, epoch: view.ownerEpoch, snapshotDigest: view.scopePolicyDigest },
-			onProgress: progress => setProgress(`⏳ cold-read：方案冷读进行中（${Math.round(progress.elapsedMs / 1000)}s）`),
-		});
-		const docVerdict = parseAlignmentColdReadVerdict(docCold.text, modelToRead);
-		if (docVerdict.verdict !== "PASS") {
-			const details = [docVerdict.summary, ...docVerdict.missing, ...docVerdict.contradictions, ...docVerdict.bloat];
-			throw new Error(`Alignment document cold-read failed (${docVerdict.verdict}): ${details.join("; ")}\n方案仍未批准；请核对上述证据并修订候选后重新审批。`);
-		}
-		return {
-			kind: "alignment-doc",
-			candidateDigest: candidate.digest,
-			readModelDigest: modelToRead.digest,
-			verdict: "PASS",
-			summary: docVerdict.summary,
-		};
-	} finally {
-		setProgress(null);
-	}
+}
+
+export async function runAdvisoryColdReadForCandidate(
+	rt: FlowRuntime,
+	view: RunView,
+	readModel?: AlignmentReadModel,
+): Promise<ColdReadProof | null> {
+	const activeAmend = view.pendingAmendment;
+	const candidate = activeAmend?.candidate ?? view.candidate;
+	const effectiveProfile = activeAmend?.profile ?? view.profile;
+	if (!candidate || !effectiveProfile || effectiveProfile.tier === "small") return null;
+
+	const modelToRead = readModel ?? rt.loadAlignmentReadModel(view);
+	if (!modelToRead) return null;
+
+	const helperCfg = rt.roleModelAndEffort("coldReader");
+	const docCold = await runHelper(rt.host.helperSdk(), {
+		kind: "cold-read",
+		cwd: view.worktree,
+		prompt: alignmentColdReadPrompt(modelToRead),
+		...helperCfg,
+		binding: { taskId: view.runId, epoch: view.ownerEpoch, snapshotDigest: view.scopePolicyDigest },
+	});
+	const docVerdict = parseAlignmentColdReadVerdict(docCold.text, modelToRead);
+	const details = docVerdict.verdict === "PASS"
+		? [docVerdict.summary]
+		: [docVerdict.summary, ...docVerdict.missing, ...docVerdict.contradictions, ...docVerdict.bloat];
+	const summary = details.filter(Boolean).join("; ").slice(0, 3990) || docVerdict.summary.slice(0, 3990);
+	return {
+		kind: "alignment-doc",
+		candidateDigest: candidate.digest,
+		readModelDigest: modelToRead.digest,
+		verdict: docVerdict.verdict,
+		summary,
+	};
 }
 
 export async function ensureLinearIssueForApproval(
@@ -236,7 +249,10 @@ export async function ensureLinearIssueForApproval(
 					"当前仓库要求关联 Linear 单（若已在对话里通过 Linear MCP 建单，请粘贴单号如 DESK-1234）：",
 					"DESK-1234",
 				);
-				const id = rawId?.trim().toUpperCase();
+				if (rawId === undefined) {
+					throw new Error("Linear issue required: cancelled by user.");
+				}
+				const id = rawId.trim().toUpperCase();
 				if (id && /^[A-Z][A-Z0-9]+-\d+$/.test(id)) {
 					await approval().kernel.apply({ kind: "bindIssue", issue: id, issueId: null }, approval().binding);
 					rt.host.notify(`已绑定 Linear 单 ${id}。`);
@@ -294,7 +310,10 @@ export async function ensureLinearIssueForApproval(
 	if (!action) throw new Error("Linear issue required: cancelled issue creation/binding.");
 	if (action.startsWith("绑定已有")) {
 		const rawId = await ui.input("输入 Linear 单号 (例如 DESK-1234):");
-		const id = rawId?.trim().toUpperCase();
+		if (rawId === undefined) {
+			throw new Error("Linear issue required: cancelled by user.");
+		}
+		const id = rawId.trim().toUpperCase();
 		if (!id || !/^[A-Z][A-Z0-9]+-\d+$/.test(id)) {
 			throw new Error("Invalid Linear issue identifier.");
 		}
@@ -478,31 +497,6 @@ async function executeKnowledgeApprove(rt: FlowRuntime, before: RunView): Promis
 		rt.host.notify(`${knowledge.path} 已无需要合入的变更（${proposal.reason}），已关闭审批。`);
 		return;
 	}
-	const diffText = proposal.changes.map(change => `## ${change.path} (${change.status})\n${change.diff.join("\n")}`).join("\n\n");
-	let coldText: string;
-	const binding = rt.live?.binding;
-	const setProgress = (text: string | null) => {
-		if (rt.live?.binding === binding) rt.host.setProgress?.(text);
-	};
-	setProgress("⏳ cold-read：正在初始化知识变更冷读…");
-	try {
-		const cold = await runHelper(rt.host.helperSdk(), {
-			kind: "cold-read",
-			cwd: before.worktree,
-			prompt: knowledgeColdReadPrompt({ path: knowledge.path, reason: knowledge.reason, diffText }),
-			...rt.roleModelAndEffort("coldReader"),
-			binding: { taskId: approval().runId, epoch: before.ownerEpoch, snapshotDigest: before.configDigest },
-			onProgress: progress => setProgress(`⏳ cold-read：知识变更冷读进行中（${Math.round(progress.elapsedMs / 1000)}s）`),
-		});
-		coldText = cold.text;
-	} finally {
-		setProgress(null);
-	}
-	const verdict = parseKnowledgeColdReadVerdict(coldText);
-	if (verdict.verdict !== "PASS") {
-		const details = [verdict.summary ?? verdict.rationale, ...verdict.missing, ...verdict.contradictions, ...verdict.bloat].filter(Boolean);
-		throw new Error(`Knowledge cold-read failed (${verdict.verdict}): ${details.join("; ")}\n知识变更尚未写入；请核对证据并修订后重新审批。`);
-	}
 	const after = approval().kernel.inspect();
 	if (after.knowledgeCandidate?.path !== knowledge.path) {
 		throw new Error("The knowledge candidate changed while you were deciding; approve it again.");
@@ -530,24 +524,9 @@ async function executeAmendmentApprove(rt: FlowRuntime, before: RunView): Promis
 	const amend = before.pendingAmendment;
 	if (!amend) throw new Error("No pending plan amendment to approve.");
 	const cand = amend.candidate;
-	await validateCandidatePrototypeForApproval(before, cand);
-	let coldProof = before.coldReadProof?.candidateDigest === cand.digest ? before.coldReadProof : null;
-	let coldError: string | null = null;
-	if (!coldProof) {
-		try {
-			if (rt.backgroundColdRead?.digest === cand.digest) {
-				coldProof = await rt.backgroundColdRead.promise;
-			} else {
-				coldProof = await runColdReadForCandidate(rt, before, rt.loadAlignmentReadModel(before));
-			}
-			await approval().kernel.apply({ kind: "coldRead.record", proof: coldProof }, approval().binding);
-		} catch (err) {
-			coldError = err instanceof Error ? err.message : String(err);
-		}
-	}
-	if (coldError) {
-		await approval().kernel.apply({ kind: "amendment.cancel" }, approval().binding);
-		throw new Error(coldError);
+	const hostProof = await validateCandidateHostGate(rt, before, rt.loadAlignmentReadModel(before));
+	if (before.coldReadProof?.candidateDigest !== cand.digest) {
+		await approval().kernel.apply({ kind: "coldRead.record", proof: hostProof }, approval().binding);
 	}
 
 	const after = approval().kernel.inspect();
@@ -603,15 +582,10 @@ async function executeApproveInternal(rt: FlowRuntime): Promise<void> {
 		throw new Error(`Recovery is not ready (${readyBefore.waitingReason ?? readyBefore.readiness}); approve is refused.`);
 	}
 
-	await validateCandidatePrototypeForApproval(readyBefore, candidate);
-	let coldProof = readyBefore.coldReadProof?.candidateDigest === candidate.digest ? readyBefore.coldReadProof : null;
-	if (!coldProof) {
-		if (rt.backgroundColdRead?.digest === candidate.digest) {
-			coldProof = await rt.backgroundColdRead.promise;
-		} else {
-			coldProof = await runColdReadForCandidate(rt, readyBefore, rt.loadAlignmentReadModel(readyBefore));
-		}
-		await approval().kernel.apply({ kind: "coldRead.record", proof: coldProof }, approval().binding);
+	const hostProof = await validateCandidateHostGate(rt, readyBefore);
+	rt.backgroundColdRead = null;
+	if (readyBefore.coldReadProof?.candidateDigest !== candidate.digest) {
+		await approval().kernel.apply({ kind: "coldRead.record", proof: hostProof }, approval().binding);
 	}
 
 	const profile = readyBefore.profile;
