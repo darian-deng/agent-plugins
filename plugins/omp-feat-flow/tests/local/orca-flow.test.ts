@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
+import { readFile, writeFile } from "node:fs/promises";
 import { createFlow, type FlowController, type NativeHost } from "../../src/flow";
 import { inspectRepository, prepare } from "../../src/git";
 import { provisionRun, saveProject } from "../../src/run";
@@ -12,20 +13,25 @@ afterEach(async () => {
 	for (const fixture of fixtures.splice(0)) await fixture.cleanup();
 });
 
-async function scenario(legacy: boolean, foreign = false) {
+async function scenario(unsupported: boolean, foreign = false, kind: "orca" | "none" = "orca") {
 	const fixture = await gitFixture(); fixtures.push(fixture);
 	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main", runId: "orca-owner", branch: "feat/orca-owner", worktree: join(fixture.root, "owner") });
 	await saveProject(repo.commonDir, { schemaVersion: 2, git: { prBase: "main" }, linear: null }, 0);
 	const id = `fixture::${repo.worktree}`;
-	await provisionRun({ repo, runId: repo.runId, buildId: "orca-test", workspace: legacy
-		? { workspaceId: "legacy-cmux", ownedByRun: true, launchNonce: "old", verified: true, continuation: "omp", handoff: "switched" }
-		: { host: "orca", orca: { workspaceId: id, launchState: "started", sessionId: "orca-self", kind: "chat" }, workspaceId: id, ownedByRun: true, launchNonce: null, verified: true, continuation: "omp", handoff: "started" } });
+	await provisionRun({ repo, runId: repo.runId, buildId: "orca-test", workspace:
+		{ host: "orca", orca: { workspaceId: id, launchState: "started", sessionId: "orca-self", kind: "chat" }, workspaceId: id, ownedByRun: true, verified: true, continuation: "omp", handoff: "started" } });
+	const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
+	if (unsupported) {
+		const state = JSON.parse(await readFile(statePath, "utf8"));
+		state.workspace = { host: "retired", workspaceId: "unsupported-workspace", ownedByRun: true, verified: true, continuation: "omp", handoff: "switched" };
+		await writeFile(statePath, JSON.stringify(state));
+	}
 	let confirms = 0;
 	const host: NativeHost = {
 		cwd: () => repo.worktree, sessionId: () => "omp-self", processInstanceId: "process-self", buildId: "orca-test",
 		notify: () => {}, confirm: async () => { confirms++; return false; },
 		modelStatus: async () => ({ ready: true, reason: "ready", provider: "test", model: "test", guidance: null }),
-		workspace: { enabled: true, kind: "orca", run: async (_command, args) => {
+		workspace: { kind, run: async (_command, args) => {
 			if (args[0] === "worktree" && args[1] === "show") return { code: 0, stderr: "", stdout: JSON.stringify({ ok: true, result: { worktree: { id, path: repo.worktree, hostId: "local" } } }) };
 			if (args[0] === "agent" && args[1] === "list") return { code: 0, stderr: "", stdout: JSON.stringify({ ok: true, result: { agents: [{ worktreeId: id, orcaSessionId: foreign ? "orca-other" : "orca-self", kind: "chat" }], truncated: false } }) };
 			throw new Error(`Unexpected host mutation ${args.join(" ")}`);
@@ -34,18 +40,27 @@ async function scenario(legacy: boolean, foreign = false) {
 		modelRegistry: () => undefined, model: () => undefined,
 	};
 	const flow = createFlow(host); flows.push(flow);
-	return { flow, repo, confirms: () => confirms };
+	return { flow, repo, statePath, confirms: () => confirms };
 }
 
-test("Orca session startup does not ask a legacy handoff question before the host is ready", async () => {
-	const { flow, repo, confirms } = await scenario(true);
+test("unsupported workspace association is rejected without handoff approval or state mutation", async () => {
+	const { flow, repo, statePath, confirms } = await scenario(true);
+	const before = await readFile(statePath, "utf8");
 	await flow.lifecycle({ type: "session_start" });
-	expect(confirms()).toBe(0);
-	expect(flow.context()).toMatchObject({ isOwner: false, reason: "legacy-workspace-authorization-needed" });
-	await expect(flow.command("start", "")).rejects.toThrow("Cancelled legacy host handoff");
-	expect(confirms()).toBe(1);
 	expect(flow.context().isOwner).toBe(false);
+	await expect(flow.command("start", "")).rejects.toThrow(/unsupported.*workspace|workspace.*unsupported/i);
+	expect(confirms()).toBe(0);
+	expect(await readFile(statePath, "utf8")).toBe(before);
 	expect((await inspectRepository(repo.worktree)).repo).toBe(repo.worktree);
+});
+
+test("plain start also rejects unsupported workspace associations without claiming an owner", async () => {
+	const { flow, statePath, confirms } = await scenario(true, false, "none");
+	const before = await readFile(statePath, "utf8");
+	await expect(flow.command("start", "")).rejects.toThrow(/unsupported.*workspace|workspace.*unsupported/i);
+	expect(confirms()).toBe(0);
+	expect(flow.context().isOwner).toBe(false);
+	expect(await readFile(statePath, "utf8")).toBe(before);
 });
 
 test("a new Orca self session acquires an unclaimed run, but a proven foreign session cannot", async () => {

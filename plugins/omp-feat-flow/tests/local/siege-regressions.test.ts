@@ -37,7 +37,7 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 		notify: () => {},
 		modelStatus: async () => ({ ready: true, reason: "ready" as const, provider: "p", model: "m", guidance: null }),
 		confirm: async () => true,
-		workspace: { enabled: false },
+		workspace: { kind: "none" as const },
 		installedRelease: async () => null,
 		activeTools: () => [],
 		helperSdk: () => { throw new Error("not used"); },
@@ -48,7 +48,7 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 	};
 }
 
-test("P0-1 & P0-2: cmux spawns only AFTER state/locator exist; non-feat-flow subagent bypasses & batch scout allowed", async () => {
+test("P0-1 & P0-2: Orca launches only AFTER state/locator exist; non-feat-flow subagent bypasses & batch scout allowed", async () => {
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
 	await git(fixture.seed, ["push", "origin", "main:staging"]);
@@ -67,29 +67,35 @@ test("P0-1 & P0-2: cmux spawns only AFTER state/locator exist; non-feat-flow sub
 	await plainSub.lifecycle({ type: "session_start" });
 	expect(plainSub.beforeTool({ toolCallId: "w-plain", toolName: "write" })).toMatchObject({ allow: true, reason: "subagent-outside-feat-flow" });
 
-	let stateExistedWhenCmuxSpawned = false;
-	let locatorExistedWhenCmuxSpawned = false;
-	const cmuxRunner = async (_cmd: string, args: string[]) => {
-		const joined = args.join(" ");
-		if (joined.includes("workspace list")) {
-			return { code: 0, stdout: JSON.stringify([{ id: "ws-new", description: `feat-flow:${loc.repoIdentity.slice(0, 8)}` }]), stderr: "" };
-		}
-		if (joined.includes("workspace create")) {
-			const wt = join(fixture.source, "..", "wts", "cmux-order");
-			stateExistedWhenCmuxSpawned = existsSync(join(loc.commonDir, "omp-feat-flow", "runs", "cmux-order", "state.json"));
-			locatorExistedWhenCmuxSpawned = locateRun(await inspectRepository(wt)) !== null;
-			return { code: 0, stdout: JSON.stringify({ workspace_id: "ws-new" }), stderr: "" };
-		}
-		return { code: 0, stdout: "[]", stderr: "" };
+	let stateExistedWhenLaunched = false;
+	let locatorExistedWhenLaunched = false;
+	const wt = join(fixture.source, "..", "wts", "orca-order");
+	const id = `fixture::${wt}`;
+	const orcaRunner = async (command: string, args: string[]) => {
+		if (command === "git") return { code: 0, stdout: loc.commonDir, stderr: "" };
+		let result: unknown;
+		if (args[0] === "worktree" && args[1] === "show") {
+			result = { worktree: { id, path: wt, hostId: "local", comment: "[omp-feat-flow:orca-order]" } };
+		} else if (args[0] === "agent" && args[1] === "list") {
+			result = { agents: [], truncated: false };
+		} else if (args[0] === "agent" && args[1] === "launch") {
+			stateExistedWhenLaunched = existsSync(join(loc.commonDir, "omp-feat-flow", "runs", "orca-order", "state.json"));
+			locatorExistedWhenLaunched = locateRun(await inspectRepository(wt)) !== null;
+			const state = JSON.parse(await Bun.file(join(loc.commonDir, "omp-feat-flow", "runs", "orca-order", "state.json")).text());
+			expect(state.owner).toBeNull();
+			expect(state.workspace.orca.launchState).toBe("pending");
+			result = { worktreeId: id, outcome: { kind: "terminal", handle: "child-terminal" }, prompt: { outcome: "handed-to-terminal" } };
+		} else throw new Error(`Unexpected host command ${args.join(" ")}`);
+		return { code: 0, stdout: JSON.stringify({ ok: true, result }), stderr: "" };
 	};
-	const launcher = createFlow(makeHost(fixture.source, { workspace: { enabled: true, run: cmuxRunner } }));
+	const launcher = createFlow(makeHost(fixture.source, { workspace: { kind: "orca", run: orcaRunner } }));
 	flows.push(launcher);
 	await launcher.lifecycle({ type: "session_start" });
-	await launcher.command("start", "cmux-order");
-	expect(stateExistedWhenCmuxSpawned).toBe(true);
-	expect(locatorExistedWhenCmuxSpawned).toBe(true);
+	await launcher.command("start", "orca-order");
+	expect(stateExistedWhenLaunched).toBe(true);
+	expect(locatorExistedWhenLaunched).toBe(true);
+	expect(launcher.context().isOwner).toBe(false);
 
-	const wt = join(fixture.source, "..", "wts", "cmux-order");
 	const child = createFlow(makeHost(wt));
 	flows.push(child);
 	await child.lifecycle({ type: "session_start" });
@@ -98,6 +104,43 @@ test("P0-1 & P0-2: cmux spawns only AFTER state/locator exist; non-feat-flow sub
 		.toMatchObject({ allow: true, reason: "allowed-scout" });
 	expect(child.beforeTool({ toolCallId: "t2", toolName: "task", input: { context: "c", tasks: [{ agent: "scout" }, { agent: "task" }] } }).allow)
 		.toBe(false);
+});
+
+test("an unconfirmed Orca launch stays ownerless and never falls back or launches another child", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const loc = await inspectRepository(fixture.source);
+	await saveProject(loc.commonDir, {
+		schemaVersion: 2, git: { prBase: "main", worktreeRoot: "../uncertain-runs" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	const wt = join(fixture.root, "uncertain-runs", "uncertain-launch");
+	const id = `fixture::${wt}`;
+	let launches = 0;
+	const runner = async (command: string, args: string[]) => {
+		if (command === "git") return { code: 0, stdout: loc.commonDir, stderr: "" };
+		let result: unknown;
+		if (args[0] === "worktree" && args[1] === "show") {
+			result = { worktree: { id, path: wt, hostId: "local", comment: "[omp-feat-flow:uncertain-launch]" } };
+		} else if (args[0] === "agent" && args[1] === "list") {
+			result = { agents: [], truncated: false };
+		} else if (args[0] === "agent" && args[1] === "launch") {
+			launches++;
+			return { code: 1, stdout: "", stderr: "transport disconnected after launch" };
+		} else throw new Error(`Unexpected host command ${args.join(" ")}`);
+		return { code: 0, stdout: JSON.stringify({ ok: true, result }), stderr: "" };
+	};
+	const launcher = createFlow(makeHost(fixture.source, { workspace: { kind: "orca", run: runner } }));
+	flows.push(launcher);
+	await expect(launcher.command("start", "uncertain-launch")).rejects.toThrow();
+	const statePath = join(loc.commonDir, "omp-feat-flow", "runs", "uncertain-launch", "state.json");
+	const saved = JSON.parse(await Bun.file(statePath).text());
+	expect(saved.owner).toBeNull();
+	expect(saved.workspace.orca.launchState).toBe("unknown");
+	expect(locateRun(await inspectRepository(wt))?.runId).toBe("uncertain-launch");
+	await expect(launcher.command("start", "uncertain-launch")).rejects.toThrow(/reconcile/i);
+	expect(launches).toBe(1);
+	expect(launcher.context().isOwner).toBe(false);
+	expect((await inspectRepository(fixture.source)).repo).toBe(loc.repo);
 });
 
 test("P0-3: blocked foreign session cannot launder authorization via dispose({ clean: true })", async () => {

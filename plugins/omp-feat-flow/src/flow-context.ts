@@ -40,6 +40,7 @@ import {
 	openRun,
 	readRunState,
 	RunBusyError,
+	UnsupportedWorkspaceHostError,
 	type Admission,
 	type ColdReadProof,
 	type GateToken,
@@ -133,7 +134,9 @@ export interface NativeHost {
 	modelStatus(): Promise<ModelStatus>;
 	confirm(title: string, message: string): Promise<boolean>;
 	ui?: OnboardingUI;
-	workspace: { enabled: boolean; kind?: "orca" | "cmux" | "none"; run?: Run };
+	workspace: { kind: "orca" | "none"; run?: Run };
+	artifactsDir?: (sourceSessionId: string, ownerSessionId: string) => string | null;
+	autoResumeSupported?: () => boolean;
 	installedRelease(): Promise<{ buildId: string; version: string } | null>;
 	helperSdk(): HelperSdk;
 	deliveryPorts?(input: { worktree: string; repository: string; linearKey: string | null }): DeliveryPorts | null;
@@ -167,6 +170,7 @@ export interface FlowController {
 	inspectDeliveredPrState?: () => Promise<{ number: number | null; url: string | null; state: "OPEN" | "MERGED" | "CLOSED" | "NOT_FOUND" | "UNKNOWN" }>;
 	userConfig(): UserConfigV1 | null;
 	packDir(): string | null;
+	consumeContextResume(): boolean;
 	rebindSession(): Promise<void>;
 	dispose(options?: { clean?: boolean }): Promise<void>;
 }
@@ -296,13 +300,13 @@ export interface FlowRuntime {
 	subagentCheckedCwd: string | null;
 	cachedReadModels: Map<string, AlignmentReadModel>;
 	openedDesignDigests: Set<string>;
-	authorizedLegacyWorktrees: Set<string>;
 	loading: Promise<void> | null;
 	unavailable: string | null;
 	disposed: boolean;
 	lifecycleEpoch: number;
 	prototypeEpoch: number;
 	needsRecoveryBrief: boolean;
+	contextResumePending: boolean;
 	activeWriteToolsInFlight: Set<string>;
 	activeAsyncWriteJobs: Set<string>;
 	deliveryOrSyncInFlight: Promise<unknown> | null;
@@ -346,13 +350,13 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 		subagentCheckedCwd: null,
 		cachedReadModels: new Map<string, AlignmentReadModel>(),
 		openedDesignDigests: new Set<string>(),
-		authorizedLegacyWorktrees: new Set<string>(),
 		loading: null,
 		unavailable: null,
 		disposed: false,
 		lifecycleEpoch: 0,
 		prototypeEpoch: 0,
 		needsRecoveryBrief: false,
+		contextResumePending: false,
 		activeWriteToolsInFlight: new Set<string>(),
 		activeAsyncWriteJobs: new Set<string>(),
 		deliveryOrSyncInFlight: null,
@@ -501,28 +505,33 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 						}
 						return;
 					}
+					const saved = readRunState(join(located.repo.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"));
 					if (host.workspace.kind === "orca") {
-						const saved = readRunState(join(located.repo.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"));
-						if (saved?.workspace?.workspaceId && saved.workspace.host !== "orca" && !rt.authorizedLegacyWorktrees.has(located.repo.worktree)) {
-							rt.known = { repo: located.repo, runId: located.runId };
-							rt.unavailable = "legacy-workspace-authorization-needed";
-							return;
-						}
 						await assertOrcaOwnerAvailable({
 							worktree: located.repo.worktree,
 							...(process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {}),
 							...(process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}),
 						}, host.workspace.run ?? defaultRun);
 					}
-					const binding: HostBinding = { processInstanceId: host.processInstanceId, sessionId, contextEpoch: 0 };
+					const binding: HostBinding = {
+						processInstanceId: host.processInstanceId, sessionId,
+						contextEpoch: saved?.owner
+							? saved.owner.contextEpoch + (saved.owner.sessionId === sessionId ? 0 : 1)
+							: 0,
+					};
 					const kernel = await openRun({
 						repo: located.repo, runId: located.runId, buildId: host.buildId, mode: "owner", binding,
+						...(host.artifactsDir ? { artifactsDir: host.artifactsDir } : {}),
+						isCurrent: () => !rt.disposed && rt.lifecycleEpoch === loadEpoch && host.sessionId() === sessionId,
 					});
 					if (rt.disposed || rt.lifecycleEpoch !== loadEpoch) {
 						await kernel.dispose();
 						return;
 					}
-					rt.live = { kernel, binding, runId: located.runId };
+					const owner = kernel.inspect().owner!;
+					rt.live = { kernel, binding: { processInstanceId: owner.processInstanceId,
+						sessionId: owner.sessionId, contextEpoch: owner.contextEpoch }, runId: located.runId };
+					rt.contextResumePending = kernel.recoveredContextHandoff;
 					rt.observed = null;
 					rt.parentContext = null;
 					rt.known = { repo: located.repo, runId: located.runId };
@@ -554,7 +563,9 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 							rt.observed = null;
 						}
 					} else {
-						rt.unavailable = "run-state-unavailable";
+						rt.unavailable = error instanceof UnsupportedWorkspaceHostError
+							? error.message
+							: "run-state-unavailable";
 					}
 				}
 			})();

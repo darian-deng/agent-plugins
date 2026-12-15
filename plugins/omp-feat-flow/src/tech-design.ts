@@ -13,6 +13,7 @@ export interface AlignmentMeta {
 	hasArchDocs?: boolean;
 	isAmendment?: boolean;
 	projectionVersion?: 1 | 2 | 3 | undefined;
+	proposalContent?: string;
 }
 export interface ReadModelSection {
 	sectionId: string;
@@ -205,6 +206,15 @@ export function buildAlignmentReadModel(doc: AlignmentDocument, profile: Require
 			title: "Product & UI Design Alignment",
 			disclosure: "appendix",
 			text: pdLines.join("\n"),
+		});
+	}
+
+	if (meta.proposalContent !== undefined) {
+		appendixSections.push({
+			sectionId: "proposal-content",
+			title: "Complete Proposal Original",
+			disclosure: "appendix",
+			text: meta.proposalContent,
 		});
 	}
 
@@ -610,7 +620,11 @@ ${doc.productDesign ? `  <section>
       ${doc.risksAndAssumptions.length > 0 ? `<ul>${doc.risksAndAssumptions.map(r => `<li>${escapeHtml(r)}</li>`).join("")}</ul>` : ""}
     </details>
   </section>
-</main>
+${meta.proposalContent !== undefined ? `  <section>
+    <h2>${isZh ? "方案完整原文（附录）" : "Complete Proposal Original (Appendix)"}</h2>
+    <div style="white-space: pre-wrap; overflow-wrap: anywhere;">${escapeHtml(meta.proposalContent)}</div>
+  </section>
+` : ""}</main>
 </body>
 </html>
 `;

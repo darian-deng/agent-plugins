@@ -44,7 +44,7 @@ import {
 import { alignmentDocumentSchema, deriveRequirementProfile, parseSealedAlignmentDoc, preserveAmendedReviewOverrides, type AlignmentDocument } from "./profile";
 import { openRun, RunBusyError, type HostBinding, type RequestIntent, type RunKernel, type RunOutcome } from "./run";
 import { executeStart } from "./start";
-import { buildParentContextBrief, buildParentContextPrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget, type GitRecoverySnapshot } from "./steering";
+import { buildParentContextBrief, buildParentContextPrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget, contextClearInstruction, type GitRecoverySnapshot } from "./steering";
 import { buildAlignmentReadModel, renderTechDesignHtml } from "./tech-design";
 import { inspectUpdate } from "./update";
 export {
@@ -369,6 +369,7 @@ export function createFlow(host: NativeHost): FlowController {
 					await rt.live.kernel.apply({ kind: "context.handoff", contextEpoch: rt.live.binding.contextEpoch + 1 }, rt.live.binding);
 					rt.live.binding = { ...rt.live.binding, contextEpoch: rt.live.binding.contextEpoch + 1 };
 					rt.pendingWrapUpMode = null;
+					rt.contextResumePending = Boolean(current.contextWrapUp);
 					rt.activeWriteToolsInFlight.clear();
 					rt.activeAsyncWriteJobs.clear();
 					rt.needsRecoveryBrief = true;
@@ -394,6 +395,7 @@ export function createFlow(host: NativeHost): FlowController {
 							await rt.live.kernel.apply({ kind: "context.handoff", contextEpoch: nextEpoch, sessionId: nextSessionId }, rt.live.binding);
 							rt.live.binding = { ...rt.live.binding, sessionId: nextSessionId, contextEpoch: nextEpoch };
 							rt.pendingWrapUpMode = null;
+							rt.contextResumePending = Boolean(current.contextWrapUp);
 							rt.activeWriteToolsInFlight.clear();
 							rt.activeAsyncWriteJobs.clear();
 							rt.needsRecoveryBrief = true;
@@ -1626,6 +1628,7 @@ export function createFlow(host: NativeHost): FlowController {
 					hasArchDocs: archCandidates.length > 0,
 					isAmendment: isAmend,
 					projectionVersion: 3 as const,
+					...(intent.proposalContent ? { proposalContent: intent.proposalContent } : {}),
 				};
 				const readModel = buildAlignmentReadModel(doc, profile, meta);
 				rt.cachedReadModels.set(cand.digest, readModel);
@@ -1664,9 +1667,15 @@ export function createFlow(host: NativeHost): FlowController {
 				return updated;
 			}
 
+			if (intent.kind === "checkpoint" && (outcome.view.handoff?.artifactWarnings?.length ?? 0) > 0) {
+				const warnings = outcome.view.handoff!.artifactWarnings!;
+				const notice = `文字断点已保存，但 ${warnings.length} 处引用未保存；接续前先补齐所需材料，不要假定资料齐全。\n${warnings.join("\n")}`;
+				host.notify(notice, "warning");
+				return { ...outcome, advisory: notice };
+			}
 			if (intent.kind === "checkpoint" && outcome.view.contextWrapUp?.checkpointed) {
 				const threshold = Math.round(outcome.view.contextWrapUp.thresholdPct);
-				const notice = `Context usage 超过 ${threshold}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`;
+				const notice = `Context usage 超过 ${threshold}% 了，feat-flow 为了防止 context rot，已做好进度接续，${contextClearInstruction(host.autoResumeSupported?.() === true)}`;
 				host.notify(notice, "warning");
 				return { ...outcome, advisory: notice };
 			}
@@ -1682,7 +1691,9 @@ export function createFlow(host: NativeHost): FlowController {
 			if (!kernel) {
 				return rt.parentContext ? buildParentContextPrompt(rt.parentContext.kernel.inspect()) : null;
 			}
-			return buildStagePrompt(kernel.inspect(), host.contextUsage?.(), rt.cachedPack?.packDir ?? null, { isObserver: !rt.live });
+			return buildStagePrompt(kernel.inspect(), host.contextUsage?.(), rt.cachedPack?.packDir ?? null, {
+				isObserver: !rt.live, autoResumeSupported: host.autoResumeSupported?.() === true,
+			});
 		},
 
 		async recoveryBrief(consumeTurnFlag = false) {
@@ -1721,7 +1732,9 @@ export function createFlow(host: NativeHost): FlowController {
 					],
 				};
 			}
-			return buildStageWidget(kernel.inspect(), host.contextUsage?.(), { ...status, isObserver: !rt.live });
+			return buildStageWidget(kernel.inspect(), host.contextUsage?.(), {
+				...status, isObserver: !rt.live, autoResumeSupported: host.autoResumeSupported?.() === true,
+			});
 		},
 		async inspectDeliveredPrState() {
 			return inspectDeliveredPrState(rt);
@@ -1735,7 +1748,14 @@ export function createFlow(host: NativeHost): FlowController {
 			return rt.cachedPack?.packDir ?? null;
 		},
 
+		consumeContextResume() {
+			if (!rt.contextResumePending || !rt.live || rt.live.kernel.inspect().readiness !== "ready") return false;
+			rt.contextResumePending = false;
+			return rt.live.kernel.inspect().contextWrapUp === null;
+		},
+
 		async rebindSession() {
+			rt.contextResumePending = false;
 			rt.lifecycleEpoch += 1;
 			rt.prototypeEpoch += 1;
 			await rt.loading;

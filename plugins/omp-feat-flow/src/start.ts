@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
@@ -21,30 +20,8 @@ import { requirePreparedProject } from "./preparation";
 import { inspectPrototype } from "./prototype";
 import { assertOrcaOwnerAvailable, attachOrcaWorkspace, ensureOrcaWorkspace } from "./workspace-orca";
 import { locateRun, openRun, provisionRun, readRunState, recordProvisionedWorkspace, type HostBinding } from "./run";
-import {
-	closeWorkspace,
-	continuationCommand,
-	defaultRun,
-	ensureWorkspace,
-	findWorkspace,
-	selectWorkspace,
-	shellQuote,
-	type Run,
-} from "./workspace";
+import { continuationCommand, defaultRun } from "./workspace";
 
-function scheduleSurfaceClose(surfaceId: string, runCmd: Run, isInjectedRun: boolean): void {
-	if (isInjectedRun) {
-		void runCmd("cmux", ["close-surface", "--surface", surfaceId, "--force"]).catch(() => {});
-		return;
-	}
-	try {
-		const child = Bun.spawn(
-			["sh", "-c", "sleep 0.4 && cmux close-surface --surface \"$1\" --force >/dev/null 2>&1 || true", "_", surfaceId],
-			{ stdout: "ignore", stderr: "ignore" },
-		);
-		child.unref();
-	} catch { /* ignore */ }
-}
 function escapeRegExp(raw: string): string {
 	return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -176,9 +153,6 @@ async function launchOrcaRun(
 		} finally {
 			await probe.dispose();
 		}
-		if (saved.workspace?.workspaceId && !await rt.host.confirm("迁移旧需求到 Orca？", "请先确认旧 cmux／终端会话已结束。不会关闭旧窗口或复制其临时状态；代码基线和审批记录保持原样。")) {
-			throw new Error("Cancelled legacy host handoff; no Orca session was launched.");
-		}
 	}
 	const subdir = target.workSubdir && existsSync(join(target.worktree, target.workSubdir))
 		? join(target.worktree, target.workSubdir) : target.worktree;
@@ -191,7 +165,7 @@ async function launchOrcaRun(
 		confirm: (title, message) => rt.host.confirm(title, message),
 		persist: state => recordProvisionedWorkspace(target.commonDir, target.runId, {
 			host: "orca", orca: state, workspaceId: state.workspaceId,
-			ownedByRun: true, launchNonce: null, verified: state.launchState === "started",
+			ownedByRun: true, verified: state.launchState === "started",
 			continuation: continuationCommand(subdir, target.runId), handoff: state.launchState,
 		}),
 		prompt: `请恢复 feat-flow run ${target.runId}，读取恢复摘要并继续；不要新建 run 或嵌套工作树。`,
@@ -202,9 +176,9 @@ async function launchOrcaRun(
 function fallbackUserConfig(): UserConfigV1 {
 	return {
 		schemaVersion: 1,
-		onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github", "cmux"] },
+		onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github"] },
 		roles: { author: null, scout: { model: "default", effort: "medium" }, coldReader: { model: "default", effort: "medium" }, reviewer: { model: "default", effort: "high" } },
-		integrations: { linear: { enabled: false, credentialSource: "none" }, githubCliChecked: true, cmuxPreference: "auto" },
+		integrations: { linear: { enabled: false, credentialSource: "none" }, githubCliChecked: true },
 	};
 }
 
@@ -497,15 +471,10 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 	}
 
 	if (existingHere) {
+		const state = readRunState(join(existingHere.repo.commonDir, "omp-feat-flow", "runs", existingHere.runId, "state.json"));
+		if (!state) throw new Error(`Cannot resume ${existingHere.runId}: its run state is unavailable.`);
 		let attachedOrcaId: string | undefined;
 		if (rt.host.workspace.kind === "orca") {
-			const state = readRunState(join(existingHere.repo.commonDir, "omp-feat-flow", "runs", existingHere.runId, "state.json"));
-			if (state?.workspace?.workspaceId && state.workspace.host !== "orca" && !rt.authorizedLegacyWorktrees.has(existingHere.repo.worktree)) {
-				if (!await rt.host.confirm("接续旧宿主中的需求？", "请先确认原 cmux／终端会话已结束。本操作不会关闭旧会话、删除工作树或继承旧批准；仍需获取唯一 owner。")) {
-					throw new Error("Cancelled legacy host handoff; no owner was acquired.");
-				}
-				rt.authorizedLegacyWorktrees.add(existingHere.repo.worktree);
-			}
 			attachedOrcaId = await attachOrcaWorkspace({
 				worktree: existingHere.repo.worktree,
 				repoIdentity: existingHere.repo.repoIdentity,
@@ -574,7 +543,7 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 						...(handle ? { handle, kind: "terminal" as const } : { kind: "chat" as const }),
 					},
 					workspaceId: attachedOrcaId, ownedByRun: true, verified: true,
-					launchNonce: null, handoff: "located", continuation: continuationCommand(existingHere.repo.worktree, existingHere.runId),
+					handoff: "located", continuation: continuationCommand(existingHere.repo.worktree, existingHere.runId),
 				},
 			}, binding);
 		}
@@ -664,7 +633,7 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 				githubRepository: proj.github?.repository ?? null,
 				githubHost: proj.github?.host ?? null,
 			});
-			// P0-1 & P0-2: provision state.json & locator BEFORE launching cmux/omp (and with owner: null in non-cmux too!).
+			// Persist state and locator without an owner before any child session can start.
 			await provisionRun({
 				repo,
 				runId: slug,
@@ -695,110 +664,12 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		await withFileLock(lock, () => launchOrcaRun(rt, target), { retries: 30, retryDelayMs: 10 });
 		return;
 	}
-	const cmuxOn = rt.host.workspace.enabled && (rt.host.workspace.kind ?? "cmux") === "cmux";
-	const runCmd = cmuxOn ? rt.host.workspace.run ?? defaultRun : async () => ({ code: 127, stdout: "", stderr: "cmux disabled" });
-	const activeSlug = launchResult.kind === "existing" ? launchResult.run.runId : launchResult.slug;
-	const launchLockPath = join(location.commonDir, "omp-feat-flow", `launch-${activeSlug}.lock`);
-
-	if (launchResult.kind === "existing") {
-		const foundRun = launchResult.run;
-		const launchCwd = foundRun.workSubdir && existsSync(join(foundRun.worktree, foundRun.workSubdir))
-			? join(foundRun.worktree, foundRun.workSubdir)
-			: foundRun.worktree;
-		const resumed = await withFileLock(launchLockPath, async () => {
-			if (!cmuxOn) return false;
-			const ws = await findWorkspace({
-				runId: foundRun.runId,
-				repoIdentity: location.repoIdentity,
-				worktree: foundRun.worktree,
-				knownWorkspaceId: foundRun.workspaceId,
-			}, runCmd);
-			if (ws && (await selectWorkspace(ws.workspaceId, runCmd))) {
-				rt.host.notify(`需求 ${foundRun.runId} (${foundRun.issue ?? "未绑单"} · ${foundRun.phase}) 已存在于 ${foundRun.worktree}，已为你切换到对应 cmux 工作区。`);
-				return true;
-			}
-			const launchNonce = randomUUID().slice(0, 8);
-			const recreated = await ensureWorkspace({
-				runId: foundRun.runId,
-				repoIdentity: location.repoIdentity,
-				worktree: launchCwd,
-				startCommand: "omp",
-				...(foundRun.initialTask ? { displayTitle: foundRun.initialTask } : {}),
-				launchNonce,
-				currentWorkspaceId: process.env.CMUX_WORKSPACE_ID ?? null,
-				currentSurfaceId: process.env.CMUX_SURFACE_ID ?? null,
-			}, runCmd);
-			if (recreated.handoff === "switched") {
-				await recordProvisionedWorkspace(location.commonDir, foundRun.runId, {
-					workspaceId: recreated.workspaceId,
-					ownedByRun: recreated.ownedByRun,
-					launchNonce,
-					verified: recreated.verified,
-					continuation: recreated.continuation,
-					handoff: recreated.handoff,
-				});
-				if (recreated.replacedSurfaceId) {
-					scheduleSurfaceClose(recreated.replacedSurfaceId, runCmd, Boolean(rt.host.workspace.run));
-				}
-				rt.host.notify(recreated.adoptedCurrent
-					? `已将当前工作区移入 Feature 分组并切入 ${foundRun.runId} worktree (${launchCwd})。`
-					: `需求 ${foundRun.runId} 已存在于 ${launchCwd}（原工作区已关闭），已在 Feature 分组新建工作区并切换过去。`);
-				return true;
-			}
-			return false;
-		}, { retries: 30, retryDelayMs: 10 });
-		if (resumed) return;
-
-		rt.host.notify(`需求 ${foundRun.runId} 已存在于 ${launchCwd}。\n继续执行请运行: ${continuationCommand(launchCwd, foundRun.runId)}`);
-		return;
-	}
-
-	const { repo } = launchResult;
-	const launchCwdReal = (() => { try { return realpathSync(rt.host.cwd()); } catch { return rt.host.cwd(); } })();
-	const rawSub = relative(location.repo, launchCwdReal).replace(/\\/g, "/");
-	const launchDir = rawSub && !rawSub.startsWith("..") && rawSub !== "." && existsSync(join(repo.worktree, rawSub))
-		? join(repo.worktree, rawSub)
-		: repo.worktree;
-	const wsReceipt = await withFileLock(launchLockPath, async () => {
-		const launchNonce = randomUUID().slice(0, 8);
-		const receipt = await ensureWorkspace({
-			runId: activeSlug,
-			repoIdentity: repo.repoIdentity,
-			worktree: launchDir,
-			startCommand: initialTask ? `omp ${shellQuote("请查看 feat-flow 恢复摘要并开始对齐当前需求。")}` : "omp",
-			...(initialTask ? { displayTitle: initialTask } : {}),
-			launchNonce,
-			currentWorkspaceId: process.env.CMUX_WORKSPACE_ID ?? null,
-			currentSurfaceId: process.env.CMUX_SURFACE_ID ?? null,
-		}, runCmd);
-		const wsState = {
-			workspaceId: receipt.workspaceId,
-			ownedByRun: receipt.ownedByRun,
-			launchNonce,
-			verified: receipt.verified,
-			continuation: receipt.continuation,
-			handoff: receipt.handoff,
-		};
-		await recordProvisionedWorkspace(location.commonDir, activeSlug, wsState).catch(async error => {
-			if (receipt.workspaceId && receipt.ownedByRun && !receipt.adoptedCurrent) {
-				await closeWorkspace(receipt.workspaceId, runCmd).catch(() => {});
-			} else if (receipt.adoptedCurrent && receipt.surfaceId) {
-				await runCmd("cmux", ["close-surface", "--surface", receipt.surfaceId, "--force"]).catch(() => {});
-			}
-			throw error;
-		});
-		return receipt;
-	}, { retries: 30, retryDelayMs: 10 });
-
-	if (wsReceipt.handoff === "switched") {
-		if (wsReceipt.replacedSurfaceId) {
-			scheduleSurfaceClose(wsReceipt.replacedSurfaceId, runCmd, Boolean(rt.host.workspace.run));
-		}
-		rt.host.notify(wsReceipt.adoptedCurrent
-			? `已将当前工作区移入 Feature 分组并切入 ${activeSlug} worktree (${repo.worktree})。`
-			: `已为 ${activeSlug} 建立 worktree (${repo.worktree}) 并切入 Feature 分组工作区 ${wsReceipt.workspaceId}。`);
-	} else {
-		// Non-cmux launcher never claims RunOwner in the main checkout; user enters the provisioned worktree to start working.
-		rt.host.notify(`run ${activeSlug} provisioned at ${repo.worktree}; continue with: ${wsReceipt.continuation}`);
-	}
+	const target = launchResult.kind === "existing"
+		? launchResult.run
+		: { runId: launchResult.slug, worktree: launchResult.repo.worktree };
+	const saved = readRunState(join(location.commonDir, "omp-feat-flow", "runs", target.runId, "state.json"));
+	if (!saved) throw new Error(`Cannot continue ${target.runId}: its run state is unavailable.`);
+	const launchDir = saved.workSubdir && existsSync(join(target.worktree, saved.workSubdir))
+		? join(target.worktree, saved.workSubdir) : target.worktree;
+	rt.host.notify(`run ${target.runId} available at ${target.worktree}; continue with: ${continuationCommand(launchDir, target.runId)}`);
 }

@@ -25,7 +25,7 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 		notify: () => {},
 		modelStatus: async () => ({ ready: true, reason: "ready" as const, provider: "p", model: "m", guidance: null }),
 		confirm: async () => true,
-		workspace: { enabled: false },
+		workspace: { kind: "none" as const },
 		installedRelease: async () => null,
 		activeTools: () => [],
 		helperSdk: () => { throw new Error("not used in local unit test"); },
@@ -697,16 +697,16 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 	expect(subFlow.beforeTool({ toolCallId: "sub-req", toolName: "feat_flow_request", input: {} }))
 		.toMatchObject({ allow: false, reason: "subagent-read-only" });
 
-	const closedWorkspaces: string[] = [];
+	const hostCommands: string[][] = [];
 	let pct = 10;
 	const prs: Array<{ number: number; url: string; headRefOid: string; body: string; base: string; state: string }> = [];
 	const wtFlow = createFlow(makeHost(wt, {
 		contextUsage: () => ({ tokens: pct * 1000, contextWindow: 100000, percent: pct }),
 		confirm: async () => true,
 		workspace: {
-			enabled: true,
+			kind: "none",
 			run: async (_cmd: string, args: string[]) => {
-				if (args[0] === "workspace" && args[1] === "close" && args[2]) closedWorkspaces.push(args[2]);
+				hostCommands.push(args);
 				return { code: 0, stdout: "", stderr: "" };
 			},
 		},
@@ -850,7 +850,7 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 
 	await wtFlow.command("finish", "");
 	expect(wtFlow.context().phase).toBe("delivered");
-	expect(closedWorkspaces.length).toBe(0);
+	expect(hostCommands).toEqual([]);
 
 	await wtFlow.dispose({ clean: true });
 	const directK = await kernelMod.openRun({
@@ -858,10 +858,6 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 		binding: { processInstanceId: "p-d", sessionId: "s-d", contextEpoch: 0 },
 	});
 	await directK.apply({ kind: "bindIssue", issue: "DESK-77", issueId: null }, { processInstanceId: "p-d", sessionId: "s-d", contextEpoch: 0 });
-	await directK.apply({
-		kind: "workspace.record",
-		workspace: { workspaceId: "ws-close-1", ownedByRun: true, launchNonce: "n1", verified: true, continuation: "omp", handoff: "switched" },
-	}, { processInstanceId: "p-d", sessionId: "s-d", contextEpoch: 0 });
 	await directK.dispose({ clean: true });
 
 	await wtFlow.rebindSession();
@@ -903,7 +899,7 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 	}).allow).toBe(true);
 
 	await wtFlow.command("finish", "close");
-	expect(closedWorkspaces).toEqual(["ws-close-1"]);
+	expect(hostCommands).toEqual([]);
 });
 
 test("v0.2.14: monorepo cwd containment, multi-file edit & local:// edit checks, and async bash + wait verifier tracking", async () => {

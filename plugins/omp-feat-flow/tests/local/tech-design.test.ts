@@ -135,6 +135,48 @@ test("renderTechDesignHtml produces offline self-contained HTML with workflow ma
 	expect(htmlWithArch).toContain("Architecture Maintenance Check");
 });
 
+test("proposal original remains complete in the appendix and digest without expanding core summaries", () => {
+	const profile = deriveRequirementProfile({
+		signals: { expectedFiles: 2, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+	});
+	const meta = {
+		runId: "proposal-original",
+		candidateRevision: 1,
+		baseSha: "abc1234",
+		linearMode: "disabled" as const,
+		issue: null,
+		slices: [],
+	};
+	const baseline = buildAlignmentReadModel(baseDoc, profile, meta);
+	const proposalContent = `# Full proposal\n\n${"Detailed contract line.\n".repeat(1_000)}Final business clause: all existing accounts retain access.\n<script>alert("unsafe" & 'unsafe')</script>`;
+	const withProposal = { ...meta, proposalContent };
+	const readModel = buildAlignmentReadModel(baseDoc, profile, withProposal);
+	expect(readModel.appendixSections.find(s => s.sectionId === "proposal-content")).toEqual({
+		sectionId: "proposal-content",
+		title: "Complete Proposal Original",
+		disclosure: "appendix",
+		text: proposalContent,
+	});
+	expect(readModel.fullText).toContain(proposalContent);
+	expect(readModel.coreSections).toEqual(baseline.coreSections);
+	expect(readModel.coreText).toBe(baseline.coreText);
+	expect(readModel.digest).not.toBe(baseline.digest);
+	expect(buildAlignmentReadModel(baseDoc, profile, {
+		...meta, proposalContent: proposalContent.replace("retain access", "retain paid access"),
+	}).digest).not.toBe(readModel.digest);
+
+	const html = renderTechDesignHtml(baseDoc, profile, withProposal);
+	expect(html).toContain("Complete Proposal Original (Appendix)");
+	expect(html).toContain('style="white-space: pre-wrap; overflow-wrap: anywhere;"');
+	expect(html).toContain("# Full proposal\n\nDetailed contract line.\n");
+	expect(html).toContain("Final business clause: all existing accounts retain access.");
+	expect(html).toContain("&lt;script&gt;alert(&quot;unsafe&quot; &amp; &#39;unsafe&#39;)&lt;/script&gt;");
+	expect(html).not.toContain('<script>alert("unsafe"');
+
+	expect(baseline.appendixSections.map(s => s.sectionId)).toEqual(["decisions", "risks"]);
+	expect(renderTechDesignHtml(baseDoc, profile, meta)).not.toContain("Complete Proposal Original");
+});
+
 test("wrapSvgLabel and clipSvgLabel account for CJK double-width glyphs without box overflow", async () => {
 	const { wrapSvgLabel, clipSvgLabel } = await import("../../src/tech-design");
 	const [line1, line2] = wrapSvgLabel("本地开发维持宿主二十二版本与原生模块兼容验证节点", 19);

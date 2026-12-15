@@ -20,7 +20,8 @@ import type { ImplementationPlan } from "./plan";
 import { alignmentDocumentSchema, deriveRequirementProfile, PRODUCT_DESIGN_EVIDENCE_BASES, PRODUCT_DESIGN_ROUTES, type RiskFlag } from "./profile";
 import { prototypeActionSchema } from "./prototype";
 import type { FlowRequestIntent } from "./run";
-import { buildPostDeliveryWakePrompt } from "./steering";
+import { buildPostDeliveryWakePrompt, contextClearInstruction } from "./steering";
+import { resolveSessionArtifacts } from "./session-artifacts";
 import { stripStrictNulls } from "./strict-params";
 import { workspaceHostKind } from "./workspace";
 
@@ -323,10 +324,22 @@ export default function featFlow(pi: ExtensionAPI): void {
 		return { ready: true, reason: "ready", provider: current.provider, model: current.id, guidance: null };
 	};
 
+	const supportsAutoResume = (ctx: ExtensionContext | null): boolean =>
+		Boolean(ctx?.hasUI && ctx.ui.supportsEditor !== false);
+
 	const controller = (): FlowController => {
 		flow ??= createFlow({
 			cwd: () => (context?.sessionManager as { getCwd?: () => string } | undefined)?.getCwd?.() || context?.cwd || process.cwd(),
 			sessionId: () => sessionId,
+			artifactsDir: (sourceSessionId, ownerSessionId) => {
+				const manager = context?.sessionManager;
+				if (!manager || manager.getSessionId() !== ownerSessionId) return null;
+				return resolveSessionArtifacts({
+					sourceSessionId, ownerSessionId, currentSessionId: manager.getSessionId(),
+					artifactsDir: manager.getArtifactsDir(), sessionFile: manager.getSessionFile(),
+				});
+			},
+			autoResumeSupported: () => supportsAutoResume(context),
 			processInstanceId,
 			buildId: BUILD_ID,
 			agentKind: () => agentKindOf(context),
@@ -371,10 +384,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 			},
 			workspace: {
 				get kind() {
-					return workspaceHostKind(safeUserConfig()?.integrations.cmuxPreference ?? "auto");
-				},
-				get enabled() {
-					return workspaceHostKind(safeUserConfig()?.integrations.cmuxPreference ?? "auto") !== "none";
+					return workspaceHostKind();
 				},
 			},
 			activeTools: () => pi.getActiveTools(),
@@ -429,6 +439,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 		}
 		const nextSessionId = ctx.sessionManager.getSessionId();
 		if (flow && sessionId && sessionId !== nextSessionId) {
+			clearPendingTimers();
 			await flow.rebindSession();
 			loading = null;
 			appliedAuthorForSession = false;
@@ -436,9 +447,34 @@ export default function featFlow(pi: ExtensionAPI): void {
 		}
 		sessionId = nextSessionId;
 		loading ??= controller().lifecycle({ type: "session_start" }).then(() => {
+			const ctrl = controller();
+			if (ctrl.consumeContextResume()) resumeClearedContext(ctx, ctrl);
 			refreshUI(ctx);
 		});
 		return loading;
+	};
+
+	const resumeClearedContext = (ctx: ExtensionContext, ctrl: FlowController): void => {
+		const snap = ctrl.context();
+		const view = snap.view;
+		if (!snap.isOwner || snap.readiness !== "ready" || !view || view.contextWrapUp || view.phase === "delivered") return;
+		const pending = view.pendingGate;
+		const canContinue = !pending || (view.phase === "alignment" && pending.kind === "plan-approval"
+			&& Boolean(view.handoff?.remainingInSlice?.trim()));
+		if (!canContinue) return;
+		autoResuming = supportsAutoResume(ctx) && !(view.handoff?.artifactWarnings?.length);
+		awaitingManualContinue = !autoResuming;
+		if (autoResuming) {
+			scheduleWakeTurn(ctx, ctrl, `clear:${sessionId}:${view.revision}`, "feat-flow-clear-resume",
+				"上下文已清空。请先读 feat-flow-recovery 中的完整材料与持久断点，再继续未完成任务。这是系统接续，不是开发者批准；待批方案只能核对或修订，不得进入实施或自动批准。");
+		} else {
+			pi.sendMessage({
+				customType: "feat-flow-clear-ready", display: true,
+				content: view.handoff?.artifactWarnings?.length
+					? "上下文已重建，文字断点已恢复，但部分引用未保存。发送“继续”先核对恢复摘要中的缺失清单；不得把缺失资料当作已恢复。"
+					: "上下文已重建，feat-flow 断点已恢复。当前聊天宿主不支持自动开启下一轮；发送“继续”即可接续，不需要重复 /clear，也不代表批准待批方案。",
+			}, { triggerTurn: false });
+		}
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -450,32 +486,22 @@ export default function featFlow(pi: ExtensionAPI): void {
 		if (agentKindOf(ctx) !== "main") return;
 		promptedGateId = null;
 		const activeCtrl = controller();
-		const beforeClearView = activeCtrl.context().view;
-		const hadWrapUp = Boolean(beforeClearView?.contextWrapUp);
-		await activeCtrl.lifecycle({ type: "session_clear" }).catch(() => {});
-		const afterSnap = activeCtrl.context();
-		const afterView = afterSnap.view;
-		const canResume = afterSnap.located
-			&& afterSnap.isOwner
-			&& afterSnap.readiness === "ready"
-			&& !afterView?.pendingGate
-			&& afterView?.phase !== "delivered";
-		if (hadWrapUp && canResume && ctx.hasUI) {
-			autoResuming = true;
-			awaitingManualContinue = false;
+		try {
+			await activeCtrl.lifecycle({ type: "session_clear" });
+		} catch (error) {
+			const message = `上下文接续失败，未确认断点可继续：${error instanceof Error ? error.message : String(error)}`;
+			pi.logger.info(message);
+			pi.sendMessage({ customType: "feat-flow-clear-error", content: message, display: true }, { triggerTurn: false });
+			autoResuming = false;
+			awaitingManualContinue = true;
 			refreshUI(ctx);
-			ctx.ui.notify("上下文已清空，正在自动接续刚才的任务…", "info");
-			scheduleWakeTurn(
-				ctx,
-				activeCtrl,
-				`clear:${sessionId}:${afterView?.revision ?? 0}`,
-				"feat-flow-clear-resume",
-				"上下文已清空，系统已自动注入 feat-flow-recovery 恢复摘要与断点（无需再 read skill://feat-flow-recovery）。请直接依据恢复摘要继续刚才未完成的任务。",
-			);
 			return;
 		}
 		autoResuming = false;
-		awaitingManualContinue = canResume;
+		const cleared = activeCtrl.context();
+		awaitingManualContinue = cleared.isOwner && cleared.readiness === "ready"
+			&& !cleared.view?.pendingGate && cleared.view?.phase !== "delivered";
+		if (activeCtrl.consumeContextResume()) resumeClearedContext(ctx, activeCtrl);
 		refreshUI(ctx);
 	});
 
@@ -599,10 +625,13 @@ export default function featFlow(pi: ExtensionAPI): void {
 		if (!snap.isOwner || view?.readiness !== "ready") return;
 		if (!blocksInteractiveInput(view, event.text, event.source)) return;
 		const threshold = Math.round(view.contextWrapUp!.thresholdPct);
-		ctx.ui.notify(
-			`Context usage 超过 ${threshold}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`,
-			"warning",
-		);
+		const message = !view.contextWrapUp!.sourceSessionId && !supportsAutoResume(ctx)
+			? `无法核实旧断点所属上下文。不要在 Chat 反复 /clear；先退出持有 owner 的 Chat，再在 ${view.worktree} 的终端运行 omp，执行 /clear 后继续。不会批准或改动当前方案。`
+			: `Context usage 超过 ${threshold}% 了，feat-flow 为了防止 context rot，已做好进度接续，${contextClearInstruction(supportsAutoResume(ctx))}`;
+		ctx.ui.notify(message, "warning");
+		if (!supportsAutoResume(ctx)) {
+			pi.sendMessage({ customType: "feat-flow-clear-required", content: message, display: true }, { triggerTurn: false });
+		}
 		refreshUI(ctx);
 		return { handled: true };
 	});
@@ -1354,6 +1383,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 					...(parsedPlanObj ? { plan: parsedPlanObj } : {}),
 					...(derivedProfile ? { profile: derivedProfile } : {}),
 					...(parsedAlignmentDoc ? { alignmentDoc: parsedAlignmentDoc } : {}),
+					...(params.proposalContent ? { proposalContent: params.proposalContent } : {}),
 				};
 			} else {
 				// Atomic boundaries + plan submission during alignment when both are passed in one call.
@@ -1419,6 +1449,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 						summary,
 						...(derivedProfile ? { profile: derivedProfile } : {}),
 						...(parsedAlignmentDoc ? { alignmentDoc: parsedAlignmentDoc } : {}),
+						...(params.proposalContent ? { proposalContent: params.proposalContent } : {}),
 					};
 				} else if (params.sliceUpdate !== undefined) {
 					intent = {

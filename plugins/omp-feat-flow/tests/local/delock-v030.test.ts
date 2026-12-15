@@ -32,7 +32,7 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 		notify: () => {},
 		modelStatus: async () => ({ ready: true, reason: "ready" as const, provider: "p", model: "m", guidance: null }),
 		confirm: async () => true,
-		workspace: { enabled: false },
+		workspace: { kind: "none" as const },
 		installedRelease: async () => null,
 		activeTools: () => [],
 		helperSdk: () => { throw new Error("not used unless overridden"); },

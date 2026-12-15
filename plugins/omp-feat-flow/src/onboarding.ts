@@ -330,7 +330,7 @@ export async function ensureUserOnboarding(input: {
 			schemaVersion: 1,
 			onboarding: {
 				status: "completed",
-				completedSteps: ["welcome", "linear", "models", "github", "cmux"],
+				completedSteps: ["welcome", "linear", "models", "github"],
 				completedAt: new Date().toISOString(),
 			},
 			roles: { author: authorSpec, scout, coldReader, reviewer },
@@ -342,7 +342,6 @@ export async function ensureUserOnboarding(input: {
 					...(teamInfo.defaultTeamKey ? { defaultTeamKey: teamInfo.defaultTeamKey } : {}),
 				},
 				githubCliChecked: gh.ok,
-				cmuxPreference: "auto",
 			},
 			...(existing?.methods ? { methods: existing.methods } : {}),
 			observedEnv: {
@@ -369,11 +368,10 @@ export async function ensureUserOnboarding(input: {
 		integrations: {
 			linear: { enabled: false, credentialSource: "none" },
 			githubCliChecked: false,
-			cmuxPreference: "auto",
 		},
 	};
 
-	const orderedFallbackSteps = ["welcome", "models", "linear", "github", "cmux"] as const;
+	const orderedFallbackSteps = ["welcome", "models", "linear", "github"] as const;
 	const pending = input.forceReconfigure
 		? orderedFallbackSteps
 		: orderedFallbackSteps.filter(step => !draft.onboarding.completedSteps.includes(step));
@@ -459,7 +457,7 @@ export async function ensureUserOnboarding(input: {
 		await saveUserConfig(draft, input.configPath);
 	}
 
-	if (pending.includes("github") || pending.includes("cmux")) {
+	if (pending.includes("github")) {
 		const gh = await checkGhCli();
 		if (!gh.ok) ui.notify("未检测到已登录的 gh CLI（后续开 PR 前请运行 gh auth login）。", "warning");
 		draft = {
@@ -467,7 +465,6 @@ export async function ensureUserOnboarding(input: {
 			integrations: {
 				...draft.integrations,
 				githubCliChecked: gh.ok,
-				cmuxPreference: "auto",
 			},
 			observedEnv: {
 				configuredProviders: draft.observedEnv?.configuredProviders ?? [],
@@ -477,7 +474,7 @@ export async function ensureUserOnboarding(input: {
 			},
 			onboarding: {
 				status: "completed",
-				completedSteps: ["welcome", "linear", "models", "github", "cmux"],
+				completedSteps: ["welcome", "linear", "models", "github"],
 				completedAt: new Date().toISOString(),
 			},
 		};

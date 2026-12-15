@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>omp-feat-flow v0.2.0 — 零基础开发者实战指南</title>
+<title>omp-feat-flow v0.7.0 — 零基础开发者实战指南</title>
 <style>
   :root {
     --fg:#1a1d23; --muted:#6b7280; --border:#e5e7eb; --surface:#f7f8fa; --card:#ffffff;
@@ -70,35 +70,19 @@
   ul.steps, ol.steps { padding-left:20px; margin:8px 0 10px; }
   .steps li { margin-bottom:8px; font-size:14px; }
   .muted { color:var(--muted); font-size:13px; }
-  .toc { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
-  .toc a { font-size:12.5px; text-decoration:none; color:var(--accent); border:1px solid color-mix(in srgb,var(--accent) 30%,var(--border)); padding:3px 9px; border-radius:99px; }
   footer { text-align:center; color:var(--muted); font-size:12px; margin-top:14px; }
 </style>
 </head>
 <body>
 <div class="wrap">
 
-<h1>omp-feat-flow v0.2.0 — 零基础开发者实战指南</h1>
-<div class="sub">omp + 可选 cmux + Linear + GitHub PR · 按一个陌生开发者的真实 User Story 从头到尾展开</div>
+<h1>omp-feat-flow v0.7.0 — 零基础开发者实战指南</h1>
+<div class="sub">OMP + 可选 Orca + 可选 Linear + GitHub PR · 从目标项目的普通会话开始</div>
 
 <div class="intro">
   <p><b>如果你完全没听过 feat-flow，先记住它解决的三个痛点：</b>日常用 AI 写需求时，模型最容易犯三个毛病——① 需求边界还没问清就急着改代码；② 上下文一压缩或清屏（<code>/clear</code>）就忘掉先前拍板的边界、切片做到哪一片、甚至把旧代码推错分支；③ 没经过真正隔离的独立审查（和必要的安全/性能审计）就把半成品开成 PR。</p>
   <p><b><code>omp-feat-flow</code> 的核心思路：</b>不靠「祈祷模型记住规则」，而是用一个落盘的确定性状态机（<code>RunKernel</code>）把<b>写权限、阶段流转、人类拍板点（Gate）与远端交付</b>全部收归程序管辖——模型只管探索、出方案和按切片写测试/代码，剩下的流程卡点由插件自动兜底。</p>
   <p><b>怎么读这份指南：</b>第 <b>-1</b> 步先带你拆开盒子看清里面到底装了哪几样东西；第 <b>0～7</b> 步按真实 User Story 时间线走完「第一次配置 → 接单建树 → 对齐 → Gate 1 方案审查与批准 → 串行 TDD 实现 → 上下文满清屏/恢复 → Gate 2 审查交付 → 崩溃断网对账」；第 <b>A、B</b> 章深度拆解隔离架构与 <code>tech-design.html</code> 如何做到既全面又清晰；文末附命令速查与排障表。</p>
-  <div class="toc">
-    <a href="#s-minus1">-1 内部全景</a>
-    <a href="#s0">0 首次引导</a>
-    <a href="#s1">1 启动与查重</a>
-    <a href="#s2">2 需求对齐与分级</a>
-    <a href="#s3">3 Gate 1 方案评审</a>
-    <a href="#s4">4 实现与护栏</a>
-    <a href="#s5">5 满上下文与 /clear</a>
-    <a href="#s6">6 Gate 2 交付</a>
-    <a href="#s7">7 崩溃对账</a>
-    <a href="#ch-a">A 内部架构与磁盘布局</a>
-    <a href="#ch-b">B 方案 HTML 如何保质又易读</a>
-    <a href="#ref">命令与排障</a>
-  </div>
 </div>
 
 <!-- step -1 -->
@@ -129,11 +113,11 @@
     </tr>
     <tr>
       <td><b>5. 两道人工闸与进度卡</b></td>
-      <td>Gate 1（方案批准；Linear 仅按仓库策略关联）、Gate 2（交付确认）+ 输入框上方实时状态卡</td>
-      <td><b>不用背流程和命令：</b>平时 AI 自动推进；只有到真正需要你拍板的 Gate 时才会停下来弹窗，进度条实时告诉你在哪一步、上下文占了多少、下一步干嘛。</td>
+      <td>Gate 1（方案批准；Linear 仅按仓库策略关联）、Gate 2（交付确认），以及聊天回执、原生表单和状态查询</td>
+      <td><b>按宿主查看进度：</b>终端 TUI 可以显示状态卡；Orca Chat 的 ACP 不渲染 <code>setWidget</code> 或 status，<code>notify</code> 只进日志。Chat 中以回复、提交回执、原生表单和 <code>/feat-flow-status</code> 查询为准，不能把日志通知当作已显示的状态条或审批。</td>
     </tr>
   </table>
-  <p class="muted">先看一眼你工作时输入框上方永远挂着的 3 行 <code>aboveEditor</code> 进度条长什么样：</p>
+  <p class="muted">以下是终端 TUI 的 <code>aboveEditor</code> 示例；Orca Chat 不显示此状态卡：</p>
   <pre>✓ 对齐 ── ✓ 方案 ── ◉ 实现 [2/3] ── ○ 交付 │ DESK-1234 │ medium │ ctx 38%
 当前切片 s2: 重试队列指数退避与幂等去重
 🤖 AI 正在自动串行推进切片[2/3]（无需操作；随时可发消息纠偏）</pre>
@@ -149,7 +133,7 @@
       <p>插件弹出一个整洁的原生表单（<code>ui.formDialog</code>；若宿主不支持表单则自动降级为分步选择），小王只需在一个框里确认：<br>
       ① <b>角色模型与 thinking effort：</b>分别为 <code>scout</code>（建议快模型+medium）、<code>coldReader</code>（建议快模型+medium）、<code>reviewer</code>（建议强推理模型+high）选好模型；<code>author</code> 默认「跟随当前 <code>/model</code>」，不强抢你在主窗口的临时切模；<br>
       ② <b>可选 Linear：</b>默认只使用 GitHub PR。明确启用后才探测 Linear 凭据与团队；已有公司的凭据不会替新个人项目选择协作策略。<br>
-      ③ <b>环境探测与覆盖开关：</b>自动探测 <code>gh auth status</code> 与 <code>cmux</code> 可用性，确认是否显式允许本机全局 skills 覆盖私有方法包（默认关闭，防止被无关全局 skill 静默劫持）。<br>
+      ③ <b>GitHub 环境探测：</b>检查 <code>gh auth status</code>。全局方法覆盖是独立可选设置，默认关闭，不因宿主环境自动开启。<br>
       <b>断点续填与漂移修复：</b>哪怕引导填到一半按 Esc 取消，已完成的步骤已落盘，下次重跑从断点接着填；日后某个模型下线或 Key 失效，再次启动时会主动拦截提示修复。</p>
     </div>
     <div class="card">
@@ -176,12 +160,12 @@
     <tr>
       <td><b>新需求（任意自然语言描述，或 Linear 单号 / 链接）</b></td>
       <td>若带了 Linear 单号，先校验可读性与团队归属并拉取标题摘要；若为自然语言描述，宿主自动派生合法且冲突自动避让的内部标识符（如 <code>req-9a4f2c1b</code> 或 <code>fix-login-8c12a0</code>）与 <code>feat/&lt;id&gt;</code> 分支、固定起点私密 ref、worktree 目录，并<b>先落盘 <code>state.json</code>（<code>owner: null</code> + <code>initialTask</code>）与 locator</b>，然后按每需求互斥锁安全切出独立运行环境。</td>
-      <td>• 若开启 <code>cmux</code>：自动创建带人类可读标题与仓库指纹标记的 cmux workspace，并直接以引导语拉起 <code>omp</code> 自动开始对齐，父窗口绝不抢锁；<br>• 非 <code>cmux</code>：同样不在主仓库父窗口占锁，给出单引号安全转义命令：<span class="toast">run req-9a4f2c1b provisioned at ../my-app-worktrees/req-9a4f2c1b; continue with: cd '../my-app-worktrees/req-9a4f2c1b' &amp;&amp; omp</span></td>
+      <td>• 启用 Orca 接管时：将同一个 Git worktree 按真实路径接入 Orca，按 Chat/CLI 偏好启动 <b>OMP</b>，不重复建树，父窗口不抢锁。注册仓库或持久显示外部 worktree 需要原生确认。<br>• 无宿主接管时：保留已准备的 run，给出安全转义的终端接续命令：<span class="toast">cd '../my-app-worktrees/req-9a4f2c1b' &amp;&amp; omp</span></td>
     </tr>
     <tr>
-      <td><b>需求已存在（哪怕你现在人在主仓库或其他目录）</b></td>
-      <td>发现同 Linear 单或同 slug 的已有 run：在 <code>cmux</code> 跨窗口树里查找其工作区，找得到就直接 <code>workspace select</code> 切过去；若工作区被手动关过但 worktree 还在，自动重建工作区并持久化新 <code>workspaceId</code>。</td>
-      <td><span class="toast">需求 desk-1234 (DESK-1234 · implementation) 已存在于 .../desk-1234，已为你切换到对应 cmux 工作区。</span></td>
+      <td><b>当前项目内需求已存在</b></td>
+      <td>按已保存的真实路径与完整工作区 ID 找回现有 run，不嵌套创建需求。Orca 启动结果不明时先对账；不能因未看到回复就再启动一个拥有者。已保存的真实操作 ID 只能用于重放原启动。</td>
+      <td>返回已有 worktree 的接续位置或已核实的 Orca 会话位置；找到会话不等于证明任务仍在执行。</td>
     </tr>
     <tr>
       <td><b>已在需求 worktree 内部执行 <code>/feat-flow-start</code></b></td>
@@ -194,13 +178,15 @@
       <td><span class="toast">This run has an active owner; inspect it without taking over.</span></td>
     </tr>
   </table>
+  <p><b>不需要先手动建工作区：</b>在目标项目普通 session 执行 <code>/feat-flow-start</code>，插件就会创建 Git worktree/run，再按条件接入 Orca 启动 OMP。项目由会话 <code>cwd</code> 定位；需求文字写另一个项目名不支持跨项目切换。已有 run 或其子目录内启动只恢复原需求，不嵌套建树。</p>
+  <p><b>Orca 是可选宿主：</b>仅当进程有真实 <code>ORCA_AGENT_SESSION_ID</code> 或 <code>ORCA_TERMINAL_HANDLE</code> 身份，或显式设置 <code>OMP_FEAT_FLOW_WORKSPACE_HOST=orca</code> 时接管；<code>OMP_FEAT_FLOW_WORKSPACE_HOST=none</code> 不调用 Orca。</p>
   <div class="check"><b>完全旁路保证（普通项目零干扰）</b><br>在没有初始化 run 的普通 Git 仓库或非 Git 目录中，不管是主会话还是派生子代理（<code>task</code> / <code>/tan</code>），<code>omp-feat-flow</code> 对全部工具（<code>write</code>、<code>edit</code>、<code>bash</code>、<code>task</code>、MCP 等）<b>100% 直接放行</b>。遇到极端情况需要临时跳过门禁时，可设置环境变量 <code>OMP_FEAT_FLOW_OFF=1</code>。</div>
 </section>
 
 <!-- step 2 -->
 <section id="s2">
   <h2><span class="n">2</span>需求对齐阶段：只读探索、五类边界与自适应分级</h2>
-  <div class="story"><b>场景故事：</b>小王切进了新开的 <code>desk-1234</code> 工作区，进度条显示 <code>◉ 对齐 ── ○ 方案 ── ○ 实现 ── ○ 交付</code>。他直接和 AI 聊需求：“登录接口超时后现在会静默卡死，帮我加上 5 秒超时和可重试错误提示。”此时所有写代码工具都是<b>关闭状态</b>，AI 不会上来就乱改源码。</div>
+  <div class="story"><b>场景故事：</b>小王切进新开的 <code>desk-1234</code> 工作区。终端 TUI 状态卡或 Chat 的 <code>/feat-flow-status</code> 回执显示正在对齐。他和 AI 聊需求：“登录接口超时后现在会静默卡死，帮我加上 5 秒超时和可重试错误提示。”普通源码写权限仍关闭；原型活动使用单独的授权边界。</div>
   <ul class="steps">
     <li><b>只读探路 + <code>scout</code> 子代理放行：</b>AI 可以自由调用 <code>read</code>、<code>grep</code>、<code>glob</code>、<code>lsp</code> 只读查询（hover/definition/references/diagnostics 等），也可以派发<b>只读 <code>scout</code> 子代理</b>（同时兼容单次与批量 <code>tasks[]</code> 调用，自动使用你在引导里为 <code>scout</code> 配置的模型和 effort）大范围摸清相关模块，而不撑爆主会话上下文；任何非 <code>scout</code> 的写代码子代理都会被直接拦截。</li>
     <li><b>五类边界追问（支持直接喂 PRD）：</b>
@@ -226,11 +212,20 @@
   纯工程修改无需产品或视觉环节，但仍须经过 Gate 1。</p>
   <p><b>你看到的是运行的真实项目页面，不是通用线框：</b>原型活动建立独立的
   detached worktree，复用工程现有组件、主题与相邻页面，在同一组样例任务上
-  切换不同结构。宿主确认创建与每一条执行命令；普通 alignment 写入、
-  bash、eval 权限仍关闭。依赖安装必须单独确认。</p>
-  <p><b>本机执行不是安全沙箱：</b>命令具有当前用户的本地权限、网络与继承环境。
-  使用样例数据、断开真实写入；不要把代码隔离误解为阻止访问其他文件或服务。
-  预览进程受生命周期管理，原型工作树保留，不自动删除或合并。</p>
+  切换不同结构。创建新活动需原生执行授权；已有活动缺少授权时在首次
+  <code>prototype.run</code> 请求授权。授权覆盖当前活动、拥有者、上下文和宿主进程内
+  <b>所有后续任意执行命令</b>，不是每条命令都确认，也不限于安装依赖或预览。
+  普通 alignment 写入、bash、eval 权限仍关闭。</p>
+  <p><b>本机执行不是安全沙箱：</b>命令具有当前用户的本地权限、网络、继承环境与凭据，
+  可以推送、发布、删除文件或修改主工作树。Gate 1、流程 push/PR、选型与快照仍各自审批，
+  但这些门禁不会拦截任意程序的真实副作用。授权在完成/丢弃活动、clear/切换上下文、
+  更换拥有者或宿主退出时结束；<code>prototype.stop</code> 不撤销授权，15 分钟预览租期
+  也不是授权期限。使用样例数据并断开真实写入。预览进程受生命周期管理，
+  原型工作树保留，不自动删除或合并。</p>
+  <p>环境疑问先用 <code>prototype.status</code>，不会执行命令、创建活动或索取授权。
+  它只报告进程内 <code>process.execPath</code>、<code>process.version</code>、Bun 版本、
+  平台、架构，以及允许的 <code>ORCA_CLI_COMMAND</code>、<code>ORCA_DEV_REPO_ROOT</code>
+  环境值；这是宿主事实，不是 PATH 中 node 的版本。</p>
   <p>你在浏览器比较并修改方案后，由宿主要求选择版本并确认快照文件清单。
   选定设计、关键状态、交互规范和内容摘要绑定 Gate 1 的方案版本；
   未完成活动或无效快照无法批准。探索代码只是设计依据，正式实现仍需测试与审查。</p>
@@ -267,7 +262,7 @@
 <!-- step 4 -->
 <section id="s4">
   <h2><span class="n">4</span>实现期（非 Gate）：AI 自动串行 TDD 与宿主实测护栏</h2>
-  <div class="story"><b>场景故事：</b>Gate 1 一通过，进度条立刻变为 <code>✓ 对齐 ── ✓ 方案 ── ◉ 实现 [1/3] ── ○ 交付</code>。小王不需要一句一句催促「做下一个」，AI 自动按切片顺序推进：写红测 → 最小实现变绿 → 跑验证 → <code>git commit</code> → 报完成 → 自动进入切片 2。</div>
+  <div class="story"><b>场景故事：</b>Gate 1 通过后，终端 TUI 状态卡或 Chat 状态查询显示实现阶段与当前切片。AI 按切片顺序推进：写红测 → 最小实现变绿 → 验证 → 提交 → 报完成 → 下一切片；Git 提交仍遵守当前项目的用户授权。</div>
   <ul class="steps">
     <li><b>宿主亲自验票（不搞脆弱的命令行正则猜测）：</b>AI 完成切片调 <code>feat_flow_request({ sliceUpdate: { status: "done" } })</code> 时，插件检查硬事实：
       ① 工作区干净（<code>git status --porcelain</code> 无未提交文件）；
@@ -294,13 +289,13 @@
 <!-- step 5 -->
 <section id="s5">
   <h2><span class="n">5</span>上下文快满了怎么办？（55% / <code>/clear</code> / <code>compact</code> / 关窗续跑）</h2>
-  <div class="story"><b>场景故事：</b>大需求做到第 2 个切片一半时，模型调用了十几次 <code>read</code> 和 <code>bash</code>，上下文一路涨到 61%。小王以前最怕两件事：要么不清理导致后面模型失忆改坏代码，要么清屏后还得背一串恢复指令重新给 AI 讲一遍背景。v0.2.0 把这一步做成了完全无感接续：</div>
+  <div class="story"><b>场景故事：</b>大需求做到第 2 个切片时，上下文涨到 61%。先保存断点，再 <code>/clear</code>；Orca Chat 中还需发一句「继续」启动下一轮，终端 TUI 保留自动接续。</div>
   <table>
     <tr><th>触发场景 / 阈值</th><th>插件自动做什么</th><th>开发者只需要做什么</th></tr>
     <tr>
       <td><b>上下文 ≥ <code>55%</code></b>（含实现期 <code>FINALIZING_SLICE</code> 与非实现期 <code>WRAP_UP</code>）</td>
       <td>达阈值后 55%–74% 窗口仍允许做完当前收尾并提交，但要求尽快保存 <code>checkpoint</code>（把当前进展、未决问题、真实 <code>gitHead</code> 写入 <code>handoff</code>）；一旦断点已保存，立即弹窗/提示并锁死普通对话输入（仅放行 <code>/clear</code> / <code>/feat-flow-*</code> 等少数命令）。</td>
-      <td>看到顶部提示「输入 /clear 清空后会自动续跑」后，直接输入 <code>/clear</code> 即可，插件会自动注入最新进展并发起续跑，<b>不需要任何额外恢复命令</b>。</td>
+      <td>保存断点后执行 <code>/clear</code>。Orca Chat 再发「继续」，下一轮注入恢复材料；不保证 Chat 自动开启 turn。终端 TUI 仍自动接续。</td>
     </tr>
     <tr>
       <td><b>直接 <code>/clear</code> 或自动 <code>compact</code></b></td>
@@ -313,6 +308,13 @@
       <td>进入对应 worktree 启动 <code>omp</code> 直接继续工作（若发现上次未干净退出/崩溃或有未决操作，则会严格锁住并先要求对账/确认，绝不盲目放行）。</td>
     </tr>
   </table>
+  <p><b>上下文身份与材料：</b>latch 绑定触发它的上下文身份，clear 后旧采样不能立即重新锁住新上下文。
+  断点把引用的 <code>local://</code> 内容与已完成 agent 报告保存为 run-owned 快照；
+  Recovery Brief 标明真实 source 和 warnings。缺失或不可读的材料不会伪装成已保存的报告。</p>
+  <p><b>旧 latch 来源未知：</b>若旧会话无法清除阻塞，先退出持有 run 锁的 Orca Chat，
+  再在同一工作树终端启动 OMP 执行 <code>/clear</code>。不要同时启动第二个拥有者。</p>
+  <p><b>升级与降级：</b>升级后需重启旧会话。0.6.2 不认识新的 Orca 元数据、断点元数据，
+  或删除退休可选项后的用户配置；降级可能拒绝这些数据。这不意味着所有新写的普通终端 state 都不可读。</p>
   <div class="warn"><b>防洗白安全底线：</b>如果一个未获授权的陌生会话在阻塞态（<code>owner-recovery</code> / <code>owner-authorization-required</code>）打开 run 后正常退出，<code>dispose({ clean: true })</code> <b>绝不会</b>为它写入 <code>cleanRelease: true</code>，彻底杜绝通过「进门退出再进门」绕过人工授权。</div>
 </section>
 
@@ -388,7 +390,7 @@
   </table>
 
   <h3>2. 真实磁盘目录结构（到底在哪落了什么文件）</h3>
-  <pre>~/.omp/agent/omp-feat-flow.json                 # 本机个人级配置（角色模型/effort、cmux 偏好、Linear 开关，绝不含密钥）
+  <pre>~/.omp/agent/omp-feat-flow.json                 # 本机个人级配置（角色模型/effort、Linear 开关，绝不含密钥）
 &lt;git-common-dir&gt;/omp-feat-flow/
   ├── project.json                                # 仓库级配置 v2（prBase、worktreeRoot、repository、linear、knowledge）
   ├── provisioning.lock                           # 仓级建树互斥锁，彻底杜绝并发抢建/误删他人 ref
@@ -398,7 +400,7 @@
         ├── owner                                 # 进程级独占文件锁，防多终端同时写坏同一个 run
         └── materials/
               ├── &lt;candidateDigest&gt;.json          # 不可变方案候选封存物料
-              ├── alignment-&lt;digest12&gt;.json       # 结构化 AlignmentDocument + ReadModel 摘要
+              ├── alignment-&lt;digest12&gt;.json       # 结构化 AlignmentDocument + ReadModel（含完整正文附录）
               ├── tech-design-&lt;digest12&gt;.html     # 离线自包含技术方案评审 HTML
               └── review-&lt;head12&gt;.patch         # 交付前封存供独立审查的完整 Git Diff
 &lt;worktreeGitDir&gt;/omp-feat-flow.json               # worktree 定位器（逐项绑定 runId/repoIdentity/branch/worktreeGitDir）</pre>
@@ -408,9 +410,12 @@
 <section id="ch-b">
   <h2><span class="n alt">B</span>揭秘：方案评审 HTML（<code>tech-design.html</code>）如何保障「全面、清晰、又易读」？</h2>
   <p class="lead">AI 时代最危险的审批反模式，是 AI 在聊天里把复杂方案一笔带过，或者直接吐出几千行原始代码/废话让人类「盲签」。<code>omp-feat-flow</code> 通过五层确定性工程设计解决这一矛盾：</p>
+  <p><b>完整正文与摘要分工：</b><code>plan</code> 随附的 <code>proposalContent</code> 原文完整进入
+  canonical candidate、read model 与 HTML 附录，并参与 digest；末尾业务条款不会被摘要截断。
+  核心摘要只做有界导航，不替代完整正文，也不改变原有批准真值与权限。HTML 按纯文本转义并保留换行，不执行正文中的标签或脚本。</p>
   <ol class="steps">
     <li><b>单一结构化数据源 → 双投影分离（人看 HTML，冷读员只看纯文本投影）：</b>
-      <br>模型提交的不是一段自由发挥的 Markdown，而是受严格 Zod Schema 约束的结构化 <code>AlignmentDocument</code>（见 <code>src/profile.ts</code>）。宿主程序由此一次性生成两个受 <code>candidateDigest</code> 绑定的投影（见 <code>src/tech-design.ts</code>）：
+      <br>模型提交受 Zod Schema 约束的结构化 <code>AlignmentDocument</code>（见 <code>src/profile.ts</code>），并可随 <code>plan</code> 提交完整 <code>proposalContent</code>。宿主生成两个受候选摘要绑定的投影（见 <code>src/tech-design.ts</code>）；原文进入附录，不被结构化摘要取代：
       <br>• <b>给人类看的 <code>tech-design.html</code>：</b>带高对比度徽章、离线内联 SVG 图表、差异表与折叠区块；
       <br>• <b>给 <code>coldReader</code> 看的 <code>AlignmentReadModel</code>：</b>彻底剥离 HTML/CSS/SVG 语法噪音，按 <code>core</code>（核心）与 <code>appendix</code>（附录）整理成纯文本章节，让冷读员检验的是「信息自洽性」而不是在读 HTML 标签。
     </li>
@@ -423,7 +428,7 @@
       <br>• <b><code>&lt;details&gt;</code> 默认折叠附录（<code>appendix</code>）：</b>长篇的「备选方案淘汰台账（Decision Ledger）」与「风险/假设明细」收进折叠栏，避免首屏视觉过载，需要深究时点开即看。
     </li>
     <li><b>零外部依赖离线可用（不用装 <code>mmdc</code> / 无外网脚本 / 无 XSS 风险）：</b>
-      <br>全部图表由宿主的 TypeScript 渲染器直接转义输出为原生内联 SVG（支持长标题自动换行、跨节点弧线避让箭头与横向滚动容器），不依赖 <code>mermaid-cli</code>、Chromium 或任何 CDN，在内网/离线环境生成即自动在默认浏览器毫秒级打开；同时与任何自动批准隔离——HTML 永远只是只读视图，最终拍板只能回到终端原生 <code>ui.formDialog</code>。
+      <br>全部图表由宿主 TypeScript 渲染器转义输出为原生内联 SVG，不依赖 <code>mermaid-cli</code>、Chromium 或 CDN。HTML 是只读视图，不授予权限；最终拍板使用当前宿主的原生 <code>ui.formDialog</code>，终端 TUI 和支持原生表单的 Orca Chat 各走自己的交互通道。
     </li>
     <li><b>反事实 + 消融实验驱动的「全 7 节逐字冷读门禁」：</b>
       <br>为了防止冷读员变成「读两行就喊 PASS 的橡皮图章」，<code>src/questions.ts</code> 执行三道硬防线：
@@ -439,9 +444,9 @@
   <h2><span class="n">·</span>命令速查与常见排障表</h2>
   <table>
     <tr><th>命令</th><th>常用参数</th><th>何时使用与效果</th></tr>
-    <tr><td><code>/feat-flow-start</code></td><td>任意需求描述 / Linear ID 或 URL / <code>config</code> / 空</td><td>日常唯一起手式：首次自动跑引导；老需求查重切入 worktree/cmux；新需求建树并带原始需求入场；传 <code>config</code> 随时修改个人或仓库配置</td></tr>
+    <tr><td><code>/feat-flow-start</code></td><td>任意需求描述 / Linear ID 或 URL / <code>config</code> / 空</td><td>从目标项目 cwd 启动：首次引导、查重恢复或新建 worktree/run，按条件接入 Orca；传 <code>config</code> 修改配置，不按需求文字切换项目</td></tr>
     <tr><td><code>/feat-flow-approve</code></td><td>无</td><td>手动呼出 Gate 1 / Mid-Checkpoint / Plan Amendment / 知识变更审批（正常空闲时也会自动弹窗），触发冷读、安全/性能覆写与 Linear 建/绑单</td></tr>
-    <tr><td><code>/feat-flow-finish</code></td><td>无 / <code>reopen</code> / <code>close</code></td><td>触发 Gate 2 交付（切片/脏树校验 → sync → 独立审查/安全性能审计 → 幂等 push / PR / Linear 回写）；传 <code>reopen</code> 可在开 PR 前退回实施继续修改；传 <code>close</code> 关闭托管 cmux 工作区</td></tr>
+    <tr><td><code>/feat-flow-finish</code></td><td>无 / <code>reopen</code> / <code>close</code></td><td>触发 Gate 2 交付；传 <code>reopen</code> 可在开 PR 前退回实施；<code>close</code> 仅关闭核实属于 run 且非调用者的终端，不删 Orca checkout、不关闭所有终端，也不自动关闭原生 Chat 或未核实会话。关闭失败保留记录。</td></tr>
     <tr><td><code>/feat-flow-sync</code></td><td>无 / <code>abort</code></td><td>拉取最新 <code>prBase</code> 并变基到当前分支（遇冲突时原子交还 AI 解决，传 <code>abort</code> 可中止本轮由流控发起的活跃变基冲突）</td></tr>
     <tr><td><code>/feat-flow-status</code></td><td>无</td><td>查看实时阶段、<code>readiness</code>、阻塞原因、基线/HEAD、proof 新鲜度与构建版本</td></tr>
     <tr><td><code>/feat-flow-update</code></td><td>无</td><td>检查私有方法包完整性、本地覆盖状态与当前运行/已安装插件版本是否需要重启更新</td></tr>
@@ -457,7 +462,7 @@
   </table>
 </section>
 
-<footer>omp-feat-flow v0.4.1 · 严格对照最新源码编写</footer>
+<footer>omp-feat-flow v0.7.0 · 需求交付与恢复指南</footer>
 </div>
 </body>
 </html>

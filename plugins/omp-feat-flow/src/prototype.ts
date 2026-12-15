@@ -2812,7 +2812,6 @@ export async function executePrototypeAction(
 					arch: process.arch,
 					ORCA_CLI_COMMAND: process.env.ORCA_CLI_COMMAND ?? null,
 					ORCA_DEV_REPO_ROOT: process.env.ORCA_DEV_REPO_ROOT ?? null,
-					cmuxKeys: Object.keys(process.env).filter(key => key.startsWith("CMUX_")).sort(),
 				}),
 				`Execution authorization: ${authorized ? "active" : "required"}`,
 				"No command was executed or confirmed. Use read for existing guides; execution authorization covers only the current prototype activity and owner/context.",

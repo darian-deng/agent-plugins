@@ -44,13 +44,12 @@ test("user config resumes partial onboarding and detects role/linear drift witho
 		integrations: {
 			linear: { enabled: true, credentialSource: "keychain" },
 			githubCliChecked: false,
-			cmuxPreference: "auto",
 		},
 	};
 	await saveUserConfig(partial, file);
 	const loaded = readUserConfig(file);
 	expect(loaded).not.toBeNull();
-	expect(pendingOnboardingSteps(loaded)).toEqual(["linear", "github", "cmux"]);
+	expect(pendingOnboardingSteps(loaded)).toEqual(["linear", "github"]);
 
 	// Unrelated new models in the catalog must not trigger drift when configured roles resolve and authenticate.
 	const clean = await detectUserDrift(loaded!, {
@@ -72,6 +71,61 @@ test("user config resumes partial onboarding and detects role/linear drift witho
 		unauthenticatedModels: ["coldReader:proxy/reader-model"],
 		linearMissing: true,
 	});
+});
+
+test("user config strips retired optional data without losing local setup on read or save", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "omp-ff-retired-user-"));
+	tempDirs.push(dir);
+	const file = join(dir, "user.json");
+	const expected: UserConfigV1 = {
+		schemaVersion: 1,
+		onboarding: {
+			status: "completed",
+			completedSteps: ["welcome", "models", "linear", "github"],
+			completedAt: "2026-12-01T10:00:00.000Z",
+		},
+		roles: {
+			author: { model: "fixture/author", effort: "high" },
+			scout: { model: "fixture/scout", effort: "low" },
+			coldReader: { model: "fixture/reader", effort: "medium" },
+			reviewer: { model: "fixture/reviewer", effort: "xhigh" },
+		},
+		integrations: {
+			linear: { enabled: true, credentialSource: "keychain", defaultTeamId: "fixture-team", defaultTeamKey: "TEST" },
+			githubCliChecked: true,
+		},
+		methods: { allowUserOverrides: true },
+		observedEnv: {
+			configuredProviders: ["fixture"],
+			ghUser: "fixture-user",
+			linearViewerId: "fixture-viewer",
+			checkedAt: "2026-12-01T10:00:00.000Z",
+		},
+	};
+	const legacy = {
+		...expected,
+		onboarding: { ...expected.onboarding, completedSteps: [...expected.onboarding.completedSteps, "cmux", "retired-optional-step"] },
+		integrations: { ...expected.integrations, cmuxPreference: "enabled", retiredOptionalIntegration: { enabled: true } },
+	};
+	await writeFile(file, JSON.stringify(legacy));
+	expect(readUserConfig(file)).toEqual(expected);
+	expect(pendingOnboardingSteps(readUserConfig(file))).toEqual([]);
+	const saved = await saveUserConfig({ ...legacy, onboarding: expected.onboarding }, file);
+	expect(saved).toEqual(expected);
+	expect(JSON.parse(await readFile(file, "utf8"))).toEqual(expected);
+
+	// Filtering retired strings must not turn corrupt required data into a valid setup.
+	for (const invalidStep of [null, 42, {}, false]) {
+		await writeFile(file, JSON.stringify({
+			...legacy,
+			onboarding: { ...legacy.onboarding, completedSteps: ["welcome", invalidStep, "cmux"] },
+		}));
+		expect(() => readUserConfig(file)).toThrow(/completedSteps/);
+		await expect(saveUserConfig({
+			...legacy,
+			onboarding: { ...legacy.onboarding, completedSteps: [invalidStep] },
+		} as unknown as UserConfigV1, file)).rejects.toThrow();
+	}
 });
 
 test("project config v2 needs no disk digest, migrates v1, resolves worktreeRoot from main root, and enforces CAS", async () => {

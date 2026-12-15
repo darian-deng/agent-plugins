@@ -57,7 +57,7 @@ function makeFlowHost(cwd: string, extra: Record<string, unknown> = {}) {
 		notify: () => {},
 		modelStatus: async () => ({ ready: true, reason: "ready" as const, provider: "fixture", model: "fixture", guidance: null }),
 		confirm: async () => true,
-		workspace: { enabled: false },
+		workspace: { kind: "none" as const },
 		installedRelease: async () => null,
 		activeTools: () => [],
 		helperSdk: () => makeHelperSdk(({ prompt }) => prompt.includes("Architecture Maintenance Check")
@@ -338,7 +338,7 @@ process.exit(1);
 	delete process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
 	const corpUser: UserConfigV1 = {
 		schemaVersion: 1,
-		onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github", "cmux"] },
+		onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github"] },
 		roles: {
 			author: null,
 			scout: { model: "proxy/fast", effort: "medium" },
@@ -348,7 +348,6 @@ process.exit(1);
 		integrations: {
 			linear: { enabled: true, credentialSource: "env", defaultTeamId: "t1", defaultTeamKey: "DESK" },
 			githubCliChecked: true,
-			cmuxPreference: "auto",
 		},
 	};
 
@@ -1089,7 +1088,7 @@ test("B1: project reconfigure preserves existing non-disabled Linear config with
 
 	const userNoTeams: UserConfigV1 = {
 		schemaVersion: 1,
-		onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github", "cmux"] },
+		onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github"] },
 		roles: {
 			author: null,
 			scout: { model: "proxy/fast", effort: "medium" },
@@ -1099,7 +1098,6 @@ test("B1: project reconfigure preserves existing non-disabled Linear config with
 		integrations: {
 			linear: { enabled: false, credentialSource: "none" },
 			githubCliChecked: true,
-			cmuxPreference: "auto",
 		},
 	};
 
@@ -1467,7 +1465,7 @@ test("executeStart skips global Linear credential drift on disabled and unconfig
 	const userCfgPath = join(dir, "user.json");
 	await saveUserConfig({
 		schemaVersion: 1,
-		onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github", "cmux"] },
+		onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github"] },
 		roles: {
 			author: null,
 			scout: { model: "proxy/fast", effort: "medium" },
@@ -1477,7 +1475,6 @@ test("executeStart skips global Linear credential drift on disabled and unconfig
 		integrations: {
 			linear: { enabled: true, credentialSource: "keychain", defaultTeamId: "t1", defaultTeamKey: "CORP" },
 			githubCliChecked: true,
-			cmuxPreference: "auto",
 		},
 	}, userCfgPath);
 

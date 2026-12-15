@@ -122,7 +122,7 @@ test("status reports only in-memory host runtime facts without consent, records,
 		expect(result.message).toContain(process.arch);
 		expect(result.message).toContain("/fixture/orca");
 		expect(result.message).toContain("/fixture/repo");
-		expect(result.message).toContain("CMUX_STATUS_TEST");
+		expect(result.message).not.toContain("CMUX_STATUS_TEST");
 		expect(result.message).not.toContain("do-not-expose-cmux-value");
 		expect(result.message).not.toContain("PRIVATE_STATUS_TEST");
 		expect(result.message).not.toContain("do-not-expose-private-value");

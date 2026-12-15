@@ -1,4 +1,4 @@
-# omp-feat-flow (v0.6.2)
+# omp-feat-flow (v0.7.0)
 
 An oh-my-pi requirement-delivery extension: one owned run per requirement worktree,
 with optional Linear integration, conditional product/design alignment, isolated
@@ -60,7 +60,11 @@ Neither intent bypasses the formal start, worktree, credential, or approval chec
 
 ## Orca host
 
-Orca is detected before inherited cmux variables. The plugin keeps its pinned
+Orca is optional. Workspace takeover runs only with a real
+`ORCA_AGENT_SESSION_ID` or `ORCA_TERMINAL_HANDLE`, or when you explicitly set
+`OMP_FEAT_FLOW_WORKSPACE_HOST=orca`. With
+`OMP_FEAT_FLOW_WORKSPACE_HOST=none`, the plugin never calls Orca.
+The plugin keeps its pinned
 Git baseline and configured worktree directory, provisions the run with no owner,
 then attaches that exact checkout to Orca and launches **OMP**, respecting your
 Orca Chat/CLI preference. It does not adopt or close the invoking session and does
@@ -79,19 +83,25 @@ A genuine saved operation ID can replay the same launch from its original
 directory and prompt. If replay cannot establish the result, locate the original
 session in Orca and run `/feat-flow-start` there to resume the existing run; do not
 edit the journal or open another owner. A located session is not a claim that its
-task is currently executing. Existing live or
-ambiguous sessions block another owner. Legacy cmux handoff requires an explicit
-post-start confirmation; startup never opens a confirmation before Orca is ready.
+task is currently executing. Existing live or ambiguous sessions block another
+owner. Startup never opens a confirmation before Orca is ready.
 
 `/feat-flow-finish close` never deletes an Orca checkout or closes all its terminals.
 It can close only a verified recorded non-caller terminal; native Chat and shared
 or unverified sessions are retained for Orca's own session management. Failed close
 keeps the saved record. Close/release an old owner before resuming in another UI.
 
+From an ordinary session in the target project, `/feat-flow-start` already
+creates the requirement's Git worktree and run, then launches OMP through Orca
+when host integration is active. You don't need to create another checkout or
+agent first. The session's working directory selects the project; writing another
+project's name in the requirement does not switch repositories.
+
 Orca native Chat uses OMP's native form protocol; it is not the terminal TUI.
+ACP Chat does not render `setWidget` or status updates, and `notify` goes only to
+logs. Do not expect a persistent progress bar there. Use `/feat-flow-status`,
+chat replies, submission receipts, and native forms for their respective tasks.
 Hosts without form capability fail closed, never treat chat text as approval.
-Set `OMP_FEAT_FLOW_WORKSPACE_HOST=none` to disable automatic host integration.
-The legacy `OMP_FEAT_FLOW_CMUX=0` escape also disables automatic host integration.
 
 `/feat-flow-start config user` changes machine configuration. Project configuration
 and new requirements need a Git checkout. No command argument selects an unrelated
@@ -104,7 +114,7 @@ repository path: start the session in the intended checkout.
    scout, cold-reader, and reviewer models. Linear is an explicit opt-in; a personal
    project does not inherit company collaboration merely because company
    credentials exist on the machine. GitHub uses your existing `gh` authentication.
-   cmux and global method overrides are optional.
+   Global method overrides are optional.
 2. **Project-level onboarding (`<git-common-dir>/omp-feat-flow/project.json`, v2)**:
    Confirm the Git remote, GitHub `owner/repo`, account, PR base, and worktree root.
    The selected account must have access to that repository; an organization name
@@ -171,7 +181,7 @@ packs; a plugin update doesn't silently replace their methods.
 
 | Command | What it does |
 |---|---|
-| `/feat-flow-start [需求描述 \| Linear ID/URL \| config]` | Starts AI-led preparation when local prerequisites are missing. Otherwise discovers/resumes a requirement or provisions its worktree and unclaimed run, then attaches OMP through Orca/cmux or reports the plain-terminal continuation. `config` keeps the explicit legacy reconfiguration entry. |
+| `/feat-flow-start [需求描述 \| Linear ID/URL \| config]` | Starts AI-led preparation when local prerequisites are missing. Otherwise discovers/resumes a requirement or provisions its worktree and unclaimed run, then attaches OMP through optional Orca integration or reports the plain-terminal continuation. `config` keeps the explicit reconfiguration entry. |
 | `/feat-flow-status` | Reports real phase, readiness, wait reason, owner, baseline/HEAD, proof freshness, and build identity. |
 | `/feat-flow-approve` | Plan Gate / Knowledge Gate (and legacy mid-checkpoint/amendment recovery): runs calibrated cold-read on Medium/Large docs or knowledge diffs, enforces Linear issue creation/binding when `linear.mode === "required"`, and unlocks implementation. |
 | `/feat-flow-sync [abort]` | Rebases the owned worktree onto the latest `prBase` (atomically handing conflicts to AI via `syncConflict` without locking repo writes, or use `abort` for a flow-started rebase). |
@@ -216,8 +226,8 @@ guides instead of repeatedly executing probes. Status works without an existing
 prototype, doesn't create one, doesn't invalidate a plan, and doesn't ask for
 confirmation or launch commands. It reports the host's in-memory
 `process.execPath`, `process.version`, Bun version, platform, and architecture,
-plus only `ORCA_CLI_COMMAND`, `ORCA_DEV_REPO_ROOT`, and cmux variable names (not
-their values). These are **host runtime facts**, not the version of the `node`
+plus only the allowed `ORCA_CLI_COMMAND` and `ORCA_DEV_REPO_ROOT` environment
+values. These are **host runtime facts**, not the version of the `node`
 command found on your PATH. Status also reports `Execution authorization: active`
 or `Execution authorization: required` for the current activity and owner/context.
 
@@ -265,13 +275,38 @@ A plan submission receipt links its HTML and names `/feat-flow-approve`. Until
 you approve through that command, implementation remains locked. Discussion,
 task changes, and boundary changes aren't approval.
 
+When `proposalContent` accompanies `plan`, its complete original text is sealed
+with the canonical candidate and appears in the read model and HTML appendix.
+The bounded summary is navigation, not a replacement for the full proposal.
+Editing the body changes its digest; the existing approval authority and gates
+remain unchanged.
+
+## Clear and recovery
+
+A context latch belongs to the context identity that triggered it. `/clear`
+resets that identity so a stale usage sample cannot immediately relatch it.
+Checkpoints retain run-owned snapshots of referenced `local://` materials and
+completed agent reports. Recovery shows the actual source and any warnings;
+missing or unreadable references are not presented as successfully saved reports.
+
+In Orca Chat, run `/clear`, then send **continue** to start the next turn and
+receive the recovery brief. Automatic turn startup is not guaranteed there.
+The terminal TUI retains automatic continuation. If an older latch has an unknown
+source and blocks recovery, first exit the Chat holding the run lock, then start
+terminal OMP in the same worktree and run `/clear`; do not start a second owner.
+
+Version 0.6.2 does not understand the new Orca metadata, checkpoint metadata, or
+user configuration after retired optional fields have been removed. Restart old
+sessions after updating. Downgrading can reject data containing those changes;
+this does not mean every newly written plain-terminal state is unreadable.
+
 ## Workflow, Gates, & Context Continuity
 
 - **Two Human Gates + Autonomous Execution**:
   - **Align (non-gate)**: Read-only exploration (`scout` allowed in both flat and batch `tasks[]` forms) + `ask` rounds + `knowledge` diff proposals for `GLOSSARY.md` / ADRs, paired with `codebase-design` & `simplify` guidance (reuse existing repo utilities and apply the deletion test before locking new abstractions). Small-tier fixes may submit `plan` (or `boundaries` + `plan`) concisely in one call; Medium/Large converge 5 boundaries then submit inline `plan` + `signals` + `alignmentDoc` (no temp JSON files needed).
   - **Plan Gate (Gate 1)**: Host builds offline `tech-design.html` (showing this run's exact tier `small|medium|large`, scrollable Workflow Map SVG displaying ONLY steps active for this requirement — enabled Security/Performance audits and conditional Architecture Maintenance check when repo/directory candidate docs exist — plus Placement SVG, review badges with trigger reasons, change surface, and decision ledger) and **auto-opens it in the browser once generated** in interactive sessions. Fixed approval packets are validated deterministically by the host; calibrated JSON cold-read runs once on variable model-authored content (`AlignmentReadModel` for Medium/Large, knowledge diff for Knowledge Gate).
   - **Implement `k/N` + Simplify Pass + Pre-Delivery Quality Chain**: Serial TDD slices with `realpath` worktree containment (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`, and `local://<name>.md` remain available), fail-closed MCP admission, and workflow-guard protection for remote git/gh mutations (`GIT_EDITOR=true git rebase --continue` allowed for conflict continuation; `async`/`notify` background `bash` jobs and `name`/`ready` supervised services like `pnpm dev` are allowed). After each slice goes green and across the full `git diff` before `readyForDelivery`, AI runs a `simplify` pass (Reuse, Quality/Deletion Test, Efficiency); `readyForDelivery` then runs independent Code Review (explicitly auditing Spec, Standards, and Simplify/Anti-Rot + Security/Performance when triggered) with live progress heartbeats and inactivity/max watchdogs **before** opening the Delivery Gate, then advises prompting via `ask` to confirm/skip developer self-testing (`selfTest: "passed" | "skipped"`). During pending Delivery Gate, repo `edit`/`write` stay locked while `bash` remains open.
-  - **Context Budget & Zero-Friction Continuity**: Latches `FINALIZING_SLICE` / `WRAP_UP` at `55%` (with an independent hard cutoff at `75%` that atomically creates/marks `contextWrapUp` on `checkpoint`), preserves authority across same-process `/clear`, `compact`, and clean local sessions (`cleanRelease: true`), re-mints durable `pendingGate` tokens across restarts, injects a full **Recovery Brief** via `before_agent_start`, and automatically triggers the continuation turn after `/clear`.
+  - **Context budget and continuity**: Latches `FINALIZING_SLICE` / `WRAP_UP` at `55%` (with an independent hard cutoff at `75%` that atomically creates/marks `contextWrapUp` on `checkpoint`), preserves authority across same-process `/clear`, `compact`, and clean local sessions (`cleanRelease: true`), re-mints durable `pendingGate` tokens across restarts, and injects a **Recovery Brief** via `before_agent_start`. After `/clear`, send **continue** in Orca Chat; the terminal TUI continues automatically.
   - **Delivery Gate (Gate 2) & post-delivery freedom**: `/feat-flow-finish` syncs the
     configured base, checks review and architecture evidence, pushes the feature
     branch, and opens or updates its PR. GitHub-only runs need no Linear backwrite.
@@ -283,7 +318,7 @@ task changes, and boundary changes aren't approval.
 
 ```bash
 npm run typecheck
-npm test                 # isolated local cases; cleans Git/Orca/cmux before Bun starts
+npm test                 # isolated local cases; scrubs inherited host/Git environment
 npm run build:runtime    # writes runtime/index.mjs and runtime/release.json
 ```
 

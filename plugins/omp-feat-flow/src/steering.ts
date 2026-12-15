@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { effectiveLinearMode } from "./flow-context";
 import { STEERING_INTENT_HINTS } from "./intents";
 import { inspectPrototype, type PrototypeSummary } from "./prototype";
-import type { AlignmentDocument } from "./profile";
+import { parseSealedAlignmentDoc } from "./profile";
+import { sha256Hex } from "./config";
 import type { RunView } from "./run";
 import { clipSvgLabel } from "./tech-design";
 export interface GitRecoverySnapshot {
@@ -15,6 +16,7 @@ export interface GitRecoverySnapshot {
 
 export interface StageWidgetStatus {
 	awaitingManualContinue?: boolean;
+	autoResumeSupported?: boolean;
 	autoResuming?: boolean;
 	runningCommand?: "approve" | "finish" | "finishReopen" | "sync" | "reopen" | null;
 	wakingStage?: string | null;
@@ -36,6 +38,19 @@ function serializeUntrustedPromptData(payload: unknown): string {
 function activeSlice(view: RunView) {
 	if (!view.plan) return null;
 	return view.plan.slices.find(s => s.status !== "done") ?? null;
+}
+
+export function contextClearInstruction(autoResumeSupported: boolean): string {
+	return autoResumeSupported
+		? "请 /clear 后自动接续和执行"
+		: "请 /clear，清空后发送“继续”接续（当前聊天宿主不能自动开启下一轮）";
+}
+
+function checkpointClearInstruction(view: RunView, autoResumeSupported: boolean): string {
+	if (!autoResumeSupported && view.contextWrapUp?.checkpointed && !view.contextWrapUp.sourceSessionId) {
+		return `旧断点无法确认来源：请退出/停止持有 owner 的 Chat，再在 ${view.worktree} 终端运行 omp 并 /clear；不要在 Orca Chat 反复 /clear。`;
+	}
+	return contextClearInstruction(autoResumeSupported);
 }
 
 function waitingReasonLabel(reason: string | null): string {
@@ -115,7 +130,7 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 		}
 	} else if (view.contextWrapUp) {
 		if (view.contextWrapUp.checkpointed) {
-			line2 = "⏸ 输入 /clear 清空后会自动续跑";
+			line2 = `⏸ ${checkpointClearInstruction(view, status?.autoResumeSupported === true)}`;
 		} else {
 			line2 = `⏳ 上下文已达 ${Math.round(view.contextWrapUp.atPct)}%（≥${Math.round(view.contextWrapUp.thresholdPct)}%）：AI 正在收尾并保存断点，先勿 /clear`;
 		}
@@ -178,15 +193,34 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 }
 
 function readAlignmentSummaryForBrief(view: RunView): string[] {
-	const docPath = view.alignmentDocPath;
-	if (!docPath || !existsSync(docPath)) return [];
+	const materials = [
+		...(view.approvedScope ? [{ material: view.approvedScope, approved: true }] : []),
+		...(view.candidate && view.candidate.digest !== view.approvedScope?.digest ? [{ material: view.candidate, approved: false }] : []),
+	];
+	const navigation = materials.flatMap(({ material, approved }) => [
+		`${approved ? "Approved" : "Candidate (NOT approved)"} canonical full content: ${material.contentPath} (digest ${material.digest})`,
+	]);
+	if (!materials.length) return [];
+	const instructions = [
+		"",
+		...navigation,
+		"Before operating or revising, MUST read the complete canonical material and all listed original sources. This bounded navigation summary is non-authoritative and cannot replace the full specification. Context recovery grants NO business approval.",
+	];
+	const selected = materials.find(item => !item.approved) ?? materials[0]!;
 	try {
-		const parsed = JSON.parse(readFileSync(docPath, "utf8")) as { doc?: AlignmentDocument };
-		const doc = parsed.doc;
-		if (!doc) return [];
+		const raw = readFileSync(selected.material.contentPath, "utf8");
+		const sealed = JSON.parse(raw) as { scope?: unknown; configDigest?: unknown; inputRevision?: unknown };
+		if (sha256Hex(raw) !== selected.material.digest
+			|| sealed.scope !== selected.material.scope
+			|| sealed.configDigest !== selected.material.configDigest
+			|| sealed.inputRevision !== selected.material.inputRevision) {
+			return [...instructions, "Canonical material verification failed; do not rely on a sidecar or this summary."];
+		}
+		const doc = parseSealedAlignmentDoc(raw);
+		if (!doc) return instructions;
 		const lines = [
-			"",
-			"Approved Architecture & Contracts:",
+			...instructions,
+			`${selected.approved ? "Approved" : "Candidate (NOT approved)"} Architecture Navigation (non-authoritative):`,
 			`- TL;DR: ${doc.tldr.slice(0, 240)}`,
 			`- Mechanism: ${doc.mechanism.overview.slice(0, 320)}`,
 			...doc.mechanism.contracts.slice(0, 10).map(c => `- Contract: ${c.slice(0, 200)}`),
@@ -207,7 +241,7 @@ function readAlignmentSummaryForBrief(view: RunView): string[] {
 		}
 		return lines;
 	} catch {
-		return [];
+		return [...instructions, "Canonical full content is unavailable or invalid; obtain it before proceeding."];
 	}
 }
 
@@ -299,6 +333,10 @@ export function buildRecoveryBrief(
 			...(view.handoff.discoveries.length > 0 ? ["Discoveries:", ...view.handoff.discoveries.map(d => `- ${d}`)] : []),
 			...(view.handoff.pendingQuestions.length > 0 ? ["Pending questions:", ...view.handoff.pendingQuestions.map(q => `- ${q}`)] : []),
 			...(view.handoff.lastVerification ? [`Last verification: ${view.handoff.lastVerification}`] : []),
+			...((view.handoff.artifactWarnings?.length ?? 0) > 0 ? [
+				`WARNING: Text checkpoint saved, ${view.handoff.artifactWarnings!.length} artifact reference(s) UNSAVED. Recover required materials before continuing:`,
+				...view.handoff.artifactWarnings!.map(warning => `- ${warning}`),
+			] : []),
 		);
 	}
 	if (packDir) {
@@ -501,7 +539,7 @@ export function buildStagePrompt(
 	view: RunView,
 	usage: ContextUsage | undefined,
 	packDir: string | null,
-	options?: { isObserver?: boolean },
+	options?: { isObserver?: boolean; autoResumeSupported?: boolean },
 ): string {
 	const pct = usage ? `${Math.round(usage.percent)}%` : "unknown";
 	const methodFile = (name: string, file = "SKILL.md") => (packDir ? join(packDir, name, file) : `resources/skills/${name}/${file}`);
@@ -574,7 +612,11 @@ export function buildStagePrompt(
 	const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
 	if (view.contextWrapUp || (hasValidUsage && usage!.percent >= 75)) {
 		const threshold = Math.round(view.contextWrapUp?.thresholdPct ?? Math.min(view.project?.config.context?.wrapUpPct ?? 55, 75));
-		const userNotice = `Context usage 超过 ${threshold}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`;
+		const warnings = view.handoff?.artifactWarnings ?? [];
+		const savedNotice = warnings.length > 0
+			? `文字断点已保存，${warnings.length}处引用未保存，接续前先补齐所需材料`
+			: "已保存文字断点及其可用引用";
+		const userNotice = `Context usage 超过 ${threshold}% 了，feat-flow 为了防止 context rot，${savedNotice}，${checkpointClearInstruction(view, options?.autoResumeSupported === true)}`;
 		if (view.contextWrapUp?.checkpointed) {
 			return [
 				`[feat-flow · Checkpoint Saved · ctx ${pct}]`,

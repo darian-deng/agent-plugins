@@ -5,6 +5,7 @@ import { expect, test } from "bun:test";
 import type { RunView } from "../../src/run";
 import { buildParentContextBrief, buildPostDeliveryWakePrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget } from "../../src/steering";
 import { displayWidth } from "../../src/tech-design";
+import { sha256Hex } from "../../src/config";
 
 function baseView(overrides: Partial<RunView> = {}): RunView {
 	return {
@@ -113,6 +114,79 @@ function baseView(overrides: Partial<RunView> = {}): RunView {
 		...overrides,
 	};
 }
+
+test("recovery uses digest-verified canonical navigation and never promotes a sidecar to approval", () => {
+	const root = mkdtempSync(join(tmpdir(), "steering-canonical-"));
+	try {
+		const sidecar = join(root, "sidecar.json"), canonical = join(root, "candidate.json");
+		writeFileSync(sidecar, JSON.stringify({ doc: { tldr: "UNTRUSTED SIDECAR" } }));
+		const body = JSON.stringify({
+			scope: "safe scope", configDigest: "d".repeat(64), inputRevision: 1,
+			content: JSON.stringify({ alignmentDoc: {
+				tldr: "Canonical navigation", problem: "problem", goals: ["goal"], nonGoals: ["non-goal"],
+				placement: { summary: "placement" }, mechanism: { overview: "mechanism" },
+				changeSurface: [{ path: "src/a.ts", action: "modify", summary: "change" }], verification: "verify",
+			} }),
+		}) + "\n";
+		writeFileSync(canonical, body);
+		const candidate = { digest: sha256Hex(body), contentPath: canonical, scope: "safe scope", configDigest: "d".repeat(64), inputRevision: 1, revision: 1 };
+		const pending = baseView({ phase: "alignment", approvedScope: null, candidate, alignmentDocPath: sidecar });
+		const snapshot = { head: "a".repeat(40), logOneline: [], dirtyFiles: [] };
+		const brief = buildRecoveryBrief(pending, snapshot, null);
+		expect(brief).toContain("Candidate (NOT approved) Architecture Navigation");
+		expect(brief).toContain("Canonical navigation");
+		expect(brief).toContain(canonical);
+		expect(brief).toContain("MUST read the complete canonical material and all listed original sources");
+		expect(brief).not.toContain("UNTRUSTED SIDECAR");
+		expect(brief).not.toContain("Approved Architecture");
+		expect(buildRecoveryBrief(baseView({ candidate, approvedScope: candidate, alignmentDocPath: sidecar }), snapshot, null)).toContain("Approved Architecture Navigation");
+		writeFileSync(canonical, body.replace("Canonical navigation", "TAMPERED"));
+		const tampered = buildRecoveryBrief(pending, snapshot, null);
+		expect(tampered).not.toContain("TAMPERED");
+		expect(tampered).toContain("verification failed");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("clear guidance preserves TUI auto-resume, requires Chat continuation and escapes unproven legacy checkpoints", () => {
+	const view = baseView({
+		contextWrapUp: { mode: "wrap_up", atPct: 60, thresholdPct: 55, latchedAtRevision: 3, checkpointed: true, sourceSessionId: "s1" },
+	});
+	for (const text of [
+		buildStageWidget(view, undefined, { autoResumeSupported: true }).lines[1],
+		buildStagePrompt(view, undefined, null, { autoResumeSupported: true }),
+	]) {
+		expect(text).toContain("请 /clear 后自动接续和执行");
+		expect(text).not.toContain("当前聊天宿主不能自动");
+	}
+	for (const text of [
+		buildStageWidget(view, undefined).lines[1],
+		buildStagePrompt(view, undefined, null),
+	]) {
+		expect(text).toContain("清空后发送“继续”接续");
+		expect(text).not.toContain("后自动接续和执行");
+	}
+	view.contextWrapUp = { mode: "wrap_up", atPct: 60, thresholdPct: 55, latchedAtRevision: 3, checkpointed: true };
+	for (const text of [
+		buildStageWidget(view, undefined).lines[1],
+		buildStagePrompt(view, undefined, null),
+	]) {
+		expect(text).toContain("退出/停止持有 owner 的 Chat");
+		expect(text).toContain(`${view.worktree} 终端运行 omp 并 /clear`);
+		expect(text).toContain("不要在 Orca Chat 反复 /clear");
+	}
+});
+
+test("recovery explicitly surfaces incomplete checkpoint artifacts without dropping checkpoint text", () => {
+	const view = baseView();
+	view.handoff!.artifactWarnings = ["UNSAVED local artifact notes.md: source file missing"];
+	const brief = buildRecoveryBrief(view, { head: "a".repeat(40), logOneline: [], dirtyFiles: [] }, null);
+	expect(brief).toContain("Starting retry backoff");
+	expect(brief).toContain("1 artifact reference(s) UNSAVED");
+	expect(brief).toContain("Recover required materials before continuing");
+	expect(brief).toContain("notes.md: source file missing");
+});
 
 test("alignment recovery and stage prompts use the revised requirement, never an implementation slice as the goal", () => {
 	const revised = baseView({
@@ -256,9 +330,10 @@ test("buildStageWidget renders 2-line above-editor guidance across all stages wi
 	expect(wrapSaving.lines[1]).toContain("先勿 /clear");
 
 	const wrapSaved = buildStageWidget(baseView({
-		contextWrapUp: { mode: "finalizing_slice", atPct: 58, thresholdPct: 55, latchedAtRevision: 3, checkpointed: true },
+		contextWrapUp: { mode: "finalizing_slice", atPct: 58, thresholdPct: 55, latchedAtRevision: 3, checkpointed: true, sourceSessionId: "s1" },
 	}), undefined);
-	expect(wrapSaved.lines[1]).toContain("输入 /clear 清空后会自动续跑");
+	expect(wrapSaved.lines[1]).toContain("清空后发送“继续”接续");
+	expect(wrapSaved.lines[1]).not.toContain("自动续跑");
 
 	const autoResumeWidget = buildStageWidget(baseView(), undefined, { autoResuming: true });
 	expect(autoResumeWidget.lines[1]).toContain("正在从断点自动接续");

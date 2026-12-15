@@ -193,7 +193,6 @@ process.exit(1);
 					userFormCalls += 1;
 					expect(html).toContain("<form>");
 					expect(html).toContain('name="linearEnabled"');
-					expect(html).not.toContain("cmuxPreference");
 					expect(html).not.toContain("allowUserOverrides");
 					expect(html).not.toContain("linearMode");
 					return {
@@ -216,7 +215,7 @@ process.exit(1);
 		});
 		expect(userFormCalls).toBe(1);
 		expect(userCfg.roles.author).toBeNull();
-		expect(userCfg.integrations.cmuxPreference).toBe("auto");
+		expect(userCfg.onboarding.completedSteps).toEqual(["welcome", "linear", "models", "github"]);
 		expect(userCfg.integrations.linear.enabled).toBe(true);
 		const fixture = await gitFixture();
 		try {

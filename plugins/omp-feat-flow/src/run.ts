@@ -22,6 +22,7 @@ import { validatePlan, type ImplementationPlan, type SliceStatus } from "./plan"
 import { alignmentDocumentSchema, parseSealedAlignmentDoc, preserveAmendedReviewOverrides, requirementProfileSchema, type AlignmentDocument, type RequirementProfile } from "./profile";
 import { inspectPrototype, verifyPrototypeReference, type PrototypeAction, type PrototypeReference } from "./prototype";
 import { reconcileInterruptedSync } from "./reconcile";
+import { markUnsavedCheckpointReferences, persistCheckpointReferences } from "./checkpoint-artifacts";
 import type { OrcaWorkspaceState } from "./workspace-orca";
 export { readProject, saveProject, type ProjectConfigV2, type ResolvedProject };
 const OPERATION_TYPES = ["git-sync", "git-commit", "git-push", "github-pr", "linear-issue", "linear-state", "dependency-update"] as const;
@@ -52,6 +53,8 @@ export interface RunContext {
 	mode: "owner" | "inspect" | "delivered-action";
 	binding: HostBinding;
 	githubIdentity?: GithubIdentity | null;
+	artifactsDir?: (sourceSessionId: string, ownerSessionId: string) => string | null;
+	isCurrent?: () => boolean;
 }
 export interface RunOwner extends HostBinding {
 	epoch: number;
@@ -105,6 +108,7 @@ export interface PendingAmendment {
 	summary: string | null;
 }
 export interface ContextWrapUp {
+	sourceSessionId?: string | undefined;
 	mode: "finalizing_slice" | "wrap_up";
 	atPct: number;
 	thresholdPct: number;
@@ -112,6 +116,7 @@ export interface ContextWrapUp {
 	checkpointed: boolean;
 }
 export interface RunHandoff {
+	artifactWarnings?: string[] | undefined;
 	updatedAtRevision: number;
 	reason: "stage-boundary" | "between-slices" | "context-wrap-up" | "manual";
 	activeSliceId: string | null;
@@ -189,6 +194,7 @@ export type RequestIntent =
 		summary?: string;
 		profile?: RequirementProfile;
 		alignmentDoc?: AlignmentDocument;
+		proposalContent?: string;
 	}
 	| {
 		kind: "plan.amend";
@@ -197,6 +203,7 @@ export type RequestIntent =
 		summary?: string;
 		profile?: RequirementProfile;
 		alignmentDoc?: AlignmentDocument;
+		proposalContent?: string;
 	}
 	| {
 		kind: "boundaries.amend";
@@ -207,6 +214,7 @@ export type RequestIntent =
 		plan?: ImplementationPlan;
 		profile?: RequirementProfile;
 		alignmentDoc?: AlignmentDocument;
+		proposalContent?: string;
 		humanConfirmed: true;
 	}
 	| {
@@ -273,11 +281,10 @@ export interface ToolAttempt { toolCallId: string; effect: "read" | "write" | "s
 export interface Admission { allow: boolean; reason: string; runId: string; revision: number | null; ownerEpoch: number | null }
 
 export interface WorkspaceState {
-	host?: "cmux" | "orca" | undefined;
-	orca?: OrcaWorkspaceState | undefined;
+	host: "orca";
+	orca: OrcaWorkspaceState;
 	workspaceId: string | null;
 	ownedByRun: boolean;
-	launchNonce: string | null;
 	verified: boolean;
 	continuation: string;
 	handoff: string;
@@ -560,6 +567,7 @@ const requestIntentSchema = z.discriminatedUnion("kind", [
 		summary: z.string().min(1).optional(),
 		profile: requirementProfileSchema.optional(),
 		alignmentDoc: alignmentDocumentSchema.optional(),
+		proposalContent: z.string().min(1).optional(),
 	}).strict(),
 	z.object({
 		kind: z.literal("plan.amend"),
@@ -568,6 +576,7 @@ const requestIntentSchema = z.discriminatedUnion("kind", [
 		summary: z.string().min(1).optional(),
 		profile: requirementProfileSchema.optional(),
 		alignmentDoc: alignmentDocumentSchema.optional(),
+		proposalContent: z.string().min(1).optional(),
 	}).strict(),
 	z.object({
 		kind: z.literal("boundaries.amend"),
@@ -578,6 +587,7 @@ const requestIntentSchema = z.discriminatedUnion("kind", [
 		plan: planSchema.optional(),
 		profile: requirementProfileSchema.optional(),
 		alignmentDoc: alignmentDocumentSchema.optional(),
+		proposalContent: z.string().min(1).optional(),
 		humanConfirmed: z.literal(true),
 	}).strict(),
 	z.object({
@@ -647,7 +657,7 @@ const operationSchema: z.ZodType<RunOperation> = operationDefinitionSchema.exten
 }).strict();
 
 const workspaceSchema: z.ZodType<WorkspaceState> = z.object({
-	host: z.enum(["cmux", "orca"]).optional(),
+	host: z.literal("orca"),
 	orca: z.object({
 		workspaceId: z.string().min(1),
 		launchState: z.enum(["pending", "started", "unknown", "refused"]),
@@ -658,14 +668,13 @@ const workspaceSchema: z.ZodType<WorkspaceState> = z.object({
 		prompt: z.string().optional(),
 		callerCwd: z.string().optional(),
 		replayAttempted: z.boolean().optional(),
-	}).strict().optional(),
+	}).strict(),
 	workspaceId: z.string().nullable(),
 	ownedByRun: z.boolean(),
-	launchNonce: z.string().nullable(),
 	verified: z.boolean(),
 	continuation: z.string(),
 	handoff: z.string(),
-}).strict();
+});
 
 const gateKindSchema = z.enum(["plan-approval", "knowledge-approval", "checkpoint-review", "amendment-approval", "delivery"]);
 const gateTokenSchema: z.ZodType<GateToken> = z.object({
@@ -683,6 +692,7 @@ const pendingGateSchema: z.ZodType<PendingGate> = z.object({
 	summary: z.string().nullable().optional(),
 }).strict();
 const contextWrapUpSchema: z.ZodType<ContextWrapUp> = z.object({
+	sourceSessionId: z.string().min(1).optional(),
 	mode: z.enum(["finalizing_slice", "wrap_up"]),
 	atPct: z.number().min(0).max(100),
 	thresholdPct: z.number().min(0).max(100),
@@ -691,6 +701,7 @@ const contextWrapUpSchema: z.ZodType<ContextWrapUp> = z.object({
 }).strict();
 
 const handoffSchema: z.ZodType<RunHandoff> = z.object({
+	artifactWarnings: z.array(z.string()).default([]),
 	updatedAtRevision: z.number().int().nonnegative(),
 	reason: z.enum(["stage-boundary", "between-slices", "context-wrap-up", "manual"]),
 	activeSliceId: z.string().nullable(),
@@ -1049,6 +1060,33 @@ export class RunStateSchemaError extends Error {
 	}
 }
 
+export class UnsupportedWorkspaceHostError extends Error {
+	constructor(readonly path: string) {
+		super(`Unsupported workspace association in ${path}; only Orca workspace metadata is supported. Run state was not modified and no workspace was launched or closed.`);
+		this.name = "UnsupportedWorkspaceHostError";
+	}
+}
+
+function normalizeWorkspace(value: unknown, path: string): unknown {
+	if (value === null || value === undefined) return value;
+	if (typeof value !== "object" || Array.isArray(value)) return value;
+	const host = "host" in value ? value.host : undefined;
+	const workspaceId = "workspaceId" in value ? value.workspaceId : undefined;
+	if (host === "orca") return value;
+	if (host === undefined && workspaceId === null) return null;
+	throw new UnsupportedWorkspaceHostError(path);
+}
+
+function wrapUpSourceSession(state: RunState): string | null {
+	if (state.contextWrapUp?.sourceSessionId) return state.contextWrapUp.sourceSessionId;
+	const { contextWrapUp, handoff, outbox } = state;
+	if (!contextWrapUp?.checkpointed || !handoff || !outbox) return null;
+	if (outbox.revision + 1 !== handoff.updatedAtRevision) return null;
+	if (contextWrapUp.latchedAtRevision !== outbox.revision
+		&& contextWrapUp.latchedAtRevision !== handoff.updatedAtRevision) return null;
+	return outbox.actor.sessionId;
+}
+
 function missing(error: unknown): boolean {
 	return error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT";
 }
@@ -1086,7 +1124,6 @@ function migrateV1ToV2(raw: Record<string, unknown>): RunState {
 			})),
 		}
 		: null;
-	const oldWs = raw.workspace as { workspaceId: string | null; verified: boolean; continuation: string; handoff: string } | null;
 	const oldProject = raw.project as {
 		revision?: number;
 		digest?: string;
@@ -1141,7 +1178,7 @@ function migrateV1ToV2(raw: Record<string, unknown>): RunState {
 		phase: raw.phase,
 		issue: raw.issue ?? null,
 		issueId: null,
-		workspace: oldWs ? { ...oldWs, ownedByRun: Boolean(oldWs.workspaceId && oldWs.verified), launchNonce: null } : null,
+		workspace: raw.workspace ?? null,
 		initialTask: null,
 		currentTask: raw.currentTask ?? null,
 		knowledgeCandidate: raw.knowledgeCandidate ?? null,
@@ -1194,10 +1231,12 @@ export function readRunState(path: string): RunState | null {
 	let raw: unknown;
 	try { raw = JSON.parse(readFileSync(path, "utf8")); }
 	catch (error) { if (missing(error)) return null; throw error; }
-	const version = raw !== null && typeof raw === "object" && "schemaVersion" in raw ? (raw as { schemaVersion: unknown }).schemaVersion : undefined;
-	if (version === 1) return migrateV1ToV2(raw as Record<string, unknown>);
-	if (version !== 2) throw new RunStateSchemaError(path, version);
-	return stateSchemaV2.parse(raw);
+	const record = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+	const version = record && "schemaVersion" in record ? record.schemaVersion : undefined;
+	if (!record || (version !== 1 && version !== 2)) throw new RunStateSchemaError(path, version);
+	const normalized = { ...record, workspace: normalizeWorkspace("workspace" in record ? record.workspace : undefined, path) };
+	if (version === 1) return migrateV1ToV2(normalized);
+	return stateSchemaV2.parse(normalized);
 }
 
 function sameBinding(owner: HostBinding | null, binding: HostBinding): boolean {
@@ -1271,7 +1310,7 @@ export interface ProvisionInput {
 }
 /**
  * Provision a run worktree state without acquiring its RunOwner lease (`owner: null`).
- * Used when a launcher (e.g. main checkout -> cmux workspace or non-cmux handoff) initializes a run for a child top-level session to claim.
+ * Launchers provision state before another top-level session claims the worktree.
  */
 export async function provisionRun(input: ProvisionInput): Promise<RunState> {
 	runIdSchema.parse(input.runId);
@@ -1396,6 +1435,11 @@ export class RunKernel {
 	#storageFailed = false;
 	#authorizedScopeDigest: string | null = null;
 	#binding: HostBinding;
+	#recoveredContextHandoff = false;
+
+	get recoveredContextHandoff(): boolean {
+		return this.#recoveredContextHandoff;
+	}
 
 	get mode(): "owner" | "inspect" | "delivered-action" {
 		return this.#context.mode;
@@ -1411,8 +1455,14 @@ export class RunKernel {
 		if (context.repo.runId !== context.runId) throw new Error("Prepared worktree belongs to a different run.");
 		bindingSchema.parse(context.binding);
 		const runDirectory = join(context.repo.commonDir, "omp-feat-flow", "runs", context.runId);
-		if (context.mode === "owner") await mkdir(runDirectory, { recursive: true, mode: 0o700 });
 		const statePath = join(runDirectory, "state.json");
+		if (context.isCurrent && !context.isCurrent()) throw new RunOwnershipError();
+		if (existsSync(statePath)) {
+			const raw: unknown = JSON.parse(readFileSync(statePath, "utf8"));
+			if (raw !== null && typeof raw === "object" && "schemaVersion" in raw
+				&& (raw.schemaVersion === 1 || raw.schemaVersion === 2) && "workspace" in raw) normalizeWorkspace(raw.workspace, statePath);
+		}
+		if (context.mode === "owner") await mkdir(runDirectory, { recursive: true, mode: 0o700 });
 		const ownerPath = join(runDirectory, "owner");
 		const actionPath = join(runDirectory, "action");
 		const lease = context.mode === "owner"
@@ -1455,12 +1505,13 @@ export class RunKernel {
 					throw new Error("This worktree already locates a different run.");
 				}
 				await withFileLock(statePath, async () => {
-					const rawBefore = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { schemaVersion?: unknown } : null;
-					if (rawBefore?.schemaVersion === 1) {
-						const bakPath = join(runDirectory, "state.v1.bak.json");
-						if (!existsSync(bakPath)) await writeAtomic(bakPath, readFileSync(statePath, "utf8"));
-					}
+					const rawBefore = existsSync(statePath) ? readFileSync(statePath, "utf8") : null;
 					const previous = readRunState(statePath);
+					const rawHeader: unknown = rawBefore ? JSON.parse(rawBefore) : null;
+					if (rawBefore !== null && rawHeader !== null && typeof rawHeader === "object" && "schemaVersion" in rawHeader && rawHeader.schemaVersion === 1) {
+						const bakPath = join(runDirectory, "state.v1.bak.json");
+						if (!existsSync(bakPath)) await writeAtomic(bakPath, rawBefore);
+					}
 					const state = previous ?? kernel.#initialState();
 					if (state.runId !== context.runId || state.commonDir !== context.repo.commonDir
 						|| (state.phase !== "delivered" && state.branch !== context.repo.branch && state.pendingFollowUp?.branch !== context.repo.branch)
@@ -1623,8 +1674,31 @@ export class RunKernel {
 							state.waitingReason = hasUnsettled ? "operation-result-unknown" : "owner-recovery";
 						}
 					}
+					const sourceSessionId = wrapUpSourceSession(state);
+					if (state.contextWrapUp && sourceSessionId) state.contextWrapUp.sourceSessionId = sourceSessionId;
+					if (state.contextWrapUp && sourceSessionId && sourceSessionId !== context.binding.sessionId) {
+						if (state.handoff) {
+							let saved;
+							try {
+								saved = await persistCheckpointReferences({
+									runDir: runDirectory,
+									artifactsDir: context.artifactsDir?.(sourceSessionId, context.binding.sessionId) ?? null,
+									checkpoint: state.handoff,
+								});
+							} catch (error) {
+								saved = markUnsavedCheckpointReferences(state.handoff,
+									`Recovery could not preserve referenced material: ${error instanceof Error ? error.message : String(error)}`);
+							}
+							state.handoff = { ...saved.checkpoint,
+								artifactWarnings: [...(state.handoff.artifactWarnings ?? []), ...saved.warnings] };
+						}
+						kernel.#recoveredContextHandoff = state.contextWrapUp.checkpointed;
+						kernel.#binding = { ...context.binding,
+							contextEpoch: Math.max(context.binding.contextEpoch, (state.owner?.contextEpoch ?? 0) + 1) };
+						state.contextWrapUp = null;
+					}
 					state.ownerEpoch += 1;
-					state.owner = { ...context.binding, epoch: state.ownerEpoch, cleanRelease: false };
+					state.owner = { ...kernel.#binding, epoch: state.ownerEpoch, cleanRelease: false };
 					// Re-mint gateToken from durable pendingGate on reopen so restarts/session switches never erase pending gates!
 					if (!state.pendingGate) {
 						if (state.knowledgeCandidate) {
@@ -1638,14 +1712,16 @@ export class RunKernel {
 							id: `gate-${state.pendingGate.kind}-${state.revision + 1}-${state.pendingGate.candidateDigest.slice(0, 12)}`,
 							kind: state.pendingGate.kind,
 							ownerEpoch: state.ownerEpoch,
-							contextEpoch: context.binding.contextEpoch,
+							contextEpoch: kernel.#binding.contextEpoch,
 							gateRevision: state.revision + 1,
 							candidateDigest: state.pendingGate.candidateDigest,
 						}
 						: null;
 					state.loadedBuildId = context.buildId;
 					state.revision += 1;
+					if (context.isCurrent && !context.isCurrent()) throw new RunOwnershipError();
 					if (!locator) await writeAtomic(locatorPath, JSON.stringify({ schemaVersion: 1, runId: context.runId, commonDir: context.repo.commonDir }) + "\n");
+					if (context.isCurrent && !context.isCurrent()) throw new RunOwnershipError();
 					await writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
 					kernel.#ownerEpoch = state.ownerEpoch;
 					kernel.#authorizedScopeDigest = autoAuthorizedScope;
@@ -2326,6 +2402,7 @@ export class RunKernel {
 							plan: stagedPlan,
 							profile: stagedProfile,
 							alignmentDoc: intent.alignmentDoc ?? null,
+							...(intent.proposalContent ? { proposalContent: intent.proposalContent } : {}),
 						}, null, 2);
 						const body = proposalBody(state.scopePolicyDigest, state.inputRevision, payloadContent, scopeAfter);
 						let material: { digest: string; path: string };
@@ -2428,6 +2505,7 @@ export class RunKernel {
 								plan: state.plan,
 								profile: state.profile,
 								alignmentDoc: intent.alignmentDoc ?? null,
+								...(intent.proposalContent ? { proposalContent: intent.proposalContent } : {}),
 							}, null, 2);
 							await this.#propose(state, payloadContent, intent.scope, "plan-approval");
 						}
@@ -2497,6 +2575,7 @@ export class RunKernel {
 							plan: stagedPlan,
 							profile: stagedProfile,
 							alignmentDoc: intent.alignmentDoc ?? null,
+							...(intent.proposalContent ? { proposalContent: intent.proposalContent } : {}),
 						}, null, 2);
 						const body = proposalBody(state.scopePolicyDigest, state.inputRevision, payloadContent, scopeStr);
 						let material: { digest: string; path: string };
@@ -2558,22 +2637,30 @@ export class RunKernel {
 							state.midCheckpointCompleted = true;
 						}
 					} else if (intent.kind === "checkpoint") {
+						const saved = await persistCheckpointReferences({
+							runDir: dirname(this.#statePath),
+							artifactsDir: this.#context.artifactsDir?.(binding.sessionId, binding.sessionId) ?? null,
+							checkpoint: intent,
+						});
+						const checkpoint = saved.checkpoint;
 						state.handoff = {
+							artifactWarnings: saved.warnings,
 							updatedAtRevision: state.revision + 1,
-							reason: intent.reason,
-							activeSliceId: intent.activeSliceId,
-							currentState: intent.currentState,
-							remainingInSlice: intent.remainingInSlice ?? null,
-							discoveries: intent.discoveries ?? [],
-							pendingQuestions: intent.pendingQuestions ?? [],
-							lastVerification: intent.lastVerification ?? null,
-							gitHead: intent.gitHead ?? null,
-							gitDirty: intent.gitDirty ?? false,
+							reason: checkpoint.reason,
+							activeSliceId: checkpoint.activeSliceId,
+							currentState: checkpoint.currentState,
+							remainingInSlice: checkpoint.remainingInSlice ?? null,
+							discoveries: checkpoint.discoveries ?? [],
+							pendingQuestions: checkpoint.pendingQuestions ?? [],
+							lastVerification: checkpoint.lastVerification ?? null,
+							gitHead: checkpoint.gitHead ?? null,
+							gitDirty: checkpoint.gitDirty ?? false,
 						};
 						if (state.contextWrapUp) {
 							state.contextWrapUp.checkpointed = true;
 						} else if (intent.wrapUp) {
 							state.contextWrapUp = {
+								sourceSessionId: binding.sessionId,
 								mode: intent.wrapUp.mode,
 								atPct: intent.wrapUp.atPct,
 								thresholdPct: intent.wrapUp.thresholdPct,
@@ -3042,6 +3129,7 @@ export class RunKernel {
 				}
 				case "context.wrapUp": {
 					state.contextWrapUp = {
+						sourceSessionId: binding.sessionId,
 						mode: request.mode,
 						atPct: request.atPct,
 						thresholdPct: request.thresholdPct,

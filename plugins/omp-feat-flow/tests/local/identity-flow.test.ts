@@ -366,7 +366,7 @@ function makeHost(cwd: string, overrides: Partial<NativeHost> = {}): NativeHost 
 		notify: () => {},
 		modelStatus: async () => ({ ready: true, reason: "ready", provider: "p", model: "m", guidance: null }),
 		confirm: async () => true,
-		workspace: { enabled: false },
+		workspace: { kind: "none" },
 		installedRelease: async () => null,
 		activeTools: () => [],
 		helperSdk: () => ({
@@ -394,7 +394,7 @@ function makeHost(cwd: string, overrides: Partial<NativeHost> = {}): NativeHost 
 
 const completedUserConfig: UserConfigV1 = {
 	schemaVersion: 1,
-	onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github", "cmux"] },
+	onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github"] },
 	roles: {
 		author: null,
 		scout: { model: "p/fast", effort: "medium" },
@@ -404,7 +404,6 @@ const completedUserConfig: UserConfigV1 = {
 	integrations: {
 		linear: { enabled: false, credentialSource: "none" },
 		githubCliChecked: true,
-		cmuxPreference: "auto",
 	},
 };
 
@@ -567,7 +566,7 @@ test("dual accounts & parallel repos stay isolated under changing ambient GH_TOK
 		GH_TOKEN: WORK_TOKEN,
 		GITHUB_TOKEN: WORK_TOKEN,
 		OMP_FEAT_FLOW_SKIP_USER_ONBOARDING: "1",
-		OMP_FEAT_FLOW_CMUX: "0",
+		OMP_FEAT_FLOW_WORKSPACE_HOST: "none",
 		OMP_FEAT_FLOW_SKIP_OPEN: "1",
 	}, async () => {
 		// 1) Selecting wrong account (work-acct) for personal/plugin MUST fail write verification!
@@ -918,7 +917,7 @@ test("controlled intermediate push: repeats for new heads, reconciles same-head 
 		PATH: `${ghEnv.binDir}:${process.env.PATH ?? ""}`,
 		GIT_SSL_CAINFO: server.caCertPath,
 		OMP_FEAT_FLOW_SKIP_USER_ONBOARDING: "1",
-		OMP_FEAT_FLOW_CMUX: "0",
+		OMP_FEAT_FLOW_WORKSPACE_HOST: "none",
 	}, async () => {
 		const launcher = createFlow(makeHost(repo.sourceDir, { sessionId: () => "lp", processInstanceId: "lp" }));
 		flows.push(launcher);
@@ -1259,7 +1258,7 @@ test("orphan prepared git-push without pendingPush recovers after owner authoriz
 		PATH: `${ghEnv.binDir}:${process.env.PATH ?? ""}`,
 		GIT_SSL_CAINFO: server.caCertPath,
 		OMP_FEAT_FLOW_SKIP_USER_ONBOARDING: "1",
-		OMP_FEAT_FLOW_CMUX: "0",
+		OMP_FEAT_FLOW_WORKSPACE_HOST: "none",
 	}, async () => {
 		const launcher = createFlow(makeHost(repo.sourceDir, { sessionId: () => "lo", processInstanceId: "lo" }));
 		flows.push(launcher);
@@ -1424,7 +1423,7 @@ test("extension tool registration validates push: true without arbitrary params 
 			ui: { notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined, setStatus: () => {}, setWidget: () => {} },
 		};
 
-		await withEnv({ OMP_FEAT_FLOW_CMUX: "0", OMP_FEAT_FLOW_SKIP_USER_ONBOARDING: "1" }, async () => {
+		await withEnv({ OMP_FEAT_FLOW_WORKSPACE_HOST: "none", OMP_FEAT_FLOW_SKIP_USER_ONBOARDING: "1" }, async () => {
 			await commands.get("feat-flow-start")!.handler("ext-push-run", ctx);
 			const wt = join(fixture.root, "wts", "ext-push-run");
 			process.chdir(wt);

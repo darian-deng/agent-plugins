@@ -1,11 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { saveProject } from "../../src/config";
 import { inspectRepository, prepare } from "../../src/git";
-import { provisionRun } from "../../src/run";
+import { provisionRun, readRunState } from "../../src/run";
 import featFlow, { blocksInteractiveInput } from "../../src/index";
 import { git, gitFixture, type GitFixture } from "../support/git-fixture";
 
@@ -45,7 +45,6 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
 	return {
 		hasUI: false,
 		agent: { kind: "main" as const, id: "Main", name: "main", depth: 0 },
-		sessionManager: { getSessionId: () => "ext-session-1" },
 		models: {
 			current: () => ({ provider: "p", id: "m" }),
 			list: () => [{ provider: "p", id: "m" }],
@@ -63,8 +62,114 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
 			setWidget: () => {},
 		},
 		...overrides,
+		sessionManager: {
+			getSessionId: () => "ext-session-1", getArtifactsDir: () => null, getSessionFile: () => undefined,
+			...(overrides.sessionManager !== null && typeof overrides.sessionManager === "object" ? overrides.sessionManager : {}),
+		},
 	};
 }
+
+test("plan tool preserves full proposal text in sealed material, read model and escaped HTML", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "full-proposal", branch: "feat/full-proposal", worktree: join(fixture.root, "full-proposal") });
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+	const fake = createFakePi();
+	const ctx = makeCtx({ cwd: repo.worktree });
+	await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+	try {
+		const proposalContent = "# Full business rules\n<script>unsafe()</script>\n" + "Exact exception. ".repeat(100) + "\nFINAL BUSINESS RULE";
+		const params = {
+			boundaries: { decided: ["goals", "non-goals", "business-boundary", "error-path", "acceptance"].map(category => ({ category, answer: category })), open: [] },
+			plan: { activities: [], slices: [{ id: "s1", behavior: "retain source", test: "full source survives", dependsOn: [] }], invariant: "single writer" },
+			proposalScope: "source fidelity", summary: "retain all source rules", proposalContent,
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+		};
+		await fake.toolDef.execute("proposal-1", params);
+		const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
+		const state = readRunState(statePath)!;
+		const sealed = z.object({ content: z.string() }).passthrough().parse(JSON.parse(await readFile(state.candidate!.contentPath, "utf8")));
+		const payload = z.object({ proposalContent: z.string() }).passthrough().parse(JSON.parse(sealed.content));
+		expect(payload.proposalContent).toBe(proposalContent);
+		const sidecar = z.object({ meta: z.object({ proposalContent: z.string() }).passthrough() }).passthrough()
+			.parse(JSON.parse(await readFile(state.alignmentDocPath!, "utf8")));
+		expect(sidecar.meta.proposalContent).toBe(proposalContent);
+		const html = await readFile(state.techDesignHtmlPath!, "utf8");
+		expect(html).toContain("FINAL BUSINESS RULE");
+		expect(html).toContain("&lt;script&gt;unsafe()&lt;/script&gt;");
+		expect(html).not.toContain("<script>unsafe()</script>");
+		await fake.toolDef.execute("proposal-2", { ...params, proposalContent: `${proposalContent}\nNew explicit rule` });
+		expect(readRunState(statePath)!.candidate!.digest).not.toBe(state.candidate!.digest);
+		expect(readRunState(statePath)!.approvedScope).toBeNull();
+	} finally {
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
+});
+
+test("ACP-style fresh session resumes a checkpoint without session_clear, repeated clear or an unsolicited turn", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "acp-clear", branch: "feat/acp-clear", worktree: join(fixture.root, "acp-clear") });
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+	const sessionA = "11111111-1111-4111-8111-111111111111";
+	const sessionB = "22222222-2222-4222-8222-222222222222";
+	const sessions = join(fixture.root, "sessions");
+	await mkdir(sessions, { recursive: true });
+	const sourceFile = join(sessions, `old_${sessionA}.jsonl`);
+	const nextFile = join(sessions, `new_${sessionB}.jsonl`);
+	await writeFile(sourceFile, "");
+	await writeFile(nextFile, "");
+	const sourceRoot = sourceFile.slice(0, -6);
+	const nextRoot = nextFile.slice(0, -6);
+	await mkdir(join(sourceRoot, "local"), { recursive: true });
+	await mkdir(join(nextRoot, "local"), { recursive: true });
+	await writeFile(join(sourceRoot, "local", "audit.md"), "# Full rules\nFinal exception retained.\nagent://Audit");
+	await writeFile(join(sourceRoot, "Audit.md"), "# Review\nREVISE: no implementation approval.");
+	const old = createFakePi();
+	const oldBase = makeCtx();
+	const oldCtx = makeCtx({
+		cwd: repo.worktree, hasUI: true,
+		ui: { ...oldBase.ui, supportsEditor: false },
+		sessionManager: { getSessionId: () => sessionA, getArtifactsDir: () => sourceRoot, getSessionFile: () => sourceFile },
+		getContextUsage: () => ({ tokens: 56000, contextWindow: 100000, percent: 56 }),
+	});
+	await old.handlers.get("session_start")!({ type: "session_start" }, oldCtx);
+	await old.handlers.get("tool_result")!({ type: "tool_result", toolCallId: "read", toolName: "read", input: {}, isError: false }, oldCtx);
+	const checkpointResult = await old.toolDef.execute("checkpoint-acp", {
+		checkpoint: { reason: "context-wrap-up", activeSliceId: null, currentState: "local://audit.md", remainingInSlice: "finish fidelity audit only" },
+	}) as { content: Array<{ text: string }> };
+	expect(checkpointResult.content[0]?.text).toContain("继续");
+	expect(checkpointResult.content[0]?.text).not.toContain("自动接续和执行");
+	await old.handlers.get("session_shutdown")!({ type: "session_shutdown" }, oldCtx);
+
+	const fresh = createFakePi();
+	const newCtx = makeCtx({
+		cwd: repo.worktree, hasUI: true,
+		ui: { ...oldBase.ui, supportsEditor: false },
+		sessionManager: { getSessionId: () => sessionB, getArtifactsDir: () => nextRoot, getSessionFile: () => nextFile },
+	});
+	try {
+		await fresh.handlers.get("session_start")!({ type: "session_start" }, newCtx);
+		const state = readRunState(join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json"))!;
+		expect(state.contextWrapUp).toBeNull();
+		expect(state.approvedScope).toBeNull();
+		expect(state.owner?.sessionId).toBe(sessionB);
+		expect(fresh.sentMessages.some(m => m.msg.customType === "feat-flow-clear-ready" && m.options?.triggerTurn === false)).toBe(true);
+		expect(fresh.sentMessages.some(m => m.options?.triggerTurn === true)).toBe(false);
+		expect(await fresh.handlers.get("input")!({ type: "input", text: "继续", source: "interactive" }, newCtx)).toBeUndefined();
+		const restored = await readFile(state.handoff!.currentState, "utf8");
+		expect(restored).toContain("Final exception retained.");
+		expect(restored).not.toContain("agent://Audit");
+		const context = await fresh.handlers.get("before_agent_start")!({ type: "before_agent_start", prompt: "继续", systemPrompt: [] }, newCtx) as {
+			systemPrompt?: string[]; message?: { customType: string; content: Array<{ type: string; text: string }> };
+		};
+		expect(context.message?.customType).toBe("feat-flow-recovery");
+		expect(context.message?.content.map(block => block.text).join("\n")).toContain(state.handoff!.currentState);
+		expect(context.systemPrompt?.join("\n")).not.toContain("checkpoint-saved-awaiting-clear");
+	} finally {
+		await fresh.handlers.get("session_shutdown")!({ type: "session_shutdown" }, newCtx);
+	}
+});
 
 test("empty-folder start wakes AI preparation without initializing Git or creating a run", async () => {
 	const cwd = await mkdtemp(join(tmpdir(), "flow-empty-start-"));
@@ -143,9 +248,9 @@ test("extension supports inline alignment submission, spreads systemPrompt, guar
 		linear: { mode: "disabled" },
 	}, 0);
 
-	const prevCmux = process.env.OMP_FEAT_FLOW_CMUX;
+	const prevHost = process.env.OMP_FEAT_FLOW_WORKSPACE_HOST;
 	const prevSkipOnboarding = process.env.OMP_FEAT_FLOW_SKIP_USER_ONBOARDING;
-	process.env.OMP_FEAT_FLOW_CMUX = "0";
+	process.env.OMP_FEAT_FLOW_WORKSPACE_HOST = "none";
 	process.env.OMP_FEAT_FLOW_SKIP_USER_ONBOARDING = "1";
 	const origCwd = process.cwd();
 	process.chdir(fixture.source);
@@ -240,8 +345,8 @@ test("extension supports inline alignment submission, spreads systemPrompt, guar
 		await (childPi.handlers.get("session_shutdown") as (e: unknown, ctx: unknown) => Promise<void>)({ type: "session_shutdown" }, childCtx);
 	} finally {
 		process.chdir(origCwd);
-		if (prevCmux === undefined) delete process.env.OMP_FEAT_FLOW_CMUX;
-		else process.env.OMP_FEAT_FLOW_CMUX = prevCmux;
+		if (prevHost === undefined) delete process.env.OMP_FEAT_FLOW_WORKSPACE_HOST;
+		else process.env.OMP_FEAT_FLOW_WORKSPACE_HOST = prevHost;
 		if (prevSkipOnboarding === undefined) delete process.env.OMP_FEAT_FLOW_SKIP_USER_ONBOARDING;
 		else process.env.OMP_FEAT_FLOW_SKIP_USER_ONBOARDING = prevSkipOnboarding;
 		await rm(join(fixture.source, "..", "wts"), { recursive: true, force: true }).catch(() => {});
@@ -261,10 +366,10 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		linear: { mode: "disabled" },
 	}, 0);
 
-	const prevCmux = process.env.OMP_FEAT_FLOW_CMUX;
+	const prevHost = process.env.OMP_FEAT_FLOW_WORKSPACE_HOST;
 	const prevSkipOnboarding = process.env.OMP_FEAT_FLOW_SKIP_USER_ONBOARDING;
 	const prevSkipOpen = process.env.OMP_FEAT_FLOW_SKIP_OPEN;
-	process.env.OMP_FEAT_FLOW_CMUX = "0";
+	process.env.OMP_FEAT_FLOW_WORKSPACE_HOST = "none";
 	process.env.OMP_FEAT_FLOW_SKIP_USER_ONBOARDING = "1";
 	process.env.OMP_FEAT_FLOW_SKIP_OPEN = "1";
 	const origCwd = process.cwd();
@@ -368,7 +473,7 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		await new Promise(r => setTimeout(r, 70));
 		expect(sentMessages.length).toBe(2);
 		expect(sentMessages[1]?.msg).toMatchObject({ customType: "feat-flow-clear-resume", attribution: "user", display: true });
-		expect(String(sentMessages[1]?.msg.content)).toContain("无需再 read skill://feat-flow-recovery");
+		expect(String(sentMessages[1]?.msg.content)).toContain("不是开发者批准");
 		expect(sentMessages[1]?.options).toMatchObject({ triggerTurn: true });
 
 		// /feat-flow-start reopen stash is zero-popup and triggers a user-attributed wake turn back in alignment!
@@ -391,8 +496,8 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		expect(k.inspect().owner?.sessionId).toBe("sess-B");
 	} finally {
 		process.chdir(origCwd);
-		if (prevCmux === undefined) delete process.env.OMP_FEAT_FLOW_CMUX;
-		else process.env.OMP_FEAT_FLOW_CMUX = prevCmux;
+		if (prevHost === undefined) delete process.env.OMP_FEAT_FLOW_WORKSPACE_HOST;
+		else process.env.OMP_FEAT_FLOW_WORKSPACE_HOST = prevHost;
 		if (prevSkipOnboarding === undefined) delete process.env.OMP_FEAT_FLOW_SKIP_USER_ONBOARDING;
 		else process.env.OMP_FEAT_FLOW_SKIP_USER_ONBOARDING = prevSkipOnboarding;
 		if (prevSkipOpen === undefined) delete process.env.OMP_FEAT_FLOW_SKIP_OPEN;

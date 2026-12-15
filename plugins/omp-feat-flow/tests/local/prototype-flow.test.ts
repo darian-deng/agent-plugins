@@ -47,7 +47,7 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 			select: async (_title: string, opts: string[]) => opts[0],
 			input: async () => undefined,
 		},
-		workspace: { enabled: false },
+		workspace: { kind: "none" as const },
 		installedRelease: async () => null,
 		activeTools: () => [],
 		helperSdk: () => ({

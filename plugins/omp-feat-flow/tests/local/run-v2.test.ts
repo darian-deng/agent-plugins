@@ -35,7 +35,8 @@ async function repairFixture(id: string) {
 	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
 		runId: id, branch: `feat/${id}`, worktree: join(fixture.root, id) });
 	await provisionRun({ repo, runId: id, buildId: "v2-build", methodDigest: "m".repeat(64), initialTask: "Original requirement",
-		workspace: { workspaceId: "repair-ws", ownedByRun: true, launchNonce: "repair-nonce", verified: true, continuation: "cd w && omp", handoff: "switched" } });
+		workspace: { host: "orca", orca: { workspaceId: "repair-ws", launchState: "started" },
+			workspaceId: "repair-ws", ownedByRun: true, verified: true, continuation: "cd w && omp", handoff: "switched" } });
 	const ctx = ctxFor(repo, id, "owner");
 	const kernel = await openRun(ctx); kernels.push(kernel);
 	const submit = (intent: RequestIntent, requestId: string) =>
@@ -183,7 +184,8 @@ test("provisionRun leaves run awaiting_claim with no owner lock so child main se
 		runId: "prov-1",
 		buildId: "v2-build",
 		methodDigest: "m".repeat(64),
-		workspace: { workspaceId: "ws-1", ownedByRun: true, launchNonce: "nonce-1", verified: true, continuation: "cd w && omp", handoff: "switched" },
+		workspace: { host: "orca", orca: { workspaceId: "ws-1", launchState: "started" },
+			workspaceId: "ws-1", ownedByRun: true, verified: true, continuation: "cd w && omp", handoff: "switched" },
 	});
 	expect(provisioned.owner).toBeNull();
 	expect(provisioned.readiness).toBe("ready");

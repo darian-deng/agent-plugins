@@ -11,7 +11,7 @@ import { buildGitLocalEnv } from "./github-auth";
 
 const execute = promisify(execFile);
 
-export const ONBOARDING_STEPS = ["welcome", "models", "linear", "github", "cmux"] as const;
+export const ONBOARDING_STEPS = ["welcome", "models", "linear", "github"] as const;
 export type OnboardingStep = typeof ONBOARDING_STEPS[number];
 
 export const roleEffortSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh"]);
@@ -27,7 +27,12 @@ export const userConfigSchemaV1 = z.object({
 	schemaVersion: z.literal(1),
 	onboarding: z.object({
 		status: z.enum(["not_started", "in_progress", "completed"]),
-		completedSteps: z.array(z.enum(ONBOARDING_STEPS)).max(8),
+		completedSteps: z.preprocess(
+			value => Array.isArray(value)
+				? value.filter(step => typeof step !== "string" || ONBOARDING_STEPS.some(active => active === step))
+				: value,
+			z.array(z.enum(ONBOARDING_STEPS)).max(8),
+		),
 		completedAt: z.string().optional(),
 	}).strict(),
 	roles: z.object({
@@ -44,8 +49,7 @@ export const userConfigSchemaV1 = z.object({
 			defaultTeamKey: z.string().regex(/^[A-Z][A-Z0-9]+$/).optional(),
 		}).strict(),
 		githubCliChecked: z.boolean(),
-		cmuxPreference: z.enum(["auto", "enabled", "disabled"]),
-	}).strict(),
+	}).strip(),
 	methods: z.object({
 		allowUserOverrides: z.boolean().default(false),
 	}).strict().optional(),

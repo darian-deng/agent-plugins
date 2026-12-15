@@ -5,6 +5,8 @@ import { saveProject } from "../../src/config";
 import { createFlow, type FlowController, type NativeHost } from "../../src/flow";
 import { inspectRepository, prepare } from "../../src/git";
 import { discoverRuns } from "../../src/git";
+import { readRunState } from "../../src/run";
+import { continuationCommand } from "../../src/workspace";
 import { git, gitFixture, type GitFixture } from "../support/git-fixture";
 
 const fixtures: GitFixture[] = [];
@@ -19,7 +21,7 @@ function host(cwd: string, session: string): NativeHost {
 		cwd: () => cwd, sessionId: () => session, processInstanceId: session,
 		buildId: "directory-test", notify: () => {},
 		modelStatus: async () => ({ ready: true, reason: "ready", provider: "test", model: "test", guidance: null }),
-		confirm: async () => true, workspace: { enabled: false },
+		confirm: async () => true, workspace: { kind: "none" },
 		installedRelease: async () => null, activeTools: () => [],
 		helperSdk: () => { throw new Error("Directory discovery does not run model helpers."); },
 		modelRegistry: () => undefined, model: () => undefined,
@@ -75,13 +77,26 @@ test("start from a subdirectory preserves it, excludes local edits, and resumes 
 		github: { repository: "sample/project" }, linear: null,
 	}, 0);
 	await writeFile(join(fixture.source, "README.md"), "uncommitted main-checkout work\n");
-	const launcher = createFlow(host(join(fixture.source, "apps", "web"), "launcher")); flows.push(launcher);
+	const notices: string[] = [];
+	const launchHost = host(join(fixture.source, "apps", "web"), "launcher");
+	launchHost.notify = message => { notices.push(message); };
+	const launcher = createFlow(launchHost); flows.push(launcher);
 	await launcher.command("start", "directory-launch");
-	const worktree = join(fixture.root, "directory-runs", "directory-launch");
+	const worktree = await realpath(join(fixture.root, "directory-runs", "directory-launch"));
 	const catalog = await discoverRuns(loc.commonDir, fixture.source);
 	const run = catalog.runs.find(item => item.runId === "directory-launch")!;
 	expect(run.workSubdir).toBe("apps/web");
 	expect(await Bun.file(join(worktree, "README.md")).text()).toBe("base\n");
+	const statePath = join(loc.commonDir, "omp-feat-flow", "runs", "directory-launch", "state.json");
+	const stateBeforeResume = await Bun.file(statePath).text();
+	expect(readRunState(statePath)).toMatchObject({ owner: null, workspace: null });
+	expect(notices.at(-1)).toContain(continuationCommand(join(worktree, "apps", "web"), "directory-launch"));
+	await launcher.command("start", "directory-launch");
+	expect(launcher.context().isOwner).toBe(false);
+	expect(await Bun.file(statePath).text()).toBe(stateBeforeResume);
+	expect(notices.at(-1)).toContain(continuationCommand(join(worktree, "apps", "web"), "directory-launch"));
+	expect(await Bun.file(join(fixture.source, "README.md")).text()).toBe("uncommitted main-checkout work\n");
+	expect((await inspectRepository(fixture.source)).repo).toBe(loc.repo);
 
 	const owner = createFlow(host(join(worktree, "apps", "web"), "owner")); flows.push(owner);
 	await owner.command("start", "");

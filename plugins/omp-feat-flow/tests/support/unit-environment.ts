@@ -21,4 +21,3 @@ process.env.OMP_FEAT_FLOW_USER_CONFIG = join(configRoot, "user.json");
 process.once("exit", () => rmSync(configRoot, { recursive: true, force: true }));
 delete process.env.LINEAR_API_KEY;
 delete process.env.OMP_FEAT_FLOW_WORKSPACE_HOST;
-delete process.env.OMP_FEAT_FLOW_CMUX;

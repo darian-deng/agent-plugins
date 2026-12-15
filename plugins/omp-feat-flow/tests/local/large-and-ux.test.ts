@@ -28,7 +28,7 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 		notify: () => {},
 		modelStatus: async () => ({ ready: true, reason: "ready" as const, provider: "p", model: "m", guidance: null }),
 		confirm: async () => true,
-		workspace: { enabled: false },
+		workspace: { kind: "none" as const },
 		installedRelease: async () => null,
 		activeTools: () => [],
 		modelRegistry: () => undefined,
@@ -790,9 +790,9 @@ test("large diffs (>60KB) emit truncated/omitted file pointers to reviewer & sec
 		forceReconfigure: true,
 		userConfig: {
 			schemaVersion: 1,
-			onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github", "cmux"] },
+			onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github"] },
 			roles: { author: null, scout: { model: "p/m1", effort: "medium" }, coldReader: { model: "p/m1", effort: "medium" }, reviewer: { model: "p/m2", effort: "high" } },
-			integrations: { linear: { enabled: false, credentialSource: "none" }, githubCliChecked: true, cmuxPreference: "auto" },
+			integrations: { linear: { enabled: false, credentialSource: "none" }, githubCliChecked: true },
 		},
 		ui: {
 			hasUI: true,

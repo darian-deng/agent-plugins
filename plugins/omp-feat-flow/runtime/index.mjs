@@ -5,9 +5,9 @@ var __export = (target, all) => {
 };
 
 // src/index.ts
-import { randomUUID as randomUUID5 } from "node:crypto";
+import { randomUUID as randomUUID4 } from "node:crypto";
 import { readFile as readFile4 } from "node:fs/promises";
-import { join as join16 } from "node:path";
+import { join as join18 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ThinkingLevel as ThinkingLevel2 } from "@oh-my-pi/pi-agent-core";
 import { resolveActiveProjectRegistryPath } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
@@ -912,12 +912,12 @@ var ZodType = class {
   and(incoming) {
     return ZodIntersection.create(this, incoming, this._def);
   }
-  transform(transform) {
+  transform(transform2) {
     return new ZodEffects({
       ...processCreateParams(this._def),
       schema: this,
       typeName: ZodFirstPartyTypeKind.ZodEffects,
-      effect: { type: "transform", transform }
+      effect: { type: "transform", transform: transform2 }
     });
   }
   default(def) {
@@ -5467,7 +5467,7 @@ async function runGitCommand(cwd, args, options) {
 
 // src/config.ts
 var execute = promisify(execFile);
-var ONBOARDING_STEPS = ["welcome", "models", "linear", "github", "cmux"];
+var ONBOARDING_STEPS = ["welcome", "models", "linear", "github"];
 var roleEffortSchema = external_exports.enum(["off", "minimal", "low", "medium", "high", "xhigh"]);
 var roleModelSpecSchema = external_exports.object({
   model: external_exports.string().min(1),
@@ -5477,7 +5477,10 @@ var userConfigSchemaV1 = external_exports.object({
   schemaVersion: external_exports.literal(1),
   onboarding: external_exports.object({
     status: external_exports.enum(["not_started", "in_progress", "completed"]),
-    completedSteps: external_exports.array(external_exports.enum(ONBOARDING_STEPS)).max(8),
+    completedSteps: external_exports.preprocess(
+      (value) => Array.isArray(value) ? value.filter((step) => typeof step !== "string" || ONBOARDING_STEPS.some((active) => active === step)) : value,
+      external_exports.array(external_exports.enum(ONBOARDING_STEPS)).max(8)
+    ),
     completedAt: external_exports.string().optional()
   }).strict(),
   roles: external_exports.object({
@@ -5493,9 +5496,8 @@ var userConfigSchemaV1 = external_exports.object({
       defaultTeamId: external_exports.string().min(1).optional(),
       defaultTeamKey: external_exports.string().regex(/^[A-Z][A-Z0-9]+$/).optional()
     }).strict(),
-    githubCliChecked: external_exports.boolean(),
-    cmuxPreference: external_exports.enum(["auto", "enabled", "disabled"])
-  }).strict(),
+    githubCliChecked: external_exports.boolean()
+  }).strip(),
   methods: external_exports.object({
     allowUserOverrides: external_exports.boolean().default(false)
   }).strict().optional(),
@@ -5768,8 +5770,8 @@ async function detectProjectDrift(_cwd, config, probe) {
 }
 
 // src/preparation.ts
-import { lstat as lstat2, readFile } from "node:fs/promises";
-import { dirname as dirname4, join as join5, resolve as resolve6 } from "node:path";
+import { lstat as lstat3, readFile } from "node:fs/promises";
+import { dirname as dirname5, join as join6, resolve as resolve7 } from "node:path";
 
 // src/git.ts
 import { execFile as execFile2 } from "node:child_process";
@@ -6164,8 +6166,8 @@ async function discoverRuns(commonDir2, cwd) {
 
 // src/run.ts
 import { existsSync as existsSync4, lstatSync as lstatSync2, readFileSync as readFileSync4, realpathSync as realpathSync3 } from "node:fs";
-import { mkdir as mkdir3 } from "node:fs/promises";
-import { dirname as dirname3, join as join4, resolve as resolve5, sep as sep2 } from "node:path";
+import { mkdir as mkdir4 } from "node:fs/promises";
+import { dirname as dirname4, join as join5, resolve as resolve6, sep as sep3 } from "node:path";
 import { isFileLockHeld, tryAcquireFileLock, withFileLock as withFileLock3 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/grilling.ts
@@ -6211,8 +6213,8 @@ function grillFromConversation(answers, facts) {
 }
 function mergeBoundaryDecisions(existing, incoming, reopened = []) {
   const validatedIncoming = grillFromConversation([...incoming], []);
-  const open2 = new Set(reopened);
-  for (const category of open2) {
+  const open3 = new Set(reopened);
+  for (const category of open3) {
     if (!BOUNDARY_CATEGORIES.includes(category)) throw new Error(`Unknown boundary category: ${category}`);
     if (validatedIncoming.decided.some((item) => item.category === category)) {
       throw new Error(`Boundary ${category} cannot be both decided and open.`);
@@ -6223,7 +6225,7 @@ function mergeBoundaryDecisions(existing, incoming, reopened = []) {
     if (!BOUNDARY_CATEGORIES.includes(item.category) || !item.answer.trim()) continue;
     byCategory.set(item.category, { category: item.category, answer: item.answer });
   }
-  for (const category of open2) byCategory.delete(category);
+  for (const category of open3) byCategory.delete(category);
   for (const item of validatedIncoming.decided) {
     byCategory.set(item.category, item);
   }
@@ -8654,8 +8656,7 @@ async function executePrototypeAction(context, rawAction) {
           platform: process.platform,
           arch: process.arch,
           ORCA_CLI_COMMAND: process.env.ORCA_CLI_COMMAND ?? null,
-          ORCA_DEV_REPO_ROOT: process.env.ORCA_DEV_REPO_ROOT ?? null,
-          cmuxKeys: Object.keys(process.env).filter((key) => key.startsWith("CMUX_")).sort()
+          ORCA_DEV_REPO_ROOT: process.env.ORCA_DEV_REPO_ROOT ?? null
         }),
         `Execution authorization: ${authorized ? "active" : "required"}`,
         "No command was executed or confirmed. Use read for existing guides; execution authorization covers only the current prototype activity and owner/context."
@@ -8922,6 +8923,224 @@ function reconcileInterruptedSync(input) {
   return { kind: "blocked", reason: "head-moved" };
 }
 
+// src/checkpoint-artifacts.ts
+import { createHash as createHash3 } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat as lstat2, mkdir as mkdir3, open as open2, realpath as realpath3 } from "node:fs/promises";
+import { dirname as dirname3, isAbsolute as isAbsolute3, join as join4, relative, resolve as resolve5, sep as sep2 } from "node:path";
+var CHECKPOINT_ARTIFACT_LIMITS = {
+  files: 32,
+  fileBytes: 256 * 1024,
+  totalBytes: 2 * 1024 * 1024,
+  uniqueReferences: 128,
+  occurrencesPerText: 1024
+};
+var references = /\b(local|agent):\/\/[^\s<>"'`\[\](){}\u3000-\u303f\uff00-\uffef]+/g;
+var referenceBudgetWarning = "UNSAVED: reference budget exceeded; additional references were not preserved";
+var referenceBudgetMarker = "[UNSAVED: reference budget exceeded]";
+function missing3(error) {
+  return error?.code === "ENOENT";
+}
+function transform(checkpoint, rewrite) {
+  return {
+    ...checkpoint,
+    currentState: rewrite(checkpoint.currentState),
+    ...checkpoint.remainingInSlice != null ? { remainingInSlice: rewrite(checkpoint.remainingInSlice) } : {},
+    ...checkpoint.discoveries ? { discoveries: checkpoint.discoveries.map(rewrite) } : {},
+    ...checkpoint.pendingQuestions ? { pendingQuestions: checkpoint.pendingQuestions.map(rewrite) } : {},
+    ...checkpoint.lastVerification != null ? { lastVerification: rewrite(checkpoint.lastVerification) } : {}
+  };
+}
+async function canonicalRoot(path) {
+  const absolute = resolve5(path);
+  const before = await lstat2(absolute);
+  if (before.isSymbolicLink() || !before.isDirectory()) throw new Error(`Unsafe checkpoint artifact root: ${absolute}`);
+  const canonical3 = await realpath3(absolute);
+  const after = await lstat2(canonical3);
+  if (!after.isDirectory() || after.isSymbolicLink() || before.ino !== after.ino || before.dev !== after.dev) throw new Error(`Checkpoint artifact root changed: ${absolute}`);
+  return canonical3;
+}
+async function assertDirectories(path, root, create) {
+  const rel = relative(root, path);
+  if (isAbsolute3(rel) || rel === ".." || rel.startsWith(`..${sep2}`)) throw new Error("Checkpoint artifact directory escaped its root");
+  let cursor = root;
+  const rootStat = await lstat2(root);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new Error(`Unsafe checkpoint artifact root: ${root}`);
+  for (const part of rel.split(sep2).filter(Boolean)) {
+    cursor = join4(cursor, part);
+    if (create) {
+      try {
+        await mkdir3(cursor, { mode: 448 });
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+      }
+    }
+    const stat = await lstat2(cursor);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`Unsafe checkpoint artifact directory: ${cursor}`);
+  }
+}
+async function readRegular(path, root, maxBytes) {
+  await assertDirectories(dirname3(path), root, false);
+  const stat = await lstat2(path);
+  if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`Checkpoint artifact is not a regular file: ${path}`);
+  if (stat.size > maxBytes) return null;
+  const file = await open2(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const opened = await file.stat();
+    if (!opened.isFile() || opened.ino !== stat.ino || opened.dev !== stat.dev) throw new Error(`Checkpoint artifact changed while reading: ${path}`);
+    const bytes = Buffer.alloc(Math.min(maxBytes + 1, opened.size + 1));
+    let used = 0;
+    while (used < bytes.length) {
+      const { bytesRead } = await file.read(bytes, used, bytes.length - used, null);
+      if (!bytesRead) break;
+      used += bytesRead;
+    }
+    if (used > maxBytes || used !== opened.size) throw new Error(`Checkpoint artifact changed while reading: ${path}`);
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, used));
+  } finally {
+    await file.close();
+  }
+}
+function ownedPath(root, ref) {
+  const path = join4(root, ref.kind, ref.kind === "agent" ? `${ref.name}.md` : ref.name);
+  const rel = relative(root, path);
+  if (isAbsolute3(rel) || rel.startsWith(`..${sep2}`)) throw new Error("Checkpoint artifact escaped snapshot root");
+  return path;
+}
+function markUnsavedCheckpointReferences(checkpoint, reason) {
+  const warnings = /* @__PURE__ */ new Map();
+  let exceeded = false;
+  const rewritten = transform(checkpoint, (text2) => {
+    let occurrences = 0;
+    return text2.replace(references, (raw) => {
+      const uri = raw.replace(/[.,;:!?]+$/, "");
+      if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !warnings.has(uri) && warnings.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences) {
+        exceeded = true;
+        return referenceBudgetMarker;
+      }
+      const warning = `UNSAVED ${uri.replace("://", " artifact ").slice(0, 160)}: ${reason.replace(/(local|agent):\/\//g, "$1 artifact ").slice(0, 240)}`;
+      warnings.set(uri, warning);
+      return `[${warning}]${raw.slice(uri.length)}`;
+    });
+  });
+  return { checkpoint: rewritten, warnings: [...warnings.values(), ...exceeded ? [referenceBudgetWarning] : []] };
+}
+async function persistCheckpointReferences({ runDir, artifactsDir, checkpoint }) {
+  const queued = /* @__PURE__ */ new Map();
+  let exceeded = false;
+  const collectReferences = (text2) => {
+    let occurrences = 0;
+    for (const match of text2.matchAll(references)) {
+      if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText) {
+        exceeded = true;
+        break;
+      }
+      const uri = match[0].replace(/[.,;:!?]+$/, "");
+      if (queued.has(uri)) continue;
+      if (queued.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences) {
+        exceeded = true;
+        break;
+      }
+      const kind = match[1];
+      const name = uri.slice(kind.length + 3);
+      const segments = name.split("/");
+      if (segments.some((s) => !s || s === "." || s === ".." || !/^[A-Za-z0-9_.-]+$/.test(s))) throw new Error(`Unsafe checkpoint artifact reference: ${kind} ${name}`);
+      if (kind === "local" && segments.length !== 1) throw new Error(`Unsafe checkpoint local artifact path: ${name}`);
+      queued.set(uri, { uri, kind, name, dynamic: kind === "agent" && segments.length !== 1 });
+    }
+    return text2;
+  };
+  transform(checkpoint, collectReferences);
+  if (!queued.size) return { checkpoint, warnings: [] };
+  const runRoot = await canonicalRoot(runDir);
+  let sourceRoot = null;
+  let sourceMissing = false;
+  if (artifactsDir) {
+    try {
+      sourceRoot = await canonicalRoot(artifactsDir);
+    } catch (error) {
+      if (missing3(error)) sourceMissing = true;
+      else throw error;
+    }
+  }
+  const collected = /* @__PURE__ */ new Map();
+  const unsaved = /* @__PURE__ */ new Map();
+  let totalBytes = 0;
+  for (const ref of queued.values()) {
+    let reason = null;
+    let text2 = null;
+    if (ref.name.toLowerCase().endsWith(".jsonl")) reason = "session transcripts are not checkpoint report text";
+    else if (ref.dynamic) reason = "dynamic agent path is not a completed report";
+    else if (sourceMissing) reason = "source file missing";
+    else if (!sourceRoot) reason = "source artifact capability unavailable";
+    else if (collected.size >= CHECKPOINT_ARTIFACT_LIMITS.files) reason = "file-count budget exceeded";
+    else {
+      const source = ref.kind === "local" ? join4(sourceRoot, "local", ref.name) : join4(sourceRoot, `${ref.name}.md`);
+      try {
+        text2 = await readRegular(source, sourceRoot, CHECKPOINT_ARTIFACT_LIMITS.fileBytes);
+      } catch (error) {
+        if (missing3(error)) reason = "source file missing";
+        else throw error;
+      }
+      if (!reason && text2 === null) reason = "per-file size budget exceeded";
+      if (text2 !== null && totalBytes + Buffer.byteLength(text2) > CHECKPOINT_ARTIFACT_LIMITS.totalBytes) reason = "total size budget exceeded";
+    }
+    if (reason) {
+      unsaved.set(ref.uri, `UNSAVED ${ref.kind} artifact ${ref.name}: ${reason}`);
+      continue;
+    }
+    totalBytes += Buffer.byteLength(text2);
+    collected.set(ref.uri, { reference: ref, text: text2 });
+    collectReferences(text2);
+  }
+  const hash = createHash3("sha256").update(JSON.stringify({
+    files: [...collected].map(([uri, value]) => [uri, value.text]).sort(([a], [b]) => a.localeCompare(b)),
+    unsaved: [...unsaved].sort(([a], [b]) => a.localeCompare(b)),
+    exceeded
+  })).digest("hex");
+  const snapshotDir = join4(runRoot, "materials", "checkpoints", hash);
+  const rewrite = (text2) => {
+    let occurrences = 0;
+    return text2.replace(references, (raw) => {
+      const uri = raw.replace(/[.,;:!?]+$/, "");
+      const suffix = raw.slice(uri.length);
+      if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !queued.has(uri)) {
+        exceeded = true;
+        return referenceBudgetMarker + suffix;
+      }
+      const file = collected.get(uri);
+      return (file ? ownedPath(snapshotDir, file.reference) : `[${unsaved.get(uri)}]`) + suffix;
+    });
+  };
+  const outputs = [...collected.values()].map((file) => ({ path: ownedPath(snapshotDir, file.reference), text: rewrite(file.text) }));
+  const rewritten = transform(checkpoint, rewrite);
+  for (const output of outputs) {
+    try {
+      const existing = await readRegular(output.path, runRoot, CHECKPOINT_ARTIFACT_LIMITS.totalBytes * 4);
+      if (existing !== output.text) throw new Error(`Immutable checkpoint artifact has different content: ${output.path}`);
+    } catch (error) {
+      if (!missing3(error)) throw error;
+    }
+  }
+  for (const output of outputs) {
+    await assertDirectories(dirname3(output.path), runRoot, true);
+    let file;
+    try {
+      file = await open2(output.path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 384);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      if (await readRegular(output.path, runRoot, CHECKPOINT_ARTIFACT_LIMITS.totalBytes * 4) !== output.text) throw new Error(`Immutable checkpoint artifact has different content: ${output.path}`);
+      continue;
+    }
+    try {
+      await file.writeFile(output.text, "utf8");
+    } finally {
+      await file.close();
+    }
+  }
+  return { checkpoint: rewritten, warnings: [...unsaved.values(), ...exceeded ? [referenceBudgetWarning] : []] };
+}
+
 // src/run.ts
 var OPERATION_TYPES = ["git-sync", "git-commit", "git-push", "github-pr", "linear-issue", "linear-state", "dependency-update"];
 var runIdSchema2 = external_exports.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
@@ -8987,7 +9206,8 @@ var requestIntentSchema = external_exports.discriminatedUnion("kind", [
     scope: external_exports.string().min(1).optional(),
     summary: external_exports.string().min(1).optional(),
     profile: requirementProfileSchema.optional(),
-    alignmentDoc: alignmentDocumentSchema.optional()
+    alignmentDoc: alignmentDocumentSchema.optional(),
+    proposalContent: external_exports.string().min(1).optional()
   }).strict(),
   external_exports.object({
     kind: external_exports.literal("plan.amend"),
@@ -8995,7 +9215,8 @@ var requestIntentSchema = external_exports.discriminatedUnion("kind", [
     scope: external_exports.string().min(1).optional(),
     summary: external_exports.string().min(1).optional(),
     profile: requirementProfileSchema.optional(),
-    alignmentDoc: alignmentDocumentSchema.optional()
+    alignmentDoc: alignmentDocumentSchema.optional(),
+    proposalContent: external_exports.string().min(1).optional()
   }).strict(),
   external_exports.object({
     kind: external_exports.literal("boundaries.amend"),
@@ -9006,6 +9227,7 @@ var requestIntentSchema = external_exports.discriminatedUnion("kind", [
     plan: planSchema.optional(),
     profile: requirementProfileSchema.optional(),
     alignmentDoc: alignmentDocumentSchema.optional(),
+    proposalContent: external_exports.string().min(1).optional(),
     humanConfirmed: external_exports.literal(true)
   }).strict(),
   external_exports.object({
@@ -9082,7 +9304,7 @@ var operationSchema = operationDefinitionSchema.extend({
   receipt: operationReceiptSchema.nullable()
 }).strict();
 var workspaceSchema = external_exports.object({
-  host: external_exports.enum(["cmux", "orca"]).optional(),
+  host: external_exports.literal("orca"),
   orca: external_exports.object({
     workspaceId: external_exports.string().min(1),
     launchState: external_exports.enum(["pending", "started", "unknown", "refused"]),
@@ -9093,14 +9315,13 @@ var workspaceSchema = external_exports.object({
     prompt: external_exports.string().optional(),
     callerCwd: external_exports.string().optional(),
     replayAttempted: external_exports.boolean().optional()
-  }).strict().optional(),
+  }).strict(),
   workspaceId: external_exports.string().nullable(),
   ownedByRun: external_exports.boolean(),
-  launchNonce: external_exports.string().nullable(),
   verified: external_exports.boolean(),
   continuation: external_exports.string(),
   handoff: external_exports.string()
-}).strict();
+});
 var gateKindSchema = external_exports.enum(["plan-approval", "knowledge-approval", "checkpoint-review", "amendment-approval", "delivery"]);
 var gateTokenSchema = external_exports.object({
   id: external_exports.string().min(1),
@@ -9117,6 +9338,7 @@ var pendingGateSchema = external_exports.object({
   summary: external_exports.string().nullable().optional()
 }).strict();
 var contextWrapUpSchema = external_exports.object({
+  sourceSessionId: external_exports.string().min(1).optional(),
   mode: external_exports.enum(["finalizing_slice", "wrap_up"]),
   atPct: external_exports.number().min(0).max(100),
   thresholdPct: external_exports.number().min(0).max(100),
@@ -9124,6 +9346,7 @@ var contextWrapUpSchema = external_exports.object({
   checkpointed: external_exports.boolean()
 }).strict();
 var handoffSchema = external_exports.object({
+  artifactWarnings: external_exports.array(external_exports.string()).default([]),
   updatedAtRevision: external_exports.number().int().nonnegative(),
   reason: external_exports.enum(["stage-boundary", "between-slices", "context-wrap-up", "manual"]),
   activeSliceId: external_exports.string().nullable(),
@@ -9485,7 +9708,31 @@ var RunStateSchemaError = class extends Error {
     this.name = "RunStateSchemaError";
   }
 };
-function missing3(error) {
+var UnsupportedWorkspaceHostError = class extends Error {
+  constructor(path) {
+    super(`Unsupported workspace association in ${path}; only Orca workspace metadata is supported. Run state was not modified and no workspace was launched or closed.`);
+    this.path = path;
+    this.name = "UnsupportedWorkspaceHostError";
+  }
+};
+function normalizeWorkspace(value, path) {
+  if (value === null || value === void 0) return value;
+  if (typeof value !== "object" || Array.isArray(value)) return value;
+  const host = "host" in value ? value.host : void 0;
+  const workspaceId = "workspaceId" in value ? value.workspaceId : void 0;
+  if (host === "orca") return value;
+  if (host === void 0 && workspaceId === null) return null;
+  throw new UnsupportedWorkspaceHostError(path);
+}
+function wrapUpSourceSession(state) {
+  if (state.contextWrapUp?.sourceSessionId) return state.contextWrapUp.sourceSessionId;
+  const { contextWrapUp, handoff, outbox } = state;
+  if (!contextWrapUp?.checkpointed || !handoff || !outbox) return null;
+  if (outbox.revision + 1 !== handoff.updatedAtRevision) return null;
+  if (contextWrapUp.latchedAtRevision !== outbox.revision && contextWrapUp.latchedAtRevision !== handoff.updatedAtRevision) return null;
+  return outbox.actor.sessionId;
+}
+function missing4(error) {
   return error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT";
 }
 function digest(content) {
@@ -9496,8 +9743,8 @@ function proposalBody(scopePolicyDigest, inputRevision, content, scope) {
 }
 async function sealMaterial(directory, body) {
   const hash = digest(body);
-  await mkdir3(directory, { recursive: true, mode: 448 });
-  const path = join4(directory, hash + ".json");
+  await mkdir4(directory, { recursive: true, mode: 448 });
+  const path = join5(directory, hash + ".json");
   await writeAtomic(path, body);
   return { digest: hash, path };
 }
@@ -9505,7 +9752,7 @@ function readLocator(path) {
   try {
     return locatorSchema.parse(JSON.parse(readFileSync4(path, "utf8")));
   } catch (error) {
-    if (missing3(error)) return null;
+    if (missing4(error)) return null;
     throw error;
   }
 }
@@ -9521,7 +9768,6 @@ function migrateV1ToV2(raw) {
       remaining: s.remaining ?? null
     }))
   } : null;
-  const oldWs = raw.workspace;
   const oldProject = raw.project;
   const migratedProject = oldProject?.defaults ? {
     config: projectConfigSchemaV2.parse({
@@ -9563,7 +9809,7 @@ function migrateV1ToV2(raw) {
     phase: raw.phase,
     issue: raw.issue ?? null,
     issueId: null,
-    workspace: oldWs ? { ...oldWs, ownedByRun: Boolean(oldWs.workspaceId && oldWs.verified), launchNonce: null } : null,
+    workspace: raw.workspace ?? null,
     initialTask: null,
     currentTask: raw.currentTask ?? null,
     knowledgeCandidate: raw.knowledgeCandidate ?? null,
@@ -9616,22 +9862,24 @@ function readRunState(path) {
   try {
     raw = JSON.parse(readFileSync4(path, "utf8"));
   } catch (error) {
-    if (missing3(error)) return null;
+    if (missing4(error)) return null;
     throw error;
   }
-  const version = raw !== null && typeof raw === "object" && "schemaVersion" in raw ? raw.schemaVersion : void 0;
-  if (version === 1) return migrateV1ToV2(raw);
-  if (version !== 2) throw new RunStateSchemaError(path, version);
-  return stateSchemaV2.parse(raw);
+  const record2 = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+  const version = record2 && "schemaVersion" in record2 ? record2.schemaVersion : void 0;
+  if (!record2 || version !== 1 && version !== 2) throw new RunStateSchemaError(path, version);
+  const normalized = { ...record2, workspace: normalizeWorkspace("workspace" in record2 ? record2.workspace : void 0, path) };
+  if (version === 1) return migrateV1ToV2(normalized);
+  return stateSchemaV2.parse(normalized);
 }
 function sameBinding(owner, binding) {
   return owner !== null && owner.processInstanceId === binding.processInstanceId && owner.sessionId === binding.sessionId && owner.contextEpoch === binding.contextEpoch;
 }
 function locateRun(location) {
-  const locator = readLocator(join4(location.worktreeGitDir, "omp-feat-flow.json"));
+  const locator = readLocator(join5(location.worktreeGitDir, "omp-feat-flow.json"));
   if (!locator) return null;
   if (locator.commonDir !== location.commonDir) throw new Error("Worktree locator points to another repository.");
-  const state = readRunState(join4(location.commonDir, "omp-feat-flow", "runs", locator.runId, "state.json"));
+  const state = readRunState(join5(location.commonDir, "omp-feat-flow", "runs", locator.runId, "state.json"));
   if (!state || state.runId !== locator.runId || state.repoIdentity !== location.repoIdentity || state.commonDir !== location.commonDir || state.worktree !== location.repo || state.phase !== "delivered" && state.branch !== location.branch && state.pendingFollowUp?.branch !== location.branch || state.git.worktreeGitDir !== location.worktreeGitDir) throw new Error("The locator does not identify this actual Git worktree; no authority was inherited.");
   return {
     runId: state.runId,
@@ -9654,7 +9902,7 @@ function locateRun(location) {
 function locateParentContext(location, envParentRun) {
   let link = null;
   try {
-    link = parentLinkSchema.parse(JSON.parse(readFileSync4(join4(location.worktreeGitDir, "omp-feat-flow-parent.json"), "utf8")));
+    link = parentLinkSchema.parse(JSON.parse(readFileSync4(join5(location.worktreeGitDir, "omp-feat-flow-parent.json"), "utf8")));
   } catch {
     const envId = envParentRun?.trim();
     if (envId && runIdSchema2.safeParse(envId).success) {
@@ -9663,7 +9911,7 @@ function locateParentContext(location, envParentRun) {
   }
   if (!link || link.commonDir !== location.commonDir) return null;
   try {
-    const state = readRunState(join4(location.commonDir, "omp-feat-flow", "runs", link.parentRunId, "state.json"));
+    const state = readRunState(join5(location.commonDir, "omp-feat-flow", "runs", link.parentRunId, "state.json"));
     if (!state || state.runId !== link.parentRunId || state.repoIdentity !== location.repoIdentity || state.commonDir !== location.commonDir) {
       return null;
     }
@@ -9692,10 +9940,10 @@ async function provisionRun(input) {
   runIdSchema2.parse(input.runId);
   if (input.repo.runId !== input.runId) throw new Error("Prepared worktree belongs to a different run.");
   const writeProvisioned = async () => {
-    const runDirectory = join4(input.repo.commonDir, "omp-feat-flow", "runs", input.runId);
-    await mkdir3(runDirectory, { recursive: true, mode: 448 });
-    const statePath = join4(runDirectory, "state.json");
-    const locatorPath = join4(input.repo.worktreeGitDir, "omp-feat-flow.json");
+    const runDirectory = join5(input.repo.commonDir, "omp-feat-flow", "runs", input.runId);
+    await mkdir4(runDirectory, { recursive: true, mode: 448 });
+    const statePath = join5(runDirectory, "state.json");
+    const locatorPath = join5(input.repo.worktreeGitDir, "omp-feat-flow.json");
     if (readRunState(statePath) || readLocator(locatorPath)) {
       throw new Error("This worktree already has a run; open it instead of provisioning again.");
     }
@@ -9784,13 +10032,13 @@ async function provisionRun(input) {
     return state;
   };
   if (input.skipLock) return writeProvisioned();
-  const lockPath = join4(input.repo.commonDir, "omp-feat-flow", "provisioning.lock");
-  await mkdir3(dirname3(lockPath), { recursive: true, mode: 448 });
+  const lockPath = join5(input.repo.commonDir, "omp-feat-flow", "provisioning.lock");
+  await mkdir4(dirname4(lockPath), { recursive: true, mode: 448 });
   return withFileLock3(lockPath, writeProvisioned, { retries: 50, retryDelayMs: 10 });
 }
 async function recordProvisionedWorkspace(commonDir2, runId, workspace) {
   runIdSchema2.parse(runId);
-  const statePath = join4(commonDir2, "omp-feat-flow", "runs", runId, "state.json");
+  const statePath = join5(commonDir2, "omp-feat-flow", "runs", runId, "state.json");
   await withFileLock3(statePath, async () => {
     const state = readRunState(statePath);
     if (!state) return;
@@ -9808,6 +10056,10 @@ var RunKernel = class _RunKernel {
   #storageFailed = false;
   #authorizedScopeDigest = null;
   #binding;
+  #recoveredContextHandoff = false;
+  get recoveredContextHandoff() {
+    return this.#recoveredContextHandoff;
+  }
   get mode() {
     return this.#context.mode;
   }
@@ -9822,11 +10074,16 @@ var RunKernel = class _RunKernel {
     runIdSchema2.parse(context.runId);
     if (context.repo.runId !== context.runId) throw new Error("Prepared worktree belongs to a different run.");
     bindingSchema.parse(context.binding);
-    const runDirectory = join4(context.repo.commonDir, "omp-feat-flow", "runs", context.runId);
-    if (context.mode === "owner") await mkdir3(runDirectory, { recursive: true, mode: 448 });
-    const statePath = join4(runDirectory, "state.json");
-    const ownerPath = join4(runDirectory, "owner");
-    const actionPath = join4(runDirectory, "action");
+    const runDirectory = join5(context.repo.commonDir, "omp-feat-flow", "runs", context.runId);
+    const statePath = join5(runDirectory, "state.json");
+    if (context.isCurrent && !context.isCurrent()) throw new RunOwnershipError();
+    if (existsSync4(statePath)) {
+      const raw = JSON.parse(readFileSync4(statePath, "utf8"));
+      if (raw !== null && typeof raw === "object" && "schemaVersion" in raw && (raw.schemaVersion === 1 || raw.schemaVersion === 2) && "workspace" in raw) normalizeWorkspace(raw.workspace, statePath);
+    }
+    if (context.mode === "owner") await mkdir4(runDirectory, { recursive: true, mode: 448 });
+    const ownerPath = join5(runDirectory, "owner");
+    const actionPath = join5(runDirectory, "action");
     const lease = context.mode === "owner" ? tryAcquireFileLock(ownerPath) : context.mode === "delivered-action" ? tryAcquireFileLock(actionPath) : null;
     if (context.mode === "owner" && !lease) throw new RunBusyError();
     if (context.mode === "delivered-action" && !lease) {
@@ -9853,18 +10110,19 @@ var RunKernel = class _RunKernel {
           kernel.#authorizedScopeDigest = state.approvedScope?.digest ?? null;
         }, { retries: 50, retryDelayMs: 10 });
       } else {
-        const locatorPath = join4(context.repo.worktreeGitDir, "omp-feat-flow.json");
+        const locatorPath = join5(context.repo.worktreeGitDir, "omp-feat-flow.json");
         const locator = readLocator(locatorPath);
         if (locator && (locator.runId !== context.runId || locator.commonDir !== context.repo.commonDir)) {
           throw new Error("This worktree already locates a different run.");
         }
         await withFileLock3(statePath, async () => {
-          const rawBefore = existsSync4(statePath) ? JSON.parse(readFileSync4(statePath, "utf8")) : null;
-          if (rawBefore?.schemaVersion === 1) {
-            const bakPath = join4(runDirectory, "state.v1.bak.json");
-            if (!existsSync4(bakPath)) await writeAtomic(bakPath, readFileSync4(statePath, "utf8"));
-          }
+          const rawBefore = existsSync4(statePath) ? readFileSync4(statePath, "utf8") : null;
           const previous = readRunState(statePath);
+          const rawHeader = rawBefore ? JSON.parse(rawBefore) : null;
+          if (rawBefore !== null && rawHeader !== null && typeof rawHeader === "object" && "schemaVersion" in rawHeader && rawHeader.schemaVersion === 1) {
+            const bakPath = join5(runDirectory, "state.v1.bak.json");
+            if (!existsSync4(bakPath)) await writeAtomic(bakPath, rawBefore);
+          }
           const state = previous ?? kernel.#initialState();
           if (state.runId !== context.runId || state.commonDir !== context.repo.commonDir || state.phase !== "delivered" && state.branch !== context.repo.branch && state.pendingFollowUp?.branch !== context.repo.branch || state.startSha !== context.repo.startSha || state.git.worktreeGitDir !== context.repo.worktreeGitDir || state.git.remote !== context.repo.remote || state.git.prBase !== context.repo.prBase || state.git.privateStartRef !== context.repo.privateStartRef) {
             throw new Error("Run identity does not match this worktree.");
@@ -10013,8 +10271,37 @@ var RunKernel = class _RunKernel {
               state.waitingReason = hasUnsettled ? "operation-result-unknown" : "owner-recovery";
             }
           }
+          const sourceSessionId = wrapUpSourceSession(state);
+          if (state.contextWrapUp && sourceSessionId) state.contextWrapUp.sourceSessionId = sourceSessionId;
+          if (state.contextWrapUp && sourceSessionId && sourceSessionId !== context.binding.sessionId) {
+            if (state.handoff) {
+              let saved;
+              try {
+                saved = await persistCheckpointReferences({
+                  runDir: runDirectory,
+                  artifactsDir: context.artifactsDir?.(sourceSessionId, context.binding.sessionId) ?? null,
+                  checkpoint: state.handoff
+                });
+              } catch (error) {
+                saved = markUnsavedCheckpointReferences(
+                  state.handoff,
+                  `Recovery could not preserve referenced material: ${error instanceof Error ? error.message : String(error)}`
+                );
+              }
+              state.handoff = {
+                ...saved.checkpoint,
+                artifactWarnings: [...state.handoff.artifactWarnings ?? [], ...saved.warnings]
+              };
+            }
+            kernel.#recoveredContextHandoff = state.contextWrapUp.checkpointed;
+            kernel.#binding = {
+              ...context.binding,
+              contextEpoch: Math.max(context.binding.contextEpoch, (state.owner?.contextEpoch ?? 0) + 1)
+            };
+            state.contextWrapUp = null;
+          }
           state.ownerEpoch += 1;
-          state.owner = { ...context.binding, epoch: state.ownerEpoch, cleanRelease: false };
+          state.owner = { ...kernel.#binding, epoch: state.ownerEpoch, cleanRelease: false };
           if (!state.pendingGate) {
             if (state.knowledgeCandidate) {
               state.pendingGate = { kind: "knowledge-approval", candidateDigest: digest(JSON.stringify(state.knowledgeCandidate)), afterSliceId: null, summary: null };
@@ -10026,13 +10313,15 @@ var RunKernel = class _RunKernel {
             id: `gate-${state.pendingGate.kind}-${state.revision + 1}-${state.pendingGate.candidateDigest.slice(0, 12)}`,
             kind: state.pendingGate.kind,
             ownerEpoch: state.ownerEpoch,
-            contextEpoch: context.binding.contextEpoch,
+            contextEpoch: kernel.#binding.contextEpoch,
             gateRevision: state.revision + 1,
             candidateDigest: state.pendingGate.candidateDigest
           } : null;
           state.loadedBuildId = context.buildId;
           state.revision += 1;
+          if (context.isCurrent && !context.isCurrent()) throw new RunOwnershipError();
           if (!locator) await writeAtomic(locatorPath, JSON.stringify({ schemaVersion: 1, runId: context.runId, commonDir: context.repo.commonDir }) + "\n");
+          if (context.isCurrent && !context.isCurrent()) throw new RunOwnershipError();
           await writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
           kernel.#ownerEpoch = state.ownerEpoch;
           kernel.#authorizedScopeDigest = autoAuthorizedScope;
@@ -10048,15 +10337,15 @@ var RunKernel = class _RunKernel {
     runIdSchema2.parse(context.runId);
     if (context.repo.runId !== context.runId) throw new Error("Prepared worktree belongs to a different run.");
     bindingSchema.parse(context.binding);
-    const runDirectory = join4(context.repo.commonDir, "omp-feat-flow", "runs", context.runId);
-    await mkdir3(runDirectory, { recursive: true, mode: 448 });
-    const statePath = join4(runDirectory, "state.json");
-    const ownerPath = join4(runDirectory, "owner");
+    const runDirectory = join5(context.repo.commonDir, "omp-feat-flow", "runs", context.runId);
+    await mkdir4(runDirectory, { recursive: true, mode: 448 });
+    const statePath = join5(runDirectory, "state.json");
+    const ownerPath = join5(runDirectory, "owner");
     const lease = tryAcquireFileLock(ownerPath);
     if (!lease) throw new RunBusyError();
     const kernel = new _RunKernel(context, statePath, ownerPath, lease);
     try {
-      const locatorPath = join4(context.repo.worktreeGitDir, "omp-feat-flow.json");
+      const locatorPath = join5(context.repo.worktreeGitDir, "omp-feat-flow.json");
       await withFileLock3(statePath, async () => {
         if (readRunState(statePath) || readLocator(locatorPath)) throw new Error("This worktree already has a run; open it instead of starting again.");
         const state = kernel.#initialState();
@@ -10205,7 +10494,7 @@ var RunKernel = class _RunKernel {
     const body = proposalBody(state.scopePolicyDigest, state.inputRevision, content, scope);
     let material;
     try {
-      material = await sealMaterial(join4(dirname3(this.#statePath), "materials"), body);
+      material = await sealMaterial(join5(dirname4(this.#statePath), "materials"), body);
     } catch (error) {
       this.#storageFailed = true;
       throw error;
@@ -10237,7 +10526,7 @@ var RunKernel = class _RunKernel {
     };
   }
   #verifyMaterial(candidate) {
-    if (candidate.contentPath !== join4(dirname3(this.#statePath), "materials", candidate.digest + ".json") || digest(readFileSync4(candidate.contentPath, "utf8")) !== candidate.digest) {
+    if (candidate.contentPath !== join5(dirname4(this.#statePath), "materials", candidate.digest + ".json") || digest(readFileSync4(candidate.contentPath, "utf8")) !== candidate.digest) {
       throw new Error("A bound candidate material is missing or changed.");
     }
   }
@@ -10618,12 +10907,13 @@ var RunKernel = class _RunKernel {
               decisions: intent.decided,
               plan: stagedPlan,
               profile: stagedProfile,
-              alignmentDoc: intent.alignmentDoc ?? null
+              alignmentDoc: intent.alignmentDoc ?? null,
+              ...intent.proposalContent ? { proposalContent: intent.proposalContent } : {}
             }, null, 2);
             const body = proposalBody(state.scopePolicyDigest, state.inputRevision, payloadContent, scopeAfter);
             let material;
             try {
-              material = await sealMaterial(join4(dirname3(this.#statePath), "materials"), body);
+              material = await sealMaterial(join5(dirname4(this.#statePath), "materials"), body);
             } catch (error) {
               this.#storageFailed = true;
               throw error;
@@ -10713,7 +11003,8 @@ var RunKernel = class _RunKernel {
                 decisions: state.grilling.decided,
                 plan: state.plan,
                 profile: state.profile,
-                alignmentDoc: intent.alignmentDoc ?? null
+                alignmentDoc: intent.alignmentDoc ?? null,
+                ...intent.proposalContent ? { proposalContent: intent.proposalContent } : {}
               }, null, 2);
               await this.#propose(state, payloadContent, intent.scope, "plan-approval");
             }
@@ -10774,12 +11065,13 @@ var RunKernel = class _RunKernel {
               decisions: state.grilling?.decided ?? [],
               plan: stagedPlan,
               profile: stagedProfile,
-              alignmentDoc: intent.alignmentDoc ?? null
+              alignmentDoc: intent.alignmentDoc ?? null,
+              ...intent.proposalContent ? { proposalContent: intent.proposalContent } : {}
             }, null, 2);
             const body = proposalBody(state.scopePolicyDigest, state.inputRevision, payloadContent, scopeStr);
             let material;
             try {
-              material = await sealMaterial(join4(dirname3(this.#statePath), "materials"), body);
+              material = await sealMaterial(join5(dirname4(this.#statePath), "materials"), body);
             } catch (error) {
               this.#storageFailed = true;
               throw error;
@@ -10839,22 +11131,30 @@ var RunKernel = class _RunKernel {
               state.midCheckpointCompleted = true;
             }
           } else if (intent.kind === "checkpoint") {
+            const saved = await persistCheckpointReferences({
+              runDir: dirname4(this.#statePath),
+              artifactsDir: this.#context.artifactsDir?.(binding.sessionId, binding.sessionId) ?? null,
+              checkpoint: intent
+            });
+            const checkpoint = saved.checkpoint;
             state.handoff = {
+              artifactWarnings: saved.warnings,
               updatedAtRevision: state.revision + 1,
-              reason: intent.reason,
-              activeSliceId: intent.activeSliceId,
-              currentState: intent.currentState,
-              remainingInSlice: intent.remainingInSlice ?? null,
-              discoveries: intent.discoveries ?? [],
-              pendingQuestions: intent.pendingQuestions ?? [],
-              lastVerification: intent.lastVerification ?? null,
-              gitHead: intent.gitHead ?? null,
-              gitDirty: intent.gitDirty ?? false
+              reason: checkpoint.reason,
+              activeSliceId: checkpoint.activeSliceId,
+              currentState: checkpoint.currentState,
+              remainingInSlice: checkpoint.remainingInSlice ?? null,
+              discoveries: checkpoint.discoveries ?? [],
+              pendingQuestions: checkpoint.pendingQuestions ?? [],
+              lastVerification: checkpoint.lastVerification ?? null,
+              gitHead: checkpoint.gitHead ?? null,
+              gitDirty: checkpoint.gitDirty ?? false
             };
             if (state.contextWrapUp) {
               state.contextWrapUp.checkpointed = true;
             } else if (intent.wrapUp) {
               state.contextWrapUp = {
+                sourceSessionId: binding.sessionId,
                 mode: intent.wrapUp.mode,
                 atPct: intent.wrapUp.atPct,
                 thresholdPct: intent.wrapUp.thresholdPct,
@@ -10921,22 +11221,22 @@ var RunKernel = class _RunKernel {
             if (!knowledge || request.digest !== digest(JSON.stringify(knowledge))) {
               throw new Error("This knowledge approval is stale: the diff changed while you were deciding.");
             }
-            const root = realpathSync3(resolve5(state.worktree));
-            const target = resolve5(join4(root, knowledge.path));
-            if (!target.startsWith(root + sep2)) throw new Error(`${knowledge.path} escapes the project root.`);
+            const root = realpathSync3(resolve6(state.worktree));
+            const target = resolve6(join5(root, knowledge.path));
+            if (!target.startsWith(root + sep3)) throw new Error(`${knowledge.path} escapes the project root.`);
             let probe = target;
-            while (probe !== root && probe !== dirname3(probe)) {
+            while (probe !== root && probe !== dirname4(probe)) {
               try {
                 lstatSync2(probe);
                 const realTarget = realpathSync3(probe);
-                if (realTarget !== root && !realTarget.startsWith(root + sep2)) {
+                if (realTarget !== root && !realTarget.startsWith(root + sep3)) {
                   throw new Error(`${knowledge.path} escapes the project root via symlink.`);
                 }
                 break;
               } catch (err) {
-                if (!missing3(err)) throw err;
+                if (!missing4(err)) throw err;
               }
-              probe = dirname3(probe);
+              probe = dirname4(probe);
             }
             if (request.expectedKnowledgeHash !== void 0) {
               const currentHash = existsSync4(target) ? sha256Hex(readFileSync4(target, "utf8")) : null;
@@ -10944,7 +11244,7 @@ var RunKernel = class _RunKernel {
                 throw new Error("Knowledge file changed on disk while approval was pending; inspect and re-propose.");
               }
             }
-            await mkdir3(dirname3(target), { recursive: true, mode: 448 });
+            await mkdir4(dirname4(target), { recursive: true, mode: 448 });
             await writeAtomic(target, knowledge.proposed);
             state.knowledgeCandidate = null;
             state.pendingGate = null;
@@ -11313,6 +11613,7 @@ var RunKernel = class _RunKernel {
         }
         case "context.wrapUp": {
           state.contextWrapUp = {
+            sourceSessionId: binding.sessionId,
             mode: request.mode,
             atPct: request.atPct,
             thresholdPct: request.thresholdPct,
@@ -11815,13 +12116,13 @@ async function requirePreparedProject(cwd, task) {
   } catch (error) {
     const probe = await runGitCommand(cwd, ["rev-parse", "--is-inside-work-tree"]);
     if (probe.code === 128 && /(?:^|\n)fatal: not a git repository \(or any of the parent directories\): \.git(?:\r?\n|$)/.test(probe.stderr)) {
-      for (let directory = resolve6(cwd); ; ) {
-        const marker = await lstat2(join5(directory, ".git")).catch((markerError) => {
+      for (let directory = resolve7(cwd); ; ) {
+        const marker = await lstat3(join6(directory, ".git")).catch((markerError) => {
           if (markerError.code !== "ENOENT") throw markerError;
           return null;
         });
         if (marker) throw error;
-        const parent = dirname4(directory);
+        const parent = dirname5(directory);
         if (parent === directory) break;
         directory = parent;
       }
@@ -11881,25 +12182,25 @@ ${summary}`)) {
 
 // src/flow.ts
 import { existsSync as existsSync12, readFileSync as readFileSync9 } from "node:fs";
-import { mkdir as mkdir7 } from "node:fs/promises";
-import { join as join15 } from "node:path";
+import { mkdir as mkdir8 } from "node:fs/promises";
+import { join as join16 } from "node:path";
 
 // src/admission.ts
-import { join as join8 } from "node:path";
+import { join as join9 } from "node:path";
 import { isFileLockHeld as isFileLockHeld3 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/flow-context.ts
-import { existsSync as existsSync6, lstatSync as lstatSync3, readFileSync as readFileSync5, readdirSync, realpathSync as realpathSync6 } from "node:fs";
+import { existsSync as existsSync6, lstatSync as lstatSync3, readFileSync as readFileSync5, readdirSync, realpathSync as realpathSync5 } from "node:fs";
 import { stat as statPath } from "node:fs/promises";
-import { dirname as dirname6, join as join7, resolve as resolve8, sep as sep4 } from "node:path";
+import { dirname as dirname7, join as join8, resolve as resolve9, sep as sep5 } from "node:path";
 import { isFileLockHeld as isFileLockHeld2, tryAcquireFileLock as tryAcquireFileLock2 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/methods.ts
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash4 } from "node:crypto";
 import { existsSync as existsSync5 } from "node:fs";
-import { cp, mkdir as mkdir4, readdir as readdir2, readFile as readFile2, rename as rename2, rm as rm3 } from "node:fs/promises";
+import { cp, mkdir as mkdir5, readdir as readdir2, readFile as readFile2, rename as rename2, rm as rm3 } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
-import { dirname as dirname5, join as join6, relative, sep as sep3 } from "node:path";
+import { dirname as dirname6, join as join7, relative as relative2, sep as sep4 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { withFileLock as withFileLock4 } from "@oh-my-pi/pi-utils/file-lock";
 
@@ -12061,38 +12362,38 @@ var skills_manifest_default = {
 // src/methods.ts
 var BUNDLED_SKILLS_MANIFEST = skills_manifest_default;
 function bundledSkillsRoot() {
-  return process.env.OMP_FEAT_FLOW_BUNDLED_SKILLS_DIR || join6(dirname5(dirname5(fileURLToPath(import.meta.url))), "resources", "skills");
+  return process.env.OMP_FEAT_FLOW_BUNDLED_SKILLS_DIR || join7(dirname6(dirname6(fileURLToPath(import.meta.url))), "resources", "skills");
 }
 function defaultUserOverrideDirs() {
   return [
-    join6(homedir3(), ".omp", "agent", "skills"),
-    join6(homedir3(), ".claude", "skills")
+    join7(homedir3(), ".omp", "agent", "skills"),
+    join7(homedir3(), ".claude", "skills")
   ];
 }
 async function verifyBundledMethods(root = bundledSkillsRoot()) {
-  const missing4 = [];
+  const missing5 = [];
   const mismatched = [];
   const skills = Object.keys(BUNDLED_SKILLS_MANIFEST.skills).sort();
   for (const name of skills) {
     const entry = BUNDLED_SKILLS_MANIFEST.skills[name];
     for (const [rel, expected] of Object.entries(entry.files)) {
-      const filePath = join6(root, name, rel);
+      const filePath = join7(root, name, rel);
       if (!existsSync5(filePath)) {
-        missing4.push(`${name}/${rel}`);
+        missing5.push(`${name}/${rel}`);
         continue;
       }
       const buf = await readFile2(filePath);
-      const actual = createHash3("sha256").update(buf).digest("hex");
+      const actual = createHash4("sha256").update(buf).digest("hex");
       if (actual !== expected.sha256 || buf.byteLength !== expected.bytes) {
         mismatched.push(`${name}/${rel}`);
       }
     }
   }
   return {
-    valid: missing4.length === 0 && mismatched.length === 0,
+    valid: missing5.length === 0 && mismatched.length === 0,
     ref: BUNDLED_SKILLS_MANIFEST.ref,
     skills,
-    missing: missing4,
+    missing: missing5,
     mismatched
   };
 }
@@ -12100,7 +12401,7 @@ async function listRelativeFiles(dir) {
   const entries = await readdir2(dir, { withFileTypes: true });
   const out = [];
   for (const entry of entries) {
-    const full = join6(dir, entry.name);
+    const full = join7(dir, entry.name);
     if (entry.isDirectory()) {
       for (const child of await listRelativeFiles(full)) out.push(`${entry.name}/${child}`);
     } else if (entry.isFile()) {
@@ -12119,15 +12420,15 @@ async function materializeMethodPack(commonDir2, options) {
       `Bundled private skills failed verification (missing: ${verification.missing.join(", ") || "none"}, mismatched: ${verification.mismatched.join(", ") || "none"}).`
     );
   }
-  const hash = createHash3("sha256");
+  const hash = createHash4("sha256");
   const sources = /* @__PURE__ */ new Map();
   const overriddenMethods = [];
   for (const name of verification.skills) {
-    let sourceDir = join6(bundledRoot, name);
+    let sourceDir = join7(bundledRoot, name);
     let overridden = false;
     for (const overrideBase of overrideDirs) {
-      const candidate = join6(overrideBase, name);
-      if (existsSync5(join6(candidate, "SKILL.md"))) {
+      const candidate = join7(overrideBase, name);
+      if (existsSync5(join7(candidate, "SKILL.md"))) {
         sourceDir = candidate;
         overridden = true;
         break;
@@ -12138,23 +12439,23 @@ async function materializeMethodPack(commonDir2, options) {
     const files = await listRelativeFiles(sourceDir);
     for (const rel of files) {
       hash.update(`${name}/${rel}\0`);
-      hash.update(await readFile2(join6(sourceDir, rel)));
+      hash.update(await readFile2(join7(sourceDir, rel)));
       hash.update("\0");
     }
   }
   const methodDigest = hash.digest("hex");
-  const packsRoot = join6(commonDir2, "omp-feat-flow", "packs");
-  const packDir = join6(packsRoot, methodDigest);
-  await mkdir4(packsRoot, { recursive: true, mode: 448 });
+  const packsRoot = join7(commonDir2, "omp-feat-flow", "packs");
+  const packDir = join7(packsRoot, methodDigest);
+  await mkdir5(packsRoot, { recursive: true, mode: 448 });
   await withFileLock4(packDir, async () => {
-    if (existsSync5(join6(packDir, "MANIFEST.json"))) return;
+    if (existsSync5(join7(packDir, "MANIFEST.json"))) return;
     const staging = `${packDir}.tmp-${process.pid}-${Date.now()}`;
     await rm3(staging, { recursive: true, force: true });
     try {
-      await mkdir4(staging, { recursive: true, mode: 448 });
+      await mkdir5(staging, { recursive: true, mode: 448 });
       for (const [name, { dir }] of sources) {
-        const dest = join6(staging, name);
-        await mkdir4(dirname5(dest), { recursive: true, mode: 448 });
+        const dest = join7(staging, name);
+        await mkdir5(dirname6(dest), { recursive: true, mode: 448 });
         await cp(dir, dest, { recursive: true });
       }
       const manifestPayload = {
@@ -12165,8 +12466,8 @@ async function materializeMethodPack(commonDir2, options) {
         overriddenMethods,
         skills: verification.skills
       };
-      await writeAtomic(join6(staging, "MANIFEST.json"), JSON.stringify(manifestPayload, null, 2) + "\n");
-      if (!existsSync5(join6(packDir, "MANIFEST.json"))) {
+      await writeAtomic(join7(staging, "MANIFEST.json"), JSON.stringify(manifestPayload, null, 2) + "\n");
+      if (!existsSync5(join7(packDir, "MANIFEST.json"))) {
         await rm3(packDir, { recursive: true, force: true });
         await rename2(staging, packDir);
       }
@@ -12186,8 +12487,8 @@ async function openPinnedMethodPack(commonDir2, expectedMethodDigest) {
   if (!/^[a-f0-9]{64}$/.test(expectedMethodDigest)) {
     throw new Error("Run has an invalid pinned methodDigest.");
   }
-  const packDir = join6(commonDir2, "omp-feat-flow", "packs", expectedMethodDigest);
-  const manifestPath = join6(packDir, "MANIFEST.json");
+  const packDir = join7(commonDir2, "omp-feat-flow", "packs", expectedMethodDigest);
+  const manifestPath = join7(packDir, "MANIFEST.json");
   if (!existsSync5(manifestPath)) {
     throw new Error(`Pinned MethodPack ${expectedMethodDigest.slice(0, 12)} is missing from ${packDir}; refusing to substitute current methods.`);
   }
@@ -12196,14 +12497,14 @@ async function openPinnedMethodPack(commonDir2, expectedMethodDigest) {
     throw new Error(`Pinned MethodPack manifest digest mismatch (${manifest.methodDigest ?? "missing"} != ${expectedMethodDigest}).`);
   }
   const skills = (manifest.skills ?? []).slice().sort();
-  const hash = createHash3("sha256");
+  const hash = createHash4("sha256");
   for (const name of skills) {
-    const dir = join6(packDir, name);
+    const dir = join7(packDir, name);
     if (!existsSync5(dir)) throw new Error(`Pinned MethodPack skill directory "${name}" is missing.`);
     const files = await listRelativeFiles(dir);
     for (const rel of files) {
-      hash.update(`${name}/${rel.split(sep3).join("/")}\0`);
-      hash.update(await readFile2(join6(dir, rel)));
+      hash.update(`${name}/${rel.split(sep4).join("/")}\0`);
+      hash.update(await readFile2(join7(dir, rel)));
       hash.update("\0");
     }
   }
@@ -12222,7 +12523,7 @@ async function openPinnedMethodPack(commonDir2, expectedMethodDigest) {
 
 // src/workspace-orca.ts
 import { realpathSync as realpathSync4 } from "node:fs";
-import { isAbsolute as isAbsolute3, resolve as resolve7 } from "node:path";
+import { isAbsolute as isAbsolute4, resolve as resolve8 } from "node:path";
 function record(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
 }
@@ -12233,7 +12534,7 @@ function canonical(path) {
   try {
     return realpathSync4(path);
   } catch {
-    return resolve7(path);
+    return resolve8(path);
   }
 }
 function resolveOrcaCommand() {
@@ -12268,7 +12569,7 @@ async function git2(run, path, args) {
 }
 async function commonDir(run, path) {
   const dir = await git2(run, path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  if (!isAbsolute3(dir)) throw new Error(`Git returned a non-absolute common directory for ${path}.`);
+  if (!isAbsolute4(dir)) throw new Error(`Git returned a non-absolute common directory for ${path}.`);
   return canonical(dir);
 }
 async function show(run, path) {
@@ -12276,7 +12577,7 @@ async function show(run, path) {
   const snapshot = record(result.worktree);
   const id = text(snapshot.id);
   const actualPath = text(snapshot.path);
-  if (!id?.includes("::") || !actualPath || !isAbsolute3(actualPath) || canonical(actualPath) !== canonical(path) || canonical(id.slice(id.indexOf("::") + 2)) !== canonical(path) || snapshot.hostId !== void 0 && snapshot.hostId !== "local" || record(snapshot.environment).id !== void 0 && record(snapshot.environment).id !== "local") {
+  if (!id?.includes("::") || !actualPath || !isAbsolute4(actualPath) || canonical(actualPath) !== canonical(path) || canonical(id.slice(id.indexOf("::") + 2)) !== canonical(path) || snapshot.hostId !== void 0 && snapshot.hostId !== "local" || record(snapshot.environment).id !== void 0 && record(snapshot.environment).id !== "local") {
     throw new Error("Orca workspace does not match the exact local worktree; no owner was launched.");
   }
   return { id, path: actualPath, comment: typeof snapshot.comment === "string" ? snapshot.comment : void 0 };
@@ -12309,7 +12610,7 @@ async function attach(input, run) {
     const listing2 = await git2(run, input.worktree, ["worktree", "list", "--porcelain"]);
     const first = listing2.split("\n")[0];
     const path = first?.startsWith("worktree ") ? first.slice(9) : "";
-    if (!isAbsolute3(path) || await commonDir(run, path) !== canonical(input.repoIdentity)) throw new Error("Cannot identify the main Git source checkout for Orca registration.");
+    if (!isAbsolute4(path) || await commonDir(run, path) !== canonical(input.repoIdentity)) throw new Error("Cannot identify the main Git source checkout for Orca registration.");
     const source = canonical(path);
     if (!await input.confirm("Register repository in Orca?", `Register the existing main source checkout ${source} in local Orca? No clone will be created.`)) throw new Error("Orca registration cancelled.");
     repo = record((await cli(run, ["repo", "add", "--path", source])).repo);
@@ -12476,33 +12777,21 @@ async function closeOrcaSession(input, run) {
 }
 
 // src/workspace.ts
-import { createHash as createHash4 } from "node:crypto";
-import { realpathSync as realpathSync5 } from "node:fs";
-import { basename as basename3 } from "node:path";
-function repoHash8(repoIdentity) {
-  if (!repoIdentity) return "default0";
-  return createHash4("sha256").update(repoIdentity).digest("hex").slice(0, 8);
-}
-function ownershipMarker(runId, repoIdentity, launchNonce) {
-  const prefix = repoIdentity ? `feat-flow:${repoHash8(repoIdentity)}:${runId}` : `feat-flow:${runId}`;
-  return launchNonce ? `${prefix}:${launchNonce}` : prefix;
-}
 function shellQuote(value) {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
 }
 function continuationCommand(worktree, _runId) {
   return `cd ${shellQuote(worktree)} && omp`;
 }
-function workspaceHostKind(preference = "auto") {
+function workspaceHostKind() {
   const explicit = process.env.OMP_FEAT_FLOW_WORKSPACE_HOST;
-  if (explicit === "none" || process.env.OMP_FEAT_FLOW_CMUX === "0") return "none";
+  if (explicit === "none") return "none";
   if (process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE) return "orca";
-  if (explicit === "orca") return "orca";
-  return isCmuxEnabled(preference) ? "cmux" : "none";
+  return explicit === "orca" ? "orca" : "none";
 }
 var defaultRun = async (command, args) => {
   const baseEnv = command === "git" ? buildGitLocalEnv() : process.env;
-  const env = workspaceHostKind() === "orca" ? Object.fromEntries(Object.entries(baseEnv).filter(([key]) => !key.startsWith("CMUX_"))) : baseEnv;
+  const env = Object.fromEntries(Object.entries(baseEnv).filter(([key]) => !key.startsWith("CMUX_")));
   const child = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe", env });
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -12518,283 +12807,6 @@ var defaultRun = async (command, args) => {
 ${command} timed out after 15s`.trim() };
   return { code, stdout, stderr };
 };
-async function cmuxAvailable(run = defaultRun) {
-  try {
-    return (await run("cmux", ["workspace", "list"])).code === 0;
-  } catch {
-    return false;
-  }
-}
-function isCmuxEnabled(preference = "auto") {
-  if (process.env.OMP_FEAT_FLOW_CMUX === "0" || preference === "disabled") return false;
-  if (process.env.OMP_FEAT_FLOW_CMUX === "1" || preference === "enabled") return true;
-  return Boolean(process.env.CMUX_WORKSPACE_ID);
-}
-function jsonString(text2, key) {
-  try {
-    const parsed = JSON.parse(text2);
-    if (parsed !== null && typeof parsed === "object" && key in parsed) {
-      const value = parsed[key];
-      if (typeof value === "string") return value;
-    }
-  } catch {
-  }
-  return null;
-}
-function parseWorkspaceRecords(text2) {
-  try {
-    const parsed = JSON.parse(text2);
-    if (Array.isArray(parsed)) {
-      return parsed.filter(
-        (item) => item !== null && typeof item === "object" && typeof item.id === "string"
-      );
-    }
-    if (parsed !== null && typeof parsed === "object") {
-      const out = [];
-      const seen = /* @__PURE__ */ new Set();
-      const visit = (node) => {
-        if (!node || typeof node !== "object") return;
-        if (Array.isArray(node)) {
-          node.forEach(visit);
-          return;
-        }
-        const rec = node;
-        if (typeof rec.id === "string" && ("current_directory" in rec || "custom_title" in rec || "description" in rec || "title" in rec)) {
-          if (!seen.has(rec.id)) {
-            seen.add(rec.id);
-            out.push(rec);
-          }
-        }
-        if (Array.isArray(rec.workspaces)) visit(rec.workspaces);
-        if (Array.isArray(rec.windows)) visit(rec.windows);
-      };
-      visit(parsed);
-      return out;
-    }
-    return [];
-  } catch {
-    return [];
-  }
-}
-function recordMatchesMarker(record2, markerPrefix) {
-  const fields = [record2.description, record2.custom_title, record2.title];
-  return fields.some((val) => typeof val === "string" && (val === markerPrefix || val.startsWith(`${markerPrefix}:`) || val.startsWith(`${markerPrefix} `)));
-}
-function safeRealpath(path) {
-  try {
-    return realpathSync5(path);
-  } catch {
-    return path;
-  }
-}
-function nonCmux(request, marker, continuation) {
-  return {
-    mode: "non-cmux",
-    continuation,
-    workspaceId: null,
-    surfaceId: null,
-    ownedByRun: false,
-    launchNonce: request.launchNonce ?? null,
-    ownershipMarker: marker,
-    handoff: "not-switched",
-    verified: false,
-    adoptedCurrent: false,
-    replacedSurfaceId: null
-  };
-}
-async function findWorkspace(input, run = defaultRun) {
-  if (!await cmuxAvailable(run)) return null;
-  const treeRes = await run("cmux", ["--id-format", "uuids", "tree", "--all", "--json"]).catch(() => null);
-  const listing = treeRes && treeRes.code === 0 ? treeRes : await run("cmux", ["--id-format", "uuids", "workspace", "list", "--json"]).catch(() => null);
-  if (!listing || listing.code !== 0) return null;
-  const records = parseWorkspaceRecords(listing.stdout);
-  const prefix = ownershipMarker(input.runId, input.repoIdentity);
-  if (input.knownWorkspaceId) {
-    const byId = records.find((r) => r.id === input.knownWorkspaceId);
-    if (byId) return { workspaceId: byId.id, ownedByRun: true };
-  }
-  const byMarker = records.find((r) => recordMatchesMarker(r, prefix));
-  if (byMarker) return { workspaceId: byMarker.id, ownedByRun: true };
-  const targetCwd = safeRealpath(input.worktree);
-  const byCwd = records.find((r) => r.current_directory && safeRealpath(r.current_directory) === targetCwd);
-  if (byCwd) return { workspaceId: byCwd.id, ownedByRun: false };
-  return null;
-}
-async function selectWorkspace(workspaceId, run = defaultRun) {
-  try {
-    const res = await run("cmux", ["workspace", "select", workspaceId]);
-    return res.code === 0;
-  } catch {
-    return false;
-  }
-}
-async function closeWorkspace(workspaceId, run = defaultRun) {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    if (attempt > 0) await new Promise((resolve11) => setTimeout(resolve11, 150));
-    const result = await run("cmux", ["workspace", "close", workspaceId]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-    if (result.code === 0) return true;
-    if (/not found|no such|does not exist|unknown/i.test(result.stderr)) return true;
-  }
-  return false;
-}
-var FEATURE_GROUP_NAME = "Feature";
-var FEATURE_GROUP_KEY = "feature";
-async function ensureFeatureGroup(run, fromWorkspaceId) {
-  const listed = await run("cmux", ["--id-format", "uuids", "workspace-group", "list", "--json"]).catch(() => null);
-  if (listed && listed.code === 0) {
-    try {
-      const parsed = JSON.parse(listed.stdout);
-      const found = parsed.groups?.find(
-        (g) => g.idempotency_key === FEATURE_GROUP_KEY || g.external_id === FEATURE_GROUP_KEY || g.name?.trim().toLowerCase() === FEATURE_GROUP_KEY
-      );
-      const existingRef = found?.id ?? found?.ref;
-      if (existingRef) {
-        if (fromWorkspaceId) {
-          await run("cmux", ["workspace-group", "add", "--group", existingRef, "--workspace", fromWorkspaceId]).catch(() => {
-          });
-        }
-        return existingRef;
-      }
-    } catch {
-    }
-  }
-  const createArgs = [
-    "--id-format",
-    "uuids",
-    "workspace-group",
-    "create",
-    "--name",
-    FEATURE_GROUP_NAME,
-    "--idempotency-key",
-    FEATURE_GROUP_KEY,
-    ...fromWorkspaceId ? ["--from", fromWorkspaceId] : [],
-    "--json"
-  ];
-  const created = await run("cmux", createArgs).catch(() => null);
-  if (!created || created.code !== 0) return null;
-  return jsonString(created.stdout, "group_id") ?? jsonString(created.stdout, "id") ?? jsonString(created.stdout, "group_ref") ?? jsonString(created.stdout, "ref");
-}
-async function inspectWorkspaceLayout(workspaceId, run) {
-  const treeRes = await run("cmux", ["--id-format", "uuids", "tree", "--workspace", workspaceId, "--json"]).catch(() => null);
-  if (!treeRes || treeRes.code !== 0) return null;
-  try {
-    const parsed = JSON.parse(treeRes.stdout);
-    for (const win of parsed.windows ?? []) {
-      const ws = win.workspaces?.find((w) => w.id === workspaceId);
-      if (!ws) continue;
-      const panes = ws.panes ?? [];
-      const totalSurfaces = panes.reduce((sum, p) => sum + (typeof p.surface_count === "number" ? p.surface_count : p.surfaces?.length ?? 0), 0);
-      return { totalSurfaces, description: typeof ws.description === "string" ? ws.description : null };
-    }
-  } catch {
-  }
-  return null;
-}
-async function verifyWorkspaceMarker(workspaceId, marker, run) {
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    if (attempt > 0) await new Promise((resolve11) => setTimeout(resolve11, 150));
-    const listing = await run("cmux", ["--id-format", "uuids", "workspace", "list", "--json"]);
-    if (listing.code !== 0) continue;
-    const records = parseWorkspaceRecords(listing.stdout);
-    const matched = records.find((record2) => record2.id === workspaceId);
-    if (matched && recordMatchesMarker(matched, marker)) {
-      return true;
-    }
-  }
-  return false;
-}
-async function ensureWorkspace(request, run = defaultRun) {
-  const marker = ownershipMarker(request.runId, request.repoIdentity, request.launchNonce);
-  const continuation = continuationCommand(request.worktree, request.runId);
-  if (!await cmuxAvailable(run)) return nonCmux(request, marker, continuation);
-  const titleSuffix = request.displayTitle?.trim();
-  const safeTitle = titleSuffix ? Array.from(titleSuffix).slice(0, 48).join("") : "";
-  const name = safeTitle ? `${safeTitle} (${request.runId})` : `${ownershipMarker(request.runId, request.repoIdentity)} ${basename3(request.worktree)}`;
-  if (request.currentWorkspaceId) {
-    const layout = await inspectWorkspaceLayout(request.currentWorkspaceId, run);
-    if (layout && layout.totalSurfaces <= 1 && !(layout.description ?? "").startsWith("feat-flow:")) {
-      const surf = await run("cmux", [
-        "--id-format",
-        "uuids",
-        "new-surface",
-        "--workspace",
-        request.currentWorkspaceId,
-        "--working-directory",
-        request.worktree,
-        "--command",
-        request.startCommand,
-        "--focus",
-        "true",
-        "--json"
-      ]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-      const newSurfaceId = surf.code === 0 ? jsonString(surf.stdout, "surface_id") ?? jsonString(surf.stdout, "id") : null;
-      if (newSurfaceId) {
-        await ensureFeatureGroup(run, request.currentWorkspaceId);
-        const renamed = await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "rename", "--title", name]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-        const tagged = await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "set-description", "--description", marker]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-        if (renamed.code === 0 && tagged.code === 0) {
-          const verified2 = await verifyWorkspaceMarker(request.currentWorkspaceId, marker, run);
-          if (verified2) {
-            return {
-              mode: "cmux",
-              continuation,
-              workspaceId: request.currentWorkspaceId,
-              surfaceId: newSurfaceId,
-              ownedByRun: true,
-              launchNonce: request.launchNonce ?? null,
-              ownershipMarker: marker,
-              handoff: "switched",
-              verified: true,
-              adoptedCurrent: true,
-              replacedSurfaceId: request.currentSurfaceId && request.currentSurfaceId !== newSurfaceId ? request.currentSurfaceId : null
-            };
-          }
-        }
-        await run("cmux", ["close-surface", "--surface", newSurfaceId, "--force"]).catch(() => {
-        });
-        await run("cmux", ["workspace-action", "--workspace", request.currentWorkspaceId, "--action", "set-description", "--description", layout.description ?? ""]).catch(() => {
-        });
-      }
-    }
-  }
-  const groupRef = await ensureFeatureGroup(run);
-  const created = await run("cmux", [
-    "--id-format",
-    "uuids",
-    "workspace",
-    "create",
-    "--name",
-    name,
-    "--description",
-    marker,
-    "--cwd",
-    request.worktree,
-    "--command",
-    request.startCommand,
-    "--focus",
-    "true",
-    ...groupRef ? ["--group", groupRef] : [],
-    "--json"
-  ]);
-  if (created.code !== 0) return nonCmux(request, marker, continuation);
-  const createdId = jsonString(created.stdout, "workspace_id") ?? jsonString(created.stdout, "id");
-  const surfaceId = jsonString(created.stdout, "surface_id");
-  if (!createdId) return nonCmux(request, marker, continuation);
-  const verified = await verifyWorkspaceMarker(createdId, marker, run);
-  return {
-    mode: "cmux",
-    continuation,
-    workspaceId: createdId,
-    surfaceId,
-    ownedByRun: verified,
-    launchNonce: request.launchNonce ?? null,
-    ownershipMarker: marker,
-    handoff: verified ? "switched" : "not-switched",
-    verified,
-    adoptedCurrent: false,
-    replacedSurfaceId: null
-  };
-}
 
 // src/tech-design.ts
 function escapeHtml(raw) {
@@ -12947,6 +12959,14 @@ ${meta.slices.map((s, i) => `${i + 1}. ${s.id}: ${s.behavior} (test: ${s.test})`
       title: "Product & UI Design Alignment",
       disclosure: "appendix",
       text: pdLines.join("\n")
+    });
+  }
+  if (meta.proposalContent !== void 0) {
+    appendixSections.push({
+      sectionId: "proposal-content",
+      title: "Complete Proposal Original",
+      disclosure: "appendix",
+      text: meta.proposalContent
     });
   }
   const coreText = coreSections.map((s) => `## [${s.sectionId}] ${s.title}
@@ -13305,7 +13325,11 @@ ${doc.productDesign ? `  <section>
       ${doc.risksAndAssumptions.length > 0 ? `<ul>${doc.risksAndAssumptions.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>` : ""}
     </details>
   </section>
-</main>
+${meta.proposalContent !== void 0 ? `  <section>
+    <h2>${isZh ? "\u65B9\u6848\u5B8C\u6574\u539F\u6587\uFF08\u9644\u5F55\uFF09" : "Complete Proposal Original (Appendix)"}</h2>
+    <div style="white-space: pre-wrap; overflow-wrap: anywhere;">${escapeHtml(meta.proposalContent)}</div>
+  </section>
+` : ""}</main>
 </body>
 </html>
 `;
@@ -13415,21 +13439,21 @@ function defaultUiFromHost(host) {
 }
 function resolveContainedWorktreePath(worktree, candidatePath, baseDir) {
   try {
-    const root = realpathSync6(resolve8(worktree));
-    const base = baseDir ? realpathSync6(resolve8(worktree, baseDir)) : root;
-    if (base !== root && !base.startsWith(root + sep4)) return null;
-    const target = resolve8(base, candidatePath);
-    if (target !== root && !target.startsWith(root + sep4)) return null;
+    const root = realpathSync5(resolve9(worktree));
+    const base = baseDir ? realpathSync5(resolve9(worktree, baseDir)) : root;
+    if (base !== root && !base.startsWith(root + sep5)) return null;
+    const target = resolve9(base, candidatePath);
+    if (target !== root && !target.startsWith(root + sep5)) return null;
     let probe = target;
-    while (probe !== root && probe !== dirname6(probe)) {
+    while (probe !== root && probe !== dirname7(probe)) {
       try {
         lstatSync3(probe);
-        const real = realpathSync6(probe);
-        if (real !== root && !real.startsWith(root + sep4)) return null;
+        const real = realpathSync5(probe);
+        if (real !== root && !real.startsWith(root + sep5)) return null;
         break;
       } catch (err) {
         if (err !== null && typeof err === "object" && "code" in err && err.code === "ENOENT") {
-          probe = dirname6(probe);
+          probe = dirname7(probe);
           continue;
         }
         return null;
@@ -13457,13 +13481,13 @@ function createFlowRuntime(host) {
     subagentCheckedCwd: null,
     cachedReadModels: /* @__PURE__ */ new Map(),
     openedDesignDigests: /* @__PURE__ */ new Set(),
-    authorizedLegacyWorktrees: /* @__PURE__ */ new Set(),
     loading: null,
     unavailable: null,
     disposed: false,
     lifecycleEpoch: 0,
     prototypeEpoch: 0,
     needsRecoveryBrief: false,
+    contextResumePending: false,
     activeWriteToolsInFlight: /* @__PURE__ */ new Set(),
     activeAsyncWriteJobs: /* @__PURE__ */ new Set(),
     deliveryOrSyncInFlight: null,
@@ -13543,8 +13567,8 @@ function createFlowRuntime(host) {
         const located = locateRun(loc);
         rt.subagentInFeatFlow = located !== null;
         if (located) {
-          rt.subagentRunDir = join7(located.repo.commonDir, "omp-feat-flow", "runs", located.runId);
-          const state = readRunState(join7(rt.subagentRunDir, "state.json"));
+          rt.subagentRunDir = join8(located.repo.commonDir, "omp-feat-flow", "runs", located.runId);
+          const state = readRunState(join8(rt.subagentRunDir, "state.json"));
           rt.subagentRunPhase = state?.phase ?? null;
           rt.subagentRunReadiness = state?.readiness ?? null;
         } else {
@@ -13605,32 +13629,39 @@ function createFlowRuntime(host) {
             }
             return;
           }
+          const saved = readRunState(join8(located.repo.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"));
           if (host.workspace.kind === "orca") {
-            const saved = readRunState(join7(located.repo.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"));
-            if (saved?.workspace?.workspaceId && saved.workspace.host !== "orca" && !rt.authorizedLegacyWorktrees.has(located.repo.worktree)) {
-              rt.known = { repo: located.repo, runId: located.runId };
-              rt.unavailable = "legacy-workspace-authorization-needed";
-              return;
-            }
             await assertOrcaOwnerAvailable({
               worktree: located.repo.worktree,
               ...process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {},
               ...process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}
             }, host.workspace.run ?? defaultRun);
           }
-          const binding = { processInstanceId: host.processInstanceId, sessionId, contextEpoch: 0 };
+          const binding = {
+            processInstanceId: host.processInstanceId,
+            sessionId,
+            contextEpoch: saved?.owner ? saved.owner.contextEpoch + (saved.owner.sessionId === sessionId ? 0 : 1) : 0
+          };
           const kernel = await openRun({
             repo: located.repo,
             runId: located.runId,
             buildId: host.buildId,
             mode: "owner",
-            binding
+            binding,
+            ...host.artifactsDir ? { artifactsDir: host.artifactsDir } : {},
+            isCurrent: () => !rt.disposed && rt.lifecycleEpoch === loadEpoch && host.sessionId() === sessionId
           });
           if (rt.disposed || rt.lifecycleEpoch !== loadEpoch) {
             await kernel.dispose();
             return;
           }
-          rt.live = { kernel, binding, runId: located.runId };
+          const owner = kernel.inspect().owner;
+          rt.live = { kernel, binding: {
+            processInstanceId: owner.processInstanceId,
+            sessionId: owner.sessionId,
+            contextEpoch: owner.contextEpoch
+          }, runId: located.runId };
+          rt.contextResumePending = kernel.recoveredContextHandoff;
           rt.observed = null;
           rt.parentContext = null;
           rt.known = { repo: located.repo, runId: located.runId };
@@ -13666,7 +13697,7 @@ function createFlowRuntime(host) {
               rt.observed = null;
             }
           } else {
-            rt.unavailable = "run-state-unavailable";
+            rt.unavailable = error instanceof UnsupportedWorkspaceHostError ? error.message : "run-state-unavailable";
           }
         }
       })();
@@ -13727,7 +13758,7 @@ ${standards}
           const entryStat = await statPath(safeTarget);
           if (entryStat.isDirectory()) {
             const names = listMarkdown(safeTarget);
-            const readme = (await readContained(join7(entry, "README.md"))).slice(0, 4e3);
+            const readme = (await readContained(join8(entry, "README.md"))).slice(0, 4e3);
             if (names.length > 0) blocks.push(`Directory ${entry} \u2014 markdown files: ${names.join(", ")}${readme.trim() ? `
 ${readme}` : ""}`);
           } else {
@@ -13746,7 +13777,7 @@ For any directory listed above (or paths in GLOSSARY-MAP.md), use your read tool
         return standardsBlock.trim() ? standardsBlock : "";
       }
       const glossary = (await readContained("GLOSSARY.md")).slice(0, 8e3);
-      const adrDir = resolveContainedWorktreePath(worktree, join7("docs", "adr"));
+      const adrDir = resolveContainedWorktreePath(worktree, join8("docs", "adr"));
       const adrs = adrDir && existsSync6(adrDir) ? listMarkdown(adrDir) : [];
       const standardsText = [await readContained("CODING_STANDARDS.md"), await readContained("CONTRIBUTING.md")].find((text2) => text2.trim())?.slice(0, 8e3) ?? "";
       if (!glossary && adrs.length === 0 && !standardsText) return "";
@@ -13766,7 +13797,7 @@ ${standardsText}
       for (const f of declaredFiles) {
         const norm = f.replace(/^\.\//, "");
         declared.add(norm);
-        if (sub && !norm.startsWith(`${sub}/`) && !existsSync6(join7(view.worktree, norm)) && existsSync6(join7(view.worktree, sub, norm))) {
+        if (sub && !norm.startsWith(`${sub}/`) && !existsSync6(join8(view.worktree, norm)) && existsSync6(join8(view.worktree, sub, norm))) {
           declared.add(`${sub}/${norm}`);
         }
       }
@@ -13780,7 +13811,7 @@ function activeKernel(rt) {
   return rt.live?.kernel ?? rt.observed?.kernel ?? null;
 }
 function isActionLockHeld(view) {
-  return isFileLockHeld2(join7(view.commonDir, "omp-feat-flow", "runs", view.runId, "action"));
+  return isFileLockHeld2(join8(view.commonDir, "omp-feat-flow", "runs", view.runId, "action"));
 }
 async function withDeliveryOrSyncLock(rt, options, fn) {
   if (!options.skipInFlightGuard && rt.deliveryOrSyncInFlight) {
@@ -13789,14 +13820,14 @@ async function withDeliveryOrSyncLock(rt, options, fn) {
   let actionLease = null;
   const lockView = options.holdWriteLock && !options.skipFileActionLock ? activeKernel(rt)?.inspect() ?? null : null;
   if (lockView) {
-    actionLease = tryAcquireFileLock2(join7(lockView.commonDir, "omp-feat-flow", "runs", lockView.runId, "action"));
+    actionLease = tryAcquireFileLock2(join8(lockView.commonDir, "omp-feat-flow", "runs", lockView.runId, "action"));
     if (!actionLease) {
       throw new Error("\u53E6\u4E00\u4E2A\u4F1A\u8BDD\u6B63\u5728\u6267\u884C /feat-flow-sync \u6216 /feat-flow-finish\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002");
     }
   }
   let releaseLock;
-  const lockPromise = options.skipInFlightGuard ? null : new Promise((resolve11) => {
-    releaseLock = resolve11;
+  const lockPromise = options.skipInFlightGuard ? null : new Promise((resolve12) => {
+    releaseLock = resolve12;
   });
   if (lockPromise) rt.deliveryOrSyncInFlight = lockPromise;
   const prevWriteLock = rt.syncOrFinishHoldingLock;
@@ -15180,7 +15211,7 @@ function admitToolCall(rt, call) {
       return rt.deny("subagent-read-only");
     }
     if (rt.subagentRunPhase === "delivered" && rt.subagentRunReadiness === "ready") {
-      if (rt.subagentRunDir && isFileLockHeld3(join8(rt.subagentRunDir, "action"))) {
+      if (rt.subagentRunDir && isFileLockHeld3(join9(rt.subagentRunDir, "action"))) {
         return rt.deny("delivery-or-sync-in-flight");
       }
       if (call.toolName === "bash") {
@@ -15500,8 +15531,8 @@ async function verifySliceDone(rt, intent) {
 // src/delivery-saga.ts
 import { createHash as createHash6 } from "node:crypto";
 import { existsSync as existsSync8, readFileSync as readFileSync7 } from "node:fs";
-import { mkdir as mkdir5 } from "node:fs/promises";
-import { join as join11 } from "node:path";
+import { mkdir as mkdir6 } from "node:fs/promises";
+import { join as join12 } from "node:path";
 
 // src/evidence.ts
 function staleReasons(proof, current) {
@@ -15720,7 +15751,7 @@ async function deliver(request, ports) {
 
 // src/gates.ts
 import { existsSync as existsSync7, readFileSync as readFileSync6 } from "node:fs";
-import { dirname as dirname8, join as join10, resolve as resolve10 } from "node:path";
+import { dirname as dirname9, join as join11, resolve as resolve11 } from "node:path";
 
 // src/helpers.ts
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -15833,7 +15864,7 @@ async function runHelper(sdk, job) {
       heartbeatTimer = setInterval(() => emitProgress(true), job.heartbeatMs ?? 15e3);
       heartbeatTimer.unref?.();
     }
-    await new Promise((resolve11, reject) => {
+    await new Promise((resolve12, reject) => {
       let settled = false;
       const hasSubscribe = typeof session.subscribe === "function";
       const checkIntervalMs = Math.min(5e3, Math.max(20, Math.floor(Math.min(idleTimeoutMs, maxTimeoutMs) / 4)));
@@ -15865,7 +15896,7 @@ async function runHelper(sdk, job) {
           () => {
             if (!settled) {
               settled = true;
-              resolve11();
+              resolve12();
             }
           },
           (err) => {
@@ -15900,8 +15931,8 @@ async function runHelper(sdk, job) {
 }
 
 // src/knowledge.ts
-import { lstat as lstat3, readFile as readFile3, realpath as realpath3 } from "node:fs/promises";
-import { dirname as dirname7, join as join9, relative as relative2, resolve as resolve9, sep as sep5 } from "node:path";
+import { lstat as lstat4, readFile as readFile3, realpath as realpath4 } from "node:fs/promises";
+import { dirname as dirname8, join as join10, relative as relative3, resolve as resolve10, sep as sep6 } from "node:path";
 function lines(text2) {
   const parts = text2.split("\n");
   if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
@@ -15959,29 +15990,29 @@ async function proposeKnowledge(request) {
   if (request.candidates.length === 0) {
     return { change: false, reason: "Nothing in the current project knowledge is contradicted by observed evidence.", changes: [] };
   }
-  const root = await realpath3(resolve9(request.root));
+  const root = await realpath4(resolve10(request.root));
   const changes = [];
   for (const candidate of request.candidates) {
     if (!candidate.reason.trim()) throw new Error(`${candidate.path}: a knowledge correction needs its concrete reason.`);
-    const target = resolve9(join9(root, candidate.path));
-    if (!target.startsWith(root + sep5)) throw new Error(`${candidate.path} escapes the project root.`);
+    const target = resolve10(join10(root, candidate.path));
+    if (!target.startsWith(root + sep6)) throw new Error(`${candidate.path} escapes the project root.`);
     let probe = target;
-    while (probe !== root && probe !== dirname7(probe)) {
-      const stat = await lstat3(probe).catch(() => null);
+    while (probe !== root && probe !== dirname8(probe)) {
+      const stat = await lstat4(probe).catch(() => null);
       if (stat) {
-        const realTarget = await realpath3(probe);
-        if (realTarget !== root && !realTarget.startsWith(root + sep5)) {
+        const realTarget = await realpath4(probe);
+        if (realTarget !== root && !realTarget.startsWith(root + sep6)) {
           throw new Error(`${candidate.path} escapes the project root via symlink.`);
         }
         break;
       }
-      probe = dirname7(probe);
+      probe = dirname8(probe);
     }
     const existing = await readFile3(target, "utf8").catch(() => null);
     if (existing === candidate.proposed) continue;
     const diff = existing === null ? lines(candidate.proposed).map((line) => `+${line}`) : lineDiff(lines(existing), lines(candidate.proposed));
     if (diff.length === 0) continue;
-    changes.push({ path: relative2(root, target), status: existing === null ? "created" : "modified", diff });
+    changes.push({ path: relative3(root, target), status: existing === null ? "created" : "modified", diff });
   }
   if (changes.length === 0) {
     return { change: false, reason: "The proposed content already matches the existing files; no correction is warranted.", changes: [] };
@@ -16593,7 +16624,7 @@ async function validateCandidatePrototypeForApproval(view, candidate) {
   if (protoSummary?.active) {
     throw new Error(`Cannot approve while prototype is active ("${protoSummary.lifecycleState}"). Complete or discard the prototype first.`);
   }
-  if (candidate.contentPath !== join10(dirname8(join10(view.commonDir, "omp-feat-flow", "runs", view.runId, "state.json")), "materials", `${candidate.digest}.json`)) {
+  if (candidate.contentPath !== join11(dirname9(join11(view.commonDir, "omp-feat-flow", "runs", view.runId, "state.json")), "materials", `${candidate.digest}.json`)) {
     throw new Error("A bound candidate material path does not match its digest.");
   }
   const raw = readFileSync6(candidate.contentPath, "utf8");
@@ -16929,8 +16960,8 @@ ${view.plan.slices.map((s) => `- ${s.id}: ${s.behavior}`).join("\n")}` : "",
 async function executeKnowledgeApprove(rt, before) {
   const knowledge = before.knowledgeCandidate;
   if (!knowledge) throw new Error("No knowledge candidate is pending approval.");
-  const root = resolve10(before.worktree);
-  const targetAbs = resolve10(root, knowledge.path);
+  const root = resolve11(before.worktree);
+  const targetAbs = resolve11(root, knowledge.path);
   const expectedKnowledgeHash = existsSync7(targetAbs) ? sha256Hex(readFileSync6(targetAbs, "utf8")) : null;
   const proposal = await proposeKnowledge({ root, candidates: [knowledge] });
   if (!proposal.change) {
@@ -17597,7 +17628,7 @@ async function detectArchCandidateDocs(worktree, entryPaths, changedFiles, gitTe
     if (p.trim()) seen.add(p.trim());
   }
   for (const candidate of ["CLAUDE.md", "CODING_STANDARDS.md", "CONTRIBUTING.md", "README.md", "GLOSSARY.md"]) {
-    if (existsSync8(join11(worktree, candidate))) seen.add(candidate);
+    if (existsSync8(join12(worktree, candidate))) seen.add(candidate);
   }
   for (const file of changedFiles.slice(0, 40)) {
     const parts = file.split("/").filter(Boolean);
@@ -17605,7 +17636,7 @@ async function detectArchCandidateDocs(worktree, entryPaths, changedFiles, gitTe
       const dir = parts.slice(0, i).join("/");
       for (const name of ["CLAUDE.md", "README.md", "ARCHITECTURE.md"]) {
         const rel = `${dir}/${name}`;
-        if (existsSync8(join11(worktree, rel))) seen.add(rel);
+        if (existsSync8(join12(worktree, rel))) seen.add(rel);
       }
     }
   }
@@ -17636,13 +17667,13 @@ async function runPreDeliveryReviews(rt, view, head, mode) {
   const needsIndependent = !hasProof("independent");
   const needsSecPerf = (secEnabled || perfEnabled) && !hasProof("sec-perf");
   if (!needsIndependent && !needsSecPerf) return;
-  const materials = join11(view.commonDir, "omp-feat-flow", "runs", view.runId, "materials");
-  const patchPath = join11(materials, `review-${identity.head.slice(0, 12)}.patch`);
+  const materials = join12(view.commonDir, "omp-feat-flow", "runs", view.runId, "materials");
+  const patchPath = join12(materials, `review-${identity.head.slice(0, 12)}.patch`);
   rt.host.notify("\u23F3 \u6B63\u5728\u8FD0\u884C\u72EC\u7ACB CR / \u5B89\u5168\u4E0E\u6027\u80FD\u5BA1\u8BA1\u2026", "info");
   const diff = await rt.gitText(view.worktree, ["diff", "--stat", `${identity.base}..${identity.head}`]);
   const changedFilesList = await rt.gitText(view.worktree, ["diff", "--name-only", `${identity.base}..${identity.head}`]);
   const patch = await rt.gitText(view.worktree, ["diff", `${identity.base}..${identity.head}`]);
-  await mkdir5(materials, { recursive: true, mode: 448 });
+  await mkdir6(materials, { recursive: true, mode: 448 });
   await Bun.write(patchPath, patch);
   const truncatedFiles = patch.length > INLINE_PATCH_LIMIT ? findTruncatedOrOmittedFiles(patch) : [];
   const safeChangedFiles = sliceLinesWithin(changedFilesList, 4e3);
@@ -18966,31 +18997,24 @@ async function executeFinishClose(rt) {
     throw new Error("Reconcile unsettled operations before closing workspace.");
   }
   const owned = view.workspace;
-  if (!owned?.workspaceId || !owned.ownedByRun) {
+  if (rt.host.workspace.kind === "none" || !owned?.workspaceId || !owned.ownedByRun) {
     rt.host.notify(`${view.runId} \u5DF2\u4EA4\u4ED8\uFF0C\u5F53\u524D\u6CA1\u6709\u9700\u8981\u5173\u95ED\u7684\u6258\u7BA1\u4F1A\u8BDD\u3002`);
     return;
   }
   const runCmd = rt.host.workspace.run ?? defaultRun;
-  if (owned.host === "orca") {
-    const closed = owned.orca && await closeOrcaSession({
-      worktree: view.worktree,
-      saved: owned.orca,
-      ...process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {},
-      ...process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}
-    }, runCmd);
-    if (!closed) {
-      rt.host.notify("\u4FDD\u7559 Orca \u5DE5\u4F5C\u533A\u548C\u4F1A\u8BDD\u8BB0\u5F55\uFF1A\u5F53\u524D\u4F1A\u8BDD\u3001\u5176\u4ED6\u7528\u6237\u4F1A\u8BDD\u6216\u672A\u6838\u5B9E\u7ED3\u679C\u4E0D\u80FD\u81EA\u52A8\u5173\u95ED\u3002\u8BF7\u4F7F\u7528 Orca \u7684\u4F1A\u8BDD\u7BA1\u7406\uFF1B\u4E0D\u4F1A\u5220\u9664 checkout\u3002", "warning");
-      return;
-    }
-  } else {
-    if (rt.host.workspace.kind === "orca") {
-      throw new Error("This run records a legacy cmux workspace. It will not be closed from Orca.");
-    }
-    const closed = await closeWorkspace(owned.workspaceId, runCmd);
-    if (!closed) {
-      rt.host.notify(`workspace ${owned.workspaceId} close failed; its record is retained.`, "warning");
-      return;
-    }
+  if (!owned.verified) {
+    rt.host.notify("\u4FDD\u7559\u672A\u6838\u5B9E\u7684 Orca \u4F1A\u8BDD\u8BB0\u5F55\uFF1B\u8BF7\u5148\u6838\u5BF9\u539F\u4F1A\u8BDD\uFF0C\u4E0D\u4F1A\u5220\u9664 checkout\u3002", "warning");
+    return;
+  }
+  const closed = await closeOrcaSession({
+    worktree: view.worktree,
+    saved: owned.orca,
+    ...process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {},
+    ...process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}
+  }, runCmd);
+  if (!closed) {
+    rt.host.notify("\u4FDD\u7559 Orca \u5DE5\u4F5C\u533A\u548C\u4F1A\u8BDD\u8BB0\u5F55\uFF1A\u5F53\u524D\u4F1A\u8BDD\u3001\u5176\u4ED6\u7528\u6237\u4F1A\u8BDD\u6216\u672A\u6838\u5B9E\u7ED3\u679C\u4E0D\u80FD\u81EA\u52A8\u5173\u95ED\u3002\u8BF7\u4F7F\u7528 Orca \u7684\u4F1A\u8BDD\u7BA1\u7406\uFF1B\u4E0D\u4F1A\u5220\u9664 checkout\u3002", "warning");
+    return;
   }
   await rt.live.kernel.apply({ kind: "workspace.record", workspace: null }, rt.live.binding);
   await rt.live.kernel.dispose({ clean: true });
@@ -18998,15 +19022,14 @@ async function executeFinishClose(rt) {
 }
 
 // src/start.ts
-import { randomUUID as randomUUID4 } from "node:crypto";
-import { existsSync as existsSync10, realpathSync as realpathSync7 } from "node:fs";
-import { mkdir as mkdir6, rm as rm4 } from "node:fs/promises";
-import { dirname as dirname9, join as join13, relative as relative3 } from "node:path";
+import { existsSync as existsSync10, realpathSync as realpathSync6 } from "node:fs";
+import { mkdir as mkdir7, rm as rm4 } from "node:fs/promises";
+import { dirname as dirname10, join as join14, relative as relative4 } from "node:path";
 import { withFileLock as withFileLock5 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/onboarding.ts
 import { existsSync as existsSync9 } from "node:fs";
-import { basename as basename4, join as join12 } from "node:path";
+import { basename as basename3, join as join13 } from "node:path";
 var EFFORT_OPTIONS = ["low", "medium", "high", "xhigh", "minimal", "off"];
 var ALL_PROMPT_FIELDS = ["project", "milestone", "release", "labels", "priority", "cycle"];
 function escapeHtml3(raw) {
@@ -19222,7 +19245,7 @@ async function ensureUserOnboarding(input) {
       schemaVersion: 1,
       onboarding: {
         status: "completed",
-        completedSteps: ["welcome", "linear", "models", "github", "cmux"],
+        completedSteps: ["welcome", "linear", "models", "github"],
         completedAt: (/* @__PURE__ */ new Date()).toISOString()
       },
       roles: { author: authorSpec, scout, coldReader, reviewer },
@@ -19233,8 +19256,7 @@ async function ensureUserOnboarding(input) {
           ...teamInfo.defaultTeamId ? { defaultTeamId: teamInfo.defaultTeamId } : {},
           ...teamInfo.defaultTeamKey ? { defaultTeamKey: teamInfo.defaultTeamKey } : {}
         },
-        githubCliChecked: gh.ok,
-        cmuxPreference: "auto"
+        githubCliChecked: gh.ok
       },
       ...existing?.methods ? { methods: existing.methods } : {},
       observedEnv: {
@@ -19259,11 +19281,10 @@ async function ensureUserOnboarding(input) {
     },
     integrations: {
       linear: { enabled: false, credentialSource: "none" },
-      githubCliChecked: false,
-      cmuxPreference: "auto"
+      githubCliChecked: false
     }
   };
-  const orderedFallbackSteps = ["welcome", "models", "linear", "github", "cmux"];
+  const orderedFallbackSteps = ["welcome", "models", "linear", "github"];
   const pending = input.forceReconfigure ? orderedFallbackSteps : orderedFallbackSteps.filter((step) => !draft.onboarding.completedSteps.includes(step));
   if (existing?.onboarding.status === "in_progress" && !input.forceReconfigure) {
     ui.notify(`\u68C0\u6D4B\u5230\u4E0A\u6B21 feat-flow \u521D\u59CB\u5316\u672A\u5B8C\u6210\uFF0C\u5C06\u4ECE\u6B65\u9AA4 [${pending[0]}] \u7EE7\u7EED\u3002`);
@@ -19337,15 +19358,14 @@ async function ensureUserOnboarding(input) {
     };
     await saveUserConfig(draft, input.configPath);
   }
-  if (pending.includes("github") || pending.includes("cmux")) {
+  if (pending.includes("github")) {
     const gh = await checkGhCli();
     if (!gh.ok) ui.notify("\u672A\u68C0\u6D4B\u5230\u5DF2\u767B\u5F55\u7684 gh CLI\uFF08\u540E\u7EED\u5F00 PR \u524D\u8BF7\u8FD0\u884C gh auth login\uFF09\u3002", "warning");
     draft = {
       ...draft,
       integrations: {
         ...draft.integrations,
-        githubCliChecked: gh.ok,
-        cmuxPreference: "auto"
+        githubCliChecked: gh.ok
       },
       observedEnv: {
         configuredProviders: draft.observedEnv?.configuredProviders ?? [],
@@ -19355,7 +19375,7 @@ async function ensureUserOnboarding(input) {
       },
       onboarding: {
         status: "completed",
-        completedSteps: ["welcome", "linear", "models", "github", "cmux"],
+        completedSteps: ["welcome", "linear", "models", "github"],
         completedAt: (/* @__PURE__ */ new Date()).toISOString()
       }
     };
@@ -19496,7 +19516,7 @@ async function ensureProjectOnboarding(input) {
   }
   if (!ui.hasUI) {
     throw new Error(
-      `This repository has no feat-flow project.json at ${join12(commonDir2, "omp-feat-flow", "project.json")}. Run /feat-flow-start interactively to configure it.`
+      `This repository has no feat-flow project.json at ${join13(commonDir2, "omp-feat-flow", "project.json")}. Run /feat-flow-start interactively to configure it.`
     );
   }
   const mainRoot = await mainCheckoutRoot(cwd);
@@ -19522,8 +19542,8 @@ async function ensureProjectOnboarding(input) {
     ...candidates.filter((b) => !priority.includes(b))
   ];
   const defaultPrBase = existing?.config.git.prBase ?? sortedBranches[0] ?? "main";
-  const defaultWorktreeRoot = existing?.config.git.worktreeRoot ?? `../${basename4(mainRoot)}-worktrees`;
-  const detectedDocs = ["apps/desktop/GLOSSARY.md", "GLOSSARY.md", "GLOSSARY-MAP.md", "CODING_STANDARDS.md", "docs/adr", "docs/agents", ".claude/rules"].filter((rel) => existsSync9(join12(mainRoot, rel)));
+  const defaultWorktreeRoot = existing?.config.git.worktreeRoot ?? `../${basename3(mainRoot)}-worktrees`;
+  const detectedDocs = ["apps/desktop/GLOSSARY.md", "GLOSSARY.md", "GLOSSARY-MAP.md", "CODING_STANDARDS.md", "docs/adr", "docs/agents", ".claude/rules"].filter((rel) => existsSync9(join13(mainRoot, rel)));
   let teams = [];
   const linearKey = userConfig.integrations.linear.enabled ? await resolveLinearKey() : null;
   if (linearKey) {
@@ -19570,7 +19590,7 @@ async function ensureProjectOnboarding(input) {
     const defaultAccountChoice = remoteSummary?.kind === "remote" ? existing?.config.github?.account && remoteAccounts.some((a) => a.login.toLowerCase() === existing.config.github.account.toLowerCase()) ? remoteAccounts.find((a) => a.login.toLowerCase() === existing.config.github.account.toLowerCase()).login : remoteAccounts.length === 1 ? remoteAccounts[0].login : "" : "";
     const html = [
       "<form>",
-      `<p><strong>\u4ED3\u5E93\u63A5\u5165\u914D\u7F6E</strong>\uFF08\u4FDD\u5B58\u81F3 <code>${escapeHtml3(join12(commonDir2, "omp-feat-flow", "project.json"))}</code>\uFF09</p>`,
+      `<p><strong>\u4ED3\u5E93\u63A5\u5165\u914D\u7F6E</strong>\uFF08\u4FDD\u5B58\u81F3 <code>${escapeHtml3(join13(commonDir2, "omp-feat-flow", "project.json"))}</code>\uFF09</p>`,
       "<fieldset><legend>Git \u4E0E GitHub \u8BBE\u7F6E</legend>",
       `<label>PR \u5408\u5165\u76EE\u6807\u5206\u652F <select name="prBase">${selectOptionsHtml(branchList, defaultPrBase)}</select></label>`,
       `<label>\u9700\u6C42\u9694\u79BB\u5DE5\u4F5C\u533A\u5B58\u653E\u76EE\u5F55\uFF08\u6BCF\u4E2A\u9700\u6C42\u5728\u6B64\u65B0\u5EFA\u72EC\u7ACB\u76EE\u5F55\uFF0C\u4E0D\u6C61\u67D3\u5F53\u524D\u5206\u652F\uFF09 <input type="text" name="worktreeRoot" value="${escapeHtml3(defaultWorktreeRoot)}" required></label>`,
@@ -19744,21 +19764,6 @@ async function ensureProjectOnboarding(input) {
 }
 
 // src/start.ts
-function scheduleSurfaceClose(surfaceId, runCmd, isInjectedRun) {
-  if (isInjectedRun) {
-    void runCmd("cmux", ["close-surface", "--surface", surfaceId, "--force"]).catch(() => {
-    });
-    return;
-  }
-  try {
-    const child = Bun.spawn(
-      ["sh", "-c", 'sleep 0.4 && cmux close-surface --surface "$1" --force >/dev/null 2>&1 || true', "_", surfaceId],
-      { stdout: "ignore", stderr: "ignore" }
-    );
-    child.unref();
-  } catch {
-  }
-}
 function escapeRegExp(raw) {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -19858,11 +19863,11 @@ async function cleanupFailedProvision(repoPath, slug, worktreePath, commonDir2) 
   });
   await runGit(["update-ref", "-d", `refs/omp-feat-flow/start/${slug}`]).catch(() => {
   });
-  await rm4(join13(commonDir2, "omp-feat-flow", "runs", slug), { recursive: true, force: true }).catch(() => {
+  await rm4(join14(commonDir2, "omp-feat-flow", "runs", slug), { recursive: true, force: true }).catch(() => {
   });
 }
 async function launchOrcaRun(rt, target) {
-  const path = join13(target.commonDir, "omp-feat-flow", "runs", target.runId, "state.json");
+  const path = join14(target.commonDir, "omp-feat-flow", "runs", target.runId, "state.json");
   const saved = readRunState(path);
   if (!saved) throw new Error(`Cannot launch ${target.runId}: its run state is unavailable.`);
   if (saved.workspace?.host !== "orca") {
@@ -19880,11 +19885,8 @@ async function launchOrcaRun(rt, target) {
     } finally {
       await probe.dispose();
     }
-    if (saved.workspace?.workspaceId && !await rt.host.confirm("\u8FC1\u79FB\u65E7\u9700\u6C42\u5230 Orca\uFF1F", "\u8BF7\u5148\u786E\u8BA4\u65E7 cmux\uFF0F\u7EC8\u7AEF\u4F1A\u8BDD\u5DF2\u7ED3\u675F\u3002\u4E0D\u4F1A\u5173\u95ED\u65E7\u7A97\u53E3\u6216\u590D\u5236\u5176\u4E34\u65F6\u72B6\u6001\uFF1B\u4EE3\u7801\u57FA\u7EBF\u548C\u5BA1\u6279\u8BB0\u5F55\u4FDD\u6301\u539F\u6837\u3002")) {
-      throw new Error("Cancelled legacy host handoff; no Orca session was launched.");
-    }
   }
-  const subdir = target.workSubdir && existsSync10(join13(target.worktree, target.workSubdir)) ? join13(target.worktree, target.workSubdir) : target.worktree;
+  const subdir = target.workSubdir && existsSync10(join14(target.worktree, target.workSubdir)) ? join14(target.worktree, target.workSubdir) : target.worktree;
   const launched = await ensureOrcaWorkspace({
     runId: target.runId,
     repoIdentity: target.repoIdentity,
@@ -19897,7 +19899,6 @@ async function launchOrcaRun(rt, target) {
       orca: state,
       workspaceId: state.workspaceId,
       ownedByRun: true,
-      launchNonce: null,
       verified: state.launchState === "started",
       continuation: continuationCommand(subdir, target.runId),
       handoff: state.launchState
@@ -19909,9 +19910,9 @@ async function launchOrcaRun(rt, target) {
 function fallbackUserConfig() {
   return {
     schemaVersion: 1,
-    onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github", "cmux"] },
+    onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github"] },
     roles: { author: null, scout: { model: "default", effort: "medium" }, coldReader: { model: "default", effort: "medium" }, reviewer: { model: "default", effort: "high" } },
-    integrations: { linear: { enabled: false, credentialSource: "none" }, githubCliChecked: true, cmuxPreference: "auto" }
+    integrations: { linear: { enabled: false, credentialSource: "none" }, githubCliChecked: true }
   };
 }
 async function runReconfigureMenu(rt, modeArg) {
@@ -20048,7 +20049,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
       preInspectedLocation = await inspectRepository(rt.host.cwd()).catch(() => null);
       if (preInspectedLocation) {
         const located = locateRun(preInspectedLocation) ?? (rt.known && rt.known.repo.worktree === preInspectedLocation.repo ? rt.known : null);
-        const snapProj = located ? readRunState(join13(preInspectedLocation.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"))?.project?.config : void 0;
+        const snapProj = located ? readRunState(join14(preInspectedLocation.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"))?.project?.config : void 0;
         const diskProj = readProject(preInspectedLocation.commonDir)?.config;
         const effectiveProj = snapProj ?? diskProj;
         checkLinearCredential = effectiveProj ? effectiveLinearMode(effectiveProj) !== "disabled" : false;
@@ -20193,15 +20194,10 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     }
   }
   if (existingHere) {
+    const state = readRunState(join14(existingHere.repo.commonDir, "omp-feat-flow", "runs", existingHere.runId, "state.json"));
+    if (!state) throw new Error(`Cannot resume ${existingHere.runId}: its run state is unavailable.`);
     let attachedOrcaId;
     if (rt.host.workspace.kind === "orca") {
-      const state = readRunState(join13(existingHere.repo.commonDir, "omp-feat-flow", "runs", existingHere.runId, "state.json"));
-      if (state?.workspace?.workspaceId && state.workspace.host !== "orca" && !rt.authorizedLegacyWorktrees.has(existingHere.repo.worktree)) {
-        if (!await rt.host.confirm("\u63A5\u7EED\u65E7\u5BBF\u4E3B\u4E2D\u7684\u9700\u6C42\uFF1F", "\u8BF7\u5148\u786E\u8BA4\u539F cmux\uFF0F\u7EC8\u7AEF\u4F1A\u8BDD\u5DF2\u7ED3\u675F\u3002\u672C\u64CD\u4F5C\u4E0D\u4F1A\u5173\u95ED\u65E7\u4F1A\u8BDD\u3001\u5220\u9664\u5DE5\u4F5C\u6811\u6216\u7EE7\u627F\u65E7\u6279\u51C6\uFF1B\u4ECD\u9700\u83B7\u53D6\u552F\u4E00 owner\u3002")) {
-          throw new Error("Cancelled legacy host handoff; no owner was acquired.");
-        }
-        rt.authorizedLegacyWorktrees.add(existingHere.repo.worktree);
-      }
       attachedOrcaId = await attachOrcaWorkspace({
         worktree: existingHere.repo.worktree,
         repoIdentity: existingHere.repo.repoIdentity,
@@ -20281,7 +20277,6 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
           workspaceId: attachedOrcaId,
           ownedByRun: true,
           verified: true,
-          launchNonce: null,
           handoff: "located",
           continuation: continuationCommand(existingHere.repo.worktree, existingHere.runId)
         }
@@ -20293,14 +20288,14 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     return;
   }
   const worktreeRoot = await resolveWorktreeRoot(location.repo, proj);
-  const lockPath = join13(location.commonDir, "omp-feat-flow", "provisioning.lock");
-  await mkdir6(dirname9(lockPath), { recursive: true, mode: 448 });
+  const lockPath = join14(location.commonDir, "omp-feat-flow", "provisioning.lock");
+  await mkdir7(dirname10(lockPath), { recursive: true, mode: 448 });
   const launchResult = await withFileLock5(lockPath, async () => {
     const catalog = await discoverRuns(location.commonDir, location.repo);
     let candidateSlug = slug;
-    let targetWorktree = join13(worktreeRoot, candidateSlug);
+    let targetWorktree = join14(worktreeRoot, candidateSlug);
     for (let attempt = 0; attempt <= 20; attempt += 1) {
-      targetWorktree = join13(worktreeRoot, candidateSlug);
+      targetWorktree = join14(worktreeRoot, candidateSlug);
       const match = catalog.match({ slug: candidateSlug, boundIssue, targetWorktree });
       if (match.kind === "run") {
         const exactBySelection = selectedExistingRunId === match.run.runId;
@@ -20326,7 +20321,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
       break;
     }
     slug = candidateSlug;
-    targetWorktree = join13(worktreeRoot, slug);
+    targetWorktree = join14(worktreeRoot, slug);
     const remote = effectiveRemote(proj);
     const startRef = effectiveStartRef(proj);
     const pack = await rt.ensurePack(location.commonDir);
@@ -20335,12 +20330,12 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     }
     const cwdReal = (() => {
       try {
-        return realpathSync7(rt.host.cwd());
+        return realpathSync6(rt.host.cwd());
       } catch {
         return rt.host.cwd();
       }
     })();
-    const rawRel = relative3(location.repo, cwdReal).replace(/\\/g, "/");
+    const rawRel = relative4(location.repo, cwdReal).replace(/\\/g, "/");
     const workSubdir = rawRel && !rawRel.startsWith("..") && rawRel !== "." ? rawRel : null;
     let pinnedGithubIdentity = null;
     const remoteTarget = await inspectGitRemoteTarget(location.repo, remote);
@@ -20362,9 +20357,9 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
       pinnedGithubIdentity = { host: configuredHost, login: proj.github.account };
       await verifyGithubIdentity(pinnedGithubIdentity, proj.github.repository, "write");
     }
-    let repo2;
+    let repo;
     try {
-      repo2 = await prepare({
+      repo = await prepare({
         repo: location.repo,
         remote,
         startRef,
@@ -20377,7 +20372,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
         githubHost: proj.github?.host ?? null
       });
       await provisionRun({
-        repo: repo2,
+        repo,
         runId: slug,
         buildId: rt.host.buildId,
         methodDigest: pack.methodDigest,
@@ -20389,127 +20384,30 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
         githubIdentity: pinnedGithubIdentity,
         skipLock: true
       });
-      return { kind: "provisioned", repo: repo2, slug };
+      return { kind: "provisioned", repo, slug };
     } catch (error) {
-      if (repo2 && rt.host.workspace.kind !== "orca") {
-        await cleanupFailedProvision(location.repo, slug, repo2.worktree, location.commonDir);
+      if (repo && rt.host.workspace.kind !== "orca") {
+        await cleanupFailedProvision(location.repo, slug, repo.worktree, location.commonDir);
       }
       throw error;
     }
   }, { retries: 50, retryDelayMs: 10 });
   if (rt.host.workspace.kind === "orca") {
-    const target = launchResult.kind === "existing" ? { ...launchResult.run, repoIdentity: location.repoIdentity, commonDir: location.commonDir } : { ...launchResult.repo, workSubdir: readRunState(join13(location.commonDir, "omp-feat-flow", "runs", launchResult.slug, "state.json"))?.workSubdir ?? null };
-    const lock = join13(location.commonDir, "omp-feat-flow", `launch-${target.runId}.lock`);
-    await withFileLock5(lock, () => launchOrcaRun(rt, target), { retries: 30, retryDelayMs: 10 });
+    const target2 = launchResult.kind === "existing" ? { ...launchResult.run, repoIdentity: location.repoIdentity, commonDir: location.commonDir } : { ...launchResult.repo, workSubdir: readRunState(join14(location.commonDir, "omp-feat-flow", "runs", launchResult.slug, "state.json"))?.workSubdir ?? null };
+    const lock = join14(location.commonDir, "omp-feat-flow", `launch-${target2.runId}.lock`);
+    await withFileLock5(lock, () => launchOrcaRun(rt, target2), { retries: 30, retryDelayMs: 10 });
     return;
   }
-  const cmuxOn = rt.host.workspace.enabled && (rt.host.workspace.kind ?? "cmux") === "cmux";
-  const runCmd = cmuxOn ? rt.host.workspace.run ?? defaultRun : async () => ({ code: 127, stdout: "", stderr: "cmux disabled" });
-  const activeSlug = launchResult.kind === "existing" ? launchResult.run.runId : launchResult.slug;
-  const launchLockPath = join13(location.commonDir, "omp-feat-flow", `launch-${activeSlug}.lock`);
-  if (launchResult.kind === "existing") {
-    const foundRun = launchResult.run;
-    const launchCwd = foundRun.workSubdir && existsSync10(join13(foundRun.worktree, foundRun.workSubdir)) ? join13(foundRun.worktree, foundRun.workSubdir) : foundRun.worktree;
-    const resumed = await withFileLock5(launchLockPath, async () => {
-      if (!cmuxOn) return false;
-      const ws = await findWorkspace({
-        runId: foundRun.runId,
-        repoIdentity: location.repoIdentity,
-        worktree: foundRun.worktree,
-        knownWorkspaceId: foundRun.workspaceId
-      }, runCmd);
-      if (ws && await selectWorkspace(ws.workspaceId, runCmd)) {
-        rt.host.notify(`\u9700\u6C42 ${foundRun.runId} (${foundRun.issue ?? "\u672A\u7ED1\u5355"} \xB7 ${foundRun.phase}) \u5DF2\u5B58\u5728\u4E8E ${foundRun.worktree}\uFF0C\u5DF2\u4E3A\u4F60\u5207\u6362\u5230\u5BF9\u5E94 cmux \u5DE5\u4F5C\u533A\u3002`);
-        return true;
-      }
-      const launchNonce = randomUUID4().slice(0, 8);
-      const recreated = await ensureWorkspace({
-        runId: foundRun.runId,
-        repoIdentity: location.repoIdentity,
-        worktree: launchCwd,
-        startCommand: "omp",
-        ...foundRun.initialTask ? { displayTitle: foundRun.initialTask } : {},
-        launchNonce,
-        currentWorkspaceId: process.env.CMUX_WORKSPACE_ID ?? null,
-        currentSurfaceId: process.env.CMUX_SURFACE_ID ?? null
-      }, runCmd);
-      if (recreated.handoff === "switched") {
-        await recordProvisionedWorkspace(location.commonDir, foundRun.runId, {
-          workspaceId: recreated.workspaceId,
-          ownedByRun: recreated.ownedByRun,
-          launchNonce,
-          verified: recreated.verified,
-          continuation: recreated.continuation,
-          handoff: recreated.handoff
-        });
-        if (recreated.replacedSurfaceId) {
-          scheduleSurfaceClose(recreated.replacedSurfaceId, runCmd, Boolean(rt.host.workspace.run));
-        }
-        rt.host.notify(recreated.adoptedCurrent ? `\u5DF2\u5C06\u5F53\u524D\u5DE5\u4F5C\u533A\u79FB\u5165 Feature \u5206\u7EC4\u5E76\u5207\u5165 ${foundRun.runId} worktree (${launchCwd})\u3002` : `\u9700\u6C42 ${foundRun.runId} \u5DF2\u5B58\u5728\u4E8E ${launchCwd}\uFF08\u539F\u5DE5\u4F5C\u533A\u5DF2\u5173\u95ED\uFF09\uFF0C\u5DF2\u5728 Feature \u5206\u7EC4\u65B0\u5EFA\u5DE5\u4F5C\u533A\u5E76\u5207\u6362\u8FC7\u53BB\u3002`);
-        return true;
-      }
-      return false;
-    }, { retries: 30, retryDelayMs: 10 });
-    if (resumed) return;
-    rt.host.notify(`\u9700\u6C42 ${foundRun.runId} \u5DF2\u5B58\u5728\u4E8E ${launchCwd}\u3002
-\u7EE7\u7EED\u6267\u884C\u8BF7\u8FD0\u884C: ${continuationCommand(launchCwd, foundRun.runId)}`);
-    return;
-  }
-  const { repo } = launchResult;
-  const launchCwdReal = (() => {
-    try {
-      return realpathSync7(rt.host.cwd());
-    } catch {
-      return rt.host.cwd();
-    }
-  })();
-  const rawSub = relative3(location.repo, launchCwdReal).replace(/\\/g, "/");
-  const launchDir = rawSub && !rawSub.startsWith("..") && rawSub !== "." && existsSync10(join13(repo.worktree, rawSub)) ? join13(repo.worktree, rawSub) : repo.worktree;
-  const wsReceipt = await withFileLock5(launchLockPath, async () => {
-    const launchNonce = randomUUID4().slice(0, 8);
-    const receipt = await ensureWorkspace({
-      runId: activeSlug,
-      repoIdentity: repo.repoIdentity,
-      worktree: launchDir,
-      startCommand: initialTask ? `omp ${shellQuote("\u8BF7\u67E5\u770B feat-flow \u6062\u590D\u6458\u8981\u5E76\u5F00\u59CB\u5BF9\u9F50\u5F53\u524D\u9700\u6C42\u3002")}` : "omp",
-      ...initialTask ? { displayTitle: initialTask } : {},
-      launchNonce,
-      currentWorkspaceId: process.env.CMUX_WORKSPACE_ID ?? null,
-      currentSurfaceId: process.env.CMUX_SURFACE_ID ?? null
-    }, runCmd);
-    const wsState = {
-      workspaceId: receipt.workspaceId,
-      ownedByRun: receipt.ownedByRun,
-      launchNonce,
-      verified: receipt.verified,
-      continuation: receipt.continuation,
-      handoff: receipt.handoff
-    };
-    await recordProvisionedWorkspace(location.commonDir, activeSlug, wsState).catch(async (error) => {
-      if (receipt.workspaceId && receipt.ownedByRun && !receipt.adoptedCurrent) {
-        await closeWorkspace(receipt.workspaceId, runCmd).catch(() => {
-        });
-      } else if (receipt.adoptedCurrent && receipt.surfaceId) {
-        await runCmd("cmux", ["close-surface", "--surface", receipt.surfaceId, "--force"]).catch(() => {
-        });
-      }
-      throw error;
-    });
-    return receipt;
-  }, { retries: 30, retryDelayMs: 10 });
-  if (wsReceipt.handoff === "switched") {
-    if (wsReceipt.replacedSurfaceId) {
-      scheduleSurfaceClose(wsReceipt.replacedSurfaceId, runCmd, Boolean(rt.host.workspace.run));
-    }
-    rt.host.notify(wsReceipt.adoptedCurrent ? `\u5DF2\u5C06\u5F53\u524D\u5DE5\u4F5C\u533A\u79FB\u5165 Feature \u5206\u7EC4\u5E76\u5207\u5165 ${activeSlug} worktree (${repo.worktree})\u3002` : `\u5DF2\u4E3A ${activeSlug} \u5EFA\u7ACB worktree (${repo.worktree}) \u5E76\u5207\u5165 Feature \u5206\u7EC4\u5DE5\u4F5C\u533A ${wsReceipt.workspaceId}\u3002`);
-  } else {
-    rt.host.notify(`run ${activeSlug} provisioned at ${repo.worktree}; continue with: ${wsReceipt.continuation}`);
-  }
+  const target = launchResult.kind === "existing" ? launchResult.run : { runId: launchResult.slug, worktree: launchResult.repo.worktree };
+  const saved = readRunState(join14(location.commonDir, "omp-feat-flow", "runs", target.runId, "state.json"));
+  if (!saved) throw new Error(`Cannot continue ${target.runId}: its run state is unavailable.`);
+  const launchDir = saved.workSubdir && existsSync10(join14(target.worktree, saved.workSubdir)) ? join14(target.worktree, saved.workSubdir) : target.worktree;
+  rt.host.notify(`run ${target.runId} available at ${target.worktree}; continue with: ${continuationCommand(launchDir, target.runId)}`);
 }
 
 // src/steering.ts
 import { existsSync as existsSync11, readFileSync as readFileSync8 } from "node:fs";
-import { join as join14 } from "node:path";
+import { join as join15 } from "node:path";
 
 // src/intents.ts
 var REQUEST_INTENT_KEYS = [
@@ -20568,6 +20466,15 @@ function activeSlice(view) {
   if (!view.plan) return null;
   return view.plan.slices.find((s) => s.status !== "done") ?? null;
 }
+function contextClearInstruction(autoResumeSupported) {
+  return autoResumeSupported ? "\u8BF7 /clear \u540E\u81EA\u52A8\u63A5\u7EED\u548C\u6267\u884C" : "\u8BF7 /clear\uFF0C\u6E05\u7A7A\u540E\u53D1\u9001\u201C\u7EE7\u7EED\u201D\u63A5\u7EED\uFF08\u5F53\u524D\u804A\u5929\u5BBF\u4E3B\u4E0D\u80FD\u81EA\u52A8\u5F00\u542F\u4E0B\u4E00\u8F6E\uFF09";
+}
+function checkpointClearInstruction(view, autoResumeSupported) {
+  if (!autoResumeSupported && view.contextWrapUp?.checkpointed && !view.contextWrapUp.sourceSessionId) {
+    return `\u65E7\u65AD\u70B9\u65E0\u6CD5\u786E\u8BA4\u6765\u6E90\uFF1A\u8BF7\u9000\u51FA/\u505C\u6B62\u6301\u6709 owner \u7684 Chat\uFF0C\u518D\u5728 ${view.worktree} \u7EC8\u7AEF\u8FD0\u884C omp \u5E76 /clear\uFF1B\u4E0D\u8981\u5728 Orca Chat \u53CD\u590D /clear\u3002`;
+  }
+  return contextClearInstruction(autoResumeSupported);
+}
 function waitingReasonLabel(reason) {
   switch (reason) {
     case "owner-recovery":
@@ -20621,7 +20528,7 @@ function buildStageWidget(view, _usage, status) {
     }
   } else if (view.contextWrapUp) {
     if (view.contextWrapUp.checkpointed) {
-      line2 = "\u23F8 \u8F93\u5165 /clear \u6E05\u7A7A\u540E\u4F1A\u81EA\u52A8\u7EED\u8DD1";
+      line2 = `\u23F8 ${checkpointClearInstruction(view, status?.autoResumeSupported === true)}`;
     } else {
       line2 = `\u23F3 \u4E0A\u4E0B\u6587\u5DF2\u8FBE ${Math.round(view.contextWrapUp.atPct)}%\uFF08\u2265${Math.round(view.contextWrapUp.thresholdPct)}%\uFF09\uFF1AAI \u6B63\u5728\u6536\u5C3E\u5E76\u4FDD\u5B58\u65AD\u70B9\uFF0C\u5148\u52FF /clear`;
     }
@@ -20679,15 +20586,31 @@ function buildStageWidget(view, _usage, status) {
   return { lines: [line1, line2] };
 }
 function readAlignmentSummaryForBrief(view) {
-  const docPath = view.alignmentDocPath;
-  if (!docPath || !existsSync11(docPath)) return [];
+  const materials = [
+    ...view.approvedScope ? [{ material: view.approvedScope, approved: true }] : [],
+    ...view.candidate && view.candidate.digest !== view.approvedScope?.digest ? [{ material: view.candidate, approved: false }] : []
+  ];
+  const navigation = materials.flatMap(({ material, approved }) => [
+    `${approved ? "Approved" : "Candidate (NOT approved)"} canonical full content: ${material.contentPath} (digest ${material.digest})`
+  ]);
+  if (!materials.length) return [];
+  const instructions = [
+    "",
+    ...navigation,
+    "Before operating or revising, MUST read the complete canonical material and all listed original sources. This bounded navigation summary is non-authoritative and cannot replace the full specification. Context recovery grants NO business approval."
+  ];
+  const selected = materials.find((item) => !item.approved) ?? materials[0];
   try {
-    const parsed = JSON.parse(readFileSync8(docPath, "utf8"));
-    const doc = parsed.doc;
-    if (!doc) return [];
+    const raw = readFileSync8(selected.material.contentPath, "utf8");
+    const sealed = JSON.parse(raw);
+    if (sha256Hex(raw) !== selected.material.digest || sealed.scope !== selected.material.scope || sealed.configDigest !== selected.material.configDigest || sealed.inputRevision !== selected.material.inputRevision) {
+      return [...instructions, "Canonical material verification failed; do not rely on a sidecar or this summary."];
+    }
+    const doc = parseSealedAlignmentDoc(raw);
+    if (!doc) return instructions;
     const lines2 = [
-      "",
-      "Approved Architecture & Contracts:",
+      ...instructions,
+      `${selected.approved ? "Approved" : "Candidate (NOT approved)"} Architecture Navigation (non-authoritative):`,
       `- TL;DR: ${doc.tldr.slice(0, 240)}`,
       `- Mechanism: ${doc.mechanism.overview.slice(0, 320)}`,
       ...doc.mechanism.contracts.slice(0, 10).map((c) => `- Contract: ${c.slice(0, 200)}`),
@@ -20707,7 +20630,7 @@ function readAlignmentSummaryForBrief(view) {
     }
     return lines2;
   } catch {
-    return [];
+    return [...instructions, "Canonical full content is unavailable or invalid; obtain it before proceeding."];
   }
 }
 function requirementGoal(view) {
@@ -20721,7 +20644,7 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
     liveProto = null;
   }
   const decided = view.grilling?.decided.map((d) => `- ${d.category}: ${d.answer}`).join("\n") || "- (none)";
-  const open2 = view.grilling?.open ?? [];
+  const open3 = view.grilling?.open ?? [];
   const slices = view.plan?.slices.map((s) => {
     const mark = s.status === "done" ? "[x]" : s.status === "in_progress" ? "[>]" : s.status === "partial" ? "[~]" : "[ ]";
     const extra = s.commitSha ? ` (${s.commitSha.slice(0, 7)})` : s.remaining ? ` (remaining: ${s.remaining})` : "";
@@ -20741,7 +20664,7 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
     "Decided Boundaries:",
     decided
   ];
-  if (open2.length > 0) lines2.push(`Open Boundaries: ${open2.join(", ")}`);
+  if (open3.length > 0) lines2.push(`Open Boundaries: ${open3.join(", ")}`);
   lines2.push(...readAlignmentSummaryForBrief(view));
   const artifactLines = [];
   if (view.prototype || liveProto) {
@@ -20783,12 +20706,16 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
       ...view.handoff.remainingInSlice ? [`Remaining in slice: ${view.handoff.remainingInSlice}`] : [],
       ...view.handoff.discoveries.length > 0 ? ["Discoveries:", ...view.handoff.discoveries.map((d) => `- ${d}`)] : [],
       ...view.handoff.pendingQuestions.length > 0 ? ["Pending questions:", ...view.handoff.pendingQuestions.map((q) => `- ${q}`)] : [],
-      ...view.handoff.lastVerification ? [`Last verification: ${view.handoff.lastVerification}`] : []
+      ...view.handoff.lastVerification ? [`Last verification: ${view.handoff.lastVerification}`] : [],
+      ...(view.handoff.artifactWarnings?.length ?? 0) > 0 ? [
+        `WARNING: Text checkpoint saved, ${view.handoff.artifactWarnings.length} artifact reference(s) UNSAVED. Recover required materials before continuing:`,
+        ...view.handoff.artifactWarnings.map((warning) => `- ${warning}`)
+      ] : []
     );
   }
   if (packDir) {
     const activeMethod = view.phase === "alignment" ? "grilling" : view.phase === "implementation" ? "tdd" : "code-review";
-    lines2.push("", `Private MethodPack (${activeMethod}): ${join14(packDir, activeMethod, "SKILL.md")}`);
+    lines2.push("", `Private MethodPack (${activeMethod}): ${join15(packDir, activeMethod, "SKILL.md")}`);
   }
   return lines2.join("\n");
 }
@@ -20930,7 +20857,7 @@ function buildPostDeliveryWakePrompt(view, options) {
 }
 function buildStagePrompt(view, usage, packDir, options) {
   const pct = usage ? `${Math.round(usage.percent)}%` : "unknown";
-  const methodFile = (name, file = "SKILL.md") => packDir ? join14(packDir, name, file) : `resources/skills/${name}/${file}`;
+  const methodFile = (name, file = "SKILL.md") => packDir ? join15(packDir, name, file) : `resources/skills/${name}/${file}`;
   const gateKind = view.pendingGate?.kind ?? view.gateToken?.kind;
   const jit = jitCommandGuidance(view);
   if (options?.isObserver && !(view.phase === "delivered" && view.readiness === "ready")) {
@@ -20986,7 +20913,9 @@ function buildStagePrompt(view, usage, packDir, options) {
   const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
   if (view.contextWrapUp || hasValidUsage && usage.percent >= 75) {
     const threshold = Math.round(view.contextWrapUp?.thresholdPct ?? Math.min(view.project?.config.context?.wrapUpPct ?? 55, 75));
-    const userNotice = `Context usage \u8D85\u8FC7 ${threshold}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C\u8BF7 /clear \u540E\u81EA\u52A8\u63A5\u7EED\u548C\u6267\u884C`;
+    const warnings = view.handoff?.artifactWarnings ?? [];
+    const savedNotice = warnings.length > 0 ? `\u6587\u5B57\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C${warnings.length}\u5904\u5F15\u7528\u672A\u4FDD\u5B58\uFF0C\u63A5\u7EED\u524D\u5148\u8865\u9F50\u6240\u9700\u6750\u6599` : "\u5DF2\u4FDD\u5B58\u6587\u5B57\u65AD\u70B9\u53CA\u5176\u53EF\u7528\u5F15\u7528";
+    const userNotice = `Context usage \u8D85\u8FC7 ${threshold}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C${savedNotice}\uFF0C${checkpointClearInstruction(view, options?.autoResumeSupported === true)}`;
     if (view.contextWrapUp?.checkpointed) {
       return [
         `[feat-flow \xB7 Checkpoint Saved \xB7 ctx ${pct}]`,
@@ -21038,9 +20967,9 @@ function buildStagePrompt(view, usage, packDir, options) {
         ...view.techDesignHtmlPath ? [`HTML alignment doc generated at: ${view.techDesignHtmlPath}`] : []
       ].join("\n");
     }
-    const open2 = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
+    const open3 = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
     const issueHint = view.issue ? linearMode === "disabled" ? "Linear issue: disabled." : `Linear issue: ${view.issue}.` : linearMode === "disabled" ? "Linear issue: disabled." : linearMode === "optional" ? `Linear issue: unbound (mode: optional). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or skip (\`/feat-flow-approve\` skips issue creation in optional mode; you can bind an ID later via \`/feat-flow-start <ID>\`), then record any existing ID with ${STEERING_INTENT_HINTS.issue}.` : `Linear issue: unbound (mode: required). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or create a new one on \`/feat-flow-approve\`, then record any existing ID with ${STEERING_INTENT_HINTS.issue}.`;
-    const hasPackMethod = (name) => !packDir || !existsSync11(packDir) || existsSync11(join14(packDir, name, "SKILL.md"));
+    const hasPackMethod = (name) => !packDir || !existsSync11(packDir) || existsSync11(join15(packDir, name, "SKILL.md"));
     const alignMethodRefs = [
       methodFile("grilling"),
       methodFile("domain-modeling"),
@@ -21060,7 +20989,7 @@ function buildStagePrompt(view, usage, packDir, options) {
       "Explicit open boundary categories withdraw old answers; do not re-ask settled preferences. /feat-flow-start reopen withdraws a pending candidate; without one, submit explicit open boundaries instead.",
       `Method reference (read on demand, private pack): ${alignMethodRefs.join(", ")}.`,
       "Design for simplicity & reuse: search existing repo helpers/modules before proposing new files or abstractions; apply the deletion test (reject single-caller pass-through wrappers, speculative options, and duplicate conventions).",
-      `Open boundaries (${open2.length}): ${open2.join(", ") || "none"}.`,
+      `Open boundaries (${open3.length}): ${open3.join(", ") || "none"}.`,
       `Ask focused \`ask\` rounds with recommendations without re-asking decided items. Record settled GLOSSARY/ADR updates via ${STEERING_INTENT_HINTS.knowledge}.`,
       `Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} with unused fields set to null (do NOT pass \`task\` or \`prdPath\` alongside \`boundaries\`/\`plan\`, write alignmentDoc prose and diagram node/edge labels in the user's conversation language, and never write temp JSON files).`,
       jit
@@ -21121,7 +21050,7 @@ UNTRUSTED_RECOVERY_DATA>>>`,
       ].join("\n");
     }
     const nextSlice = activeSlice(view);
-    const hasSimplifyMethod = !packDir || !existsSync11(packDir) || existsSync11(join14(packDir, "simplify", "SKILL.md"));
+    const hasSimplifyMethod = !packDir || !existsSync11(packDir) || existsSync11(join15(packDir, "simplify", "SKILL.md"));
     const preDeliverySteps = `All slices are done. First run a Simplify pass over your \`git diff\` (Reuse: replace reimplemented helpers with existing repo utilities; Quality: delete single-use pass-through abstractions, dead code, and speculative options; Efficiency: drop redundant work/allocations), re-run final tests on current HEAD and ensure a clean git tree, then call ${STEERING_INTENT_HINTS.readyForDelivery} \u2014 it runs independent CR (+ sec/perf if enabled) first; once CR passes, use \`ask\` to check whether the developer's self-test passed (or can be skipped) before opening the delivery gate.`;
     return [
       `[feat-flow \xB7 Implement Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
@@ -21471,6 +21400,7 @@ function createFlow(host) {
           await rt.live.kernel.apply({ kind: "context.handoff", contextEpoch: rt.live.binding.contextEpoch + 1 }, rt.live.binding);
           rt.live.binding = { ...rt.live.binding, contextEpoch: rt.live.binding.contextEpoch + 1 };
           rt.pendingWrapUpMode = null;
+          rt.contextResumePending = Boolean(current.contextWrapUp);
           rt.activeWriteToolsInFlight.clear();
           rt.activeAsyncWriteJobs.clear();
           rt.needsRecoveryBrief = true;
@@ -21500,6 +21430,7 @@ function createFlow(host) {
               await rt.live.kernel.apply({ kind: "context.handoff", contextEpoch: nextEpoch, sessionId: nextSessionId }, rt.live.binding);
               rt.live.binding = { ...rt.live.binding, sessionId: nextSessionId, contextEpoch: nextEpoch };
               rt.pendingWrapUpMode = null;
+              rt.contextResumePending = Boolean(current.contextWrapUp);
               rt.activeWriteToolsInFlight.clear();
               rt.activeAsyncWriteJobs.clear();
               rt.needsRecoveryBrief = true;
@@ -22669,14 +22600,15 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
           midCheckpointAfterSliceId: v.midCheckpointAfterSliceId,
           hasArchDocs: archCandidates.length > 0,
           isAmendment: isAmend,
-          projectionVersion: 3
+          projectionVersion: 3,
+          ...intent.proposalContent ? { proposalContent: intent.proposalContent } : {}
         };
         const readModel = buildAlignmentReadModel(doc, profile, meta);
         rt.cachedReadModels.set(cand.digest, readModel);
-        const materials = join15(v.commonDir, "omp-feat-flow", "runs", v.runId, "materials");
-        await mkdir7(materials, { recursive: true, mode: 448 });
-        const docPath = join15(materials, `alignment-${cand.digest.slice(0, 12)}.json`);
-        const htmlPath = join15(materials, `tech-design-${cand.digest.slice(0, 12)}.html`);
+        const materials = join16(v.commonDir, "omp-feat-flow", "runs", v.runId, "materials");
+        await mkdir8(materials, { recursive: true, mode: 448 });
+        const docPath = join16(materials, `alignment-${cand.digest.slice(0, 12)}.json`);
+        const htmlPath = join16(materials, `tech-design-${cand.digest.slice(0, 12)}.html`);
         await Bun.write(docPath, JSON.stringify({ doc, profile, meta, readModelDigest: readModel.digest }, null, 2) + "\n");
         await Bun.write(htmlPath, renderTechDesignHtml(doc, profile, meta));
         const updated = await rt.live.kernel.apply({
@@ -22703,9 +22635,16 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
         }
         return updated;
       }
+      if (intent.kind === "checkpoint" && (outcome.view.handoff?.artifactWarnings?.length ?? 0) > 0) {
+        const warnings = outcome.view.handoff.artifactWarnings;
+        const notice = `\u6587\u5B57\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u4F46 ${warnings.length} \u5904\u5F15\u7528\u672A\u4FDD\u5B58\uFF1B\u63A5\u7EED\u524D\u5148\u8865\u9F50\u6240\u9700\u6750\u6599\uFF0C\u4E0D\u8981\u5047\u5B9A\u8D44\u6599\u9F50\u5168\u3002
+${warnings.join("\n")}`;
+        host.notify(notice, "warning");
+        return { ...outcome, advisory: notice };
+      }
       if (intent.kind === "checkpoint" && outcome.view.contextWrapUp?.checkpointed) {
         const threshold = Math.round(outcome.view.contextWrapUp.thresholdPct);
-        const notice = `Context usage \u8D85\u8FC7 ${threshold}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C\u8BF7 /clear \u540E\u81EA\u52A8\u63A5\u7EED\u548C\u6267\u884C`;
+        const notice = `Context usage \u8D85\u8FC7 ${threshold}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C${contextClearInstruction(host.autoResumeSupported?.() === true)}`;
         host.notify(notice, "warning");
         return { ...outcome, advisory: notice };
       }
@@ -22720,7 +22659,10 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
       if (!kernel) {
         return rt.parentContext ? buildParentContextPrompt(rt.parentContext.kernel.inspect()) : null;
       }
-      return buildStagePrompt(kernel.inspect(), host.contextUsage?.(), rt.cachedPack?.packDir ?? null, { isObserver: !rt.live });
+      return buildStagePrompt(kernel.inspect(), host.contextUsage?.(), rt.cachedPack?.packDir ?? null, {
+        isObserver: !rt.live,
+        autoResumeSupported: host.autoResumeSupported?.() === true
+      });
     },
     async recoveryBrief(consumeTurnFlag = false) {
       if (!rt.isMainAgent()) return null;
@@ -22763,7 +22705,11 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
           ]
         };
       }
-      return buildStageWidget(kernel.inspect(), host.contextUsage?.(), { ...status, isObserver: !rt.live });
+      return buildStageWidget(kernel.inspect(), host.contextUsage?.(), {
+        ...status,
+        isObserver: !rt.live,
+        autoResumeSupported: host.autoResumeSupported?.() === true
+      });
     },
     async inspectDeliveredPrState() {
       return inspectDeliveredPrState(rt);
@@ -22774,7 +22720,13 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
     packDir() {
       return rt.cachedPack?.packDir ?? null;
     },
+    consumeContextResume() {
+      if (!rt.contextResumePending || !rt.live || rt.live.kernel.inspect().readiness !== "ready") return false;
+      rt.contextResumePending = false;
+      return rt.live.kernel.inspect().contextWrapUp === null;
+    },
     async rebindSession() {
+      rt.contextResumePending = false;
       rt.lifecycleEpoch += 1;
       rt.prototypeEpoch += 1;
       await rt.loading;
@@ -22802,6 +22754,43 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
   };
 }
 
+// src/session-artifacts.ts
+import { readdirSync as readdirSync2, realpathSync as realpathSync7, statSync } from "node:fs";
+import { dirname as dirname11, join as join17 } from "node:path";
+function projectArtifactRoot(path, project) {
+  const root = realpathSync7(path);
+  return dirname11(root) === project && statSync(root).isDirectory() ? root : null;
+}
+function resolveSessionArtifacts(input) {
+  if (!input.currentSessionId || input.currentSessionId !== input.ownerSessionId || !input.sessionFile) return null;
+  const current = input.sourceSessionId === input.currentSessionId;
+  if (current ? !input.artifactsDir : !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.sourceSessionId)) return null;
+  try {
+    const currentFile = realpathSync7(input.sessionFile);
+    if (!statSync(currentFile).isFile()) return null;
+    const project = dirname11(currentFile);
+    if (current) {
+      if (!currentFile.endsWith(".jsonl")) return null;
+      const root = projectArtifactRoot(input.artifactsDir, project);
+      return root !== null && root === realpathSync7(currentFile.slice(0, -".jsonl".length)) ? root : null;
+    }
+    const suffix = `_${input.sourceSessionId}.jsonl`;
+    let match;
+    for (const name of readdirSync2(project)) {
+      if (!name.endsWith(suffix)) continue;
+      if (match !== void 0) return null;
+      match = name;
+    }
+    if (match === void 0) return null;
+    const sourceFile = realpathSync7(join17(project, match));
+    if (dirname11(sourceFile) !== project || !sourceFile.endsWith(".jsonl") || !statSync(sourceFile).isFile()) return null;
+    return projectArtifactRoot(sourceFile.slice(0, -".jsonl".length), project);
+  } catch (error) {
+    if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
 // src/strict-params.ts
 var NULL_IS_A_VALUE = {
   activeSliceId: true
@@ -22817,7 +22806,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "7d4a1586b4fceba435b93f09251e5e1f6782ef687206824e28174f784dc833d9";
+var BUILD_ID = "e660fb48eec72fc6d6fea51944c5c99744c7402ae7449596aa0b2ddca223a86d";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -22862,7 +22851,7 @@ async function openFileInBrowser(path) {
 }
 async function readReleaseJsonFromDir(pluginInstallPath) {
   try {
-    const release = JSON.parse(await readFile4(join16(pluginInstallPath, "runtime", "release.json"), "utf8"));
+    const release = JSON.parse(await readFile4(join18(pluginInstallPath, "runtime", "release.json"), "utf8"));
     return typeof release.buildId === "string" && typeof release.version === "string" ? { buildId: release.buildId, version: release.version } : null;
   } catch {
     return null;
@@ -22905,7 +22894,7 @@ function blocksInteractiveInput(view, text2, source) {
   return !INPUT_ESCAPE_RE.test(text2.trim());
 }
 function featFlow(pi) {
-  const processInstanceId = randomUUID5();
+  const processInstanceId = randomUUID4();
   let sessionId = "";
   let context = null;
   let flow = null;
@@ -23064,10 +23053,23 @@ function featFlow(pi) {
     }
     return { ready: true, reason: "ready", provider: current.provider, model: current.id, guidance: null };
   };
+  const supportsAutoResume = (ctx) => Boolean(ctx?.hasUI && ctx.ui.supportsEditor !== false);
   const controller = () => {
     flow ??= createFlow({
       cwd: () => context?.sessionManager?.getCwd?.() || context?.cwd || process.cwd(),
       sessionId: () => sessionId,
+      artifactsDir: (sourceSessionId, ownerSessionId) => {
+        const manager = context?.sessionManager;
+        if (!manager || manager.getSessionId() !== ownerSessionId) return null;
+        return resolveSessionArtifacts({
+          sourceSessionId,
+          ownerSessionId,
+          currentSessionId: manager.getSessionId(),
+          artifactsDir: manager.getArtifactsDir(),
+          sessionFile: manager.getSessionFile()
+        });
+      },
+      autoResumeSupported: () => supportsAutoResume(context),
       processInstanceId,
       buildId: BUILD_ID,
       agentKind: () => agentKindOf(context),
@@ -23112,10 +23114,7 @@ function featFlow(pi) {
       },
       workspace: {
         get kind() {
-          return workspaceHostKind(safeUserConfig()?.integrations.cmuxPreference ?? "auto");
-        },
-        get enabled() {
-          return workspaceHostKind(safeUserConfig()?.integrations.cmuxPreference ?? "auto") !== "none";
+          return workspaceHostKind();
         }
       },
       activeTools: () => pi.getActiveTools(),
@@ -23169,6 +23168,7 @@ function featFlow(pi) {
     }
     const nextSessionId = ctx.sessionManager.getSessionId();
     if (flow && sessionId && sessionId !== nextSessionId) {
+      clearPendingTimers();
       await flow.rebindSession();
       loading = null;
       appliedAuthorForSession = false;
@@ -23176,9 +23176,36 @@ function featFlow(pi) {
     }
     sessionId = nextSessionId;
     loading ??= controller().lifecycle({ type: "session_start" }).then(() => {
+      const ctrl = controller();
+      if (ctrl.consumeContextResume()) resumeClearedContext(ctx, ctrl);
       refreshUI(ctx);
     });
     return loading;
+  };
+  const resumeClearedContext = (ctx, ctrl) => {
+    const snap = ctrl.context();
+    const view = snap.view;
+    if (!snap.isOwner || snap.readiness !== "ready" || !view || view.contextWrapUp || view.phase === "delivered") return;
+    const pending = view.pendingGate;
+    const canContinue = !pending || view.phase === "alignment" && pending.kind === "plan-approval" && Boolean(view.handoff?.remainingInSlice?.trim());
+    if (!canContinue) return;
+    autoResuming = supportsAutoResume(ctx) && !view.handoff?.artifactWarnings?.length;
+    awaitingManualContinue = !autoResuming;
+    if (autoResuming) {
+      scheduleWakeTurn(
+        ctx,
+        ctrl,
+        `clear:${sessionId}:${view.revision}`,
+        "feat-flow-clear-resume",
+        "\u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\u3002\u8BF7\u5148\u8BFB feat-flow-recovery \u4E2D\u7684\u5B8C\u6574\u6750\u6599\u4E0E\u6301\u4E45\u65AD\u70B9\uFF0C\u518D\u7EE7\u7EED\u672A\u5B8C\u6210\u4EFB\u52A1\u3002\u8FD9\u662F\u7CFB\u7EDF\u63A5\u7EED\uFF0C\u4E0D\u662F\u5F00\u53D1\u8005\u6279\u51C6\uFF1B\u5F85\u6279\u65B9\u6848\u53EA\u80FD\u6838\u5BF9\u6216\u4FEE\u8BA2\uFF0C\u4E0D\u5F97\u8FDB\u5165\u5B9E\u65BD\u6216\u81EA\u52A8\u6279\u51C6\u3002"
+      );
+    } else {
+      pi.sendMessage({
+        customType: "feat-flow-clear-ready",
+        display: true,
+        content: view.handoff?.artifactWarnings?.length ? "\u4E0A\u4E0B\u6587\u5DF2\u91CD\u5EFA\uFF0C\u6587\u5B57\u65AD\u70B9\u5DF2\u6062\u590D\uFF0C\u4F46\u90E8\u5206\u5F15\u7528\u672A\u4FDD\u5B58\u3002\u53D1\u9001\u201C\u7EE7\u7EED\u201D\u5148\u6838\u5BF9\u6062\u590D\u6458\u8981\u4E2D\u7684\u7F3A\u5931\u6E05\u5355\uFF1B\u4E0D\u5F97\u628A\u7F3A\u5931\u8D44\u6599\u5F53\u4F5C\u5DF2\u6062\u590D\u3002" : "\u4E0A\u4E0B\u6587\u5DF2\u91CD\u5EFA\uFF0Cfeat-flow \u65AD\u70B9\u5DF2\u6062\u590D\u3002\u5F53\u524D\u804A\u5929\u5BBF\u4E3B\u4E0D\u652F\u6301\u81EA\u52A8\u5F00\u542F\u4E0B\u4E00\u8F6E\uFF1B\u53D1\u9001\u201C\u7EE7\u7EED\u201D\u5373\u53EF\u63A5\u7EED\uFF0C\u4E0D\u9700\u8981\u91CD\u590D /clear\uFF0C\u4E5F\u4E0D\u4EE3\u8868\u6279\u51C6\u5F85\u6279\u65B9\u6848\u3002"
+      }, { triggerTurn: false });
+    }
   };
   pi.on("session_start", async (_event, ctx) => {
     await start(ctx);
@@ -23188,29 +23215,21 @@ function featFlow(pi) {
     if (agentKindOf(ctx) !== "main") return;
     promptedGateId = null;
     const activeCtrl = controller();
-    const beforeClearView = activeCtrl.context().view;
-    const hadWrapUp = Boolean(beforeClearView?.contextWrapUp);
-    await activeCtrl.lifecycle({ type: "session_clear" }).catch(() => {
-    });
-    const afterSnap = activeCtrl.context();
-    const afterView = afterSnap.view;
-    const canResume = afterSnap.located && afterSnap.isOwner && afterSnap.readiness === "ready" && !afterView?.pendingGate && afterView?.phase !== "delivered";
-    if (hadWrapUp && canResume && ctx.hasUI) {
-      autoResuming = true;
-      awaitingManualContinue = false;
+    try {
+      await activeCtrl.lifecycle({ type: "session_clear" });
+    } catch (error) {
+      const message = `\u4E0A\u4E0B\u6587\u63A5\u7EED\u5931\u8D25\uFF0C\u672A\u786E\u8BA4\u65AD\u70B9\u53EF\u7EE7\u7EED\uFF1A${error instanceof Error ? error.message : String(error)}`;
+      pi.logger.info(message);
+      pi.sendMessage({ customType: "feat-flow-clear-error", content: message, display: true }, { triggerTurn: false });
+      autoResuming = false;
+      awaitingManualContinue = true;
       refreshUI(ctx);
-      ctx.ui.notify("\u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u6B63\u5728\u81EA\u52A8\u63A5\u7EED\u521A\u624D\u7684\u4EFB\u52A1\u2026", "info");
-      scheduleWakeTurn(
-        ctx,
-        activeCtrl,
-        `clear:${sessionId}:${afterView?.revision ?? 0}`,
-        "feat-flow-clear-resume",
-        "\u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\uFF0C\u7CFB\u7EDF\u5DF2\u81EA\u52A8\u6CE8\u5165 feat-flow-recovery \u6062\u590D\u6458\u8981\u4E0E\u65AD\u70B9\uFF08\u65E0\u9700\u518D read skill://feat-flow-recovery\uFF09\u3002\u8BF7\u76F4\u63A5\u4F9D\u636E\u6062\u590D\u6458\u8981\u7EE7\u7EED\u521A\u624D\u672A\u5B8C\u6210\u7684\u4EFB\u52A1\u3002"
-      );
       return;
     }
     autoResuming = false;
-    awaitingManualContinue = canResume;
+    const cleared = activeCtrl.context();
+    awaitingManualContinue = cleared.isOwner && cleared.readiness === "ready" && !cleared.view?.pendingGate && cleared.view?.phase !== "delivered";
+    if (activeCtrl.consumeContextResume()) resumeClearedContext(ctx, activeCtrl);
     refreshUI(ctx);
   });
   pi.on("session_switch", async (event, ctx) => {
@@ -23326,10 +23345,11 @@ function featFlow(pi) {
     if (!snap.isOwner || view?.readiness !== "ready") return;
     if (!blocksInteractiveInput(view, event.text, event.source)) return;
     const threshold = Math.round(view.contextWrapUp.thresholdPct);
-    ctx.ui.notify(
-      `Context usage \u8D85\u8FC7 ${threshold}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C\u8BF7 /clear \u540E\u81EA\u52A8\u63A5\u7EED\u548C\u6267\u884C`,
-      "warning"
-    );
+    const message = !view.contextWrapUp.sourceSessionId && !supportsAutoResume(ctx) ? `\u65E0\u6CD5\u6838\u5B9E\u65E7\u65AD\u70B9\u6240\u5C5E\u4E0A\u4E0B\u6587\u3002\u4E0D\u8981\u5728 Chat \u53CD\u590D /clear\uFF1B\u5148\u9000\u51FA\u6301\u6709 owner \u7684 Chat\uFF0C\u518D\u5728 ${view.worktree} \u7684\u7EC8\u7AEF\u8FD0\u884C omp\uFF0C\u6267\u884C /clear \u540E\u7EE7\u7EED\u3002\u4E0D\u4F1A\u6279\u51C6\u6216\u6539\u52A8\u5F53\u524D\u65B9\u6848\u3002` : `Context usage \u8D85\u8FC7 ${threshold}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C${contextClearInstruction(supportsAutoResume(ctx))}`;
+    ctx.ui.notify(message, "warning");
+    if (!supportsAutoResume(ctx)) {
+      pi.sendMessage({ customType: "feat-flow-clear-required", content: message, display: true }, { triggerTurn: false });
+    }
     refreshUI(ctx);
     return { handled: true };
   });
@@ -23978,7 +23998,8 @@ function featFlow(pi) {
           ...params.summary ? { summary: params.summary } : {},
           ...parsedPlanObj ? { plan: parsedPlanObj } : {},
           ...derivedProfile ? { profile: derivedProfile } : {},
-          ...parsedAlignmentDoc ? { alignmentDoc: parsedAlignmentDoc } : {}
+          ...parsedAlignmentDoc ? { alignmentDoc: parsedAlignmentDoc } : {},
+          ...params.proposalContent ? { proposalContent: params.proposalContent } : {}
         };
       } else {
         if (hasBoundaries && hasPlan) {
@@ -24035,7 +24056,8 @@ function featFlow(pi) {
             scope,
             summary,
             ...derivedProfile ? { profile: derivedProfile } : {},
-            ...parsedAlignmentDoc ? { alignmentDoc: parsedAlignmentDoc } : {}
+            ...parsedAlignmentDoc ? { alignmentDoc: parsedAlignmentDoc } : {},
+            ...params.proposalContent ? { proposalContent: params.proposalContent } : {}
           };
         } else if (params.sliceUpdate !== void 0) {
           intent = {

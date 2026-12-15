@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
-import { writeFile } from "node:fs/promises";
+import { realpath, writeFile } from "node:fs/promises";
 import { createFlow, effectOf, recoveryReceipt, type FlowController } from "../../src/flow";
 import type { DeliveryPorts, PullRequestHandle } from "../../src/delivery";
 import { inspectRepository, prepare } from "../../src/git";
-import { openRun, RunKernel, saveProject, type ProjectConfigV2 } from "../../src/run";
+import { openRun, readRunState, RunKernel, saveProject, type ProjectConfigV2 } from "../../src/run";
+import { continuationCommand } from "../../src/workspace";
 import { git, gitFixture, type GitFixture } from "../support/git-fixture";
 
 const fixtures: GitFixture[] = [];
@@ -33,7 +34,7 @@ function host(cwd: string) {
 		notify: (_text: string) => {},
 		modelStatus: async () => ({ ready: true, reason: "ready" as const, provider: "fixture", model: "fixture", guidance: null }),
 		confirm: async () => false,
-		workspace: { enabled: false },
+		workspace: { kind: "none" as const },
 		installedRelease: async () => null,
 		activeTools: () => [],
 		helperSdk: () => { throw new Error("no helper sdk in this fixture"); },
@@ -133,21 +134,31 @@ test("resuming a bound run re-grants ownership only on an explicit native answer
 	expect(resumed.beforeTool({ toolCallId: "w", toolName: "write" }).allow).toBe(true);
 });
 
-test("start creates the isolated worktree and its ready run once", async () => {
+test("plain start provisions an ownerless run once and restores ownership only inside its worktree", async () => {
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
 	await git(fixture.seed, ["push", "origin", "main:staging"]);
 	await git(fixture.source, ["fetch", "origin"]);
 	await withDefaults(fixture);
-	const launcher = createFlow(host(fixture.source));
+	const notices: string[] = [];
+	const launcher = createFlow({ ...host(fixture.source), notify: text => { notices.push(text); } });
 	flows.push(launcher);
 	await launcher.lifecycle({ type: "session_start" });
 	await launcher.command("start", "desk-demo");
 	expect(launcher.context().located).toBe(false);
 	const wt = join(fixture.source, "..", "source-worktrees", "desk-demo");
+	const location = await inspectRepository(fixture.source);
+	const statePath = join(location.commonDir, "omp-feat-flow", "runs", "desk-demo", "state.json");
+	expect(readRunState(statePath)).toMatchObject({ owner: null, workspace: null });
+	expect(notices.at(-1)).toContain(continuationCommand(await realpath(wt), "desk-demo"));
+	const beforeReselect = await Bun.file(statePath).text();
+	await launcher.command("start", "desk-demo");
+	expect(launcher.context().isOwner).toBe(false);
+	expect(notices.at(-1)).toContain(continuationCommand(await realpath(wt), "desk-demo"));
+	expect(await Bun.file(statePath).text()).toBe(beforeReselect);
 	const flow = createFlow(host(wt));
 	flows.push(flow);
-	await flow.lifecycle({ type: "session_start" });
+	await flow.command("start", "");
 	const view = flow.context();
 	expect(view).toMatchObject({ located: true, runId: "desk-demo", phase: "alignment", readiness: "ready", ownerStatus: "self" });
 	expect(flow.beforeTool({ toolCallId: "t1", toolName: "bash" })).toMatchObject({ allow: false, reason: "scope-not-approved" });
@@ -162,7 +173,7 @@ test("start creates the isolated worktree and its ready run once", async () => {
 	await expect(flow.command("approve", "")).rejects.toBeInstanceOf(Error);
 });
 
-test("finish refuses to clean up before the delivery stage and never closes by name", async () => {
+test("finish refuses cleanup before delivery without touching any host session", async () => {
 	const fixture = await gitFixture();
 	fixtures.push(fixture);
 	await git(fixture.seed, ["push", "origin", "main:staging"]);
@@ -171,23 +182,21 @@ test("finish refuses to clean up before the delivery stage and never closes by n
 	const calls: string[][] = [];
 	const runner = async (command: string, args: string[]) => {
 		calls.push([command, ...args]);
-		const joined = args.join(" ");
-		if (joined.includes("workspace list")) return { code: 0, stdout: '{"workspaces":[]}', stderr: "" };
-		if (joined.includes("workspace create")) return { code: 1, stdout: "", stderr: "no cmux" };
-		return { code: 0, stdout: "OK", stderr: "" };
+		throw new Error("Plain mode must not operate a managed session.");
 	};
-	const launcher = createFlow({ ...host(fixture.source), workspace: { enabled: true, run: runner } });
+	const launcher = createFlow({ ...host(fixture.source), workspace: { kind: "none", run: runner } });
 	flows.push(launcher);
 	await launcher.lifecycle({ type: "session_start" });
 	await launcher.command("start", "desk-finish");
-	expect(calls.some(call => call.includes("workspace") && call.includes("create"))).toBe(true);
+	expect(calls).toEqual([]);
 	const wt = join(fixture.source, "..", "source-worktrees", "desk-finish");
-	const flow = createFlow({ ...host(wt), workspace: { enabled: true, run: runner } });
+	const flow = createFlow({ ...host(wt), workspace: { kind: "none", run: runner } });
 	flows.push(flow);
 	await flow.lifecycle({ type: "session_start" });
 	// Cleanup follows delivery: an unapproved run is refused before any workspace is touched.
 	await expect(flow.command("finish", "")).rejects.toThrow(/approved scope/);
-	expect(calls.some(call => call.includes("close"))).toBe(false);
+	await expect(flow.command("finish", "close")).rejects.toThrow(/deliver first/);
+	expect(calls).toEqual([]);
 });
 
 test("clearing the session preserves unapproved read-only state without punitive lockout", async () => {
@@ -196,12 +205,12 @@ test("clearing the session preserves unapproved read-only state without punitive
 	await git(fixture.seed, ["push", "origin", "main:staging"]);
 	await git(fixture.source, ["fetch", "origin"]);
 	await withDefaults(fixture);
-	const launcher = createFlow({ ...host(fixture.source), workspace: { enabled: false } });
+	const launcher = createFlow(host(fixture.source));
 	flows.push(launcher);
 	await launcher.lifecycle({ type: "session_start" });
 	await launcher.command("start", "desk-clear");
 	const wt = join(fixture.source, "..", "source-worktrees", "desk-clear");
-	const flow = createFlow({ ...host(wt), workspace: { enabled: false } });
+	const flow = createFlow(host(wt));
 	flows.push(flow);
 	await flow.lifecycle({ type: "session_start" });
 	// Reads stay allowed; a write needs an approved, owned run.
