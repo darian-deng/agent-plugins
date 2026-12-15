@@ -10,7 +10,7 @@ import {
 	sha256Hex,
 	type UserConfigV1,
 } from "./config";
-import { defaultUiFromHost, effectiveLinearMode, ensureGithubIdentity, type FlowRuntime } from "./flow-context";
+import { defaultUiFromHost, effectiveLinearMode, ensureGithubIdentity, resolveContainedWorktreePath, type FlowRuntime } from "./flow-context";
 import { discoverRuns, inspectRepository, prepare, type PreparedWorktree, type RepositoryLocation } from "./git";
 import { inspectGitRemoteTarget, resolveGhHost, runGitCommand, verifyGithubIdentity, type GithubIdentity } from "./github-auth";
 import { linearClient, resolveLinearKey } from "./linear";
@@ -18,7 +18,9 @@ import { verifyBundledMethods } from "./methods";
 import { ensureProjectOnboarding, ensureUserOnboarding } from "./onboarding";
 import { requirePreparedProject } from "./preparation";
 import { inspectPrototype } from "./prototype";
-import { assertOrcaOwnerAvailable, attachOrcaWorkspace, ensureOrcaWorkspace } from "./workspace-orca";
+import { assertOrcaOwnerAvailable, attachOrcaWorkspace, ensureOrcaWorkspace, type OrcaWorkspaceState } from "./workspace-orca";
+import { hasOrcaProvisioning, prepareOrcaWorktree } from "./orca-provision";
+import type { OrcaTarget } from "./orca-client";
 import { locateRun, openRun, provisionRun, readRunState, recordProvisionedWorkspace, type HostBinding } from "./run";
 import { continuationCommand, defaultRun } from "./workspace";
 
@@ -141,6 +143,18 @@ async function launchOrcaRun(
 	const path = join(target.commonDir, "omp-feat-flow", "runs", target.runId, "state.json");
 	const saved = readRunState(path);
 	if (!saved) throw new Error(`Cannot launch ${target.runId}: its run state is unavailable.`);
+	const actualLocation = await inspectRepository(target.worktree);
+	if (!locateRun(actualLocation)) {
+		if (!hasOrcaProvisioning(target.commonDir, target.runId)) throw new Error("Run locator is missing; no Orca owner was launched.");
+		await provisionRun({
+			repo: { runId: target.runId, repo: actualLocation.repo, repoIdentity: actualLocation.repoIdentity, commonDir: actualLocation.commonDir,
+				worktree: actualLocation.repo, worktreeGitDir: actualLocation.worktreeGitDir, branch: saved.branch,
+				remote: saved.git.remote, prBase: saved.git.prBase, privateStartRef: saved.git.privateStartRef,
+				startSha: saved.startSha, currentIntegrationSha: saved.currentIntegrationSha },
+			runId: target.runId, buildId: rt.host.buildId, skipLock: true,
+		});
+		if (!locateRun(actualLocation)) throw new Error("Run locator is incomplete; no Orca owner was launched.");
+	}
 	if (saved.workspace?.host !== "orca") {
 		const located = locateRun(await inspectRepository(target.worktree));
 		if (!located) throw new Error("Cannot verify the saved run locator; no new session was launched.");
@@ -155,7 +169,8 @@ async function launchOrcaRun(
 		}
 	}
 	const subdir = target.workSubdir && existsSync(join(target.worktree, target.workSubdir))
-		? join(target.worktree, target.workSubdir) : target.worktree;
+		? resolveContainedWorktreePath(target.worktree, join(target.worktree, target.workSubdir)) : target.worktree;
+	if (!subdir) throw new Error("Saved working directory escapes this run worktree; no owner was launched.");
 	const launched = await ensureOrcaWorkspace({
 		runId: target.runId,
 		repoIdentity: target.repoIdentity,
@@ -168,9 +183,13 @@ async function launchOrcaRun(
 			ownedByRun: true, verified: state.launchState === "started",
 			continuation: continuationCommand(subdir, target.runId), handoff: state.launchState,
 		}),
-		prompt: `请恢复 feat-flow run ${target.runId}，读取恢复摘要并继续；不要新建 run 或嵌套工作树。`,
+		prompt: `请恢复 feat-flow run ${target.runId}，读取恢复摘要并继续；不要新建 run 或嵌套工作树。工作目录：${JSON.stringify(subdir)}（宿主可能从工作树根启动；先核对并使用此目录，不视为实施或外部副作用批准）。`,
+		wakePath: join(target.commonDir, "omp-feat-flow", "runs", target.runId, "orca-wake.json"),
+		wakeKey: sha256Hex(JSON.stringify([saved.owner?.sessionId, saved.owner?.contextEpoch, saved.handoff?.updatedAtRevision, saved.candidate?.digest, saved.phase])),
 	}, rt.host.workspace.run ?? defaultRun);
-	rt.host.notify(`已记录／定位 Orca 会话：${target.runId} (${launched.workspaceId})。这不代表任务正在执行；请在原会话继续，未切换当前视图。`);
+	(rt.host.reportOrca ?? rt.host.notify)(launched.wakeRequestId
+		? `Orca 已受理原会话恢复请求 ${launched.wakeRequestId}：${target.runId}。受理不代表执行完成，未切换当前视图。`
+		: `已记录／定位 Orca 会话：${target.runId} (${launched.workspaceId})。若原会话正在工作或等待确认，不发送新轮；终端会话请在原终端继续。未切换当前视图。`);
 }
 
 function fallbackUserConfig(): UserConfigV1 {
@@ -473,15 +492,17 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 	if (existingHere) {
 		const state = readRunState(join(existingHere.repo.commonDir, "omp-feat-flow", "runs", existingHere.runId, "state.json"));
 		if (!state) throw new Error(`Cannot resume ${existingHere.runId}: its run state is unavailable.`);
-		let attachedOrcaId: string | undefined;
+		let attachedOrca: OrcaTarget | undefined;
 		if (rt.host.workspace.kind === "orca") {
-			attachedOrcaId = await attachOrcaWorkspace({
+			attachedOrca = await attachOrcaWorkspace({
 				worktree: existingHere.repo.worktree,
 				repoIdentity: existingHere.repo.repoIdentity,
+				address: state.workspace?.orca.address,
 				confirm: (title, message) => rt.host.confirm(title, message),
 			}, rt.host.workspace.run ?? defaultRun);
 			await assertOrcaOwnerAvailable({
 				worktree: existingHere.repo.worktree,
+				address: attachedOrca.address,
 				...(process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {}),
 				...(process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}),
 			}, rt.host.workspace.run ?? defaultRun);
@@ -530,7 +551,7 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 			&& !view.operations.some(operation => operation.status === "dispatched" || operation.status === "unknown")) {
 			await kernel.apply({ kind: "restore" }, binding);
 		}
-		if (attachedOrcaId && (process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE)) {
+		if (attachedOrca && (process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE)) {
 			const sessionId = process.env.ORCA_AGENT_SESSION_ID;
 			const handle = process.env.ORCA_TERMINAL_HANDLE;
 			await kernel.apply({
@@ -538,11 +559,13 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 				workspace: {
 					host: "orca",
 					orca: {
-						workspaceId: attachedOrcaId, launchState: "started",
+						workspaceId: attachedOrca.id, address: attachedOrca.address,
+						...(attachedOrca.identity ? { identity: attachedOrca.identity } : {}),
+						launchState: "started",
 						...(sessionId ? { sessionId } : {}),
 						...(handle ? { handle, kind: "terminal" as const } : { kind: "chat" as const }),
 					},
-					workspaceId: attachedOrcaId, ownedByRun: true, verified: true,
+					workspaceId: attachedOrca.id, ownedByRun: true, verified: true,
 					handoff: "located", continuation: continuationCommand(existingHere.repo.worktree, existingHere.runId),
 				},
 			}, binding);
@@ -553,7 +576,8 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		return;
 	}
 
-	const worktreeRoot = await resolveWorktreeRoot(location.repo, proj);
+	const nativeOrca = rt.host.workspace.kind === "orca";
+	const worktreeRoot = nativeOrca ? location.repo : await resolveWorktreeRoot(location.repo, proj);
 	const lockPath = join(location.commonDir, "omp-feat-flow", "provisioning.lock");
 	await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
 	const launchResult = await withFileLock(lockPath, async (): Promise<
@@ -565,7 +589,7 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		let targetWorktree = join(worktreeRoot, candidateSlug);
 		for (let attempt = 0; attempt <= 20; attempt += 1) {
 			targetWorktree = join(worktreeRoot, candidateSlug);
-			const match = catalog.match({ slug: candidateSlug, boundIssue, targetWorktree });
+			const match = catalog.match({ slug: candidateSlug, boundIssue, ...(!nativeOrca ? { targetWorktree } : {}) });
 			if (match.kind === "run") {
 				const exactBySelection = selectedExistingRunId === match.run.runId;
 				const exactByIssue = Boolean(boundIssue && (match.run.issue === boundIssue || match.run.settledIssue === boundIssue));
@@ -581,6 +605,7 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 				continue;
 			}
 			if (match.kind === "orphan-branch" || match.kind === "path-exists") {
+				if (nativeOrca && hasOrcaProvisioning(location.commonDir, candidateSlug)) break;
 				if (!boundIssue && attempt < 20 && rt.host.workspace.kind !== "orca") {
 					candidateSlug = `${slug}-${attempt + 2}`;
 					continue;
@@ -625,14 +650,24 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 			await verifyGithubIdentity(pinnedGithubIdentity, proj.github.repository, "write");
 		}
 		let repo: PreparedWorktree | undefined;
+		let nativeWorkspace: OrcaWorkspaceState | null = null;
 		try {
-			repo = await prepare({
+			const prepareInput = {
 				repo: location.repo, remote, startRef,
 				prBase: proj.git.prBase, runId: slug, branch: `feat/${slug}`, worktree: targetWorktree,
 				githubIdentity: pinnedGithubIdentity,
 				githubRepository: proj.github?.repository ?? null,
 				githubHost: proj.github?.host ?? null,
-			});
+			};
+			if (nativeOrca) {
+				const native = await prepareOrcaWorktree({
+					...prepareInput, requestKey: sha256Hex(JSON.stringify([projResolved.policyDigest, boundIssue, initialTask, workSubdir])),
+				}, rt.host.workspace.run ?? defaultRun, (title, message) => rt.host.confirm(title, message));
+				repo = native.repo;
+				nativeWorkspace = native.workspace;
+			} else {
+				repo = await prepare(prepareInput);
+			}
 			// Persist state and locator without an owner before any child session can start.
 			await provisionRun({
 				repo,
@@ -640,7 +675,10 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 				buildId: rt.host.buildId,
 				methodDigest: pack.methodDigest,
 				project: projResolved,
-				workspace: null,
+				workspace: nativeWorkspace ? {
+					host: "orca", orca: nativeWorkspace, workspaceId: nativeWorkspace.workspaceId, ownedByRun: true,
+					verified: false, continuation: continuationCommand(repo.worktree, slug), handoff: "prepared",
+				} : null,
 				workSubdir,
 				issue: boundIssue,
 				initialTask,

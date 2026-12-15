@@ -660,7 +660,10 @@ const workspaceSchema: z.ZodType<WorkspaceState> = z.object({
 	host: z.literal("orca"),
 	orca: z.object({
 		workspaceId: z.string().min(1),
-		launchState: z.enum(["pending", "started", "unknown", "refused"]),
+		launchState: z.enum(["prepared", "pending", "started", "unknown", "refused"]),
+		address: z.object({ environment: z.literal("local"), worktree: z.string().min(1) }).strict().optional(),
+		identity: z.string().min(1).optional(),
+		wakeRequestId: z.string().min(1).optional(),
 		sessionId: z.string().optional(),
 		handle: z.string().optional(),
 		kind: z.enum(["chat", "terminal"]).optional(),
@@ -1320,7 +1323,16 @@ export async function provisionRun(input: ProvisionInput): Promise<RunState> {
 		await mkdir(runDirectory, { recursive: true, mode: 0o700 });
 		const statePath = join(runDirectory, "state.json");
 		const locatorPath = join(input.repo.worktreeGitDir, "omp-feat-flow.json");
-		if (readRunState(statePath) || readLocator(locatorPath)) {
+		const existingState = readRunState(statePath);
+		const existingLocator = readLocator(locatorPath);
+		if (existingState && !existingLocator && existingState.owner === null && existingState.revision === 1
+			&& existingState.runId === input.runId && existingState.repoIdentity === input.repo.repoIdentity
+			&& existingState.worktree === input.repo.worktree && existingState.branch === input.repo.branch
+			&& existingState.git.worktreeGitDir === input.repo.worktreeGitDir && existingState.startSha === input.repo.startSha) {
+			await writeAtomic(locatorPath, JSON.stringify({ schemaVersion: 1, runId: input.runId, commonDir: input.repo.commonDir }) + "\n");
+			return existingState;
+		}
+		if (existingState || existingLocator) {
 			throw new Error("This worktree already has a run; open it instead of provisioning again.");
 		}
 		const project = input.project === undefined ? readProject(input.repo.commonDir) : input.project;
@@ -1419,7 +1431,7 @@ export async function recordProvisionedWorkspace(commonDir: string, runId: strin
 	const statePath = join(commonDir, "omp-feat-flow", "runs", runId, "state.json");
 	await withFileLock(statePath, async () => {
 		const state = readRunState(statePath);
-		if (!state) return;
+		if (!state || (state.owner && !state.owner.cleanRelease)) return;
 		state.workspace = workspace;
 		state.revision += 1;
 		await writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");

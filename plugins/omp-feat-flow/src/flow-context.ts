@@ -130,6 +130,7 @@ export interface NativeHost {
 	readonly buildId: string;
 	agentKind?: () => "main" | "sub";
 	notify(text: string, type?: "info" | "warning" | "error"): void;
+	reportOrca?: (text: string, type?: "info" | "warning") => void;
 	setProgress?: (text: string | null) => void;
 	modelStatus(): Promise<ModelStatus>;
 	confirm(title: string, message: string): Promise<boolean>;
@@ -509,6 +510,7 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 					if (host.workspace.kind === "orca") {
 						await assertOrcaOwnerAvailable({
 							worktree: located.repo.worktree,
+							address: saved?.workspace?.orca.address,
 							...(process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {}),
 							...(process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}),
 						}, host.workspace.run ?? defaultRun);
@@ -535,6 +537,20 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 					rt.observed = null;
 					rt.parentContext = null;
 					rt.known = { repo: located.repo, runId: located.runId };
+					if (host.workspace.kind === "orca" && saved?.workspace?.host === "orca"
+						&& (process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE)) {
+						const nativeSessionId = process.env.ORCA_AGENT_SESSION_ID;
+						const handle = process.env.ORCA_TERMINAL_HANDLE;
+						const workspace = {
+							...saved.workspace, verified: true, handoff: "located",
+							orca: { ...saved.workspace.orca, launchState: "started" as const,
+								sessionId: nativeSessionId ?? (handle === saved.workspace.orca.handle ? saved.workspace.orca.sessionId : undefined),
+								handle, kind: handle ? "terminal" as const : "chat" as const },
+						};
+						if (JSON.stringify(workspace) !== JSON.stringify(saved.workspace)) {
+							await kernel.apply({ kind: "workspace.record", workspace }, rt.live.binding);
+						}
+					}
 					const view = kernel.inspect();
 					await rt.ensurePack(located.repo.commonDir, view.methodDigest).catch(() => {
 						rt.cachedPack = null;

@@ -40,7 +40,7 @@ async function scenario(unsupported: boolean, foreign = false, kind: "orca" | "n
 		modelRegistry: () => undefined, model: () => undefined,
 	};
 	const flow = createFlow(host); flows.push(flow);
-	return { flow, repo, statePath, confirms: () => confirms };
+	return { flow, repo, statePath, host, confirms: () => confirms };
 }
 
 test("unsupported workspace association is rejected without handoff approval or state mutation", async () => {
@@ -61,6 +61,22 @@ test("plain start also rejects unsupported workspace associations without claimi
 	expect(confirms()).toBe(0);
 	expect(flow.context().isOwner).toBe(false);
 	expect(await readFile(statePath, "utf8")).toBe(before);
+});
+
+test("a broken native warning surface cannot invalidate owner recovery or prevent cleanup", async () => {
+	const previous = process.env.ORCA_AGENT_SESSION_ID;
+	process.env.ORCA_AGENT_SESSION_ID = "orca-self";
+	try {
+		const self = await scenario(false);
+		self.host.reportOrca = () => { throw new Error("notice surface closed"); };
+		await self.flow.lifecycle({ type: "session_start" });
+		expect(self.flow.context().isOwner).toBe(true);
+		await self.flow.dispose({ clean: true });
+		expect(self.flow.context().isOwner).toBe(false);
+	} finally {
+		if (previous === undefined) delete process.env.ORCA_AGENT_SESSION_ID;
+		else process.env.ORCA_AGENT_SESSION_ID = previous;
+	}
 });
 
 test("a new Orca self session acquires an unclaimed run, but a proven foreign session cannot", async () => {

@@ -1,4 +1,4 @@
-# omp-feat-flow (v0.7.0)
+# omp-feat-flow (v0.8.0)
 
 An oh-my-pi requirement-delivery extension: one owned run per requirement worktree,
 with optional Linear integration, conditional product/design alignment, isolated
@@ -19,8 +19,9 @@ Restart the host after installing or updating. (`/reload-plugins` does not repla
 ## Where to start a session
 
 Run `/feat-flow-start` from a Git checkout's root or any of its subdirectories.
-For example, both `my-app/` and `my-app/apps/web/` work. A subdirectory launch
-preserves that relative working directory in the new requirement worktree.
+For example, both `my-app/` and `my-app/apps/web/` work. The run retains the
+relative working directory. Orca starts at the worktree root; the continuation
+prompt names the verified subdirectory instead of claiming the process changed cwd.
 Configuration and run discovery use the shared Git common directory.
 
 - From the main checkout or another ordinary linked worktree, a new requirement
@@ -64,17 +65,29 @@ Orca is optional. Workspace takeover runs only with a real
 `ORCA_AGENT_SESSION_ID` or `ORCA_TERMINAL_HANDLE`, or when you explicitly set
 `OMP_FEAT_FLOW_WORKSPACE_HOST=orca`. With
 `OMP_FEAT_FLOW_WORKSPACE_HOST=none`, the plugin never calls Orca.
-The plugin keeps its pinned
-Git baseline and configured worktree directory, provisions the run with no owner,
-then attaches that exact checkout to Orca and launches **OMP**, respecting your
-Orca Chat/CLI preference. It does not adopt or close the invoking session and does
-not create a second checkout. All selections use verified paths and full workspace
-IDs, not the active workspace inferred from the current directory.
+The plugin verifies the local runtime, native command/replay capabilities, and
+installed OMP before launching. `ORCA_CLI_COMMAND` takes priority; development
+sessions use `orca-dev`, and Linux outside an Orca terminal uses `orca-ide`.
+An unavailable selected CLI is an error, not permission to try a different host.
 
-If needed, attachment asks before registering the source repository in Orca or
-persistently showing that repository's external worktrees. It does not silently
-change global visibility or restore the per-repo setting afterward. A declined
-confirmation leaves the prepared checkout intact.
+New requirements pin the configured remote baseline, then use Orca's native
+worktree creation with setup skipped and no agent. **Orca chooses the worktree
+directory**; `git.worktreeRoot` still applies to plain OMP, not native Orca
+creation. The plugin verifies the exact Git common directory, branch, and HEAD,
+writes the unclaimed run and locator, then launches **OMP**. Your Chat/CLI and
+model preferences stay unchanged. Native creation may open an ordinary shell,
+but feat-flow never launches its owner agent before state and locator exist.
+It neither closes the invoking session nor creates a second checkout.
+
+Selections use the returned local workspace address and identity, checked against
+the canonical path and Git identity. They do not follow the visible workspace,
+guess names, or silently route to a remote host. New requirements are independent
+top-level workspaces; existing runs resume without nesting another worktree.
+
+If needed, the plugin asks before registering the existing main source checkout
+in Orca; it never clones it. Native creation needs no external-worktree visibility
+change. Attaching an older external checkout can still ask before changing that
+repository's visibility preference. Declining leaves existing files intact.
 
 Launch attempts are recorded before starting an agent. Unknown delivery or launch
 results require reconciliation rather than another fresh launch. A verified
@@ -83,8 +96,22 @@ A genuine saved operation ID can replay the same launch from its original
 directory and prompt. If replay cannot establish the result, locate the original
 session in Orca and run `/feat-flow-start` there to resume the existing run; do not
 edit the journal or open another owner. A located session is not a claim that its
-task is currently executing. Existing live or ambiguous sessions block another
-owner. Startup never opens a confirmation before Orca is ready.
+task is currently executing. Explicit `/feat-flow-start` can submit one recorded
+continuation to the exact saved **done Chat**, never to itself or a working,
+blocked, waiting, or ambiguous session. Accepted requests are not proof of
+completion. A lost resume acknowledgement stays unknown rather than sending
+again; authentic replay also requires the original caller and directory.
+Terminal sessions are located, not programmatically woken or typed into.
+The state check and send are not atomic: concurrent input can make an accepted
+continuation queue behind another turn. The plugin never uses `--now`, interrupts
+that turn, or answers its approval prompts.
+
+Creation intents live in `<git-common-dir>/omp-feat-flow/provisioning/`.
+After a lost create reply, the plugin can recover only the unique matching
+intent marker in a complete local inventory. Missing or ambiguous evidence
+requires reconciliation of the named journal and Orca workspace inventory; do
+not delete branches, edit state, or launch another owner to bypass it.
+Startup never opens a confirmation before Orca is ready.
 
 `/feat-flow-finish close` never deletes an Orca checkout or closes all its terminals.
 It can close only a verified recorded non-caller terminal; native Chat and shared
@@ -98,9 +125,16 @@ agent first. The session's working directory selects the project; writing anothe
 project's name in the requirement does not switch repositories.
 
 Orca native Chat uses OMP's native form protocol; it is not the terminal TUI.
-ACP Chat does not render `setWidget` or status updates, and `notify` goes only to
-logs. Do not expect a persistent progress bar there. Use `/feat-flow-status`,
-chat replies, submission receipts, and native forms for their respective tasks.
+ACP Chat does not render OMP's `setWidget` or status updates. Feat-flow projects
+owner phase, pending gates, and slice progress into the **Orca worktree comment
+and status**, preserving your notes and custom statuses. Verified issue and PR
+URLs are added as references, never guessed or used to alter their remote state.
+Metadata failures are visible warnings; they do not undo a successful workflow
+transition. Repeated unchanged projections do not issue more CLI calls.
+This is not a Chat header/status bar: that requires a separate Orca extension
+using its native `statusBarItems` interface, which this OMP plugin does not install.
+Use `/feat-flow-status`, chat replies, submission receipts, and native forms for
+their respective tasks.
 Hosts without form capability fail closed, never treat chat text as approval.
 
 `/feat-flow-start config user` changes machine configuration. Project configuration
@@ -295,6 +329,9 @@ The terminal TUI retains automatic continuation. If an older latch has an unknow
 source and blocks recovery, first exit the Chat holding the run lock, then start
 terminal OMP in the same worktree and run `/clear`; do not start a second owner.
 
+Version 0.7.0 does not understand native provisioning's `prepared` launch state
+or identity/address fields. Restart existing sessions after updating; downgrade
+can reject newly written metadata.
 Version 0.6.2 does not understand the new Orca metadata, checkpoint metadata, or
 user configuration after retired optional fields have been removed. Restart old
 sessions after updating. Downgrading can reject data containing those changes;

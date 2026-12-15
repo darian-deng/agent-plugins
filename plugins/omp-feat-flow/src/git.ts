@@ -205,15 +205,12 @@ export async function readConflictGitSnapshot(worktree: string, worktreeGitDir: 
   };
 }
 
-export async function prepare(input: PrepareInput): Promise<PreparedWorktree> {
+export type PinnedRunStart = Omit<PreparedWorktree, "worktree" | "worktreeGitDir">;
+
+// Recovery is only for an already persisted native provisioning intent; never move its pinned base.
+export async function pinRunStart(input: Omit<PrepareInput, "worktree">, recover = false): Promise<PinnedRunStart> {
   const repo = await realpath(await git(input.repo, ["rev-parse", "--show-toplevel"]));
   const commonDir = await realpath(await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
-  const worktree = resolve(repo, input.worktree);
-  const existing = await lstat(worktree).catch((error: unknown) => {
-    if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
-    throw error;
-  });
-  if (existing) throw new Error("The requested worktree path already exists and is not adopted.");
   const privateStartRef = `refs/omp-feat-flow/start/${input.runId}`;
   const start = input.startRef.startsWith(`refs/remotes/${input.remote}/`)
     ? input.startRef.slice(`refs/remotes/${input.remote}/`.length)
@@ -224,28 +221,43 @@ export async function prepare(input: PrepareInput): Promise<PreparedWorktree> {
   await git(repo, ["check-ref-format", "--branch", input.branch]);
   await git(repo, ["check-ref-format", sourceRef]);
   await git(repo, ["check-ref-format", privateStartRef]);
-  if (await git(repo, ["for-each-ref", "--format=%(refname)", privateStartRef, `refs/heads/${input.branch}`])) {
-    throw new Error("This run or branch already exists; reconcile it instead of preparing again.");
+  const refs = (await git(repo, ["for-each-ref", "--format=%(refname)", privateStartRef, `refs/heads/${input.branch}`])).split(/\r?\n/).filter(Boolean);
+  if (!recover && refs.length) throw new Error("This run or branch already exists; reconcile it instead of preparing again.");
+  if (!refs.includes(privateStartRef)) {
+    if (refs.length) throw new Error("Native branch exists without its pinned start; reconcile instead of refetching.");
+    try {
+      await git(repo, ["fetch", "--no-tags", "--no-write-fetch-head", "--", input.remote, `${sourceRef}:${privateStartRef}`], {
+        ...(input.githubIdentity !== undefined ? { identity: input.githubIdentity } : {}),
+        ...(input.githubRepository !== undefined ? { repository: input.githubRepository } : {}),
+        ...(input.githubHost !== undefined ? { host: input.githubHost } : {}),
+        remote: input.remote,
+      });
+    } catch (error) {
+      if (!recover) await git(repo, ["update-ref", "-d", privateStartRef]).catch(() => {});
+      throw error;
+    }
   }
-  // Every refusal above happens before this fetch; rollback cleans ONLY refs/worktrees created by this attempt.
+  const startSha = await git(repo, ["rev-parse", "--verify", `${privateStartRef}^{commit}`]);
+  return { runId: input.runId, repo, repoIdentity: commonDir, commonDir, branch: input.branch,
+    remote: input.remote, prBase: input.prBase, startSha, currentIntegrationSha: startSha, privateStartRef };
+}
+
+export async function prepare(input: PrepareInput): Promise<PreparedWorktree> {
+  const source = await realpath(await git(input.repo, ["rev-parse", "--show-toplevel"]));
+  const worktree = resolve(source, input.worktree);
+  const existing = await lstat(worktree).catch((error: unknown) => {
+    if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (existing) throw new Error("The requested worktree path already exists and is not adopted.");
+  const pinned = await pinRunStart(input);
+  const { repo, privateStartRef, startSha } = pinned;
   let createdWorktree = false;
   try {
-    await git(repo, ["fetch", "--no-tags", "--no-write-fetch-head", "--", input.remote, `${sourceRef}:${privateStartRef}`], {
-      ...(input.githubIdentity !== undefined ? { identity: input.githubIdentity } : {}),
-      ...(input.githubRepository !== undefined ? { repository: input.githubRepository } : {}),
-      ...(input.githubHost !== undefined ? { host: input.githubHost } : {}),
-      remote: input.remote,
-    });
-    const startSha = await git(repo, ["rev-parse", "--verify", `${privateStartRef}^{commit}`]);
     await git(repo, ["worktree", "add", "-b", input.branch, "--", worktree, startSha]);
     createdWorktree = true;
     const worktreeGitDir = await realpath(await git(worktree, ["rev-parse", "--absolute-git-dir"]));
-    return {
-      runId: input.runId,
-      repo, repoIdentity: commonDir, commonDir, worktree: await realpath(worktree), worktreeGitDir,
-      branch: input.branch, remote: input.remote, prBase: input.prBase,
-      startSha, currentIntegrationSha: startSha, privateStartRef,
-    };
+    return { ...pinned, worktree: await realpath(worktree), worktreeGitDir };
   } catch (error) {
     if (createdWorktree) {
       await git(repo, ["worktree", "remove", "--force", worktree]).catch(() => {});

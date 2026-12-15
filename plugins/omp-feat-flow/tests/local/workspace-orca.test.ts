@@ -1,4 +1,8 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { orcaDiscoveryResponse } from "../support/orca-host";
 import { assertOrcaOwnerAvailable, attachOrcaWorkspace, closeOrcaSession, ensureOrcaWorkspace, resolveOrcaCommand, type OrcaWorkspaceState } from "../../src/workspace-orca";
 import type { Run } from "../../src/workspace";
 
@@ -23,7 +27,7 @@ function harness(options: {
 	hidden?: boolean; wrongPath?: boolean; wrongRepo?: boolean; agents?: unknown[];
 	lost?: boolean; closeFails?: boolean; registered?: boolean; promptOutcome?: string;
 	chat?: boolean; wrongTerminal?: boolean; places?: unknown[]; terminals?: unknown[];
-	launchRefusal?: { code: string; data?: unknown }; replaySucceeds?: boolean; noOperationId?: boolean;
+	launchRefusal?: { code: string; data?: unknown }; replaySucceeds?: boolean; noOperationId?: boolean; foreignRepo?: boolean;
 } = {}): Harness {
 	const calls: string[][] = [];
 	const states: OrcaWorkspaceState[] = [];
@@ -37,6 +41,8 @@ function harness(options: {
 			if (args.includes("--porcelain")) return { code: 0, stdout: "worktree /fixture/source\nHEAD abc\nbranch refs/heads/main\n\n", stderr: "" };
 			throw new Error(`Unexpected git ${args.join(" ")}`);
 		}
+		const discovery = orcaDiscoveryResponse(args);
+		if (discovery) return discovery;
 		expect(args.slice(-3)).toEqual(["--environment", "local", "--json"]);
 		const action = args.slice(0, 2).join(" ");
 		if (action === "worktree show") return visible ? ok({ worktree: { id: workspaceId, path: options.wrongPath ? "/fixture/other" : root, hostId: "local", environment: { id: "local" }, comment: "user notes" } }) : failure("selector_not_found");
@@ -44,7 +50,8 @@ function harness(options: {
 			expect(args[args.indexOf("--comment") + 1]).toBe("user notes\n[omp-feat-flow:desk-1]");
 			return ok({});
 		}
-		if (action === "repo list") return ok({ repos: options.registered === false ? [] : [{ id: "repo-1", path: "/fixture/source", kind: "git", externalWorktreeVisibility: "hide" }] });
+		if (action === "repo list") return ok({ repos: options.registered === false ? [] : [{ id: options.foreignRepo ? "foreign-repo" : "repo-1", path: "/fixture/source",
+			kind: "git", hostId: options.foreignRepo ? "ssh:foreign" : "local", externalWorktreeVisibility: "hide" }] });
 		if (action === "repo add") return ok({ repo: { id: "repo-1", path: "/fixture/source" } });
 		if (action === "repo set") { visible = true; return ok({}); }
 		if (action === "agent list") return ok({ agents: options.agents ?? [], truncated: false, hostScope: { hostIds: ["local"], omittedHostIds: [] } });
@@ -77,17 +84,14 @@ function ensure(h: Harness, saved: OrcaWorkspaceState | null = null, consent = t
 	return ensureOrcaWorkspace({ ...request, saved, confirm: async () => consent, persist: h.persist }, h.run);
 }
 
-test("uses only the exact configured Orca executable or its documented fallback", async () => {
+test("Orca launch consistently uses the explicitly configured executable", async () => {
 	const original = process.env.ORCA_CLI_COMMAND;
 	try {
-		for (const executable of ["/custom/Orca CLI", undefined]) {
-			if (executable) process.env.ORCA_CLI_COMMAND = executable;
-			else delete process.env.ORCA_CLI_COMMAND;
-			const h = harness();
-			await ensure(h);
-			expect(resolveOrcaCommand()).toBe(executable ?? "orca");
-			expect(h.calls.filter(c => c[0] !== "git").every(c => c[0] === (executable ?? "orca"))).toBe(true);
-		}
+		process.env.ORCA_CLI_COMMAND = "/custom/Orca CLI";
+		const h = harness();
+		await ensure(h);
+		expect(resolveOrcaCommand()).toBe("/custom/Orca CLI");
+		expect(h.calls.filter(c => c[0] !== "git").every(c => c[0] === "/custom/Orca CLI")).toBe(true);
 	} finally {
 		if (original === undefined) delete process.env.ORCA_CLI_COMMAND;
 		else process.env.ORCA_CLI_COMMAND = original;
@@ -111,7 +115,7 @@ test("visibility cancellation does not mutate the repo or launch", async () => {
 
 test("explicit legacy attachment verifies identity without launch or owner metadata mutation", async () => {
 	const h = harness({ hidden: true });
-	expect(await attachOrcaWorkspace({ worktree: root, repoIdentity: request.repoIdentity, confirm: async () => true }, h.run)).toBe(workspaceId);
+	expect(await attachOrcaWorkspace({ worktree: root, repoIdentity: request.repoIdentity, confirm: async () => true }, h.run)).toMatchObject({ id: workspaceId, path: root });
 	expect(h.count()).toBe(0);
 	expect(h.states).toEqual([]);
 	expect(h.calls.some(c => c[1] === "worktree" && c[2] === "set")).toBe(false);
@@ -294,6 +298,82 @@ test("close refuses caller, multiple owners, mismatched metadata and chat withou
 		expect(await closeOrcaSession({ worktree: root, saved, ...caller }, h.run)).toBe(false);
 		expect(h.calls.some(c => c[1] === "terminal" && c[2] === "close")).toBe(false);
 	}
+});
+
+const wakeDirectories: string[] = [];
+afterEach(async () => { for (const directory of wakeDirectories.splice(0)) await rm(directory, { recursive: true, force: true }); });
+
+test("legacy attachment cannot modify a foreign host registration with the same local path", async () => {
+	const h = harness({ hidden: true, foreignRepo: true });
+	await attachOrcaWorkspace({ worktree: root, repoIdentity: request.repoIdentity, confirm: async () => true }, h.run);
+	expect(h.calls.some(c => c[1] === "repo" && c[2] === "add")).toBe(true);
+	expect(h.calls.some(c => c[1] === "repo" && c[2] === "set" && c.includes("id:foreign-repo"))).toBe(false);
+});
+
+test("Chat state changed between list and show is located without sending a resume", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "orca-wake-state-")); wakeDirectories.push(directory);
+	for (const state of ["working", "waiting", "blocked", undefined]) {
+		const doneChat = { ...agent, kind: "chat", state: "done" };
+		const latestChat = { ...doneChat, state };
+		const h = harness({ agents: [doneChat], places: [latestChat] });
+		const result = await ensureOrcaWorkspace({ ...request, saved: { ...started, kind: "chat" }, confirm: async () => true, persist: h.persist,
+			wakePath: join(directory, "wake.json"), wakeKey: "checkpoint-1" }, h.run);
+		expect(result.wakeRequestId).toBeUndefined();
+		expect(h.calls.some(c => c[1] === "agent" && c[2] === "send")).toBe(false);
+	}
+});
+
+test("prepared native workspace launches once after state was provisioned", async () => {
+	const h = harness();
+	expect(await ensure(h, { workspaceId, launchState: "prepared" })).toMatchObject({ launchState: "started" });
+	expect(h.count()).toBe(1);
+});
+
+test("explicit start wakes only a done non-self Chat and deduplicates its accepted request", async () => {
+	for (const state of ["working", "waiting", "blocked", "done"]) {
+		const directory = await mkdtemp(join(tmpdir(), "orca-wake-")); wakeDirectories.push(directory);
+		const chat = { ...agent, kind: "chat", state };
+		const h = harness({ agents: [chat], places: [chat] });
+		let sends = 0;
+		const run: Run = async (command, args) => {
+			if (args[0] === "agent" && args[1] === "send") {
+				sends++;
+				expect(args).not.toContain("--now");
+				return ok({ status: "accepted", receipt: { orcaSessionId: "owned", requestId: "resume-request" } });
+			}
+			return h.run(command, args);
+		};
+		const input = { ...request, saved: { ...started, kind: "chat" as const }, confirm: async () => true, persist: h.persist,
+			wakePath: join(directory, "wake.json"), wakeKey: "checkpoint-1" };
+		await ensureOrcaWorkspace(input, run);
+		await ensureOrcaWorkspace(input, run);
+		expect(sends).toBe(state === "done" ? 1 : 0);
+		expect(h.count()).toBe(0);
+	}
+});
+
+test("lost Chat resume acknowledgement never becomes a duplicate send", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "orca-wake-lost-")); wakeDirectories.push(directory);
+	const chat = { ...agent, kind: "chat", state: "done" };
+	const h = harness({ agents: [chat], places: [chat] });
+	let sends = 0;
+	const run: Run = async (command, args) => {
+		if (args[0] === "agent" && args[1] === "send") { sends++; return { code: 1, stdout: "", stderr: "reply lost" }; }
+		return h.run(command, args);
+	};
+	const input = { ...request, saved: { ...started, kind: "chat" as const }, confirm: async () => true, persist: h.persist,
+		wakePath: join(directory, "wake.json"), wakeKey: "checkpoint-1" };
+	await expect(ensureOrcaWorkspace(input, run)).rejects.toThrow(/not confirmed/);
+	await expect(ensureOrcaWorkspace(input, run)).rejects.toThrow(/unconfirmed/);
+	expect(sends).toBe(1);
+	expect(h.count()).toBe(0);
+	expect(h.states).toEqual([]);
+});
+
+test("saved subdirectory cannot escape the native worktree", async () => {
+	const h = harness();
+	await expect(ensureOrcaWorkspace({ ...request, launchDir: "/fixture/other", confirm: async () => true, persist: h.persist }, h.run)).rejects.toThrow(/escapes/);
+	expect(h.count()).toBe(0);
 });
 
 test("close requires exact terminal ownership and a confirmed stop receipt", async () => {

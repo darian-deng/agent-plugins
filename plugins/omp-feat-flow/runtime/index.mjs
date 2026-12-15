@@ -5,9 +5,9 @@ var __export = (target, all) => {
 };
 
 // src/index.ts
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 import { readFile as readFile4 } from "node:fs/promises";
-import { join as join18 } from "node:path";
+import { join as join19 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ThinkingLevel as ThinkingLevel2 } from "@oh-my-pi/pi-agent-core";
 import { resolveActiveProjectRegistryPath } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
@@ -4416,8 +4416,8 @@ function buildSecretVariants(token, login) {
   }
   return [...forms].filter((s) => s.length > 0).sort((a, b) => b.length - a.length);
 }
-function sanitizeText(text2, token, login, extraSecrets) {
-  let out = text2.replace(/(Authorization:\s*(?:Basic|Bearer|token)\s+)\S+/gi, "$1[REDACTED]").replace(/(Proxy-Authorization:\s*(?:Basic|Bearer)\s+)\S+/gi, "$1[REDACTED]").replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^:@/\s]+:[^@/\s]+@/gi, "$1[REDACTED]@");
+function sanitizeText(text3, token, login, extraSecrets) {
+  let out = text3.replace(/(Authorization:\s*(?:Basic|Bearer|token)\s+)\S+/gi, "$1[REDACTED]").replace(/(Proxy-Authorization:\s*(?:Basic|Bearer)\s+)\S+/gi, "$1[REDACTED]").replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^:@/\s]+:[^@/\s]+@/gi, "$1[REDACTED]@");
   if (token) {
     for (const variant of buildSecretVariants(token, login)) {
       if (out.includes(variant)) {
@@ -4527,10 +4527,10 @@ async function resolveGithubTokenPrivate(host, login) {
   }
   return token;
 }
-async function verifyAndResolveToken(identity, repository, access = "read") {
+async function verifyAndResolveToken(identity, repository2, access = "read") {
   const parsedId = normalizeIdentityInput(identity);
   const canonicalHost = await resolveGhHost(parsedId.host);
-  const cleanRepo = validateRepositorySyntax(repository);
+  const cleanRepo = validateRepositorySyntax(repository2);
   const accounts = await listGithubAccounts(canonicalHost);
   const matched = accounts.find((a) => a.login === parsedId.login) ?? accounts.find((a) => a.login.toLowerCase() === parsedId.login.toLowerCase());
   if (!matched) {
@@ -4585,8 +4585,8 @@ async function verifyAndResolveToken(identity, repository, access = "read") {
   }
   return { host: canonicalHost, login: matched.login, token };
 }
-async function verifyGithubIdentity(identity, repository, access = "read") {
-  await verifyAndResolveToken(identity, repository, access);
+async function verifyGithubIdentity(identity, repository2, access = "read") {
+  await verifyAndResolveToken(identity, repository2, access);
 }
 function matchesTargetRepoArg(arg, canonicalHost, cleanRepo) {
   if (arg.toLowerCase() === cleanRepo.toLowerCase()) return true;
@@ -4698,13 +4698,13 @@ async function parseRemoteTargetUrl(rawUrl, cwd) {
     if (parsed.protocol === "https:") {
       const hostWithPort = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
       const canonicalHost = await resolveGhHost(hostWithPort);
-      const repository = parseRepoPathSegments(parsed.pathname);
-      return { kind: "remote", host: canonicalHost, repository, transport: "https" };
+      const repository2 = parseRepoPathSegments(parsed.pathname);
+      return { kind: "remote", host: canonicalHost, repository: repository2, transport: "https" };
     }
     if (parsed.protocol === "ssh:") {
       const canonicalHost = await resolveGhHost(parsed.hostname);
-      const repository = parseRepoPathSegments(parsed.pathname);
-      return { kind: "remote", host: canonicalHost, repository, transport: "ssh" };
+      const repository2 = parseRepoPathSegments(parsed.pathname);
+      return { kind: "remote", host: canonicalHost, repository: repository2, transport: "ssh" };
     }
     throw new Error(`Unsupported remote transport '${parsed.protocol}'; only HTTPS, SSH, or local fixture paths are allowed.`);
   }
@@ -4717,8 +4717,8 @@ async function parseRemoteTargetUrl(rawUrl, cwd) {
     const rawHost = scp[2];
     const rawPath = scp[3];
     const canonicalHost = await resolveGhHost(rawHost);
-    const repository = parseRepoPathSegments(rawPath);
-    return { kind: "remote", host: canonicalHost, repository, transport: "ssh" };
+    const repository2 = parseRepoPathSegments(rawPath);
+    return { kind: "remote", host: canonicalHost, repository: repository2, transport: "ssh" };
   }
   if (!trimmed.includes(":") && !trimmed.includes("@")) {
     const candidate = resolve(cwd, trimmed);
@@ -5282,14 +5282,14 @@ async function resolveAndValidateNetworkTarget(cwd, target, options) {
     }
   }
   const canonicalRepo = options?.repository ? validateRepositorySyntax(options.repository) : first.repository;
-  const httpsUrl = `https://${first.host}/${canonicalRepo}.git`;
+  const httpsUrl2 = `https://${first.host}/${canonicalRepo}.git`;
   return {
     kind: "remote",
     namedRemote: isNamedRemote ? target : null,
     host: first.host,
     repository: canonicalRepo,
     transport: first.transport,
-    httpsUrl,
+    httpsUrl: httpsUrl2,
     configuredFetchRefspecs
   };
 }
@@ -5856,10 +5856,10 @@ function boundConflictedFiles(files) {
   }
   return bounded;
 }
-function boundSchemaText(text2, max = 4e3) {
-  if (text2.length <= max) return text2;
+function boundSchemaText(text3, max = 4e3) {
+  if (text3.length <= max) return text3;
   const suffix = "\u2026 [truncated]";
-  return `${text2.slice(0, Math.max(0, max - suffix.length))}${suffix}`;
+  return `${text3.slice(0, Math.max(0, max - suffix.length))}${suffix}`;
 }
 function readTrimmedFile(path) {
   try {
@@ -5926,50 +5926,62 @@ async function readConflictGitSnapshot(worktree, worktreeGitDir, timeoutMs = 5e3
     dirty: porcelain.trim().length > 0
   };
 }
-async function prepare(input) {
+async function pinRunStart(input, recover = false) {
   const repo = await realpath2(await git(input.repo, ["rev-parse", "--show-toplevel"]));
   const commonDir2 = await realpath2(await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
-  const worktree = resolve3(repo, input.worktree);
-  const existing = await lstat(worktree).catch((error) => {
-    if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
-    throw error;
-  });
-  if (existing) throw new Error("The requested worktree path already exists and is not adopted.");
   const privateStartRef = `refs/omp-feat-flow/start/${input.runId}`;
   const start = input.startRef.startsWith(`refs/remotes/${input.remote}/`) ? input.startRef.slice(`refs/remotes/${input.remote}/`.length) : input.startRef.startsWith(`${input.remote}/`) ? input.startRef.slice(input.remote.length + 1) : input.startRef;
   const sourceRef = start.startsWith("refs/heads/") ? start : `refs/heads/${start}`;
   await git(repo, ["check-ref-format", "--branch", input.branch]);
   await git(repo, ["check-ref-format", sourceRef]);
   await git(repo, ["check-ref-format", privateStartRef]);
-  if (await git(repo, ["for-each-ref", "--format=%(refname)", privateStartRef, `refs/heads/${input.branch}`])) {
-    throw new Error("This run or branch already exists; reconcile it instead of preparing again.");
+  const refs = (await git(repo, ["for-each-ref", "--format=%(refname)", privateStartRef, `refs/heads/${input.branch}`])).split(/\r?\n/).filter(Boolean);
+  if (!recover && refs.length) throw new Error("This run or branch already exists; reconcile it instead of preparing again.");
+  if (!refs.includes(privateStartRef)) {
+    if (refs.length) throw new Error("Native branch exists without its pinned start; reconcile instead of refetching.");
+    try {
+      await git(repo, ["fetch", "--no-tags", "--no-write-fetch-head", "--", input.remote, `${sourceRef}:${privateStartRef}`], {
+        ...input.githubIdentity !== void 0 ? { identity: input.githubIdentity } : {},
+        ...input.githubRepository !== void 0 ? { repository: input.githubRepository } : {},
+        ...input.githubHost !== void 0 ? { host: input.githubHost } : {},
+        remote: input.remote
+      });
+    } catch (error) {
+      if (!recover) await git(repo, ["update-ref", "-d", privateStartRef]).catch(() => {
+      });
+      throw error;
+    }
   }
+  const startSha = await git(repo, ["rev-parse", "--verify", `${privateStartRef}^{commit}`]);
+  return {
+    runId: input.runId,
+    repo,
+    repoIdentity: commonDir2,
+    commonDir: commonDir2,
+    branch: input.branch,
+    remote: input.remote,
+    prBase: input.prBase,
+    startSha,
+    currentIntegrationSha: startSha,
+    privateStartRef
+  };
+}
+async function prepare(input) {
+  const source = await realpath2(await git(input.repo, ["rev-parse", "--show-toplevel"]));
+  const worktree = resolve3(source, input.worktree);
+  const existing = await lstat(worktree).catch((error) => {
+    if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (existing) throw new Error("The requested worktree path already exists and is not adopted.");
+  const pinned = await pinRunStart(input);
+  const { repo, privateStartRef, startSha } = pinned;
   let createdWorktree = false;
   try {
-    await git(repo, ["fetch", "--no-tags", "--no-write-fetch-head", "--", input.remote, `${sourceRef}:${privateStartRef}`], {
-      ...input.githubIdentity !== void 0 ? { identity: input.githubIdentity } : {},
-      ...input.githubRepository !== void 0 ? { repository: input.githubRepository } : {},
-      ...input.githubHost !== void 0 ? { host: input.githubHost } : {},
-      remote: input.remote
-    });
-    const startSha = await git(repo, ["rev-parse", "--verify", `${privateStartRef}^{commit}`]);
     await git(repo, ["worktree", "add", "-b", input.branch, "--", worktree, startSha]);
     createdWorktree = true;
     const worktreeGitDir = await realpath2(await git(worktree, ["rev-parse", "--absolute-git-dir"]));
-    return {
-      runId: input.runId,
-      repo,
-      repoIdentity: commonDir2,
-      commonDir: commonDir2,
-      worktree: await realpath2(worktree),
-      worktreeGitDir,
-      branch: input.branch,
-      remote: input.remote,
-      prBase: input.prBase,
-      startSha,
-      currentIntegrationSha: startSha,
-      privateStartRef
-    };
+    return { ...pinned, worktree: await realpath2(worktree), worktreeGitDir };
   } catch (error) {
     if (createdWorktree) {
       await git(repo, ["worktree", "remove", "--force", worktree]).catch(() => {
@@ -6582,9 +6594,9 @@ function readPrototypeRecordSync(recordPath) {
   const parsed = JSON.parse(raw);
   return prototypeRecordSchema.parse(parsed);
 }
-async function writePrototypeRecord(paths, record2) {
+async function writePrototypeRecord(paths, record4) {
   await mkdir2(paths.runDir, { recursive: true, mode: 448 });
-  await writeAtomic(paths.recordPath, JSON.stringify(record2, null, 2) + "\n");
+  await writeAtomic(paths.recordPath, JSON.stringify(record4, null, 2) + "\n");
 }
 async function withRecordFileLock(paths, fn) {
   await mkdir2(paths.runDir, { recursive: true, mode: 448 });
@@ -6600,12 +6612,12 @@ function revokePrototypeExecutionConsent(context, executionAuthority) {
     executionConsents.delete(runKey);
   }
 }
-function sameExecutionActivity(record2, binding) {
-  return record2 !== null && record2.status === "active" && record2.attempt === binding.attempt && record2.prototypeWorktree === binding.prototypeWorktree && record2.baseHead === binding.baseHead;
+function sameExecutionActivity(record4, binding) {
+  return record4 !== null && record4.status === "active" && record4.attempt === binding.attempt && record4.prototypeWorktree === binding.prototypeWorktree && record4.baseHead === binding.baseHead;
 }
-function hasExecutionConsent(paths, authority, record2) {
+function hasExecutionConsent(paths, authority, record4) {
   const grant = executionConsents.get(paths.runKey);
-  return grant !== void 0 && grant.executionAuthority === authority && sameExecutionActivity(record2, grant);
+  return grant !== void 0 && grant.executionAuthority === authority && sameExecutionActivity(record4, grant);
 }
 function assertExecutionActivity(context, paths, epoch, binding) {
   assertCurrent(context, epoch, paths.runKey);
@@ -7366,46 +7378,46 @@ function isPidAliveReadOnly(pid) {
     return false;
   }
 }
-function deriveSummary(record2, live) {
+function deriveSummary(record4, live) {
   const hasOwnedLive = Boolean(live && !live.exited);
-  const hasPersistedProc = record2.activeProcess !== null;
-  const liveProcessUnknown = record2.lifecycleState === "unknown" || hasPersistedProc && (!hasOwnedLive || record2.activeProcess.hostInstanceId !== HOST_INSTANCE_ID);
-  const lifecycleState = liveProcessUnknown ? "unknown" : record2.lifecycleState;
+  const hasPersistedProc = record4.activeProcess !== null;
+  const liveProcessUnknown = record4.lifecycleState === "unknown" || hasPersistedProc && (!hasOwnedLive || record4.activeProcess.hostInstanceId !== HOST_INSTANCE_ID);
+  const lifecycleState = liveProcessUnknown ? "unknown" : record4.lifecycleState;
   const previewRunning = hasOwnedLive && Boolean(live?.preview);
   const previewListeningVerified = previewRunning && Boolean(live?.listeningVerified);
   const hasLiveProcess = hasOwnedLive || liveProcessUnknown;
   const active = lifecycleState === "preparing" || lifecycleState === "active" || lifecycleState === "stopping" || lifecycleState === "unknown";
-  const previewUrl = hasOwnedLive ? live?.url ?? record2.activeProcess?.url ?? null : liveProcessUnknown ? record2.activeProcess?.url ?? null : null;
-  const previewPort = hasOwnedLive ? live?.port ?? record2.activeProcess?.port ?? null : liveProcessUnknown ? record2.activeProcess?.port ?? null : null;
-  const previewPid = hasOwnedLive ? live?.pid ?? null : liveProcessUnknown ? record2.activeProcess?.pid ?? null : null;
-  const selectedRef = record2.completed ? {
-    digest: record2.completed.digest,
-    selectionDigest: record2.completed.selectionDigest,
-    selectedId: record2.completed.selectedId,
-    summary: record2.completed.summary
+  const previewUrl = hasOwnedLive ? live?.url ?? record4.activeProcess?.url ?? null : liveProcessUnknown ? record4.activeProcess?.url ?? null : null;
+  const previewPort = hasOwnedLive ? live?.port ?? record4.activeProcess?.port ?? null : liveProcessUnknown ? record4.activeProcess?.port ?? null : null;
+  const previewPid = hasOwnedLive ? live?.pid ?? null : liveProcessUnknown ? record4.activeProcess?.pid ?? null : null;
+  const selectedRef = record4.completed ? {
+    digest: record4.completed.digest,
+    selectionDigest: record4.completed.selectionDigest,
+    selectedId: record4.completed.selectedId,
+    summary: record4.completed.summary
   } : null;
   let message;
   if (liveProcessUnknown) {
-    const procInfo = record2.activeProcess ? `persisted PID ${record2.activeProcess.pid} (${record2.activeProcess.argv.join(" ")})` : "unsettled lifecycle state";
-    message = `Prototype for run ${record2.runId} has an unknown process state (${procInfo}) from a previous session or failed teardown. Worktree: ${record2.prototypeWorktree}. Run stop with UI confirmation to reconcile before continuing.`;
-  } else if (record2.status === "completed" && record2.completed) {
-    message = `Prototype completed (selected ${record2.completed.selectedId}: ${record2.completed.selectedName}, snapshot ${record2.completed.digest.slice(0, 12)}, selection ${record2.completed.selectionDigest.slice(0, 12)}). Retained worktree: ${record2.prototypeWorktree}.${record2.completed.lockfileChanged ? ` Lockfiles changed: ${record2.completed.changedLockfiles.join(", ")}.` : ""}`;
-  } else if (record2.status === "discarded") {
-    message = `Prototype discarded (worktree retained at ${record2.prototypeWorktree}).`;
+    const procInfo = record4.activeProcess ? `persisted PID ${record4.activeProcess.pid} (${record4.activeProcess.argv.join(" ")})` : "unsettled lifecycle state";
+    message = `Prototype for run ${record4.runId} has an unknown process state (${procInfo}) from a previous session or failed teardown. Worktree: ${record4.prototypeWorktree}. Run stop with UI confirmation to reconcile before continuing.`;
+  } else if (record4.status === "completed" && record4.completed) {
+    message = `Prototype completed (selected ${record4.completed.selectedId}: ${record4.completed.selectedName}, snapshot ${record4.completed.digest.slice(0, 12)}, selection ${record4.completed.selectionDigest.slice(0, 12)}). Retained worktree: ${record4.prototypeWorktree}.${record4.completed.lockfileChanged ? ` Lockfiles changed: ${record4.completed.changedLockfiles.join(", ")}.` : ""}`;
+  } else if (record4.status === "discarded") {
+    message = `Prototype discarded (worktree retained at ${record4.prototypeWorktree}).`;
   } else if (previewRunning && previewUrl) {
-    message = previewListeningVerified ? `Prototype active (question: "${record2.question}") at ${record2.prototypeWorktree}; preview verified listening at ${previewUrl} (PID ${previewPid}).` : `Prototype active (question: "${record2.question}") at ${record2.prototypeWorktree}; preview PID ${previewPid} running (expected ${previewUrl}, loopback listener unverified).`;
+    message = previewListeningVerified ? `Prototype active (question: "${record4.question}") at ${record4.prototypeWorktree}; preview verified listening at ${previewUrl} (PID ${previewPid}).` : `Prototype active (question: "${record4.question}") at ${record4.prototypeWorktree}; preview PID ${previewPid} running (expected ${previewUrl}, loopback listener unverified).`;
   } else {
-    message = `Prototype active (question: "${record2.question}") at ${record2.prototypeWorktree} (base ${record2.baseHead.slice(0, 8)}, no preview running).`;
+    message = `Prototype active (question: "${record4.question}") at ${record4.prototypeWorktree} (base ${record4.baseHead.slice(0, 8)}, no preview running).`;
   }
   return {
-    status: record2.status,
+    status: record4.status,
     lifecycleState,
     active,
-    runId: record2.runId,
-    question: record2.question,
-    variants: record2.variants.map((v) => ({ ...v })),
-    baseHead: record2.baseHead,
-    prototypeWorktree: record2.prototypeWorktree,
+    runId: record4.runId,
+    question: record4.question,
+    variants: record4.variants.map((v) => ({ ...v })),
+    baseHead: record4.baseHead,
+    prototypeWorktree: record4.prototypeWorktree,
     previewUrl,
     previewPort,
     previewPid,
@@ -7413,20 +7425,20 @@ function deriveSummary(record2, live) {
     previewListeningVerified,
     hasLiveProcess,
     liveProcessUnknown,
-    selectedId: record2.completed?.selectedId ?? null,
-    snapshotDigest: record2.completed?.digest ?? null,
-    selectionDigest: record2.completed?.selectionDigest ?? null,
+    selectedId: record4.completed?.selectedId ?? null,
+    snapshotDigest: record4.completed?.digest ?? null,
+    selectionDigest: record4.completed?.selectionDigest ?? null,
     selectedRef,
-    lockfileChanged: record2.completed?.lockfileChanged ?? false,
+    lockfileChanged: record4.completed?.lockfileChanged ?? false,
     message
   };
 }
 function inspectPrototype(context) {
   const paths = storagePaths(context.commonDir, context.runId);
-  const record2 = readPrototypeRecordSync(paths.recordPath);
-  if (!record2) return null;
+  const record4 = readPrototypeRecordSync(paths.recordPath);
+  if (!record4) return null;
   const live = liveProcesses.get(paths.runKey);
-  return deriveSummary(record2, live);
+  return deriveSummary(record4, live);
 }
 async function verifyPrototypeReference(context, reference) {
   const ref = prototypeReferenceSchema.parse(reference);
@@ -7634,7 +7646,7 @@ ${variantsSummary}`,
     await gitCmd(realReqWorktree, ["worktree", "add", "--detach", "--", resolvedCandidate, baseHead]);
     const realProtoWorktree = realpathSync2(resolvedCandidate);
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    const record2 = {
+    const record4 = {
       schemaVersion: 1,
       runId: paths.validRunId,
       commonDir: paths.resolvedCommonDir,
@@ -7657,7 +7669,7 @@ ${variantsSummary}`,
       if (context.executionAuthority !== executionAuthority || canonicalJson2(readPrototypeRecordSync(paths.recordPath)) !== canonicalJson2(priorRecord)) {
         throw new Error("Prototype state or execution authority changed before activity persistence.");
       }
-      await writePrototypeRecord(paths, record2);
+      await writePrototypeRecord(paths, record4);
     });
     await emitLifecycle(context, {
       action: "start",
@@ -7693,14 +7705,14 @@ async function handleWrite(context, action, paths, epoch) {
     throw new Error("Prototype write requires an interactive UI (hasUI=true).");
   }
   assertCurrent(context, epoch, paths.runKey);
-  const record2 = readPrototypeRecordSync(paths.recordPath);
-  if (!record2 || record2.status !== "active") {
+  const record4 = readPrototypeRecordSync(paths.recordPath);
+  if (!record4 || record4.status !== "active") {
     throw new Error("No active prototype exists; call start first.");
   }
-  if (record2.lifecycleState === "unknown" || record2.activeProcess && !liveProcesses.has(paths.runKey)) {
+  if (record4.lifecycleState === "unknown" || record4.activeProcess && !liveProcesses.has(paths.runKey)) {
     throw new Error("Prototype has an unknown process state from a prior session; run stop to reconcile before writing.");
   }
-  if (record2.lifecycleState === "stopping") {
+  if (record4.lifecycleState === "stopping") {
     throw new Error("Prototype process is currently stopping; wait or reconcile before writing.");
   }
   let totalBytes = 0;
@@ -7717,7 +7729,7 @@ async function handleWrite(context, action, paths, epoch) {
     if (totalBytes > MAX_WRITE_TOTAL_BYTES) {
       throw new Error(`Refusing prototype write: total batch size exceeds ${MAX_WRITE_TOTAL_BYTES} bytes.`);
     }
-    const checked = assertSafeProtoWritePath(record2.prototypeWorktree, file.path);
+    const checked = assertSafeProtoWritePath(record4.prototypeWorktree, file.path);
     planned.push({ ...checked, content: file.content, bytes });
   }
   const live = liveProcesses.get(paths.runKey);
@@ -7757,7 +7769,7 @@ async function handleWrite(context, action, paths, epoch) {
   });
   const listed = planned.map((p) => `${p.relPath} (${p.bytes}B)`).join(", ");
   return {
-    message: `Wrote ${planned.length} prototype file(s) in ${record2.prototypeWorktree}: ${listed}.`,
+    message: `Wrote ${planned.length} prototype file(s) in ${record4.prototypeWorktree}: ${listed}.`,
     hasProcess: hasProc
   };
 }
@@ -7771,20 +7783,20 @@ async function handleRun(context, action, paths, epoch) {
       throw new Error("Invalid command argument: NUL byte is not allowed.");
     }
   }
-  const record2 = readPrototypeRecordSync(paths.recordPath);
-  if (!record2 || record2.status !== "active") {
+  const record4 = readPrototypeRecordSync(paths.recordPath);
+  if (!record4 || record4.status !== "active") {
     throw new Error("No active prototype exists; call start first.");
   }
   const existingLive = liveProcesses.get(paths.runKey);
-  if (record2.lifecycleState === "unknown" || record2.activeProcess && (!existingLive || record2.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
+  if (record4.lifecycleState === "unknown" || record4.activeProcess && (!existingLive || record4.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
     throw new Error("Prototype has an unverified process from a previous session; run stop (with UI confirmation) or discard after reconciling before running commands.");
   }
   if (action.preview && existingLive && !existingLive.exited) {
     throw new Error(`A preview process is already running (PID ${existingLive.pid}); stop it before starting another preview.`);
   }
-  const targetWorktree = record2.prototypeWorktree;
-  const targetAttempt = record2.attempt;
-  const targetBaseHead = record2.baseHead;
+  const targetWorktree = record4.prototypeWorktree;
+  const targetAttempt = record4.attempt;
+  const targetBaseHead = record4.baseHead;
   const binding = {
     executionAuthority: context.executionAuthority,
     attempt: targetAttempt,
@@ -7797,12 +7809,12 @@ async function handleRun(context, action, paths, epoch) {
   const leaseMs = getPreviewLeaseMs();
   const cmdTimeoutMs = getCommandTimeoutMs();
   const argvDisplay = JSON.stringify(action.argv);
-  const needsConsent = !hasExecutionConsent(paths, binding.executionAuthority, record2);
+  const needsConsent = !hasExecutionConsent(paths, binding.executionAuthority, record4);
   if (needsConsent) {
     const confirmed = await context.confirm(
       "Authorize subsequent commands for this prototype activity?",
       [
-        `Question: ${record2.question}`,
+        `Question: ${record4.question}`,
         `First command argv: ${argvDisplay}`,
         `Working directory (fixed): ${targetWorktree}`,
         `Prototype revision: v${targetAttempt} (base HEAD ${targetBaseHead})`,
@@ -8227,8 +8239,8 @@ ${startupOut}` : ""}`,
 }
 async function handleStop(context, paths, epoch) {
   assertCurrent(context, epoch, paths.runKey);
-  const record2 = readPrototypeRecordSync(paths.recordPath);
-  if (!record2) {
+  const record4 = readPrototypeRecordSync(paths.recordPath);
+  if (!record4) {
     return { message: "No prototype exists for this run.", hasProcess: false, processExitedCleanly: true };
   }
   const live = liveProcesses.get(paths.runKey);
@@ -8289,14 +8301,14 @@ async function handleStop(context, paths, epoch) {
       processExitedCleanly: true
     };
   }
-  const isUnknown = record2.lifecycleState === "unknown" || record2.lifecycleState === "stopping" || record2.activeProcess !== null;
+  const isUnknown = record4.lifecycleState === "unknown" || record4.lifecycleState === "stopping" || record4.activeProcess !== null;
   if (!isUnknown) {
     return { message: "No prototype process is running.", hasProcess: false, processExitedCleanly: true };
   }
   if (!context.hasUI) {
     throw new Error("Reconciling an unknown persisted prototype process requires interactive UI confirmation (hasUI=true); refused blind PID kill.");
   }
-  const proc = record2.activeProcess;
+  const proc = record4.activeProcess;
   const pidAliveNote = proc ? isPidAliveReadOnly(proc.pid) ? `OS currently reports PID ${proc.pid} is present (may be the old process or a reused PID).` : `OS currently reports PID ${proc.pid} is not present.` : "No PID metadata was recorded.";
   const confirmed = await context.confirm(
     "Reconcile unknown prototype process",
@@ -8331,7 +8343,7 @@ async function handleStop(context, paths, epoch) {
   await emitLifecycle(context, {
     action: "stop",
     stage: "settle",
-    state: record2.status === "completed" ? "completed" : record2.status === "discarded" ? "abandoned" : "active",
+    state: record4.status === "completed" ? "completed" : record4.status === "discarded" ? "abandoned" : "active",
     hasProcess: false,
     pid: null
   });
@@ -8346,34 +8358,34 @@ async function handleComplete(context, action, paths, epoch) {
     throw new Error("Prototype completion requires an interactive UI (hasUI=true).");
   }
   assertCurrent(context, epoch, paths.runKey);
-  const record2 = readPrototypeRecordSync(paths.recordPath);
-  if (!record2 || record2.status !== "active") {
+  const record4 = readPrototypeRecordSync(paths.recordPath);
+  if (!record4 || record4.status !== "active") {
     throw new Error("No active prototype exists to complete.");
   }
   const live = liveProcesses.get(paths.runKey);
-  if (record2.lifecycleState === "unknown" || record2.activeProcess !== null && (!live || record2.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
+  if (record4.lifecycleState === "unknown" || record4.activeProcess !== null && (!live || record4.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
     throw new Error("Prototype has an unknown process state from a prior session; run stop to reconcile before completing.");
   }
-  const preConfirmData = await collectSnapshotData(record2.prototypeWorktree, record2.baseHead);
-  const options = record2.variants.map((v) => `${v.id}: ${v.name} \u2014 ${v.rationale}`);
+  const preConfirmData = await collectSnapshotData(record4.prototypeWorktree, record4.baseHead);
+  const options = record4.variants.map((v) => `${v.id}: ${v.name} \u2014 ${v.rationale}`);
   const chosen = await context.select(
-    `Select winning prototype variant for: ${record2.question}`,
+    `Select winning prototype variant for: ${record4.question}`,
     options
   );
   assertCurrent(context, epoch, paths.runKey);
   if (!chosen) {
     throw new Error("Prototype variant selection was cancelled by the user.");
   }
-  const selectedVariant = record2.variants.find((v, idx) => chosen === options[idx] || chosen === v.id);
+  const selectedVariant = record4.variants.find((v, idx) => chosen === options[idx] || chosen === v.id);
   if (!selectedVariant) {
     throw new Error(`Invalid variant selection: ${JSON.stringify(chosen)}.`);
   }
-  const changedDuringOrAfterPreview = record2.lastPreviewTreeDigest !== null && preConfirmData.fingerprint !== record2.lastPreviewTreeDigest || record2.sourceModifiedDuringPreview;
+  const changedDuringOrAfterPreview = record4.lastPreviewTreeDigest !== null && preConfirmData.fingerprint !== record4.lastPreviewTreeDigest || record4.sourceModifiedDuringPreview;
   const fileListLines = preConfirmData.files.length > 0 ? preConfirmData.files.map((f) => `  - [${f.kind}] ${f.path} (${f.size}B, ${f.encoding})`).join("\n") : "  (no modified or untracked files)";
   const confirmMessage = [
     `Selected variant: ${selectedVariant.id} (${selectedVariant.name})`,
-    `Base HEAD: ${record2.baseHead}`,
-    `Prototype worktree (retained, not merged): ${record2.prototypeWorktree}`,
+    `Base HEAD: ${record4.baseHead}`,
+    `Prototype worktree (retained, not merged): ${record4.prototypeWorktree}`,
     `Files to seal (${preConfirmData.files.length}, ${preConfirmData.totalBytes}B):`,
     fileListLines,
     ...preConfirmData.lockfileChanged ? [`Lockfiles changed: ${preConfirmData.changedLockfiles.join(", ")}`] : [],
@@ -8427,7 +8439,7 @@ async function handleComplete(context, action, paths, epoch) {
       hasProcess: false
     });
   }
-  const finalData = await collectSnapshotData(record2.prototypeWorktree, record2.baseHead);
+  const finalData = await collectSnapshotData(record4.prototypeWorktree, record4.baseHead);
   if (finalData.fingerprint !== preConfirmData.fingerprint) {
     await withRecordFileLock(paths, async () => {
       const rec = readPrototypeRecordSync(paths.recordPath);
@@ -8448,13 +8460,13 @@ async function handleComplete(context, action, paths, epoch) {
     });
     throw new Error("Prototype source files changed while stopping the preview or confirming completion; re-inspect and complete again.");
   }
-  const alternativesDigest = sha256Hex(canonicalJson2(record2.variants));
+  const alternativesDigest = sha256Hex(canonicalJson2(record4.variants));
   const snapshotPayload = {
     schemaVersion: 1,
     runId: paths.validRunId,
-    baseHead: record2.baseHead,
-    question: record2.question,
-    variants: record2.variants,
+    baseHead: record4.baseHead,
+    question: record4.question,
+    variants: record4.variants,
     alternativesDigest,
     selectedId: selectedVariant.id,
     selectedName: selectedVariant.name,
@@ -8484,10 +8496,10 @@ async function handleComplete(context, action, paths, epoch) {
   await mkdir2(paths.selectionsDir, { recursive: true, mode: 448 });
   await writeAtomic(join3(paths.snapshotsDir, `${snapshotDigest}.json`), snapshotBody);
   await writeAtomic(join3(paths.selectionsDir, `${selectionDigest}.json`), selectionBody);
-  const summary = [
+  const summary2 = [
     `Selected ${selectedVariant.id} (${selectedVariant.name})`,
-    `from ${record2.variants.length} variant(s)`,
-    `base ${record2.baseHead.slice(0, 8)}`,
+    `from ${record4.variants.length} variant(s)`,
+    `base ${record4.baseHead.slice(0, 8)}`,
     `${finalData.files.length} file(s)`,
     ...finalData.lockfileChanged ? [`lockfiles changed: ${finalData.changedLockfiles.join(", ")}`] : [],
     "real component prototype, not merged"
@@ -8496,7 +8508,7 @@ async function handleComplete(context, action, paths, epoch) {
     digest: snapshotDigest,
     selectionDigest,
     selectedId: selectedVariant.id,
-    summary
+    summary: summary2
   };
   await withRecordFileLock(paths, async () => {
     const rec = readPrototypeRecordSync(paths.recordPath);
@@ -8511,14 +8523,14 @@ async function handleComplete(context, action, paths, epoch) {
       selectionDigest,
       selectedId: selectedVariant.id,
       selectedName: selectedVariant.name,
-      summary,
+      summary: summary2,
       notes: action.notes,
       componentRefs: action.componentRefs,
       states: action.states,
       assumptions: action.assumptions,
       lockfileChanged: finalData.lockfileChanged,
       changedLockfiles: finalData.changedLockfiles,
-      baseHead: record2.baseHead,
+      baseHead: record4.baseHead,
       completedAt: (/* @__PURE__ */ new Date()).toISOString()
     };
     rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -8535,7 +8547,7 @@ async function handleComplete(context, action, paths, epoch) {
     selectedId: selectedVariant.id
   });
   return {
-    message: `Completed prototype (selected ${selectedVariant.id}: ${selectedVariant.name}, snapshot ${snapshotDigest.slice(0, 12)}, selection ${selectionDigest.slice(0, 12)}). Retained worktree: ${record2.prototypeWorktree}.${finalData.lockfileChanged ? ` Lockfiles changed: ${finalData.changedLockfiles.join(", ")}.` : ""}`,
+    message: `Completed prototype (selected ${selectedVariant.id}: ${selectedVariant.name}, snapshot ${snapshotDigest.slice(0, 12)}, selection ${selectionDigest.slice(0, 12)}). Retained worktree: ${record4.prototypeWorktree}.${finalData.lockfileChanged ? ` Lockfiles changed: ${finalData.changedLockfiles.join(", ")}.` : ""}`,
     reference,
     hasProcess: false,
     processExitedCleanly: true
@@ -8546,17 +8558,17 @@ async function handleDiscard(context, paths, epoch) {
     throw new Error("Prototype discard requires an interactive UI (hasUI=true).");
   }
   assertCurrent(context, epoch, paths.runKey);
-  const record2 = readPrototypeRecordSync(paths.recordPath);
-  if (!record2) {
+  const record4 = readPrototypeRecordSync(paths.recordPath);
+  if (!record4) {
     throw new Error("No prototype exists to discard.");
   }
   const live = liveProcesses.get(paths.runKey);
-  if (record2.lifecycleState === "unknown" || record2.activeProcess !== null && (!live || record2.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
+  if (record4.lifecycleState === "unknown" || record4.activeProcess !== null && (!live || record4.activeProcess.hostInstanceId !== HOST_INSTANCE_ID)) {
     throw new Error("Cannot discard while an unknown persisted process exists; reconcile with stop first.");
   }
-  if (record2.status === "discarded" && !live) {
+  if (record4.status === "discarded" && !live) {
     return {
-      message: `Prototype is already discarded (worktree retained at ${record2.prototypeWorktree}).`,
+      message: `Prototype is already discarded (worktree retained at ${record4.prototypeWorktree}).`,
       hasProcess: false,
       processExitedCleanly: true
     };
@@ -8617,7 +8629,7 @@ async function handleDiscard(context, paths, epoch) {
     pid: null
   });
   return {
-    message: `Discarded prototype (retained worktree preserved at ${record2.prototypeWorktree}).`,
+    message: `Discarded prototype (retained worktree preserved at ${record4.prototypeWorktree}).`,
     hasProcess: false,
     processExitedCleanly: true
   };
@@ -8627,8 +8639,8 @@ function reconcileExecutionConsent(context, paths, executionAuthority, previousG
   if (!grant || grant.executionAuthority !== executionAuthority) return;
   let keep = false;
   try {
-    const record2 = readPrototypeRecordSync(paths.recordPath);
-    keep = sameExecutionActivity(record2, grant) && context.executionAuthority === executionAuthority && (!context.isCurrent || context.isCurrent()) && (grant === previousGrant || (teardownEpochs.get(paths.runKey) ?? 0) === actionEpoch);
+    const record4 = readPrototypeRecordSync(paths.recordPath);
+    keep = sameExecutionActivity(record4, grant) && context.executionAuthority === executionAuthority && (!context.isCurrent || context.isCurrent()) && (grant === previousGrant || (teardownEpochs.get(paths.runKey) ?? 0) === actionEpoch);
   } finally {
     if (!keep) revokePrototypeExecutionConsent(context, executionAuthority);
   }
@@ -8641,13 +8653,13 @@ async function executePrototypeAction(context, rawAction) {
     throw new Error("Prototype execution requires a host execution authority.");
   }
   if (action.action === "status") {
-    const summary = inspectPrototype(context);
+    const summary2 = inspectPrototype(context);
     const current = !context.isCurrent || context.isCurrent();
     if (!current) revokePrototypeExecutionConsent(context, executionAuthority);
     const authorized = current && hasExecutionConsent(paths, executionAuthority, readPrototypeRecordSync(paths.recordPath));
     return {
       message: [
-        summary ? summary.message : `No prototype has been started for run ${paths.validRunId}.`,
+        summary2 ? summary2.message : `No prototype has been started for run ${paths.validRunId}.`,
         "Host runtime (in-memory facts only; not a node CLI version probe):",
         JSON.stringify({
           execPath: process.execPath,
@@ -8661,7 +8673,7 @@ async function executePrototypeAction(context, rawAction) {
         `Execution authorization: ${authorized ? "active" : "required"}`,
         "No command was executed or confirmed. Use read for existing guides; execution authorization covers only the current prototype activity and owner/context."
       ].join("\n"),
-      hasProcess: summary?.hasLiveProcess ?? false
+      hasProcess: summary2?.hasLiveProcess ?? false
     };
   }
   const initialEpoch = teardownEpochs.get(paths.runKey) ?? 0;
@@ -8955,10 +8967,10 @@ async function canonicalRoot(path) {
   const absolute = resolve5(path);
   const before = await lstat2(absolute);
   if (before.isSymbolicLink() || !before.isDirectory()) throw new Error(`Unsafe checkpoint artifact root: ${absolute}`);
-  const canonical3 = await realpath3(absolute);
-  const after = await lstat2(canonical3);
+  const canonical5 = await realpath3(absolute);
+  const after = await lstat2(canonical5);
   if (!after.isDirectory() || after.isSymbolicLink() || before.ino !== after.ino || before.dev !== after.dev) throw new Error(`Checkpoint artifact root changed: ${absolute}`);
-  return canonical3;
+  return canonical5;
 }
 async function assertDirectories(path, root, create) {
   const rel = relative(root, path);
@@ -9010,17 +9022,17 @@ function ownedPath(root, ref) {
 function markUnsavedCheckpointReferences(checkpoint, reason) {
   const warnings = /* @__PURE__ */ new Map();
   let exceeded = false;
-  const rewritten = transform(checkpoint, (text2) => {
+  const rewritten = transform(checkpoint, (text3) => {
     let occurrences = 0;
-    return text2.replace(references, (raw) => {
+    return text3.replace(references, (raw) => {
       const uri = raw.replace(/[.,;:!?]+$/, "");
       if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !warnings.has(uri) && warnings.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences) {
         exceeded = true;
         return referenceBudgetMarker;
       }
-      const warning = `UNSAVED ${uri.replace("://", " artifact ").slice(0, 160)}: ${reason.replace(/(local|agent):\/\//g, "$1 artifact ").slice(0, 240)}`;
-      warnings.set(uri, warning);
-      return `[${warning}]${raw.slice(uri.length)}`;
+      const warning2 = `UNSAVED ${uri.replace("://", " artifact ").slice(0, 160)}: ${reason.replace(/(local|agent):\/\//g, "$1 artifact ").slice(0, 240)}`;
+      warnings.set(uri, warning2);
+      return `[${warning2}]${raw.slice(uri.length)}`;
     });
   });
   return { checkpoint: rewritten, warnings: [...warnings.values(), ...exceeded ? [referenceBudgetWarning] : []] };
@@ -9028,9 +9040,9 @@ function markUnsavedCheckpointReferences(checkpoint, reason) {
 async function persistCheckpointReferences({ runDir, artifactsDir, checkpoint }) {
   const queued = /* @__PURE__ */ new Map();
   let exceeded = false;
-  const collectReferences = (text2) => {
+  const collectReferences = (text3) => {
     let occurrences = 0;
-    for (const match of text2.matchAll(references)) {
+    for (const match of text3.matchAll(references)) {
       if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText) {
         exceeded = true;
         break;
@@ -9048,7 +9060,7 @@ async function persistCheckpointReferences({ runDir, artifactsDir, checkpoint })
       if (kind === "local" && segments.length !== 1) throw new Error(`Unsafe checkpoint local artifact path: ${name}`);
       queued.set(uri, { uri, kind, name, dynamic: kind === "agent" && segments.length !== 1 });
     }
-    return text2;
+    return text3;
   };
   transform(checkpoint, collectReferences);
   if (!queued.size) return { checkpoint, warnings: [] };
@@ -9068,7 +9080,7 @@ async function persistCheckpointReferences({ runDir, artifactsDir, checkpoint })
   let totalBytes = 0;
   for (const ref of queued.values()) {
     let reason = null;
-    let text2 = null;
+    let text3 = null;
     if (ref.name.toLowerCase().endsWith(".jsonl")) reason = "session transcripts are not checkpoint report text";
     else if (ref.dynamic) reason = "dynamic agent path is not a completed report";
     else if (sourceMissing) reason = "source file missing";
@@ -9077,21 +9089,21 @@ async function persistCheckpointReferences({ runDir, artifactsDir, checkpoint })
     else {
       const source = ref.kind === "local" ? join4(sourceRoot, "local", ref.name) : join4(sourceRoot, `${ref.name}.md`);
       try {
-        text2 = await readRegular(source, sourceRoot, CHECKPOINT_ARTIFACT_LIMITS.fileBytes);
+        text3 = await readRegular(source, sourceRoot, CHECKPOINT_ARTIFACT_LIMITS.fileBytes);
       } catch (error) {
         if (missing3(error)) reason = "source file missing";
         else throw error;
       }
-      if (!reason && text2 === null) reason = "per-file size budget exceeded";
-      if (text2 !== null && totalBytes + Buffer.byteLength(text2) > CHECKPOINT_ARTIFACT_LIMITS.totalBytes) reason = "total size budget exceeded";
+      if (!reason && text3 === null) reason = "per-file size budget exceeded";
+      if (text3 !== null && totalBytes + Buffer.byteLength(text3) > CHECKPOINT_ARTIFACT_LIMITS.totalBytes) reason = "total size budget exceeded";
     }
     if (reason) {
       unsaved.set(ref.uri, `UNSAVED ${ref.kind} artifact ${ref.name}: ${reason}`);
       continue;
     }
-    totalBytes += Buffer.byteLength(text2);
-    collected.set(ref.uri, { reference: ref, text: text2 });
-    collectReferences(text2);
+    totalBytes += Buffer.byteLength(text3);
+    collected.set(ref.uri, { reference: ref, text: text3 });
+    collectReferences(text3);
   }
   const hash = createHash3("sha256").update(JSON.stringify({
     files: [...collected].map(([uri, value]) => [uri, value.text]).sort(([a], [b]) => a.localeCompare(b)),
@@ -9099,9 +9111,9 @@ async function persistCheckpointReferences({ runDir, artifactsDir, checkpoint })
     exceeded
   })).digest("hex");
   const snapshotDir = join4(runRoot, "materials", "checkpoints", hash);
-  const rewrite = (text2) => {
+  const rewrite = (text3) => {
     let occurrences = 0;
-    return text2.replace(references, (raw) => {
+    return text3.replace(references, (raw) => {
       const uri = raw.replace(/[.,;:!?]+$/, "");
       const suffix = raw.slice(uri.length);
       if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !queued.has(uri)) {
@@ -9307,7 +9319,10 @@ var workspaceSchema = external_exports.object({
   host: external_exports.literal("orca"),
   orca: external_exports.object({
     workspaceId: external_exports.string().min(1),
-    launchState: external_exports.enum(["pending", "started", "unknown", "refused"]),
+    launchState: external_exports.enum(["prepared", "pending", "started", "unknown", "refused"]),
+    address: external_exports.object({ environment: external_exports.literal("local"), worktree: external_exports.string().min(1) }).strict().optional(),
+    identity: external_exports.string().min(1).optional(),
+    wakeRequestId: external_exports.string().min(1).optional(),
     sessionId: external_exports.string().optional(),
     handle: external_exports.string().optional(),
     kind: external_exports.enum(["chat", "terminal"]).optional(),
@@ -9865,10 +9880,10 @@ function readRunState(path) {
     if (missing4(error)) return null;
     throw error;
   }
-  const record2 = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
-  const version = record2 && "schemaVersion" in record2 ? record2.schemaVersion : void 0;
-  if (!record2 || version !== 1 && version !== 2) throw new RunStateSchemaError(path, version);
-  const normalized = { ...record2, workspace: normalizeWorkspace("workspace" in record2 ? record2.workspace : void 0, path) };
+  const record4 = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+  const version = record4 && "schemaVersion" in record4 ? record4.schemaVersion : void 0;
+  if (!record4 || version !== 1 && version !== 2) throw new RunStateSchemaError(path, version);
+  const normalized = { ...record4, workspace: normalizeWorkspace("workspace" in record4 ? record4.workspace : void 0, path) };
   if (version === 1) return migrateV1ToV2(normalized);
   return stateSchemaV2.parse(normalized);
 }
@@ -9944,7 +9959,13 @@ async function provisionRun(input) {
     await mkdir4(runDirectory, { recursive: true, mode: 448 });
     const statePath = join5(runDirectory, "state.json");
     const locatorPath = join5(input.repo.worktreeGitDir, "omp-feat-flow.json");
-    if (readRunState(statePath) || readLocator(locatorPath)) {
+    const existingState = readRunState(statePath);
+    const existingLocator = readLocator(locatorPath);
+    if (existingState && !existingLocator && existingState.owner === null && existingState.revision === 1 && existingState.runId === input.runId && existingState.repoIdentity === input.repo.repoIdentity && existingState.worktree === input.repo.worktree && existingState.branch === input.repo.branch && existingState.git.worktreeGitDir === input.repo.worktreeGitDir && existingState.startSha === input.repo.startSha) {
+      await writeAtomic(locatorPath, JSON.stringify({ schemaVersion: 1, runId: input.runId, commonDir: input.repo.commonDir }) + "\n");
+      return existingState;
+    }
+    if (existingState || existingLocator) {
       throw new Error("This worktree already has a run; open it instead of provisioning again.");
     }
     const project = input.project === void 0 ? readProject(input.repo.commonDir) : input.project;
@@ -10041,7 +10062,7 @@ async function recordProvisionedWorkspace(commonDir2, runId, workspace) {
   const statePath = join5(commonDir2, "omp-feat-flow", "runs", runId, "state.json");
   await withFileLock3(statePath, async () => {
     const state = readRunState(statePath);
-    if (!state) return;
+    if (!state || state.owner && !state.owner.cleanRelease) return;
     state.workspace = workspace;
     state.revision += 1;
     await writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
@@ -12162,7 +12183,7 @@ async function savePreparedProject(cwd, project, confirm) {
   requirePreparationContext(location);
   const current = readProject(location.commonDir);
   const validated = projectConfigSchemaV2.parse(project);
-  const summary = JSON.stringify({
+  const summary2 = JSON.stringify({
     repo: location.repo,
     commonDir: location.commonDir,
     github: validated.github ?? null,
@@ -12173,7 +12194,7 @@ async function savePreparedProject(cwd, project, confirm) {
     project: validated
   }, null, 2);
   if (!await confirm("\u4FDD\u5B58\u9879\u76EE\u914D\u7F6E", `\u4EC5\u4FDD\u5B58\u6B64\u4ED3\u5E93\u7684\u9879\u76EE\u914D\u7F6E\uFF1B\u4E0D\u4F1A\u542F\u52A8\u6B63\u5F0F run\uFF0C\u4E5F\u4E0D\u4F1A\u4FEE\u6539\u7528\u6237\u6A21\u578B\u6216\u51ED\u636E\u3002
-${summary}`)) {
+${summary2}`)) {
     throw new Error("\u5DF2\u53D6\u6D88\u4FDD\u5B58\u9879\u76EE\u914D\u7F6E\u3002");
   }
   requirePreparationContext(location);
@@ -12181,18 +12202,18 @@ ${summary}`)) {
 }
 
 // src/flow.ts
-import { existsSync as existsSync12, readFileSync as readFileSync9 } from "node:fs";
-import { mkdir as mkdir8 } from "node:fs/promises";
-import { join as join16 } from "node:path";
+import { existsSync as existsSync14, readFileSync as readFileSync11 } from "node:fs";
+import { mkdir as mkdir10 } from "node:fs/promises";
+import { join as join17 } from "node:path";
 
 // src/admission.ts
 import { join as join9 } from "node:path";
 import { isFileLockHeld as isFileLockHeld3 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/flow-context.ts
-import { existsSync as existsSync6, lstatSync as lstatSync3, readFileSync as readFileSync5, readdirSync, realpathSync as realpathSync5 } from "node:fs";
+import { existsSync as existsSync7, lstatSync as lstatSync3, readFileSync as readFileSync6, readdirSync, realpathSync as realpathSync6 } from "node:fs";
 import { stat as statPath } from "node:fs/promises";
-import { dirname as dirname7, join as join8, resolve as resolve9, sep as sep5 } from "node:path";
+import { dirname as dirname8, join as join8, resolve as resolve10, sep as sep6 } from "node:path";
 import { isFileLockHeld as isFileLockHeld2, tryAcquireFileLock as tryAcquireFileLock2 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/methods.ts
@@ -12522,13 +12543,29 @@ async function openPinnedMethodPack(commonDir2, expectedMethodDigest) {
 }
 
 // src/workspace-orca.ts
+import { existsSync as existsSync6, readFileSync as readFileSync5, realpathSync as realpathSync5 } from "node:fs";
+import { mkdir as mkdir6 } from "node:fs/promises";
+import { dirname as dirname7, isAbsolute as isAbsolute5, resolve as resolve9, sep as sep5 } from "node:path";
+
+// src/orca-client.ts
 import { realpathSync as realpathSync4 } from "node:fs";
 import { isAbsolute as isAbsolute4, resolve as resolve8 } from "node:path";
+var OrcaFailure = class extends Error {
+  constructor(code, message, data = {}, requestId) {
+    super(message);
+    this.code = code;
+    this.data = data;
+    this.requestId = requestId;
+    this.name = "OrcaFailure";
+  }
+};
+var orcaRecordSchema = external_exports.record(external_exports.unknown());
 function record(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+  const parsed = orcaRecordSchema.safeParse(value);
+  return parsed.success ? parsed.data : {};
 }
 function text(value) {
-  return typeof value === "string" && value.length > 0 ? value : void 0;
+  return typeof value === "string" && value.trim().length > 0 ? value : void 0;
 }
 function canonical(path) {
   try {
@@ -12537,30 +12574,208 @@ function canonical(path) {
     return resolve8(path);
   }
 }
-function resolveOrcaCommand() {
-  return process.env.ORCA_CLI_COMMAND || "orca";
+function invalidTarget() {
+  throw new OrcaFailure("orca_target_mismatch", "Orca workspace does not match the exact local Git worktree; reconcile its saved address before continuing.");
 }
-var OrcaFailure = class extends Error {
-  constructor(code, message, data) {
-    super(message);
-    this.code = code;
-    this.data = data;
+function localAddress(value) {
+  const address = record(value);
+  const selector = text(address.worktree);
+  if (address.environment !== "local" || !selector || !selector.startsWith("identity:") && !selector.startsWith("id:") || selector === "identity:" || selector === "id:") return invalidTarget();
+  return { environment: "local", worktree: selector };
+}
+function matchesSelector(target, selector) {
+  return selector.startsWith("identity:") ? !!target.identity && selector === `identity:${target.identity}` : selector === `id:${target.id}`;
+}
+function resolveOrcaCommand(env = process.env, platform = process.platform) {
+  return text(env.ORCA_CLI_COMMAND) ?? (text(env.ORCA_DEV_REPO_ROOT) ? "orca-dev" : platform === "linux" && !text(env.ORCA_TERMINAL_HANDLE) ? "orca-ide" : "orca");
+}
+function parseOrcaTarget(value, expectedPath) {
+  const outer = record(value);
+  const row = outer.worktree === void 0 ? outer : record(outer.worktree);
+  const id = text(row.id) ?? text(row.worktreeId);
+  const path = text(row.path);
+  if (!id || !path || !isAbsolute4(path) || row.kind === "folder" || row.workspaceKind !== void 0 && row.workspaceKind !== "git" || row.id !== void 0 && row.worktreeId !== void 0 && row.id !== row.worktreeId) return invalidTarget();
+  const separator = id.indexOf("::");
+  if (separator <= 0 || !isAbsolute4(id.slice(separator + 2))) return invalidTarget();
+  const actualPath = canonical(path);
+  if (canonical(id.slice(separator + 2)) !== actualPath || expectedPath !== void 0 && (!isAbsolute4(expectedPath) || canonical(expectedPath) !== actualPath)) return invalidTarget();
+  const repoId = text(row.repoId);
+  if (repoId !== void 0 && repoId !== id.slice(0, separator)) return invalidTarget();
+  const identityRecord = record(row.identity);
+  const identity = text(row.identity) ?? text(identityRecord.key);
+  if (row.identity !== void 0 && !identity) return invalidTarget();
+  const instanceId = text(row.instanceId);
+  const identityInstanceId = text(identityRecord.instanceId);
+  if (instanceId && identityInstanceId && instanceId !== identityInstanceId || identity?.startsWith("wt2:") && (instanceId || identityInstanceId) && identity !== `wt2:local:${instanceId ?? identityInstanceId}`) return invalidTarget();
+  const environment = typeof row.environment === "string" ? row.environment : record(row.environment).id;
+  if (row.environment !== void 0 && environment !== "local" || row.hostId !== void 0 && row.hostId !== "local" || row.executionHostId !== void 0 && row.executionHostId !== "local" || identityRecord.executionHostId !== void 0 && identityRecord.executionHostId !== "local" || identity?.startsWith("wt2:") && !identity.startsWith("wt2:local:")) return invalidTarget();
+  const gitPath = record(row.git).path;
+  if (gitPath !== void 0 && (typeof gitPath !== "string" || !isAbsolute4(gitPath) || canonical(gitPath) !== actualPath)) return invalidTarget();
+  const address = row.address === void 0 ? { environment: "local", worktree: `id:${id}` } : localAddress(row.address);
+  const result = { id, path: actualPath, address };
+  if (identity !== void 0) result.identity = identity;
+  if (repoId !== void 0) result.repoId = repoId;
+  if (typeof row.comment === "string") result.comment = row.comment;
+  if (typeof row.workspaceStatus === "string") result.workspaceStatus = row.workspaceStatus;
+  if (!matchesSelector(result, address.worktree)) return invalidTarget();
+  return result;
+}
+var requiredCommands = [
+  ["status", []],
+  ["agent-context", []],
+  ["agent installed", []],
+  ["worktree create", ["repo", "name", "branch", "base-branch", "no-parent", "setup", "comment", "retry-request"]],
+  ["worktree show", ["worktree"]],
+  ["worktree ps", ["limit"]],
+  ["repo list", []],
+  ["repo add", ["path", "kind"]],
+  ["repo set", ["repo", "external-worktree-visibility"]],
+  ["agent launch", ["agent", "worktree", "prompt", "retry-launch"]],
+  ["agent list", ["worktree"]],
+  ["agent show", ["id"]],
+  ["agent send", ["retry-request"]],
+  ["terminal list", ["worktree", "limit"]],
+  ["terminal show", ["terminal"]],
+  ["terminal close", ["terminal"]],
+  ["worktree set", ["worktree", "comment", "workspace-status"]],
+  ["reference add", ["worktree"]]
+];
+var requiredCapabilities = ["agent.launch.v2", "agent.launch.replay.v1", "agent.launch.prompt-carry.v1", "worktree.create-idempotency.v1", "worktree.create-replay-only.v1"];
+function requestIdentity(envelope, error, data) {
+  const receipt = record(data.mutation).receipt;
+  return text(envelope.requestId) ?? text(error.requestId) ?? text(data.requestId) ?? text(receipt) ?? text(record(receipt).requestId);
+}
+var OrcaClient = class {
+  constructor(run) {
+    this.run = run;
+    this.command = resolveOrcaCommand();
+  }
+  command;
+  verifiedRuntimeId;
+  async response(args, routing = "local") {
+    const response = await this.run(this.command, routing === "registry" ? [...args, "--json"] : [...args, "--environment", "local", "--json"]);
+    let parsed;
+    try {
+      parsed = JSON.parse(response.stdout);
+    } catch {
+      throw new OrcaFailure("orca_invalid_json", `Orca returned invalid JSON: ${response.stderr || response.stdout}`);
+    }
+    const envelope = orcaRecordSchema.safeParse(parsed);
+    if (!envelope.success) throw new OrcaFailure("orca_invalid_envelope", "Orca returned an invalid response envelope.");
+    if (response.code !== 0 || envelope.data.ok === false) {
+      const error = record(envelope.data.error);
+      const data = record(error.data);
+      throw new OrcaFailure(text(error.code) ?? "orca_failed", text(error.message) ?? (response.stderr || "Orca command failed."), data, requestIdentity(envelope.data, error, data));
+    }
+    return envelope.data;
+  }
+  async call(args) {
+    const envelope = await this.response(args);
+    const result = orcaRecordSchema.safeParse(envelope.result);
+    if (envelope.ok !== true || !result.success) throw new OrcaFailure("orca_invalid_envelope", "Orca result is missing or malformed; reconcile the workspace before retrying a mutation.");
+    return result.data;
+  }
+  async preflight() {
+    try {
+      const status = await this.call(["status"]);
+      const runtime = record(status.runtime);
+      const target = record(status.target);
+      if (runtime.state !== "ready" || runtime.reachable !== true || record(status.graph).state !== "ready" || target.kind !== void 0 && target.kind !== "local") {
+        throw new OrcaFailure("orca_runtime_unavailable", "The selected local Orca runtime and workspace graph must be ready and reachable.");
+      }
+      const capabilities = runtime.capabilities;
+      if (!Array.isArray(capabilities) || requiredCapabilities.some((capability) => !capabilities.includes(capability))) {
+        throw new OrcaFailure("orca_capability_missing", "Orca lacks the native launch/create replay guarantees required for safe orchestration.");
+      }
+      const runtimeId = text(runtime.runtimeId);
+      if (runtimeId !== void 0 && runtimeId === this.verifiedRuntimeId) return;
+      this.verifiedRuntimeId = void 0;
+      const schema = await this.response(["agent-context"], "registry");
+      if (schema.schemaVersion !== 1 || !Array.isArray(schema.commands)) throw new OrcaFailure("orca_schema_missing", "Orca did not return its native command registry.");
+      const commands = /* @__PURE__ */ new Map();
+      for (const value of schema.commands) {
+        const command = record(value);
+        const name = text(command.command);
+        if (name) commands.set(name, command);
+      }
+      for (const [command, flags] of requiredCommands) {
+        const available = commands.get(command)?.flags;
+        const requiredFlags = command === "agent-context" ? ["json", ...flags] : ["environment", "json", ...flags];
+        if (!Array.isArray(available) || requiredFlags.some((flag) => !available.includes(flag))) {
+          throw new OrcaFailure("orca_schema_missing", `Orca command ${command} is missing required native flags.`, { command });
+        }
+      }
+      const referenceArgs = commands.get("reference add")?.positionalArgs;
+      if (!Array.isArray(referenceArgs) || !referenceArgs.includes("url")) {
+        throw new OrcaFailure("orca_schema_missing", "Orca reference add is missing its positional URL argument.", { command: "reference add" });
+      }
+      const installed = await this.call(["agent", "installed"]);
+      if (!Array.isArray(installed.agents) || !installed.agents.some((value) => record(value).id === "omp")) throw new OrcaFailure("orca_omp_missing", "OMP is not available in the selected local Orca runtime; no agent was launched.");
+      this.verifiedRuntimeId = runtimeId;
+    } catch (error) {
+      this.verifiedRuntimeId = void 0;
+      throw error;
+    }
+  }
+  async show(path, saved) {
+    if (!isAbsolute4(path)) return invalidTarget();
+    const route = saved === void 0 ? void 0 : localAddress(saved);
+    try {
+      const target = parseOrcaTarget(await this.call(["worktree", "show", "--worktree", route?.worktree ?? `path:${path}`]), path);
+      if (route && !matchesSelector(target, route.worktree)) return invalidTarget();
+      return target;
+    } catch (error) {
+      if (route || !(error instanceof OrcaFailure) || error.code !== "selector_ambiguous") throw error;
+    }
+    const inventory = await this.call(["worktree", "ps", "--limit", "10000"]);
+    const omitted = record(inventory.hostScope).omittedHostIds;
+    if (!Array.isArray(inventory.worktrees) || inventory.truncated !== false || !Array.isArray(omitted) || omitted.length > 0 || typeof inventory.totalCount === "number" && inventory.totalCount > inventory.worktrees.length) {
+      throw new OrcaFailure("orca_inventory_incomplete", "Orca inventory is incomplete; the ambiguous path cannot be safely resolved.");
+    }
+    let match;
+    for (const value of inventory.worktrees) {
+      const row = record(value);
+      if (row.workspaceKind !== "git" || row.address === void 0) continue;
+      let candidate;
+      try {
+        candidate = parseOrcaTarget(value, path);
+      } catch (error) {
+        if (error instanceof OrcaFailure && error.code === "orca_target_mismatch") continue;
+        throw error;
+      }
+      if (match) throw new OrcaFailure("orca_target_ambiguous", "Multiple local Git workspaces match this path; save an exact identity address before continuing.");
+      match = candidate;
+    }
+    if (!match) throw new OrcaFailure("orca_target_not_found", "No unique local Git workspace matches this path; no alternative route was guessed.");
+    return match;
   }
 };
-async function cli(run, args) {
-  const response = await run(resolveOrcaCommand(), [...args, "--environment", "local", "--json"]);
-  let envelope;
+
+// src/workspace-orca.ts
+function record2(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+function text2(value) {
+  return typeof value === "string" && value.length > 0 ? value : void 0;
+}
+function canonical2(path) {
   try {
-    envelope = record(JSON.parse(response.stdout));
+    return realpathSync5(path);
   } catch {
-    throw new Error(`Orca returned invalid JSON: ${response.stderr || response.stdout}`);
+    return resolve9(path);
   }
-  if (response.code !== 0 || envelope.ok !== true) {
-    const error = record(envelope.error);
-    throw new OrcaFailure(text(error.code) ?? "orca_failed", text(error.message) ?? response.stderr ?? "Orca command failed", record(error.data));
+}
+var clients = /* @__PURE__ */ new WeakMap();
+function client(run) {
+  let value = clients.get(run);
+  if (!value) {
+    value = new OrcaClient(run);
+    clients.set(run, value);
   }
-  if (!envelope.result || typeof envelope.result !== "object") throw new Error("Orca result is missing; reconcile the workspace.");
-  return record(envelope.result);
+  return value;
+}
+async function cli(run, args) {
+  return client(run).call(args);
 }
 async function git2(run, path, args) {
   const response = await run("git", ["-C", path, ...args]);
@@ -12569,23 +12784,16 @@ async function git2(run, path, args) {
 }
 async function commonDir(run, path) {
   const dir = await git2(run, path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  if (!isAbsolute4(dir)) throw new Error(`Git returned a non-absolute common directory for ${path}.`);
-  return canonical(dir);
+  if (!isAbsolute5(dir)) throw new Error(`Git returned a non-absolute common directory for ${path}.`);
+  return canonical2(dir);
 }
-async function show(run, path) {
-  const result = await cli(run, ["worktree", "show", "--worktree", `path:${path}`]);
-  const snapshot = record(result.worktree);
-  const id = text(snapshot.id);
-  const actualPath = text(snapshot.path);
-  if (!id?.includes("::") || !actualPath || !isAbsolute4(actualPath) || canonical(actualPath) !== canonical(path) || canonical(id.slice(id.indexOf("::") + 2)) !== canonical(path) || snapshot.hostId !== void 0 && snapshot.hostId !== "local" || record(snapshot.environment).id !== void 0 && record(snapshot.environment).id !== "local") {
-    throw new Error("Orca workspace does not match the exact local worktree; no owner was launched.");
-  }
-  return { id, path: actualPath, comment: typeof snapshot.comment === "string" ? snapshot.comment : void 0 };
+async function show(run, path, address) {
+  return client(run).show(path, address);
 }
 async function attach(input, run) {
-  if (await commonDir(run, input.worktree) !== canonical(input.repoIdentity)) throw new Error("Orca worktree Git identity does not match this run.");
+  if (await commonDir(run, input.worktree) !== canonical2(input.repoIdentity)) throw new Error("Orca worktree Git identity does not match this run.");
   try {
-    return await show(run, input.worktree);
+    return await show(run, input.worktree, input.address);
   } catch (error) {
     if (!(error instanceof OrcaFailure) || error.code !== "selector_not_found") throw error;
   }
@@ -12593,28 +12801,29 @@ async function attach(input, run) {
   if (!Array.isArray(listing.repos) || listing.truncated === true) throw new Error("Orca repository inventory is incomplete; reconcile registration first.");
   let repo;
   for (const value of listing.repos) {
-    const candidate = record(value);
-    if (!text(candidate.id) || !text(candidate.path) || candidate.kind === "folder") continue;
+    const candidate = record2(value);
+    if (!text2(candidate.id) || !text2(candidate.path) || candidate.kind === "folder" || candidate.hostId !== void 0 && candidate.hostId !== "local" || record2(candidate.environment).id !== void 0 && record2(candidate.environment).id !== "local") continue;
     let identity;
     try {
       identity = await commonDir(run, candidate.path);
     } catch {
       continue;
     }
-    if (identity === canonical(input.repoIdentity)) {
+    if (identity === canonical2(input.repoIdentity)) {
       if (repo) throw new Error("Multiple Orca repositories match this Git identity; reconcile registration first.");
       repo = candidate;
     }
   }
+  await client(run).preflight();
   if (!repo) {
     const listing2 = await git2(run, input.worktree, ["worktree", "list", "--porcelain"]);
     const first = listing2.split("\n")[0];
     const path = first?.startsWith("worktree ") ? first.slice(9) : "";
-    if (!isAbsolute4(path) || await commonDir(run, path) !== canonical(input.repoIdentity)) throw new Error("Cannot identify the main Git source checkout for Orca registration.");
-    const source = canonical(path);
+    if (!isAbsolute5(path) || await commonDir(run, path) !== canonical2(input.repoIdentity)) throw new Error("Cannot identify the main Git source checkout for Orca registration.");
+    const source = canonical2(path);
     if (!await input.confirm("Register repository in Orca?", `Register the existing main source checkout ${source} in local Orca? No clone will be created.`)) throw new Error("Orca registration cancelled.");
-    repo = record((await cli(run, ["repo", "add", "--path", source])).repo);
-    if (!text(repo.id) || !text(repo.path) || canonical(repo.path) !== source) throw new Error("Orca registered an unexpected repository; reconcile it before continuing.");
+    repo = record2((await cli(run, ["repo", "add", "--path", source])).repo);
+    if (!text2(repo.id) || !text2(repo.path) || canonical2(repo.path) !== source) throw new Error("Orca registered an unexpected repository; reconcile it before continuing.");
   }
   if (repo.externalWorktreeVisibility === "show") throw new Error("Orca still cannot address this worktree. Reconcile its visibility rules before continuing.");
   if (!await input.confirm("Show external worktrees in Orca?", `Allow local Orca to show externally created worktrees for ${repo.path}? This changes only this repository's visibility preference.`)) throw new Error("Orca visibility change cancelled.");
@@ -12623,34 +12832,89 @@ async function attach(input, run) {
 }
 async function attachOrcaWorkspace(input, run) {
   const snapshot = await attach(input, run);
-  if (await commonDir(run, snapshot.path) !== canonical(input.repoIdentity)) throw new Error("Orca selected a different Git repository; reconcile registration.");
-  return snapshot.id;
+  if (await commonDir(run, snapshot.path) !== canonical2(input.repoIdentity)) throw new Error("Orca selected a different Git repository; reconcile registration.");
+  return snapshot;
 }
 async function agents(run, snapshot) {
-  const result = await cli(run, ["agent", "list", "--worktree", `id:${snapshot.id}`]);
+  const result = await cli(run, ["agent", "list", "--worktree", snapshot.address.worktree]);
   if (!Array.isArray(result.agents) || result.truncated === true) throw new Error("Orca agent inventory is incomplete; reconcile before launching or closing.");
   return result.agents.map((value) => {
-    const row = record(value);
+    const row = record2(value);
     if (row.worktreeId !== snapshot.id || row.hostId !== void 0 && row.hostId !== "local") throw new Error("Orca agent inventory has a mismatched target; reconcile ownership.");
     return row;
   });
 }
 async function terminals(run, snapshot) {
-  const result = await cli(run, ["terminal", "list", "--worktree", `id:${snapshot.id}`]);
+  const result = await cli(run, ["terminal", "list", "--worktree", snapshot.address.worktree]);
   if (!Array.isArray(result.terminals) || result.truncated === true) throw new Error("Orca terminal inventory is incomplete; reconcile ownership.");
   return result.terminals.map((value) => {
-    const row = record(value);
-    if (!text(row.handle) || row.worktreeId !== snapshot.id || !text(row.worktreePath) || canonical(row.worktreePath) !== canonical(snapshot.path) || row.executionHostId !== void 0 && row.executionHostId !== "local") throw new Error("Orca terminal inventory has a mismatched target.");
+    const row = record2(value);
+    if (!text2(row.handle) || row.worktreeId !== snapshot.id || !text2(row.worktreePath) || canonical2(row.worktreePath) !== canonical2(snapshot.path) || row.executionHostId !== void 0 && row.executionHostId !== "local") throw new Error("Orca terminal inventory has a mismatched target.");
     return row;
   });
 }
 function terminalFor(row, inventory) {
   return row.kind === "terminal" && row.paneKey ? inventory.find((t) => `${t.tabId}:${t.leafId}` === row.paneKey) : void 0;
 }
+var wakeSchema = external_exports.object({
+  schemaVersion: external_exports.literal(1),
+  targetSessionId: external_exports.string(),
+  callerCwd: external_exports.string(),
+  callerId: external_exports.string(),
+  prompt: external_exports.string(),
+  key: external_exports.string(),
+  state: external_exports.enum(["pending", "accepted", "unknown"]),
+  requestId: external_exports.string().optional()
+}).strict();
+async function wakeChat(input, run, sessionId) {
+  try {
+    await client(run).preflight();
+    const path = input.wakePath;
+    const callerCwd = canonical2(process.env.ORCA_CLI_CWD || process.cwd());
+    const callerId = process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE || "";
+    const key = input.wakeKey ?? input.prompt;
+    let prior = existsSync6(path) ? wakeSchema.parse(JSON.parse(readFileSync5(path, "utf8"))) : null;
+    if (prior?.state === "accepted" && prior.key === key && prior.targetSessionId === sessionId && prior.requestId) return prior.requestId;
+    const replay = prior && prior.state !== "accepted" ? prior : null;
+    if (replay && (!replay.requestId || replay.targetSessionId !== sessionId || replay.callerCwd !== callerCwd || replay.callerId !== callerId || replay.prompt !== input.prompt || replay.key !== key)) throw new Error(`An earlier resume request is unconfirmed; reconcile ${path}, do not resend it.`);
+    prior = {
+      schemaVersion: 1,
+      targetSessionId: sessionId,
+      callerCwd,
+      callerId,
+      prompt: input.prompt,
+      key,
+      state: "pending",
+      ...replay?.requestId ? { requestId: replay.requestId } : {}
+    };
+    await mkdir6(dirname7(path), { recursive: true, mode: 448 });
+    await writeAtomic(path, JSON.stringify(prior, null, 2) + "\n");
+    try {
+      const result = await cli(run, ["agent", "send", sessionId, input.prompt, ...replay?.requestId ? ["--retry-request", replay.requestId] : []]);
+      const receipt = record2(result.receipt);
+      const requestId = text2(receipt.requestId);
+      if (result.status !== "accepted" || receipt.orcaSessionId !== sessionId || !requestId || replay?.requestId && requestId !== replay.requestId) throw new Error("Orca did not confirm this exact resume request.");
+      await writeAtomic(path, JSON.stringify({ ...prior, state: "accepted", requestId }, null, 2) + "\n");
+      return requestId;
+    } catch (error) {
+      await writeAtomic(path, JSON.stringify({
+        ...prior,
+        state: "unknown",
+        ...error instanceof OrcaFailure && error.requestId ? { requestId: error.requestId } : {}
+      }, null, 2) + "\n");
+      throw error;
+    }
+  } catch (error) {
+    throw new OrcaFailure("orca_wake_unconfirmed", `Resume request was not confirmed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 async function ensureOrcaWorkspace(input, run) {
-  const snapshot = await attach(input, run);
-  if (await commonDir(run, snapshot.path) !== canonical(input.repoIdentity)) throw new Error("Orca selected a different Git repository; no owner was launched.");
-  if (input.saved && input.saved.workspaceId !== snapshot.id) throw new Error("Saved Orca workspace differs from this worktree; reconcile ownership.");
+  const snapshot = await attach({ ...input, address: input.saved?.address ?? input.address }, run);
+  if (await commonDir(run, snapshot.path) !== canonical2(input.repoIdentity)) throw new Error("Orca selected a different Git repository; no owner was launched.");
+  if (input.saved && (input.saved.workspaceId !== snapshot.id || input.saved.identity && input.saved.identity !== snapshot.identity)) throw new Error("Saved Orca workspace differs from this worktree; reconcile ownership.");
+  const launchDir = canonical2(input.launchDir);
+  const root = canonical2(input.worktree);
+  if (launchDir !== root && !launchDir.startsWith(root + sep5)) throw new Error("Orca launch directory escapes its worktree.");
   let inventory;
   try {
     inventory = await agents(run, snapshot);
@@ -12658,7 +12922,7 @@ async function ensureOrcaWorkspace(input, run) {
     if (input.saved) await input.persist({ ...input.saved, launchState: input.saved.launchState === "refused" ? "refused" : "unknown" });
     throw error;
   }
-  const callerCwd = canonical(process.env.ORCA_CLI_CWD || process.cwd());
+  const callerCwd = canonical2(process.env.ORCA_CLI_CWD || process.cwd());
   const recovery = `Reconcile the existing Orca session at ${input.worktree}: run /feat-flow-start directly in that confirmed session. Do not edit run metadata or start another owner.`;
   let replayId;
   if (input.saved) {
@@ -12674,16 +12938,27 @@ async function ensureOrcaWorkspace(input, run) {
         }
       }
       if (match && inventory.length === 1) {
-        const sessionId = saved.sessionId ?? text(match.orcaSessionId);
+        const sessionId = saved.sessionId ?? text2(match.orcaSessionId);
         if (!sessionId) throw new Error(recovery);
         const location = await cli(run, ["agent", "show", "--id", sessionId]);
-        const places = Array.isArray(location.places) ? location.places.map(record) : [];
+        const places = Array.isArray(location.places) ? location.places.map(record2) : [];
         if (location.orcaSessionId !== sessionId || places.length !== 1 || places[0].orcaSessionId !== sessionId || places[0].worktreeId !== snapshot.id || places[0].hostId !== "local") throw new Error(recovery);
-        const recovered = { ...saved, launchState: "started", sessionId };
-        await input.persist(recovered);
+        const recovered = {
+          ...saved,
+          launchState: "started",
+          sessionId,
+          address: snapshot.address,
+          ...snapshot.identity ? { identity: snapshot.identity } : {}
+        };
+        if (match.kind === "chat" && match.state === "done" && places[0].kind === "chat" && places[0].state === "done" && sessionId !== process.env.ORCA_AGENT_SESSION_ID && input.wakePath) {
+          const wakeRequestId = await wakeChat(input, run, sessionId);
+          return { ...recovered, wakeRequestId };
+        }
         return recovered;
       }
-      if (saved.launchState === "refused") {
+      if (saved.launchState === "prepared") {
+        if (saved.sessionId || saved.handle || saved.operationId || inventory.length) throw new Error(recovery);
+      } else if (saved.launchState === "refused") {
         if (inventory.length > 0 || (await terminals(run, snapshot)).length > 0) throw new Error(recovery);
       } else if ((saved.launchState === "unknown" || saved.launchState === "pending") && saved.operationId && !saved.replayAttempted && saved.prompt === input.prompt && saved.callerCwd === callerCwd && inventory.length === 0) {
         replayId = saved.operationId;
@@ -12691,18 +12966,22 @@ async function ensureOrcaWorkspace(input, run) {
         throw new Error(recovery);
       }
     } catch (error) {
+      if (error instanceof OrcaFailure && error.code === "orca_wake_unconfirmed") throw error;
       await input.persist({ ...saved, launchState: saved.launchState === "refused" ? "refused" : "unknown" });
       throw new Error(`${error instanceof Error ? error.message : String(error)} ${recovery}`);
     }
   }
   if (inventory.length > 0) throw new Error(`This Orca worktree already has an unowned or unverifiable agent. ${recovery}`);
+  await client(run).preflight();
   const marker = `[omp-feat-flow:${input.runId}]`;
   if (!snapshot.comment?.includes(marker)) {
-    await cli(run, ["worktree", "set", "--worktree", `id:${snapshot.id}`, "--comment", [snapshot.comment, marker].filter(Boolean).join("\n")]);
+    await cli(run, ["worktree", "set", "--worktree", snapshot.address.worktree, "--comment", [snapshot.comment, marker].filter(Boolean).join("\n")]);
   }
   const pending = {
     ...replayId ? input.saved : {},
     workspaceId: snapshot.id,
+    address: snapshot.address,
+    ...snapshot.identity ? { identity: snapshot.identity } : {},
     launchState: "pending",
     prompt: input.prompt,
     callerCwd,
@@ -12711,18 +12990,18 @@ async function ensureOrcaWorkspace(input, run) {
   await input.persist(pending);
   let launched = pending;
   try {
-    const result = await cli(run, ["agent", "launch", "--agent", "omp", "--worktree", `id:${snapshot.id}`, "--prompt", input.prompt, ...replayId ? ["--retry-launch", replayId] : []]);
+    const result = await cli(run, ["agent", "launch", "--agent", "omp", "--worktree", snapshot.address.worktree, "--prompt", input.prompt, ...replayId ? ["--retry-launch", replayId] : []]);
     if (replayId && result.operationId !== replayId) throw new Error("Orca did not confirm the original launch operation.");
-    const outcome = record(result.outcome);
-    const handle = text(outcome.handle);
+    const outcome = record2(result.outcome);
+    const handle = text2(outcome.handle);
     const kind = outcome.kind === "structured" ? "chat" : outcome.kind === "terminal" ? "terminal" : void 0;
-    launched = { ...pending, ...handle ? { handle } : {}, ...kind ? { kind } : {}, ...text(result.operationId) ? { operationId: result.operationId } : {} };
-    if (result.worktreeId !== snapshot.id || !handle || !kind || !["journaled", "handed-to-terminal"].includes(String(record(result.prompt).outcome))) throw new Error("Orca launch or prompt delivery is unconfirmed; reconcile the original launch without retrying.");
-    const sessionId = kind === "chat" ? text(outcome.sessionId) : void 0;
+    launched = { ...pending, ...handle ? { handle } : {}, ...kind ? { kind } : {}, ...text2(result.operationId) ? { operationId: result.operationId } : {} };
+    if (result.worktreeId !== snapshot.id || !handle || !kind || !["journaled", "handed-to-terminal"].includes(String(record2(result.prompt).outcome))) throw new Error("Orca launch or prompt delivery is unconfirmed; reconcile the original launch without retrying.");
+    const sessionId = kind === "chat" ? text2(outcome.sessionId) : void 0;
     launched = { ...launched, launchState: "started", ...sessionId ? { sessionId } : {} };
     await input.persist(launched);
   } catch (error) {
-    const operationId = replayId ?? (error instanceof OrcaFailure ? text(error.data.operationId) : void 0);
+    const operationId = replayId ?? (error instanceof OrcaFailure ? text2(error.data.operationId) : void 0);
     const refused = !replayId && error instanceof OrcaFailure && error.code !== "agent_session_operation_unknown" && error.code !== "agent_session_operation_expired" && (error.data.effectsApplied === false || error.code === "incompatible_runtime" || error.code === "invalid_argument");
     await input.persist({ ...launched, launchState: refused ? "refused" : "unknown", ...operationId ? { operationId } : {} });
     throw new Error(`${error instanceof Error ? error.message : String(error)} ${recovery}`);
@@ -12732,7 +13011,7 @@ async function ensureOrcaWorkspace(input, run) {
       const inventory2 = await agents(run, snapshot);
       const terms = await terminals(run, snapshot);
       const matched = inventory2.filter((a) => terminalFor(a, terms)?.handle === launched.handle);
-      if (matched.length === 1 && text(matched[0].orcaSessionId)) {
+      if (matched.length === 1 && text2(matched[0].orcaSessionId)) {
         launched = { ...launched, sessionId: matched[0].orcaSessionId };
         await input.persist(launched);
       }
@@ -12744,7 +13023,7 @@ async function ensureOrcaWorkspace(input, run) {
 async function assertOrcaOwnerAvailable(input, run) {
   let snapshot;
   try {
-    snapshot = await show(run, input.worktree);
+    snapshot = await show(run, input.worktree, input.address);
   } catch (error) {
     if (error instanceof OrcaFailure && error.code === "selector_not_found") throw new Error("Orca cannot address this worktree. Configure repository registration and external-worktree visibility through explicit start before migrating its owner.");
     throw error;
@@ -12761,15 +13040,16 @@ async function closeOrcaSession(input, run) {
   const saved = input.saved;
   if (saved.launchState !== "started" || saved.kind !== "terminal" || !saved.handle || saved.handle === input.currentTerminalHandle || saved.sessionId && saved.sessionId === input.currentSessionId) return false;
   try {
-    const snapshot = await show(run, input.worktree);
-    if (snapshot.id !== saved.workspaceId) return false;
+    const snapshot = await show(run, input.worktree, saved.address);
+    if (snapshot.id !== saved.workspaceId || saved.identity && saved.identity !== snapshot.identity) return false;
     const inventory = await agents(run, snapshot);
     if (inventory.length > 1) return false;
     const terms = await terminals(run, snapshot);
     if (inventory.some((a) => terminalFor(a, terms)?.handle !== saved.handle || saved.sessionId && a.orcaSessionId !== saved.sessionId || input.currentSessionId && a.orcaSessionId === input.currentSessionId)) return false;
-    const terminal = record((await cli(run, ["terminal", "show", "--terminal", saved.handle])).terminal);
-    if (terminal.handle !== saved.handle || terminal.worktreeId !== snapshot.id || !text(terminal.worktreePath) || canonical(terminal.worktreePath) !== canonical(input.worktree) || terminal.executionHostId !== "local") return false;
-    const close = record((await cli(run, ["terminal", "close", "--terminal", saved.handle])).close);
+    const terminal = record2((await cli(run, ["terminal", "show", "--terminal", saved.handle])).terminal);
+    if (terminal.handle !== saved.handle || terminal.worktreeId !== snapshot.id || !text2(terminal.worktreePath) || canonical2(terminal.worktreePath) !== canonical2(input.worktree) || terminal.executionHostId !== "local") return false;
+    await client(run).preflight();
+    const close = record2((await cli(run, ["terminal", "close", "--terminal", saved.handle])).close);
     return close.handle === saved.handle && close.ptyKilled === true;
   } catch {
     return false;
@@ -12986,8 +13266,8 @@ function displayWidthUnit(ch) {
   const cp2 = ch.codePointAt(0) ?? 0;
   return cp2 >= 4352 && cp2 <= 4447 || cp2 >= 11904 && cp2 <= 40959 || cp2 >= 44032 && cp2 <= 55215 || cp2 >= 63744 && cp2 <= 64255 || cp2 >= 65040 && cp2 <= 65135 || cp2 >= 65281 && cp2 <= 65376 || cp2 >= 65504 && cp2 <= 65510 || cp2 >= 127744 ? 2 : 1;
 }
-function clipSvgLabel(text2, maxUnits) {
-  const chars = [...text2];
+function clipSvgLabel(text3, maxUnits) {
+  const chars = [...text3];
   let width = 0;
   let out = "";
   for (const ch of chars) {
@@ -12996,7 +13276,7 @@ function clipSvgLabel(text2, maxUnits) {
     width += w;
     out += ch;
   }
-  if (out.length === text2.length) return text2;
+  if (out.length === text3.length) return text3;
   const ellipsisBudget = Math.max(1, maxUnits - 1);
   let clipped = "";
   let cWidth = 0;
@@ -13008,11 +13288,11 @@ function clipSvgLabel(text2, maxUnits) {
   }
   return `${clipped.trimEnd()}\u2026`;
 }
-function wrapSvgLabel(text2, maxUnits) {
-  const chars = [...text2];
+function wrapSvgLabel(text3, maxUnits) {
+  const chars = [...text3];
   const widths = chars.map(displayWidthUnit);
   const total = widths.reduce((sum, w) => sum + w, 0);
-  if (total <= maxUnits) return [text2, null];
+  if (total <= maxUnits) return [text3, null];
   let cum = 0;
   let fitIdx = 0;
   let lastSpaceIdx = -1;
@@ -13431,7 +13711,7 @@ function defaultUiFromHost(host) {
   if (host.ui) return host.ui;
   return {
     hasUI: false,
-    notify: (text2, type) => host.notify(text2, type),
+    notify: (text3, type) => host.notify(text3, type),
     confirm: (title, message) => host.confirm(title, message),
     select: async () => void 0,
     input: async () => void 0
@@ -13439,21 +13719,21 @@ function defaultUiFromHost(host) {
 }
 function resolveContainedWorktreePath(worktree, candidatePath, baseDir) {
   try {
-    const root = realpathSync5(resolve9(worktree));
-    const base = baseDir ? realpathSync5(resolve9(worktree, baseDir)) : root;
-    if (base !== root && !base.startsWith(root + sep5)) return null;
-    const target = resolve9(base, candidatePath);
-    if (target !== root && !target.startsWith(root + sep5)) return null;
+    const root = realpathSync6(resolve10(worktree));
+    const base = baseDir ? realpathSync6(resolve10(worktree, baseDir)) : root;
+    if (base !== root && !base.startsWith(root + sep6)) return null;
+    const target = resolve10(base, candidatePath);
+    if (target !== root && !target.startsWith(root + sep6)) return null;
     let probe = target;
-    while (probe !== root && probe !== dirname7(probe)) {
+    while (probe !== root && probe !== dirname8(probe)) {
       try {
         lstatSync3(probe);
-        const real = realpathSync5(probe);
-        if (real !== root && !real.startsWith(root + sep5)) return null;
+        const real = realpathSync6(probe);
+        if (real !== root && !real.startsWith(root + sep6)) return null;
         break;
       } catch (err) {
         if (err !== null && typeof err === "object" && "code" in err && err.code === "ENOENT") {
-          probe = dirname7(probe);
+          probe = dirname8(probe);
           continue;
         }
         return null;
@@ -13633,6 +13913,7 @@ function createFlowRuntime(host) {
           if (host.workspace.kind === "orca") {
             await assertOrcaOwnerAvailable({
               worktree: located.repo.worktree,
+              address: saved?.workspace?.orca.address,
               ...process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {},
               ...process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}
             }, host.workspace.run ?? defaultRun);
@@ -13665,6 +13946,25 @@ function createFlowRuntime(host) {
           rt.observed = null;
           rt.parentContext = null;
           rt.known = { repo: located.repo, runId: located.runId };
+          if (host.workspace.kind === "orca" && saved?.workspace?.host === "orca" && (process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE)) {
+            const nativeSessionId = process.env.ORCA_AGENT_SESSION_ID;
+            const handle = process.env.ORCA_TERMINAL_HANDLE;
+            const workspace = {
+              ...saved.workspace,
+              verified: true,
+              handoff: "located",
+              orca: {
+                ...saved.workspace.orca,
+                launchState: "started",
+                sessionId: nativeSessionId ?? (handle === saved.workspace.orca.handle ? saved.workspace.orca.sessionId : void 0),
+                handle,
+                kind: handle ? "terminal" : "chat"
+              }
+            };
+            if (JSON.stringify(workspace) !== JSON.stringify(saved.workspace)) {
+              await kernel.apply({ kind: "workspace.record", workspace }, rt.live.binding);
+            }
+          }
           const view = kernel.inspect();
           await rt.ensurePack(located.repo.commonDir, view.methodDigest).catch(() => {
             rt.cachedPack = null;
@@ -13709,9 +14009,9 @@ function createFlowRuntime(host) {
       const cached = rt.cachedReadModels.get(cand.digest);
       if (cached) return cached;
       const docPath = view.pendingAmendment?.candidate.digest === cand.digest ? view.pendingAmendment.alignmentDocPath : view.alignmentDocPath;
-      if (!docPath || !existsSync6(docPath)) return void 0;
+      if (!docPath || !existsSync7(docPath)) return void 0;
       try {
-        const parsed = JSON.parse(readFileSync5(docPath, "utf8"));
+        const parsed = JSON.parse(readFileSync6(docPath, "utf8"));
         if (!parsed.doc || !parsed.profile || !parsed.meta) return void 0;
         const expectedPendingDigest = view.pendingAmendment?.candidate.digest === cand.digest ? view.pendingAmendment.readModelDigest : void 0;
         const matchesExpected = (digest2) => (!parsed.readModelDigest || parsed.readModelDigest === digest2) && (!expectedPendingDigest || expectedPendingDigest === digest2);
@@ -13744,7 +14044,7 @@ function createFlowRuntime(host) {
           return "";
         }
       };
-      const listMarkdown = (directory) => existsSync6(directory) ? readdirSync(directory).filter((name) => name.endsWith(".md")).sort().slice(0, 40) : [];
+      const listMarkdown = (directory) => existsSync7(directory) ? readdirSync(directory).filter((name) => name.endsWith(".md")).sort().slice(0, 40) : [];
       const standards = (await readContained("CODING_STANDARDS.md")).slice(0, 8e3);
       const standardsBlock = standards.trim() ? `Standards:
 ${standards}
@@ -13754,7 +14054,7 @@ ${standards}
         const blocks = [];
         for (const entry of entryPaths) {
           const safeTarget = resolveContainedWorktreePath(worktree, entry);
-          if (!safeTarget || !existsSync6(safeTarget)) continue;
+          if (!safeTarget || !existsSync7(safeTarget)) continue;
           const entryStat = await statPath(safeTarget);
           if (entryStat.isDirectory()) {
             const names = listMarkdown(safeTarget);
@@ -13762,9 +14062,9 @@ ${standards}
             if (names.length > 0) blocks.push(`Directory ${entry} \u2014 markdown files: ${names.join(", ")}${readme.trim() ? `
 ${readme}` : ""}`);
           } else {
-            const text2 = (await readContained(entry)).slice(0, 8e3);
-            if (text2.trim()) blocks.push(`${entry}:
-${text2}`);
+            const text3 = (await readContained(entry)).slice(0, 8e3);
+            if (text3.trim()) blocks.push(`${entry}:
+${text3}`);
           }
         }
         if (blocks.length > 0) {
@@ -13778,8 +14078,8 @@ For any directory listed above (or paths in GLOSSARY-MAP.md), use your read tool
       }
       const glossary = (await readContained("GLOSSARY.md")).slice(0, 8e3);
       const adrDir = resolveContainedWorktreePath(worktree, join8("docs", "adr"));
-      const adrs = adrDir && existsSync6(adrDir) ? listMarkdown(adrDir) : [];
-      const standardsText = [await readContained("CODING_STANDARDS.md"), await readContained("CONTRIBUTING.md")].find((text2) => text2.trim())?.slice(0, 8e3) ?? "";
+      const adrs = adrDir && existsSync7(adrDir) ? listMarkdown(adrDir) : [];
+      const standardsText = [await readContained("CODING_STANDARDS.md"), await readContained("CONTRIBUTING.md")].find((text3) => text3.trim())?.slice(0, 8e3) ?? "";
       if (!glossary && adrs.length === 0 && !standardsText) return "";
       return `Project vocabulary:
 ${glossary || "(no GLOSSARY.md)"}
@@ -13797,7 +14097,7 @@ ${standardsText}
       for (const f of declaredFiles) {
         const norm = f.replace(/^\.\//, "");
         declared.add(norm);
-        if (sub && !norm.startsWith(`${sub}/`) && !existsSync6(join8(view.worktree, norm)) && existsSync6(join8(view.worktree, sub, norm))) {
+        if (sub && !norm.startsWith(`${sub}/`) && !existsSync7(join8(view.worktree, norm)) && existsSync7(join8(view.worktree, sub, norm))) {
           declared.add(`${sub}/${norm}`);
         }
       }
@@ -13826,8 +14126,8 @@ async function withDeliveryOrSyncLock(rt, options, fn) {
     }
   }
   let releaseLock;
-  const lockPromise = options.skipInFlightGuard ? null : new Promise((resolve12) => {
-    releaseLock = resolve12;
+  const lockPromise = options.skipInFlightGuard ? null : new Promise((resolve14) => {
+    releaseLock = resolve14;
   });
   if (lockPromise) rt.deliveryOrSyncInFlight = lockPromise;
   const prevWriteLock = rt.syncOrFinishHoldingLock;
@@ -13858,13 +14158,13 @@ async function ensureGithubIdentity(rt, options) {
     );
   }
   const proj = view.project?.config ?? readProject(view.commonDir)?.config;
-  const repository = remoteSummary.kind === "remote" ? remoteSummary.repository : view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
+  const repository2 = remoteSummary.kind === "remote" ? remoteSummary.repository : view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
   if (remoteSummary.kind === "remote" && proj?.github?.repository && proj.github.repository.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
     throw new Error(
       `Remote '${view.git.remote}' repository '${remoteSummary.repository}' does not match project repository '${proj.github.repository}'.`
     );
   }
-  if (!repository) {
+  if (!repository2) {
     throw new Error("GitHub repository is not configured for this run; run /feat-flow-start config project.");
   }
   const canonicalHost = remoteSummary.kind === "remote" ? remoteSummary.host : await resolveGhHost(proj?.github?.host);
@@ -13879,7 +14179,7 @@ async function ensureGithubIdentity(rt, options) {
   const ui = defaultUiFromHost(rt.host);
   if (!ui.hasUI) {
     throw new Error(
-      `Legacy run ${view.runId} has no pinned GitHub identity for ${repository} (${canonicalHost}); run /feat-flow-start interactively as owner to select and bind one.`
+      `Legacy run ${view.runId} has no pinned GitHub identity for ${repository2} (${canonicalHost}); run /feat-flow-start interactively as owner to select and bind one.`
     );
   }
   const accounts = await listGithubAccounts(canonicalHost);
@@ -13896,20 +14196,20 @@ async function ensureGithubIdentity(rt, options) {
     selectedLogin = orderedAccounts[0].login;
   } else {
     const picked = await ui.select(
-      `\u9009\u62E9\u7ED1\u5B9A\u5230\u6B64 run (${view.runId} \xB7 ${repository} @ ${canonicalHost}) \u7684 GitHub \u8D26\u53F7`,
+      `\u9009\u62E9\u7ED1\u5B9A\u5230\u6B64 run (${view.runId} \xB7 ${repository2} @ ${canonicalHost}) \u7684 GitHub \u8D26\u53F7`,
       orderedAccounts.map((a) => a.login)
     );
     if (!picked) throw new Error("Cancelled: GitHub identity selection was cancelled.");
     selectedLogin = picked;
   }
   const candidateIdentity = { host: canonicalHost, login: selectedLogin };
-  await verifyGithubIdentity(candidateIdentity, repository, "write");
+  await verifyGithubIdentity(candidateIdentity, repository2, "write");
   const confirmed = await ui.confirm(
     "\u786E\u8BA4\u7ED1\u5B9A GitHub \u6267\u884C\u8D26\u53F7",
     `\u5C06\u4E3A run ${view.runId} \u6C38\u4E45\u7ED1\u5B9A\u4EE5\u4E0B GitHub \u8D26\u53F7\uFF08\u7ED1\u5B9A\u540E\u4E0D\u53EF\u66F4\u6539\uFF09\uFF1A
 \u8D26\u53F7\uFF1A${selectedLogin}
 Host\uFF1A${canonicalHost}
-\u4ED3\u5E93\uFF1A${repository}
+\u4ED3\u5E93\uFF1A${repository2}
 \u6743\u9650\uFF1AGitHub API write permission verified\uFF08\u4EC5\u6821\u9A8C\u5199\u5165\u6743\u9650\uFF0C\u672A\u6267\u884C git push\uFF09`
   );
   if (!confirmed) throw new Error("Cancelled: GitHub identity binding was not confirmed.");
@@ -15530,8 +15830,8 @@ async function verifySliceDone(rt, intent) {
 
 // src/delivery-saga.ts
 import { createHash as createHash6 } from "node:crypto";
-import { existsSync as existsSync8, readFileSync as readFileSync7 } from "node:fs";
-import { mkdir as mkdir6 } from "node:fs/promises";
+import { existsSync as existsSync9, readFileSync as readFileSync8 } from "node:fs";
+import { mkdir as mkdir7 } from "node:fs/promises";
 import { join as join12 } from "node:path";
 
 // src/evidence.ts
@@ -15750,8 +16050,8 @@ async function deliver(request, ports) {
 }
 
 // src/gates.ts
-import { existsSync as existsSync7, readFileSync as readFileSync6 } from "node:fs";
-import { dirname as dirname9, join as join11, resolve as resolve11 } from "node:path";
+import { existsSync as existsSync8, readFileSync as readFileSync7 } from "node:fs";
+import { dirname as dirname10, join as join11, resolve as resolve12 } from "node:path";
 
 // src/helpers.ts
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -15813,7 +16113,7 @@ async function runHelper(sdk, job) {
   }
   const created = await sdk.createAgentSession(options);
   const session = created.session;
-  let text2;
+  let text3;
   let capturedModel;
   const startedAt = Date.now();
   let lastActivityAt = startedAt;
@@ -15864,7 +16164,7 @@ async function runHelper(sdk, job) {
       heartbeatTimer = setInterval(() => emitProgress(true), job.heartbeatMs ?? 15e3);
       heartbeatTimer.unref?.();
     }
-    await new Promise((resolve12, reject) => {
+    await new Promise((resolve14, reject) => {
       let settled = false;
       const hasSubscribe = typeof session.subscribe === "function";
       const checkIntervalMs = Math.min(5e3, Math.max(20, Math.floor(Math.min(idleTimeoutMs, maxTimeoutMs) / 4)));
@@ -15896,7 +16196,7 @@ async function runHelper(sdk, job) {
           () => {
             if (!settled) {
               settled = true;
-              resolve12();
+              resolve14();
             }
           },
           (err) => {
@@ -15913,7 +16213,7 @@ async function runHelper(sdk, job) {
         }
       }
     });
-    text2 = session.getLastAssistantText();
+    text3 = session.getLastAssistantText();
     capturedModel = session.model;
   } finally {
     clearInterval(heartbeatTimer);
@@ -15924,17 +16224,17 @@ async function runHelper(sdk, job) {
     }
     await session.dispose();
   }
-  if (text2 === void 0) throw new Error("The helper session ended without an assistant answer.");
+  if (text3 === void 0) throw new Error("The helper session ended without an assistant answer.");
   const actual = capturedModel ?? job.model;
   if (!actual) throw new Error("The helper session ran without a resolvable model identity.");
-  return { kind: job.kind, text: text2, tools, binding: job.binding, model: { provider: actual.provider, id: actual.id } };
+  return { kind: job.kind, text: text3, tools, binding: job.binding, model: { provider: actual.provider, id: actual.id } };
 }
 
 // src/knowledge.ts
 import { lstat as lstat4, readFile as readFile3, realpath as realpath4 } from "node:fs/promises";
-import { dirname as dirname8, join as join10, relative as relative3, resolve as resolve10, sep as sep6 } from "node:path";
-function lines(text2) {
-  const parts = text2.split("\n");
+import { dirname as dirname9, join as join10, relative as relative3, resolve as resolve11, sep as sep7 } from "node:path";
+function lines(text3) {
+  const parts = text3.split("\n");
   if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
   return parts;
 }
@@ -15990,23 +16290,23 @@ async function proposeKnowledge(request) {
   if (request.candidates.length === 0) {
     return { change: false, reason: "Nothing in the current project knowledge is contradicted by observed evidence.", changes: [] };
   }
-  const root = await realpath4(resolve10(request.root));
+  const root = await realpath4(resolve11(request.root));
   const changes = [];
   for (const candidate of request.candidates) {
     if (!candidate.reason.trim()) throw new Error(`${candidate.path}: a knowledge correction needs its concrete reason.`);
-    const target = resolve10(join10(root, candidate.path));
-    if (!target.startsWith(root + sep6)) throw new Error(`${candidate.path} escapes the project root.`);
+    const target = resolve11(join10(root, candidate.path));
+    if (!target.startsWith(root + sep7)) throw new Error(`${candidate.path} escapes the project root.`);
     let probe = target;
-    while (probe !== root && probe !== dirname8(probe)) {
+    while (probe !== root && probe !== dirname9(probe)) {
       const stat = await lstat4(probe).catch(() => null);
       if (stat) {
         const realTarget = await realpath4(probe);
-        if (realTarget !== root && !realTarget.startsWith(root + sep6)) {
+        if (realTarget !== root && !realTarget.startsWith(root + sep7)) {
           throw new Error(`${candidate.path} escapes the project root via symlink.`);
         }
         break;
       }
-      probe = dirname8(probe);
+      probe = dirname9(probe);
     }
     const existing = await readFile3(target, "utf8").catch(() => null);
     if (existing === candidate.proposed) continue;
@@ -16094,12 +16394,12 @@ function linearClient(key, options) {
       body: JSON.stringify({ query, variables }),
       signal: AbortSignal.timeout(15e3)
     });
-    const text2 = await response.text();
+    const text3 = await response.text();
     let payload = null;
     try {
-      payload = JSON.parse(text2);
+      payload = JSON.parse(text3);
     } catch {
-      throw new Error(`linear ${response.status}: non-JSON response: ${text2.slice(0, 300)}`);
+      throw new Error(`linear ${response.status}: non-JSON response: ${text3.slice(0, 300)}`);
     }
     if (!response.ok || payload.errors) throw new Error(`linear ${response.status}: ${JSON.stringify(payload.errors ?? payload).slice(0, 400)}`);
     return payload.data ?? {};
@@ -16134,14 +16434,15 @@ function linearClient(key, options) {
   };
   return {
     async describe(identifier) {
-      const data = await call(`query($id: String!) { issue(id: $id) { identifier title description state { name } team { id } } }`, { id: identifier });
+      const data = await call(`query($id: String!) { issue(id: $id) { identifier title description url state { name } team { id } } }`, { id: identifier });
       if (!data.issue) return null;
       return {
         identifier: data.issue.identifier,
         state: data.issue.state.name,
         teamId: data.issue.team.id,
         ...data.issue.title ? { title: data.issue.title } : {},
-        ...data.issue.description ? { description: data.issue.description } : {}
+        ...data.issue.description ? { description: data.issue.description } : {},
+        ...data.issue.url ? { url: data.issue.url } : {}
       };
     },
     async getIssue(identifier, marker) {
@@ -16353,7 +16654,7 @@ function linearClient(key, options) {
 
 // src/questions.ts
 import { createHash as createHash5 } from "node:crypto";
-function canonical2(input) {
+function canonical3(input) {
   return JSON.stringify({
     purpose: input.purpose,
     facts: input.facts,
@@ -16373,7 +16674,7 @@ function buildPacket(input) {
     if (!option.permission.trim()) throw new Error(`Option ${option.id} must state what it permits.`);
   }
   return {
-    id: createHash5("sha256").update(canonical2(input)).digest("hex"),
+    id: createHash5("sha256").update(canonical3(input)).digest("hex"),
     purpose: input.purpose,
     facts: [...input.facts],
     options: input.options.map((option) => ({ ...option })),
@@ -16456,8 +16757,8 @@ function parseReviewVerdict(rawText) {
   try {
     const parsed = reviewVerdictSchema.parse(extractJsonObject(trimmed));
     const findings = parsed.findings.map(formatReviewFinding).filter(Boolean);
-    const summary = parsed.summary?.trim() || findings[0] || (parsed.verdict === "ACCEPT" ? "Accepted" : "Rejected");
-    return { verdict: parsed.verdict, findings, summary };
+    const summary2 = parsed.summary?.trim() || findings[0] || (parsed.verdict === "ACCEPT" ? "Accepted" : "Rejected");
+    return { verdict: parsed.verdict, findings, summary: summary2 };
   } catch {
     if (trimmed.startsWith("ACCEPT\n") && trimmed.includes("## Standards") && trimmed.includes("## Spec")) {
       return { verdict: "ACCEPT", findings: [], summary: trimmed.split("\n")[1]?.trim() || "Accepted" };
@@ -16624,10 +16925,10 @@ async function validateCandidatePrototypeForApproval(view, candidate) {
   if (protoSummary?.active) {
     throw new Error(`Cannot approve while prototype is active ("${protoSummary.lifecycleState}"). Complete or discard the prototype first.`);
   }
-  if (candidate.contentPath !== join11(dirname9(join11(view.commonDir, "omp-feat-flow", "runs", view.runId, "state.json")), "materials", `${candidate.digest}.json`)) {
+  if (candidate.contentPath !== join11(dirname10(join11(view.commonDir, "omp-feat-flow", "runs", view.runId, "state.json")), "materials", `${candidate.digest}.json`)) {
     throw new Error("A bound candidate material path does not match its digest.");
   }
-  const raw = readFileSync6(candidate.contentPath, "utf8");
+  const raw = readFileSync7(candidate.contentPath, "utf8");
   if (sha256Hex(raw) !== candidate.digest) {
     throw new Error("A bound candidate material digest mismatch was detected.");
   }
@@ -16655,7 +16956,7 @@ async function validateCandidatePrototypeForApproval(view, candidate) {
       }
     }
   } else if (sealedProtoRef) {
-    const approvedRef = view.approvedScope ? parseSealedAlignmentDoc(readFileSync6(view.approvedScope.contentPath, "utf8"))?.productDesign?.prototype : void 0;
+    const approvedRef = view.approvedScope ? parseSealedAlignmentDoc(readFileSync7(view.approvedScope.contentPath, "utf8"))?.productDesign?.prototype : void 0;
     const matchesApproved = Boolean(
       approvedRef && sealedProtoRef.digest === approvedRef.digest && sealedProtoRef.selectionDigest === approvedRef.selectionDigest && sealedProtoRef.selectedId === approvedRef.selectedId
     );
@@ -16682,7 +16983,7 @@ async function runColdReadForCandidate(rt, view, readModel) {
   const effectiveProfile = activeAmend?.profile ?? view.profile;
   const effectivePlan = activeAmend?.plan ?? view.plan;
   await validateCandidatePrototypeForApproval(view, candidate);
-  const material = JSON.parse(readFileSync6(candidate.contentPath, "utf8"));
+  const material = JSON.parse(readFileSync7(candidate.contentPath, "utf8"));
   const packet = approvalPacket({
     runId: view.runId,
     candidateRevision: candidate.revision,
@@ -16765,10 +17066,10 @@ async function ensureLinearIssueForApproval(rt, view, proj) {
     }
     return;
   }
-  const client = linearClient(key);
+  const client2 = linearClient(key);
   const originMarker = `feat-flow-origin:${view.runId}:${sha256Hex(view.repoIdentity).slice(0, 12)}`;
-  if (unsettledIssueOp && client.findByOriginMarker) {
-    const found = await client.findByOriginMarker(teamId, originMarker);
+  if (unsettledIssueOp && client2.findByOriginMarker) {
+    const found = await client2.findByOriginMarker(teamId, originMarker);
     if (found.length > 1) {
       throw new Error(`Multiple Linear issues match ${originMarker}; resolve manually.`);
     }
@@ -16812,16 +17113,16 @@ async function ensureLinearIssueForApproval(rt, view, proj) {
     if (!id || !/^[A-Z][A-Z0-9]+-\d+$/.test(id)) {
       throw new Error("Invalid Linear issue identifier.");
     }
-    const desc = await client.describe(id).catch(() => null);
+    const desc = await client2.describe(id).catch(() => null);
     if (!desc) throw new Error(`${id} is not readable with the available Linear credential.`);
     if (desc.teamId !== teamId) throw new Error(`${desc.identifier} belongs to another Linear team.`);
     await rt.live.kernel.apply({ kind: "bindIssue", issue: desc.identifier, issueId: null }, rt.live.binding);
     return;
   }
-  if (!client.fetchTeamMetadata || !client.findByOriginMarker || !client.createIssue) {
+  if (!client2.fetchTeamMetadata || !client2.findByOriginMarker || !client2.createIssue) {
     throw new Error("Linear client does not support issue creation metadata queries.");
   }
-  const meta = await client.fetchTeamMetadata(teamId);
+  const meta = await client2.fetchTeamMetadata(teamId);
   const defaultTitle = view.initialTask?.split(/\r?\n/)[0]?.slice(0, 120) || view.approvedScope?.scope || view.candidate?.scope || view.runId;
   const promptFields = proj?.linear?.promptFields ?? ["project", "labels", "priority"];
   let title = defaultTitle;
@@ -16920,12 +17221,12 @@ ${view.plan.slices.map((s) => `- ${s.id}: ${s.behavior}`).join("\n")}` : "",
   await rt.live.kernel.apply({ kind: "operation.dispatch", operationId: opId }, rt.live.binding);
   let created;
   try {
-    const prior = await client.findByOriginMarker(teamId, originMarker);
+    const prior = await client2.findByOriginMarker(teamId, originMarker);
     if (prior.length > 1) {
       await rt.live.kernel.apply({ kind: "operation.unknown", operationId: opId, reason: "Multiple issues match originMarker." }, rt.live.binding);
       throw new Error(`Multiple Linear issues match ${originMarker}; resolve manually.`);
     }
-    created = prior[0] ?? await client.createIssue({
+    created = prior[0] ?? await client2.createIssue({
       teamId,
       title: title.slice(0, 120),
       description: bodyLines,
@@ -16937,7 +17238,7 @@ ${view.plan.slices.map((s) => `- ${s.id}: ${s.behavior}`).join("\n")}` : "",
       cycleId
     });
   } catch (error) {
-    const reconciled = await client.findByOriginMarker(teamId, originMarker).catch(() => null);
+    const reconciled = await client2.findByOriginMarker(teamId, originMarker).catch(() => null);
     if (reconciled && reconciled.length === 1) {
       created = reconciled[0];
     } else {
@@ -16960,9 +17261,9 @@ ${view.plan.slices.map((s) => `- ${s.id}: ${s.behavior}`).join("\n")}` : "",
 async function executeKnowledgeApprove(rt, before) {
   const knowledge = before.knowledgeCandidate;
   if (!knowledge) throw new Error("No knowledge candidate is pending approval.");
-  const root = resolve11(before.worktree);
-  const targetAbs = resolve11(root, knowledge.path);
-  const expectedKnowledgeHash = existsSync7(targetAbs) ? sha256Hex(readFileSync6(targetAbs, "utf8")) : null;
+  const root = resolve12(before.worktree);
+  const targetAbs = resolve12(root, knowledge.path);
+  const expectedKnowledgeHash = existsSync8(targetAbs) ? sha256Hex(readFileSync7(targetAbs, "utf8")) : null;
   const proposal = await proposeKnowledge({ root, candidates: [knowledge] });
   if (!proposal.change) {
     await rt.live.kernel.apply({ kind: "knowledge.cancel" }, rt.live.binding);
@@ -17218,12 +17519,12 @@ async function decideGate(rt, options) {
 
 // src/github.ts
 var REPOSITORY_PATTERN2 = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
-function githubClient(repository, host, identity) {
+function githubClient(repository2, host, identity) {
   const capturedIdentity = identity ? Object.freeze({ host: String(identity.host), login: String(identity.login) }) : null;
   async function validateBinding() {
-    const cleanRepo = repository.trim();
+    const cleanRepo = repository2.trim();
     if (!cleanRepo || cleanRepo.includes("..") || !REPOSITORY_PATTERN2.test(cleanRepo)) {
-      throw new Error(`Invalid GitHub repository target: ${JSON.stringify(repository)}`);
+      throw new Error(`Invalid GitHub repository target: ${JSON.stringify(repository2)}`);
     }
     if (!capturedIdentity) {
       throw new Error("Missing GitHub identity for githubClient; refusing to use ambient credentials.");
@@ -17246,7 +17547,7 @@ function githubClient(repository, host, identity) {
           "pr",
           "list",
           "--repo",
-          repository,
+          repository2,
           "--head",
           headBranch,
           "--state",
@@ -17254,7 +17555,7 @@ function githubClient(repository, host, identity) {
           "--json",
           "number,url,headRefOid,body,baseRefName,state,isCrossRepository"
         ],
-        { repository, access: "read" }
+        { repository: repository2, access: "read" }
       );
       if (res.code !== 0) {
         throw new Error(`gh pr list failed: ${res.stderr.slice(-400)}`);
@@ -17277,7 +17578,7 @@ function githubClient(repository, host, identity) {
           "pr",
           "create",
           "--repo",
-          repository,
+          repository2,
           "--head",
           input.head,
           "--base",
@@ -17287,7 +17588,7 @@ function githubClient(repository, host, identity) {
           "--body",
           input.body
         ],
-        { repository, access: "write" }
+        { repository: repository2, access: "write" }
       );
       if (res.code !== 0) {
         throw new Error(`gh pr create failed: ${res.stderr.slice(-400)}`);
@@ -17329,9 +17630,9 @@ ${view.grilling.decided.map((b) => `- [${b.category}] ${b.answer}`).join("\n")}`
     lines2.push(`Planned slices:
 ${view.plan.slices.map((s) => `- ${s.id}: ${s.behavior} (test: ${s.test})`).join("\n")}`);
   }
-  if (view.alignmentDocPath && existsSync8(view.alignmentDocPath)) {
+  if (view.alignmentDocPath && existsSync9(view.alignmentDocPath)) {
     try {
-      const parsed = JSON.parse(readFileSync7(view.alignmentDocPath, "utf8"));
+      const parsed = JSON.parse(readFileSync8(view.alignmentDocPath, "utf8"));
       const doc = parsed.doc;
       if (doc) {
         lines2.push(
@@ -17352,10 +17653,10 @@ ${doc.mechanism.failureModes.slice(0, 8).map((f) => `- ${f}`).join("\n")}`] : []
   return lines2.join("\n").slice(0, 5e3);
 }
 var INLINE_PATCH_LIMIT = 6e4;
-function sliceLinesWithin(text2, maxChars) {
-  if (text2.length <= maxChars) return text2;
-  const cut = text2.lastIndexOf("\n", maxChars);
-  return cut > 0 ? text2.slice(0, cut) : text2.slice(0, maxChars);
+function sliceLinesWithin(text3, maxChars) {
+  if (text3.length <= maxChars) return text3;
+  const cut = text3.lastIndexOf("\n", maxChars);
+  return cut > 0 ? text3.slice(0, cut) : text3.slice(0, maxChars);
 }
 function findTruncatedOrOmittedFiles(patch, limit = INLINE_PATCH_LIMIT) {
   if (patch.length <= limit) return [];
@@ -17609,12 +17910,12 @@ function createReviewProgressReporter(rt, stageLabel) {
   return {
     onProgress: (p) => {
       const toolTag = p.lastTool ? ` \xB7 ${p.lastTool}${p.lastTarget ? ` ${p.lastTarget}` : ""}` : "";
-      const text2 = `\u23F3 [2/3] ${stageLabel}\u8FDB\u884C\u4E2D\uFF08\u5DF2\u7528 ${formatElapsedBrief(p.elapsedMs)} \xB7 \u7B2C ${p.turns} \u8F6E${toolTag}\uFF09`;
-      rt.host.setProgress?.(text2);
+      const text3 = `\u23F3 [2/3] ${stageLabel}\u8FDB\u884C\u4E2D\uFF08\u5DF2\u7528 ${formatElapsedBrief(p.elapsedMs)} \xB7 \u7B2C ${p.turns} \u8F6E${toolTag}\uFF09`;
+      rt.host.setProgress?.(text3);
       const now = Date.now();
       if (now - lastNotifyAt >= 6e4) {
         lastNotifyAt = now;
-        rt.host.notify(text2, "info");
+        rt.host.notify(text3, "info");
       }
     },
     clear: () => {
@@ -17628,7 +17929,7 @@ async function detectArchCandidateDocs(worktree, entryPaths, changedFiles, gitTe
     if (p.trim()) seen.add(p.trim());
   }
   for (const candidate of ["CLAUDE.md", "CODING_STANDARDS.md", "CONTRIBUTING.md", "README.md", "GLOSSARY.md"]) {
-    if (existsSync8(join12(worktree, candidate))) seen.add(candidate);
+    if (existsSync9(join12(worktree, candidate))) seen.add(candidate);
   }
   for (const file of changedFiles.slice(0, 40)) {
     const parts = file.split("/").filter(Boolean);
@@ -17636,7 +17937,7 @@ async function detectArchCandidateDocs(worktree, entryPaths, changedFiles, gitTe
       const dir = parts.slice(0, i).join("/");
       for (const name of ["CLAUDE.md", "README.md", "ARCHITECTURE.md"]) {
         const rel = `${dir}/${name}`;
-        if (existsSync8(join12(worktree, rel))) seen.add(rel);
+        if (existsSync9(join12(worktree, rel))) seen.add(rel);
       }
     }
   }
@@ -17673,7 +17974,7 @@ async function runPreDeliveryReviews(rt, view, head, mode) {
   const diff = await rt.gitText(view.worktree, ["diff", "--stat", `${identity.base}..${identity.head}`]);
   const changedFilesList = await rt.gitText(view.worktree, ["diff", "--name-only", `${identity.base}..${identity.head}`]);
   const patch = await rt.gitText(view.worktree, ["diff", `${identity.base}..${identity.head}`]);
-  await mkdir6(materials, { recursive: true, mode: 448 });
+  await mkdir7(materials, { recursive: true, mode: 448 });
   await Bun.write(patchPath, patch);
   const truncatedFiles = patch.length > INLINE_PATCH_LIMIT ? findTruncatedOrOmittedFiles(patch) : [];
   const safeChangedFiles = sliceLinesWithin(changedFilesList, 4e3);
@@ -17780,21 +18081,21 @@ Use your read/grep tools. Return strict JSON: {"verdict":"ACCEPT|REJECT","findin
     }, rt.live.binding);
   }
 }
-function buildRuntimeDeliveryPorts(rt, view, repository, linearKey, identityOverride) {
+function buildRuntimeDeliveryPorts(rt, view, repository2, linearKey, identityOverride) {
   const proj = view.project?.config ?? readProject(view.commonDir)?.config;
   const routingMetadata = effectiveRoutingMetadata(proj);
   const effectiveIdentity = identityOverride !== void 0 ? identityOverride : view.githubIdentity ?? null;
-  const injected = rt.host.deliveryPorts?.({ worktree: view.worktree, repository, linearKey });
+  const injected = rt.host.deliveryPorts?.({ worktree: view.worktree, repository: repository2, linearKey });
   return injected ?? {
     git: async (command, cwdArg) => {
       return runGitCommand(cwdArg || view.worktree, command, {
         identity: effectiveIdentity,
-        repository,
+        repository: repository2,
         host: proj?.github?.host,
         remote: view.git.remote
       });
     },
-    github: githubClient(repository, proj?.github?.host, effectiveIdentity),
+    github: githubClient(repository2, proj?.github?.host, effectiveIdentity),
     linear: linearKey ? linearClient(linearKey, { routingMetadata }) : { getIssue: async () => null, updateIssue: async () => {
     } }
   };
@@ -17805,12 +18106,12 @@ async function inspectDeliveredPrState(rt) {
   const view = kernel.inspect();
   const receiptPr = view.deliveryReceipt?.pr;
   const proj = view.project?.config ?? readProject(view.commonDir)?.config;
-  const repository = view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
-  if (!repository || !rt.host.deliveryPorts && !view.githubIdentity) {
+  const repository2 = view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
+  if (!repository2 || !rt.host.deliveryPorts && !view.githubIdentity) {
     return { number: receiptPr?.number ?? null, url: receiptPr?.url ?? null, state: "UNKNOWN" };
   }
   try {
-    const ports = buildRuntimeDeliveryPorts(rt, view, repository, null);
+    const ports = buildRuntimeDeliveryPorts(rt, view, repository2, null);
     const prs = await ports.github.findPullRequests(view.branch);
     const matched = (receiptPr ? prs.find((p) => p.number === receiptPr.number) : void 0) ?? prs.find((p) => p.state === "OPEN") ?? prs[0];
     if (matched) {
@@ -17840,9 +18141,9 @@ async function syncFollowUpLinearMetadata(rt, view, newPr, branch, proj, origina
   const originalBranch = original?.branch ?? view.deliveryReceipt?.originalBranch ?? view.deliveryReceipt?.branch ?? view.branch;
   const originalPrUrl = original?.prUrl ?? view.deliveryReceipt?.originalPrUrl ?? view.deliveryReceipt?.pr?.url;
   const marker = `feat-flow-followup:${view.runId}:${newPr.number}`;
-  const repository = view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
+  const repository2 = view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
   if (rt.host.deliveryPorts) {
-    const ports = rt.host.deliveryPorts({ worktree: view.worktree, repository, linearKey: null });
+    const ports = rt.host.deliveryPorts({ worktree: view.worktree, repository: repository2, linearKey: null });
     if (!ports?.linear.updateFollowUp) return "pending";
     try {
       await ports.linear.updateFollowUp(issue, {
@@ -17890,9 +18191,9 @@ async function reconcileDeliveredReceiptMetadata(rt, view, proj, prUrlFallback) 
   if (process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1") return "pending";
   const targetBranch = view.deliveryReceipt?.originalBranch ?? view.deliveryReceipt?.branch ?? view.branch;
   const targetPrUrl = view.deliveryReceipt?.originalPrUrl ?? view.deliveryReceipt?.pr?.url ?? prUrlFallback;
-  const repository = view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
+  const repository2 = view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
   if (rt.host.deliveryPorts) {
-    const ports = rt.host.deliveryPorts({ worktree: view.worktree, repository, linearKey: null });
+    const ports = rt.host.deliveryPorts({ worktree: view.worktree, repository: repository2, linearKey: null });
     if (!ports?.linear.reconcileMetadata) return "pending";
     try {
       await ports.linear.reconcileMetadata(issue, {
@@ -17908,18 +18209,18 @@ async function reconcileDeliveredReceiptMetadata(rt, view, proj, prUrlFallback) 
   const linearKey = await resolveLinearKey();
   if (!linearKey) return "pending";
   try {
-    const client = linearClient(linearKey, { routingMetadata });
+    const client2 = linearClient(linearKey, { routingMetadata });
     const marker = deliveryMarker(view.runId);
-    const existingIssue = await client.getIssue(issue, marker);
+    const existingIssue = await client2.getIssue(issue, marker);
     if (!existingIssue) return "pending";
     if (existingIssue.hasMarker) {
-      await client.reconcileMetadata?.(issue, {
+      await client2.reconcileMetadata?.(issue, {
         ...targetPrUrl ? { prUrl: targetPrUrl } : {},
         branch: targetBranch
       });
     } else {
       const configuredReviewState = proj?.linear?.reviewState?.trim() || void 0;
-      await client.updateIssue(issue, {
+      await client2.updateIssue(issue, {
         ...configuredReviewState ? { state: configuredReviewState } : {},
         marker,
         ...targetPrUrl ? { prUrl: targetPrUrl } : {},
@@ -18017,17 +18318,17 @@ async function executeDeliveredFollowUp(rt) {
     throw new Error("Worktree has uncommitted changes; commit cleanly before pushing follow-up changes.");
   }
   const proj = view.project?.config ?? readProject(view.commonDir)?.config;
-  const repository = pendingFollowUp?.repository ?? view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
-  if (!repository) throw new Error("Follow-up delivery requires github.repository configured.");
+  const repository2 = pendingFollowUp?.repository ?? view.deliveryReceipt?.repository ?? proj?.github?.repository ?? "";
+  if (!repository2) throw new Error("Follow-up delivery requires github.repository configured.");
   const pinnedIdentity = await ensureGithubIdentity(rt, { access: "write", requireForGithubApi: true });
   const viewWithId = rt.live.kernel.inspect();
-  const ports = buildRuntimeDeliveryPorts(rt, viewWithId, repository, null, pinnedIdentity);
+  const ports = buildRuntimeDeliveryPorts(rt, viewWithId, repository2, null, pinnedIdentity);
   if (pendingFollowUp) {
     const viewNow = rt.live.kernel.inspect();
     const currentBranch = (await ports.git(["rev-parse", "--abbrev-ref", "HEAD"], viewNow.worktree)).stdout.trim();
     if (currentBranch === pendingFollowUp.branch) {
       const followUpHead = pendingFollowUp.targetHead ?? rt.gitHead(viewNow.worktree);
-      const followUpTarget2 = `${repository}#${pendingFollowUp.branch}`;
+      const followUpTarget2 = `${repository2}#${pendingFollowUp.branch}`;
       const existingOp = viewNow.operations.find((op) => op.id === pendingFollowUp.operationId);
       const intentDigest = existingOp?.intentDigest ?? sha256Hex(JSON.stringify({ runId: viewNow.runId, branch: pendingFollowUp.branch, base: pendingFollowUp.integrationBase }));
       const foundPrs = await ports.github.findPullRequests(pendingFollowUp.branch).catch(() => null);
@@ -18081,7 +18382,7 @@ async function executeDeliveredFollowUp(rt) {
           receipt: {
             expectedRemoteTip: null,
             targetHead: followUpHead,
-            repository,
+            repository: repository2,
             branch: pendingFollowUp.branch,
             prBase: pendingFollowUp.prBase,
             steps: { push: "settled", pr: "settled", linearState: linearStepStatus3, linearComment: linearStepStatus3, prNumber: existingOpen.number, prUrl: existingOpen.url },
@@ -18225,7 +18526,7 @@ async function executeDeliveredFollowUp(rt) {
         receipt: {
           expectedRemoteTip: null,
           targetHead: followUpHead,
-          repository,
+          repository: repository2,
           branch: pendingFollowUp.branch,
           prBase: pendingFollowUp.prBase,
           steps: { push: "settled", pr: "settled", linearState: linearStepStatus2, linearComment: linearStepStatus2, prNumber: newPr2.number, prUrl: newPr2.url },
@@ -18250,7 +18551,7 @@ async function executeDeliveredFollowUp(rt) {
         kind: "operation.settle",
         operationId: staleOp.id,
         outcome: "not-applied",
-        receipt: { target: `${repository}#${pendingFollowUp.branch}`, intentDigest: staleOp.intentDigest, reference: "aborted-before-checkout" }
+        receipt: { target: `${repository2}#${pendingFollowUp.branch}`, intentDigest: staleOp.intentDigest, reference: "aborted-before-checkout" }
       }, rt.live.binding);
     }
     await rt.live.kernel.apply({ kind: "delivery.followUpClear" }, rt.live.binding);
@@ -18338,7 +18639,7 @@ async function executeDeliveredFollowUp(rt) {
     const baseReceipt = latestView.deliveryReceipt ?? {
       expectedRemoteTip: remoteSha,
       targetHead: head,
-      repository,
+      repository: repository2,
       branch: latestView.branch,
       prBase: latestView.git.prBase,
       steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled" }
@@ -18433,7 +18734,7 @@ async function executeDeliveredFollowUp(rt) {
     }
   }
   const followUpOpId = `followup-${freshView.revision}-${head.slice(0, 8)}`;
-  const followUpTarget = `${repository}#${newBranch}`;
+  const followUpTarget = `${repository2}#${newBranch}`;
   const followUpIntentDigest = sha256Hex(JSON.stringify({ runId: freshView.runId, branch: newBranch, base: targetBase, fromHead: head }));
   await rt.live.kernel.apply({
     kind: "operation.prepare",
@@ -18447,7 +18748,7 @@ async function executeDeliveredFollowUp(rt) {
       branch: newBranch,
       integrationBase: targetBase,
       targetHead: null,
-      repository,
+      repository: repository2,
       prBase: freshView.git.prBase
     }
   }, rt.live.binding);
@@ -18565,7 +18866,7 @@ async function executeDeliveredFollowUp(rt) {
     receipt: {
       expectedRemoteTip: null,
       targetHead: newHead,
-      repository,
+      repository: repository2,
       branch: newBranch,
       prBase: freshView.git.prBase,
       steps: { push: "settled", pr: "settled", linearState: linearStepStatus, linearComment: linearStepStatus, prNumber: newPr.number, prUrl: newPr.url },
@@ -18811,8 +19112,8 @@ Return ONLY strict JSON: {"needsUpdate":false,"targets":[],"reason":"..."} or {"
   if (linearMode === "required" && !deliveryIssue) {
     throw new Error("delivery needs the one requirement issue; bind it before finishing.");
   }
-  const repository = proj?.github?.repository ?? "";
-  if (!repository) throw new Error("delivery needs github.repository configured.");
+  const repository2 = proj?.github?.repository ?? "";
+  if (!repository2) throw new Error("delivery needs github.repository configured.");
   const linearOffline = process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1";
   const linearKey = deliveryIssue && !linearOffline ? await resolveLinearKey() : null;
   const hasLinearMcp = Boolean(rt.host.hasLinearMcp?.());
@@ -18826,7 +19127,7 @@ Return ONLY strict JSON: {"needsUpdate":false,"targets":[],"reason":"..."} or {"
     rt.host.notify("optional Linear \u672A\u914D\u7F6E\u51ED\u636E\uFF0C\u672C\u6B21\u4EC5\u521B\u5EFA GitHub PR\uFF0CLinear \u72B6\u6001\u4E0E\u5143\u6570\u636E\u56DE\u5199\u5DF2\u4FDD\u7559\u4E3A\u5F85\u5904\u7406\u3002", "info");
   }
   const deliveryIdentity = await ensureGithubIdentity(rt, { access: "write", requireForGithubApi: true });
-  const ports = buildRuntimeDeliveryPorts(rt, postReview, repository, linearKey, deliveryIdentity);
+  const ports = buildRuntimeDeliveryPorts(rt, postReview, repository2, linearKey, deliveryIdentity);
   if (!pendingDeliveryOp) {
     const prePrState = await classifyLocalSyncState(rt, postReview);
     if (prePrState.kind !== "clean" || prePrState.snap.dirty || prePrState.snap.head !== head) {
@@ -18840,14 +19141,14 @@ Return ONLY strict JSON: {"needsUpdate":false,"targets":[],"reason":"..."} or {"
       throw new FeatFlowRecoveryError("auto-deliver-reopened", driftReason, null, afterDrift.deliveryGateEpoch);
     }
   }
-  const approvedDoc = postReview.approvedScope ? parseSealedAlignmentDoc(readFileSync7(postReview.approvedScope.contentPath, "utf8")) : null;
+  const approvedDoc = postReview.approvedScope ? parseSealedAlignmentDoc(readFileSync8(postReview.approvedScope.contentPath, "utf8")) : null;
   const title = approvedDoc?.tldr || postReview.initialTask || `${postReview.branch} (${postReview.runId})`;
   if (postReview.phase === "implementation") {
     await rt.live.kernel.apply({ kind: "beginDelivery" }, rt.live.binding);
     rt.host.notify(`independent review accepted; ${rt.live.runId} entered delivery.`);
   }
   const delivering = rt.live.kernel.inspect();
-  const deliveryTarget = `${repository}#${delivering.branch}`;
+  const deliveryTarget = `${repository2}#${delivering.branch}`;
   const deliveryIntentDigest = sha256Hex(JSON.stringify({ runId: delivering.runId, head, prBase: delivering.git.prBase, issue: deliveryIssue }));
   const alreadySettled = delivering.operations.find(
     (op) => op.type === "github-pr" && op.target === deliveryTarget && op.intentDigest === deliveryIntentDigest && op.status === "settled" && op.outcome === "applied"
@@ -18873,7 +19174,7 @@ Return ONLY strict JSON: {"needsUpdate":false,"targets":[],"reason":"..."} or {"
   const initialReceipt = delivering.deliveryReceipt?.targetHead === head && delivering.deliveryReceipt.branch === delivering.branch ? delivering.deliveryReceipt : {
     expectedRemoteTip,
     targetHead: head,
-    repository,
+    repository: repository2,
     branch: delivering.branch,
     prBase: delivering.git.prBase,
     steps: { push: "not-started", pr: "not-started", linearState: "not-started", linearComment: "not-started" }
@@ -19022,13 +19323,13 @@ async function executeFinishClose(rt) {
 }
 
 // src/start.ts
-import { existsSync as existsSync10, realpathSync as realpathSync6 } from "node:fs";
-import { mkdir as mkdir7, rm as rm4 } from "node:fs/promises";
-import { dirname as dirname10, join as join14, relative as relative4 } from "node:path";
+import { existsSync as existsSync12, realpathSync as realpathSync8 } from "node:fs";
+import { mkdir as mkdir9, rm as rm4 } from "node:fs/promises";
+import { dirname as dirname12, join as join15, relative as relative4 } from "node:path";
 import { withFileLock as withFileLock5 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/onboarding.ts
-import { existsSync as existsSync9 } from "node:fs";
+import { existsSync as existsSync10 } from "node:fs";
 import { basename as basename3, join as join13 } from "node:path";
 var EFFORT_OPTIONS = ["low", "medium", "high", "xhigh", "minimal", "off"];
 var ALL_PROMPT_FIELDS = ["project", "milestone", "release", "labels", "priority", "cycle"];
@@ -19406,7 +19707,7 @@ async function gitOut(cwd, args) {
   return res.stdout.trim();
 }
 async function selectAndVerifyRepoAccount(input) {
-  const { ui, host, repository, accounts } = input;
+  const { ui, host, repository: repository2, accounts } = input;
   if (accounts.length === 0) {
     throw new Error(`No registered gh accounts found for ${host}. Run gh auth login -h ${host} first.`);
   }
@@ -19420,7 +19721,7 @@ async function selectAndVerifyRepoAccount(input) {
         ...accounts.filter((a) => a.login.toLowerCase() !== input.preferredAccount.toLowerCase())
       ] : accounts;
       const picked = await ui.select(
-        `\u9009\u62E9\u4ED3\u5E93 ${repository} (${host}) \u7684 GitHub \u6267\u884C\u8D26\u53F7`,
+        `\u9009\u62E9\u4ED3\u5E93 ${repository2} (${host}) \u7684 GitHub \u6267\u884C\u8D26\u53F7`,
         ordered.map((a) => a.login)
       );
       if (!picked) throw new Error("Cancelled project onboarding.");
@@ -19431,12 +19732,12 @@ async function selectAndVerifyRepoAccount(input) {
   if (!matched) {
     throw new Error(`Selected GitHub account '${chosenLogin}' is not registered for host '${host}'.`);
   }
-  await verifyGithubIdentity({ host, login: matched.login }, repository, "write");
+  await verifyGithubIdentity({ host, login: matched.login }, repository2, "write");
   const confirmed = await ui.confirm(
     "\u786E\u8BA4\u4ED3\u5E93 GitHub \u8D26\u53F7\u4E0E\u5199\u5165\u6743\u9650",
     `\u8D26\u53F7\uFF1A${matched.login}
 Host\uFF1A${host}
-\u76EE\u6807\u4ED3\u5E93\uFF1A${repository}
+\u76EE\u6807\u4ED3\u5E93\uFF1A${repository2}
 \u6743\u9650\u6821\u9A8C\uFF1AGitHub API write permission verified\uFF08\u4EC5\u6821\u9A8C\u5199\u5165\u6743\u9650\uFF0C\u672A\u6267\u884C git push\uFF09`
   );
   if (!confirmed) throw new Error("Cancelled project onboarding.");
@@ -19543,7 +19844,7 @@ async function ensureProjectOnboarding(input) {
   ];
   const defaultPrBase = existing?.config.git.prBase ?? sortedBranches[0] ?? "main";
   const defaultWorktreeRoot = existing?.config.git.worktreeRoot ?? `../${basename3(mainRoot)}-worktrees`;
-  const detectedDocs = ["apps/desktop/GLOSSARY.md", "GLOSSARY.md", "GLOSSARY-MAP.md", "CODING_STANDARDS.md", "docs/adr", "docs/agents", ".claude/rules"].filter((rel) => existsSync9(join13(mainRoot, rel)));
+  const detectedDocs = ["apps/desktop/GLOSSARY.md", "GLOSSARY.md", "GLOSSARY-MAP.md", "CODING_STANDARDS.md", "docs/adr", "docs/agents", ".claude/rules"].filter((rel) => existsSync10(join13(mainRoot, rel)));
   let teams = [];
   const linearKey = userConfig.integrations.linear.enabled ? await resolveLinearKey() : null;
   if (linearKey) {
@@ -19566,7 +19867,7 @@ async function ensureProjectOnboarding(input) {
   const defaultFields = new Set(existing?.config.linear?.promptFields ?? ["project", "labels", "priority"]);
   let prBase = defaultPrBase;
   let worktreeRoot = defaultWorktreeRoot;
-  let repository = inferredRepo ?? "";
+  let repository2 = inferredRepo ?? "";
   let selectedAccount = remoteSummary?.kind === "remote" ? void 0 : existing?.config.github?.account;
   let linearBlock = null;
   if (ui.formDialog) {
@@ -19594,7 +19895,7 @@ async function ensureProjectOnboarding(input) {
       "<fieldset><legend>Git \u4E0E GitHub \u8BBE\u7F6E</legend>",
       `<label>PR \u5408\u5165\u76EE\u6807\u5206\u652F <select name="prBase">${selectOptionsHtml(branchList, defaultPrBase)}</select></label>`,
       `<label>\u9700\u6C42\u9694\u79BB\u5DE5\u4F5C\u533A\u5B58\u653E\u76EE\u5F55\uFF08\u6BCF\u4E2A\u9700\u6C42\u5728\u6B64\u65B0\u5EFA\u72EC\u7ACB\u76EE\u5F55\uFF0C\u4E0D\u6C61\u67D3\u5F53\u524D\u5206\u652F\uFF09 <input type="text" name="worktreeRoot" value="${escapeHtml3(defaultWorktreeRoot)}" required></label>`,
-      `<label>GitHub \u4ED3\u5E93\uFF08owner/repo\uFF09 <input type="text" name="repository" value="${escapeHtml3(repository)}" placeholder="owner/repo" required pattern="^[a-zA-Z0-9_.-]+\\/[a-zA-Z0-9_.-]+$"></label>`,
+      `<label>GitHub \u4ED3\u5E93\uFF08owner/repo\uFF09 <input type="text" name="repository" value="${escapeHtml3(repository2)}" placeholder="owner/repo" required pattern="^[a-zA-Z0-9_.-]+\\/[a-zA-Z0-9_.-]+$"></label>`,
       ...remoteSummary?.kind === "remote" ? [`<label>GitHub \u6267\u884C\u8D26\u53F7 (${escapeHtml3(remoteSummary.host)}) <select name="githubAccount">${selectOptionsHtml(accountChoices, defaultAccountChoice)}</select></label>`] : [],
       "</fieldset>",
       "<fieldset><legend>Linear \u534F\u4F5C\u7B56\u7565</legend>",
@@ -19616,13 +19917,13 @@ async function ensureProjectOnboarding(input) {
     if (!submitted) throw new Error("Cancelled project onboarding.");
     prBase = String(submitted.prBase ?? defaultPrBase).trim();
     worktreeRoot = String(submitted.worktreeRoot ?? defaultWorktreeRoot).trim() || defaultWorktreeRoot;
-    repository = String(submitted.repository ?? "").trim();
-    if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) {
-      throw new Error(`Invalid GitHub repository "${repository}" \u2014 expected "owner/repo".`);
+    repository2 = String(submitted.repository ?? "").trim();
+    if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository2)) {
+      throw new Error(`Invalid GitHub repository "${repository2}" \u2014 expected "owner/repo".`);
     }
     if (remoteSummary?.kind === "remote") {
-      if (repository.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
-        throw new Error(`Configured repository '${repository}' does not match remote '${remote}' (${remoteSummary.repository}).`);
+      if (repository2.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
+        throw new Error(`Configured repository '${repository2}' does not match remote '${remote}' (${remoteSummary.repository}).`);
       }
       const rawAccount = typeof submitted.githubAccount === "string" ? submitted.githubAccount.trim() : "";
       if (!rawAccount && remoteAccounts.length > 1) {
@@ -19631,7 +19932,7 @@ async function ensureProjectOnboarding(input) {
       selectedAccount = await selectAndVerifyRepoAccount({
         ui,
         host: remoteSummary.host,
-        repository,
+        repository: repository2,
         accounts: remoteAccounts,
         preselected: rawAccount || (remoteAccounts.length === 1 ? remoteAccounts[0].login : void 0)
       });
@@ -19666,21 +19967,21 @@ async function ensureProjectOnboarding(input) {
     const pickedBase = await ui.select("\u9009\u62E9\u76EE\u6807 PR \u5206\u652F (git.prBase)", sortedBranches.length > 0 ? sortedBranches : [defaultPrBase]);
     if (!pickedBase) throw new Error("Cancelled project onboarding.");
     prBase = pickedBase;
-    if (!repository || !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) {
+    if (!repository2 || !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository2)) {
       const typedRepo = await ui.input("\u8F93\u5165 GitHub \u4ED3\u5E93 (owner/repo):", "owner/repo");
       if (!typedRepo?.trim() || !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(typedRepo.trim())) {
         throw new Error("A valid GitHub repository (owner/repo) is required.");
       }
-      repository = typedRepo.trim();
+      repository2 = typedRepo.trim();
     }
     if (remoteSummary?.kind === "remote") {
-      if (repository.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
-        throw new Error(`Configured repository '${repository}' does not match remote '${remote}' (${remoteSummary.repository}).`);
+      if (repository2.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
+        throw new Error(`Configured repository '${repository2}' does not match remote '${remote}' (${remoteSummary.repository}).`);
       }
       selectedAccount = await selectAndVerifyRepoAccount({
         ui,
         host: remoteSummary.host,
-        repository,
+        repository: repository2,
         accounts: remoteAccounts,
         preferredAccount: existing?.config.github?.account
       });
@@ -19751,7 +20052,7 @@ async function ensureProjectOnboarding(input) {
     github: {
       ...inferredHost && inferredHost !== "github.com" ? { host: inferredHost } : {},
       ...selectedAccount ? { account: selectedAccount } : {},
-      repository
+      repository: repository2
     },
     linear: linearBlock,
     knowledge: detectedDocs.length > 0 ? { entryPaths: detectedDocs } : existing?.config.knowledge,
@@ -19759,8 +20060,176 @@ async function ensureProjectOnboarding(input) {
   };
   const saved = await saveProject(commonDir2, nextConfig, existing?.revision ?? 0);
   const linearSummary = linearBlock === null ? "disabled" : linearBlock === void 0 ? "required (legacy)" : `${linearBlock.teamKey ?? "configured"} (${linearBlock.mode})`;
-  ui.notify(`\u4ED3\u5E93\u914D\u7F6E\u5DF2\u4FDD\u5B58\uFF1AprBase=${prBase}, repo=${repository}, linear=${linearSummary}`);
+  ui.notify(`\u4ED3\u5E93\u914D\u7F6E\u5DF2\u4FDD\u5B58\uFF1AprBase=${prBase}, repo=${repository2}, linear=${linearSummary}`);
   return saved;
+}
+
+// src/orca-provision.ts
+import { randomUUID as randomUUID4 } from "node:crypto";
+import { existsSync as existsSync11, readFileSync as readFileSync9, realpathSync as realpathSync7 } from "node:fs";
+import { mkdir as mkdir8 } from "node:fs/promises";
+import { dirname as dirname11, isAbsolute as isAbsolute6, join as join14 } from "node:path";
+var journalSchema = external_exports.object({
+  schemaVersion: external_exports.literal(1),
+  inputDigest: external_exports.string(),
+  intentId: external_exports.string().uuid(),
+  repoId: external_exports.string(),
+  phase: external_exports.enum(["prepared", "dispatched", "unknown", "created"]),
+  startSha: external_exports.string().nullable(),
+  createArgs: external_exports.array(external_exports.string()),
+  requestId: external_exports.string().optional(),
+  worktreePath: external_exports.string().nullable(),
+  workspaceId: external_exports.string().nullable(),
+  identity: external_exports.string().optional(),
+  address: external_exports.object({ environment: external_exports.literal("local"), worktree: external_exports.string() }).optional()
+}).strict();
+function journalPath(commonDir2, runId) {
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(runId)) throw new Error("Invalid native provisioning run id.");
+  return join14(commonDir2, "omp-feat-flow", "provisioning", `${runId}.json`);
+}
+function hasOrcaProvisioning(commonDir2, runId) {
+  return existsSync11(journalPath(commonDir2, runId));
+}
+var record3 = (value) => value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+async function git3(path, args) {
+  const result = await runGitCommand(path, args);
+  if (result.code !== 0) throw new Error(`Cannot verify native worktree: ${result.stderr.trim() || `git ${args[0]} failed`}`);
+  return result.stdout.trim();
+}
+async function repository(client2, source, commonDir2, confirm) {
+  const listing = await client2.call(["repo", "list"]);
+  if (!Array.isArray(listing.repos) || listing.truncated === true) throw new Error("Orca repository inventory is incomplete; reconcile registration.");
+  let matched = null;
+  for (const value of listing.repos) {
+    const row = record3(value);
+    if (row.kind === "folder" || row.hostId !== void 0 && row.hostId !== "local" || typeof row.path !== "string" || !isAbsolute6(row.path) || typeof row.id !== "string") continue;
+    let location;
+    try {
+      location = await inspectRepository(row.path);
+    } catch {
+      continue;
+    }
+    if (location.commonDir !== commonDir2) continue;
+    if (matched) throw new Error("Multiple local Orca repositories match this Git identity; reconcile registration.");
+    matched = row.id;
+  }
+  if (matched) return matched;
+  const first = (await git3(source, ["worktree", "list", "--porcelain"])).split("\n")[0];
+  const mainPath = first?.startsWith("worktree ") ? first.slice(9) : "";
+  if (!isAbsolute6(mainPath) || (await inspectRepository(mainPath)).commonDir !== commonDir2) throw new Error("Cannot identify the main checkout for Orca registration.");
+  if (!await confirm("Register repository in Orca?", `Register the existing main checkout ${mainPath} in local Orca? No clone or global preference change is needed.`)) throw new Error("Orca registration cancelled.");
+  const added = record3((await client2.call(["repo", "add", "--path", mainPath])).repo);
+  if (typeof added.id !== "string" || typeof added.path !== "string" || realpathSync7(added.path) !== realpathSync7(mainPath)) throw new Error("Orca registered a different repository; reconcile registration.");
+  return added.id;
+}
+async function prepareOrcaWorktree(input, run, confirm) {
+  const location = await inspectRepository(input.repo);
+  const path = journalPath(location.commonDir, input.runId);
+  const inputDigest = sha256Hex(JSON.stringify([location.commonDir, input.remote, input.startRef, input.prBase, input.runId, input.branch, input.requestKey]));
+  const client2 = new OrcaClient(run);
+  await client2.preflight();
+  const repoId = await repository(client2, location.repo, location.commonDir, confirm);
+  let saved;
+  if (existsSync11(path)) {
+    saved = journalSchema.parse(JSON.parse(readFileSync9(path, "utf8")));
+    if (saved.inputDigest !== inputDigest || saved.repoId !== repoId) throw new Error(`Native provisioning journal belongs to a different request: ${path}`);
+  } else {
+    const refs = await git3(location.repo, ["for-each-ref", "--format=%(refname)", `refs/omp-feat-flow/start/${input.runId}`, `refs/heads/${input.branch}`]);
+    if (refs) throw new Error("Native run or branch already exists without its provisioning journal; reconcile instead of adopting it.");
+    saved = {
+      schemaVersion: 1,
+      inputDigest,
+      intentId: randomUUID4(),
+      repoId,
+      phase: "prepared",
+      startSha: null,
+      createArgs: [],
+      worktreePath: null,
+      workspaceId: null
+    };
+    await mkdir8(dirname11(path), { recursive: true, mode: 448 });
+    await writeAtomic(path, JSON.stringify(saved, null, 2) + "\n");
+  }
+  const persist = async () => {
+    await writeAtomic(path, JSON.stringify(saved, null, 2) + "\n");
+  };
+  const reconcile = () => new Error(`Native create result is unknown. Reconcile ${path} using Orca worktree ps --json and its exact intent marker; do not delete the branch, edit run state, or create another owner.`);
+  if (saved.startSha) {
+    const actual = await git3(location.repo, ["rev-parse", "--verify", `refs/omp-feat-flow/start/${input.runId}^{commit}`]);
+    if (actual !== saved.startSha) throw new Error("Pinned native start changed; refusing to refetch or create another worktree.");
+  }
+  const pinned = await pinRunStart(input, true);
+  if (saved.startSha && saved.startSha !== pinned.startSha) throw new Error("Pinned native start does not match its provisioning journal.");
+  saved.startSha = pinned.startSha;
+  const marker = `[omp-feat-flow-intent:${input.runId}:${saved.intentId}]`;
+  let target;
+  if (saved.phase === "prepared") {
+    if (await git3(location.repo, ["for-each-ref", "--format=%(refname)", `refs/heads/${input.branch}`])) {
+      throw new Error("The native branch appeared before creation; reconcile it instead of creating a suffixed branch.");
+    }
+    saved.createArgs = [
+      "worktree",
+      "create",
+      "--repo",
+      `id:${repoId}`,
+      "--name",
+      input.runId,
+      "--branch",
+      input.branch,
+      "--base-branch",
+      pinned.privateStartRef,
+      "--setup",
+      "skip",
+      "--no-parent",
+      "--comment",
+      marker
+    ];
+    saved.phase = "dispatched";
+    await persist();
+    try {
+      const result = await client2.call(saved.createArgs);
+      const receipt = parseOrcaTarget(result.worktree);
+      target = await client2.show(receipt.path);
+      if (target.id !== receipt.id || receipt.identity && target.identity !== receipt.identity) throw new Error("Native creation receipt and workspace identity differ.");
+    } catch (error) {
+      saved.phase = "unknown";
+      if (error instanceof OrcaFailure && error.requestId) saved.requestId = error.requestId;
+      await persist();
+      throw new Error(`${error instanceof Error ? error.message : String(error)} ${reconcile().message}`);
+    }
+  } else {
+    const inventory = await client2.call(["worktree", "ps", "--limit", "10000"]);
+    const scope = record3(inventory.hostScope);
+    if (!Array.isArray(inventory.worktrees) || inventory.truncated !== false || !Array.isArray(scope.omittedHostIds) || scope.omittedHostIds.length || typeof inventory.totalCount === "number" && inventory.totalCount > inventory.worktrees.length) throw reconcile();
+    const matches = inventory.worktrees.filter((value) => {
+      const row2 = record3(value);
+      return row2.hostId === "local" && row2.workspaceKind !== "folder" && typeof row2.comment === "string" && row2.comment.split(/\r?\n/).includes(marker);
+    });
+    if (matches.length !== 1) throw reconcile();
+    const row = parseOrcaTarget(matches[0]);
+    target = await client2.show(row.path, saved.address ?? row.address);
+    if (target.id !== row.id || row.identity && target.identity !== row.identity || saved.workspaceId && saved.workspaceId !== target.id || saved.identity && saved.identity !== target.identity) throw reconcile();
+  }
+  const verified = await inspectRepository(target.path);
+  if (verified.commonDir !== pinned.commonDir || verified.branch !== input.branch) throw new Error("Native worktree branch or Git identity differs; no run or owner was provisioned.");
+  if (await git3(target.path, ["rev-parse", "HEAD"]) !== pinned.startSha) throw new Error("Native worktree HEAD differs from the pinned base; no owner was launched.");
+  if (await git3(target.path, ["status", "--porcelain"])) throw new Error("Native worktree contains unowned changes; reconcile before provisioning.");
+  const agents2 = await client2.call(["agent", "list", "--worktree", target.address.worktree]);
+  if (!Array.isArray(agents2.agents) || agents2.truncated === true || agents2.agents.length) throw new Error("Native worktree already contains an agent; no feat-flow owner was launched.");
+  if (!target.comment?.split(/\r?\n/).includes(marker)) throw new Error("Native worktree lost its provisioning intent marker; reconcile ownership.");
+  saved = {
+    ...saved,
+    phase: "created",
+    worktreePath: target.path,
+    workspaceId: target.id,
+    address: target.address,
+    ...target.identity ? { identity: target.identity } : {}
+  };
+  await persist();
+  return {
+    repo: { ...pinned, worktree: verified.repo, worktreeGitDir: verified.worktreeGitDir },
+    workspace: { workspaceId: target.id, address: target.address, ...target.identity ? { identity: target.identity } : {}, launchState: "prepared" }
+  };
 }
 
 // src/start.ts
@@ -19863,13 +20332,37 @@ async function cleanupFailedProvision(repoPath, slug, worktreePath, commonDir2) 
   });
   await runGit(["update-ref", "-d", `refs/omp-feat-flow/start/${slug}`]).catch(() => {
   });
-  await rm4(join14(commonDir2, "omp-feat-flow", "runs", slug), { recursive: true, force: true }).catch(() => {
+  await rm4(join15(commonDir2, "omp-feat-flow", "runs", slug), { recursive: true, force: true }).catch(() => {
   });
 }
 async function launchOrcaRun(rt, target) {
-  const path = join14(target.commonDir, "omp-feat-flow", "runs", target.runId, "state.json");
+  const path = join15(target.commonDir, "omp-feat-flow", "runs", target.runId, "state.json");
   const saved = readRunState(path);
   if (!saved) throw new Error(`Cannot launch ${target.runId}: its run state is unavailable.`);
+  const actualLocation = await inspectRepository(target.worktree);
+  if (!locateRun(actualLocation)) {
+    if (!hasOrcaProvisioning(target.commonDir, target.runId)) throw new Error("Run locator is missing; no Orca owner was launched.");
+    await provisionRun({
+      repo: {
+        runId: target.runId,
+        repo: actualLocation.repo,
+        repoIdentity: actualLocation.repoIdentity,
+        commonDir: actualLocation.commonDir,
+        worktree: actualLocation.repo,
+        worktreeGitDir: actualLocation.worktreeGitDir,
+        branch: saved.branch,
+        remote: saved.git.remote,
+        prBase: saved.git.prBase,
+        privateStartRef: saved.git.privateStartRef,
+        startSha: saved.startSha,
+        currentIntegrationSha: saved.currentIntegrationSha
+      },
+      runId: target.runId,
+      buildId: rt.host.buildId,
+      skipLock: true
+    });
+    if (!locateRun(actualLocation)) throw new Error("Run locator is incomplete; no Orca owner was launched.");
+  }
   if (saved.workspace?.host !== "orca") {
     const located = locateRun(await inspectRepository(target.worktree));
     if (!located) throw new Error("Cannot verify the saved run locator; no new session was launched.");
@@ -19886,7 +20379,8 @@ async function launchOrcaRun(rt, target) {
       await probe.dispose();
     }
   }
-  const subdir = target.workSubdir && existsSync10(join14(target.worktree, target.workSubdir)) ? join14(target.worktree, target.workSubdir) : target.worktree;
+  const subdir = target.workSubdir && existsSync12(join15(target.worktree, target.workSubdir)) ? resolveContainedWorktreePath(target.worktree, join15(target.worktree, target.workSubdir)) : target.worktree;
+  if (!subdir) throw new Error("Saved working directory escapes this run worktree; no owner was launched.");
   const launched = await ensureOrcaWorkspace({
     runId: target.runId,
     repoIdentity: target.repoIdentity,
@@ -19903,9 +20397,11 @@ async function launchOrcaRun(rt, target) {
       continuation: continuationCommand(subdir, target.runId),
       handoff: state.launchState
     }),
-    prompt: `\u8BF7\u6062\u590D feat-flow run ${target.runId}\uFF0C\u8BFB\u53D6\u6062\u590D\u6458\u8981\u5E76\u7EE7\u7EED\uFF1B\u4E0D\u8981\u65B0\u5EFA run \u6216\u5D4C\u5957\u5DE5\u4F5C\u6811\u3002`
+    prompt: `\u8BF7\u6062\u590D feat-flow run ${target.runId}\uFF0C\u8BFB\u53D6\u6062\u590D\u6458\u8981\u5E76\u7EE7\u7EED\uFF1B\u4E0D\u8981\u65B0\u5EFA run \u6216\u5D4C\u5957\u5DE5\u4F5C\u6811\u3002\u5DE5\u4F5C\u76EE\u5F55\uFF1A${JSON.stringify(subdir)}\uFF08\u5BBF\u4E3B\u53EF\u80FD\u4ECE\u5DE5\u4F5C\u6811\u6839\u542F\u52A8\uFF1B\u5148\u6838\u5BF9\u5E76\u4F7F\u7528\u6B64\u76EE\u5F55\uFF0C\u4E0D\u89C6\u4E3A\u5B9E\u65BD\u6216\u5916\u90E8\u526F\u4F5C\u7528\u6279\u51C6\uFF09\u3002`,
+    wakePath: join15(target.commonDir, "omp-feat-flow", "runs", target.runId, "orca-wake.json"),
+    wakeKey: sha256Hex(JSON.stringify([saved.owner?.sessionId, saved.owner?.contextEpoch, saved.handoff?.updatedAtRevision, saved.candidate?.digest, saved.phase]))
   }, rt.host.workspace.run ?? defaultRun);
-  rt.host.notify(`\u5DF2\u8BB0\u5F55\uFF0F\u5B9A\u4F4D Orca \u4F1A\u8BDD\uFF1A${target.runId} (${launched.workspaceId})\u3002\u8FD9\u4E0D\u4EE3\u8868\u4EFB\u52A1\u6B63\u5728\u6267\u884C\uFF1B\u8BF7\u5728\u539F\u4F1A\u8BDD\u7EE7\u7EED\uFF0C\u672A\u5207\u6362\u5F53\u524D\u89C6\u56FE\u3002`);
+  (rt.host.reportOrca ?? rt.host.notify)(launched.wakeRequestId ? `Orca \u5DF2\u53D7\u7406\u539F\u4F1A\u8BDD\u6062\u590D\u8BF7\u6C42 ${launched.wakeRequestId}\uFF1A${target.runId}\u3002\u53D7\u7406\u4E0D\u4EE3\u8868\u6267\u884C\u5B8C\u6210\uFF0C\u672A\u5207\u6362\u5F53\u524D\u89C6\u56FE\u3002` : `\u5DF2\u8BB0\u5F55\uFF0F\u5B9A\u4F4D Orca \u4F1A\u8BDD\uFF1A${target.runId} (${launched.workspaceId})\u3002\u82E5\u539F\u4F1A\u8BDD\u6B63\u5728\u5DE5\u4F5C\u6216\u7B49\u5F85\u786E\u8BA4\uFF0C\u4E0D\u53D1\u9001\u65B0\u8F6E\uFF1B\u7EC8\u7AEF\u4F1A\u8BDD\u8BF7\u5728\u539F\u7EC8\u7AEF\u7EE7\u7EED\u3002\u672A\u5207\u6362\u5F53\u524D\u89C6\u56FE\u3002`);
 }
 function fallbackUserConfig() {
   return {
@@ -20049,7 +20545,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
       preInspectedLocation = await inspectRepository(rt.host.cwd()).catch(() => null);
       if (preInspectedLocation) {
         const located = locateRun(preInspectedLocation) ?? (rt.known && rt.known.repo.worktree === preInspectedLocation.repo ? rt.known : null);
-        const snapProj = located ? readRunState(join14(preInspectedLocation.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"))?.project?.config : void 0;
+        const snapProj = located ? readRunState(join15(preInspectedLocation.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"))?.project?.config : void 0;
         const diskProj = readProject(preInspectedLocation.commonDir)?.config;
         const effectiveProj = snapProj ?? diskProj;
         checkLinearCredential = effectiveProj ? effectiveLinearMode(effectiveProj) !== "disabled" : false;
@@ -20194,17 +20690,19 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     }
   }
   if (existingHere) {
-    const state = readRunState(join14(existingHere.repo.commonDir, "omp-feat-flow", "runs", existingHere.runId, "state.json"));
+    const state = readRunState(join15(existingHere.repo.commonDir, "omp-feat-flow", "runs", existingHere.runId, "state.json"));
     if (!state) throw new Error(`Cannot resume ${existingHere.runId}: its run state is unavailable.`);
-    let attachedOrcaId;
+    let attachedOrca;
     if (rt.host.workspace.kind === "orca") {
-      attachedOrcaId = await attachOrcaWorkspace({
+      attachedOrca = await attachOrcaWorkspace({
         worktree: existingHere.repo.worktree,
         repoIdentity: existingHere.repo.repoIdentity,
+        address: state.workspace?.orca.address,
         confirm: (title, message) => rt.host.confirm(title, message)
       }, rt.host.workspace.run ?? defaultRun);
       await assertOrcaOwnerAvailable({
         worktree: existingHere.repo.worktree,
+        address: attachedOrca.address,
         ...process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {},
         ...process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}
       }, rt.host.workspace.run ?? defaultRun);
@@ -20261,7 +20759,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     } else if (view.readiness === "blocked" && !scope && !view.operations.some((operation) => operation.status === "dispatched" || operation.status === "unknown")) {
       await kernel.apply({ kind: "restore" }, binding);
     }
-    if (attachedOrcaId && (process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE)) {
+    if (attachedOrca && (process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE)) {
       const sessionId = process.env.ORCA_AGENT_SESSION_ID;
       const handle = process.env.ORCA_TERMINAL_HANDLE;
       await kernel.apply({
@@ -20269,12 +20767,14 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
         workspace: {
           host: "orca",
           orca: {
-            workspaceId: attachedOrcaId,
+            workspaceId: attachedOrca.id,
+            address: attachedOrca.address,
+            ...attachedOrca.identity ? { identity: attachedOrca.identity } : {},
             launchState: "started",
             ...sessionId ? { sessionId } : {},
             ...handle ? { handle, kind: "terminal" } : { kind: "chat" }
           },
-          workspaceId: attachedOrcaId,
+          workspaceId: attachedOrca.id,
           ownedByRun: true,
           verified: true,
           handoff: "located",
@@ -20287,16 +20787,17 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     rt.host.notify(`resumed ${existingHere.runId}; nothing was created.`);
     return;
   }
-  const worktreeRoot = await resolveWorktreeRoot(location.repo, proj);
-  const lockPath = join14(location.commonDir, "omp-feat-flow", "provisioning.lock");
-  await mkdir7(dirname10(lockPath), { recursive: true, mode: 448 });
+  const nativeOrca = rt.host.workspace.kind === "orca";
+  const worktreeRoot = nativeOrca ? location.repo : await resolveWorktreeRoot(location.repo, proj);
+  const lockPath = join15(location.commonDir, "omp-feat-flow", "provisioning.lock");
+  await mkdir9(dirname12(lockPath), { recursive: true, mode: 448 });
   const launchResult = await withFileLock5(lockPath, async () => {
     const catalog = await discoverRuns(location.commonDir, location.repo);
     let candidateSlug = slug;
-    let targetWorktree = join14(worktreeRoot, candidateSlug);
+    let targetWorktree = join15(worktreeRoot, candidateSlug);
     for (let attempt = 0; attempt <= 20; attempt += 1) {
-      targetWorktree = join14(worktreeRoot, candidateSlug);
-      const match = catalog.match({ slug: candidateSlug, boundIssue, targetWorktree });
+      targetWorktree = join15(worktreeRoot, candidateSlug);
+      const match = catalog.match({ slug: candidateSlug, boundIssue, ...!nativeOrca ? { targetWorktree } : {} });
       if (match.kind === "run") {
         const exactBySelection = selectedExistingRunId === match.run.runId;
         const exactByIssue = Boolean(boundIssue && (match.run.issue === boundIssue || match.run.settledIssue === boundIssue));
@@ -20309,6 +20810,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
         continue;
       }
       if (match.kind === "orphan-branch" || match.kind === "path-exists") {
+        if (nativeOrca && hasOrcaProvisioning(location.commonDir, candidateSlug)) break;
         if (!boundIssue && attempt < 20 && rt.host.workspace.kind !== "orca") {
           candidateSlug = `${slug}-${attempt + 2}`;
           continue;
@@ -20321,7 +20823,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
       break;
     }
     slug = candidateSlug;
-    targetWorktree = join14(worktreeRoot, slug);
+    targetWorktree = join15(worktreeRoot, slug);
     const remote = effectiveRemote(proj);
     const startRef = effectiveStartRef(proj);
     const pack = await rt.ensurePack(location.commonDir);
@@ -20330,7 +20832,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     }
     const cwdReal = (() => {
       try {
-        return realpathSync6(rt.host.cwd());
+        return realpathSync8(rt.host.cwd());
       } catch {
         return rt.host.cwd();
       }
@@ -20358,8 +20860,9 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
       await verifyGithubIdentity(pinnedGithubIdentity, proj.github.repository, "write");
     }
     let repo;
+    let nativeWorkspace = null;
     try {
-      repo = await prepare({
+      const prepareInput = {
         repo: location.repo,
         remote,
         startRef,
@@ -20370,14 +20873,32 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
         githubIdentity: pinnedGithubIdentity,
         githubRepository: proj.github?.repository ?? null,
         githubHost: proj.github?.host ?? null
-      });
+      };
+      if (nativeOrca) {
+        const native = await prepareOrcaWorktree({
+          ...prepareInput,
+          requestKey: sha256Hex(JSON.stringify([projResolved.policyDigest, boundIssue, initialTask, workSubdir]))
+        }, rt.host.workspace.run ?? defaultRun, (title, message) => rt.host.confirm(title, message));
+        repo = native.repo;
+        nativeWorkspace = native.workspace;
+      } else {
+        repo = await prepare(prepareInput);
+      }
       await provisionRun({
         repo,
         runId: slug,
         buildId: rt.host.buildId,
         methodDigest: pack.methodDigest,
         project: projResolved,
-        workspace: null,
+        workspace: nativeWorkspace ? {
+          host: "orca",
+          orca: nativeWorkspace,
+          workspaceId: nativeWorkspace.workspaceId,
+          ownedByRun: true,
+          verified: false,
+          continuation: continuationCommand(repo.worktree, slug),
+          handoff: "prepared"
+        } : null,
         workSubdir,
         issue: boundIssue,
         initialTask,
@@ -20393,21 +20914,21 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     }
   }, { retries: 50, retryDelayMs: 10 });
   if (rt.host.workspace.kind === "orca") {
-    const target2 = launchResult.kind === "existing" ? { ...launchResult.run, repoIdentity: location.repoIdentity, commonDir: location.commonDir } : { ...launchResult.repo, workSubdir: readRunState(join14(location.commonDir, "omp-feat-flow", "runs", launchResult.slug, "state.json"))?.workSubdir ?? null };
-    const lock = join14(location.commonDir, "omp-feat-flow", `launch-${target2.runId}.lock`);
+    const target2 = launchResult.kind === "existing" ? { ...launchResult.run, repoIdentity: location.repoIdentity, commonDir: location.commonDir } : { ...launchResult.repo, workSubdir: readRunState(join15(location.commonDir, "omp-feat-flow", "runs", launchResult.slug, "state.json"))?.workSubdir ?? null };
+    const lock = join15(location.commonDir, "omp-feat-flow", `launch-${target2.runId}.lock`);
     await withFileLock5(lock, () => launchOrcaRun(rt, target2), { retries: 30, retryDelayMs: 10 });
     return;
   }
   const target = launchResult.kind === "existing" ? launchResult.run : { runId: launchResult.slug, worktree: launchResult.repo.worktree };
-  const saved = readRunState(join14(location.commonDir, "omp-feat-flow", "runs", target.runId, "state.json"));
+  const saved = readRunState(join15(location.commonDir, "omp-feat-flow", "runs", target.runId, "state.json"));
   if (!saved) throw new Error(`Cannot continue ${target.runId}: its run state is unavailable.`);
-  const launchDir = saved.workSubdir && existsSync10(join14(target.worktree, saved.workSubdir)) ? join14(target.worktree, saved.workSubdir) : target.worktree;
+  const launchDir = saved.workSubdir && existsSync12(join15(target.worktree, saved.workSubdir)) ? join15(target.worktree, saved.workSubdir) : target.worktree;
   rt.host.notify(`run ${target.runId} available at ${target.worktree}; continue with: ${continuationCommand(launchDir, target.runId)}`);
 }
 
 // src/steering.ts
-import { existsSync as existsSync11, readFileSync as readFileSync8 } from "node:fs";
-import { join as join15 } from "node:path";
+import { existsSync as existsSync13, readFileSync as readFileSync10 } from "node:fs";
+import { join as join16 } from "node:path";
 
 // src/intents.ts
 var REQUEST_INTENT_KEYS = [
@@ -20601,7 +21122,7 @@ function readAlignmentSummaryForBrief(view) {
   ];
   const selected = materials.find((item) => !item.approved) ?? materials[0];
   try {
-    const raw = readFileSync8(selected.material.contentPath, "utf8");
+    const raw = readFileSync10(selected.material.contentPath, "utf8");
     const sealed = JSON.parse(raw);
     if (sha256Hex(raw) !== selected.material.digest || sealed.scope !== selected.material.scope || sealed.configDigest !== selected.material.configDigest || sealed.inputRevision !== selected.material.inputRevision) {
       return [...instructions, "Canonical material verification failed; do not rely on a sidecar or this summary."];
@@ -20709,13 +21230,13 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
       ...view.handoff.lastVerification ? [`Last verification: ${view.handoff.lastVerification}`] : [],
       ...(view.handoff.artifactWarnings?.length ?? 0) > 0 ? [
         `WARNING: Text checkpoint saved, ${view.handoff.artifactWarnings.length} artifact reference(s) UNSAVED. Recover required materials before continuing:`,
-        ...view.handoff.artifactWarnings.map((warning) => `- ${warning}`)
+        ...view.handoff.artifactWarnings.map((warning2) => `- ${warning2}`)
       ] : []
     );
   }
   if (packDir) {
     const activeMethod = view.phase === "alignment" ? "grilling" : view.phase === "implementation" ? "tdd" : "code-review";
-    lines2.push("", `Private MethodPack (${activeMethod}): ${join15(packDir, activeMethod, "SKILL.md")}`);
+    lines2.push("", `Private MethodPack (${activeMethod}): ${join16(packDir, activeMethod, "SKILL.md")}`);
   }
   return lines2.join("\n");
 }
@@ -20857,7 +21378,7 @@ function buildPostDeliveryWakePrompt(view, options) {
 }
 function buildStagePrompt(view, usage, packDir, options) {
   const pct = usage ? `${Math.round(usage.percent)}%` : "unknown";
-  const methodFile = (name, file = "SKILL.md") => packDir ? join15(packDir, name, file) : `resources/skills/${name}/${file}`;
+  const methodFile = (name, file = "SKILL.md") => packDir ? join16(packDir, name, file) : `resources/skills/${name}/${file}`;
   const gateKind = view.pendingGate?.kind ?? view.gateToken?.kind;
   const jit = jitCommandGuidance(view);
   if (options?.isObserver && !(view.phase === "delivered" && view.readiness === "ready")) {
@@ -20969,7 +21490,7 @@ function buildStagePrompt(view, usage, packDir, options) {
     }
     const open3 = view.grilling?.open ?? ["goals", "non-goals", "business-boundary", "error-path", "acceptance"];
     const issueHint = view.issue ? linearMode === "disabled" ? "Linear issue: disabled." : `Linear issue: ${view.issue}.` : linearMode === "disabled" ? "Linear issue: disabled." : linearMode === "optional" ? `Linear issue: unbound (mode: optional). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or skip (\`/feat-flow-approve\` skips issue creation in optional mode; you can bind an ID later via \`/feat-flow-start <ID>\`), then record any existing ID with ${STEERING_INTENT_HINTS.issue}.` : `Linear issue: unbound (mode: required). Let the user align direction first; once boundaries are clear and right before submitting the plan, ask once via \`ask\` whether to bind an existing Linear issue or create a new one on \`/feat-flow-approve\`, then record any existing ID with ${STEERING_INTENT_HINTS.issue}.`;
-    const hasPackMethod = (name) => !packDir || !existsSync11(packDir) || existsSync11(join15(packDir, name, "SKILL.md"));
+    const hasPackMethod = (name) => !packDir || !existsSync13(packDir) || existsSync13(join16(packDir, name, "SKILL.md"));
     const alignMethodRefs = [
       methodFile("grilling"),
       methodFile("domain-modeling"),
@@ -21050,7 +21571,7 @@ UNTRUSTED_RECOVERY_DATA>>>`,
       ].join("\n");
     }
     const nextSlice = activeSlice(view);
-    const hasSimplifyMethod = !packDir || !existsSync11(packDir) || existsSync11(join15(packDir, "simplify", "SKILL.md"));
+    const hasSimplifyMethod = !packDir || !existsSync13(packDir) || existsSync13(join16(packDir, "simplify", "SKILL.md"));
     const preDeliverySteps = `All slices are done. First run a Simplify pass over your \`git diff\` (Reuse: replace reimplemented helpers with existing repo utilities; Quality: delete single-use pass-through abstractions, dead code, and speculative options; Efficiency: drop redundant work/allocations), re-run final tests on current HEAD and ensure a clean git tree, then call ${STEERING_INTENT_HINTS.readyForDelivery} \u2014 it runs independent CR (+ sec/perf if enabled) first; once CR passes, use \`ask\` to check whether the developer's self-test passed (or can be skipped) before opening the delivery gate.`;
     return [
       `[feat-flow \xB7 Implement Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
@@ -21113,13 +21634,219 @@ function inspectUpdate(request) {
   };
 }
 
+// src/orca-progress.ts
+import { realpathSync as realpathSync9 } from "node:fs";
+import { isAbsolute as isAbsolute7, resolve as resolve13 } from "node:path";
+var nativeStatuses = { todo: true, "in-progress": true, "in-review": true, completed: true };
+function canonical4(path) {
+  if (!isAbsolute7(path)) throw new Error("Expected an absolute Git/workspace path.");
+  try {
+    return realpathSync9(path);
+  } catch {
+    return resolve13(path);
+  }
+}
+function httpsUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash ? url : null;
+  } catch {
+    return null;
+  }
+}
+function linearUrl(value, identifier) {
+  const url = httpsUrl(value);
+  const match = url?.pathname.match(/^\/[^/]+\/issue\/([A-Za-z][A-Za-z0-9]*-\d+)(?:\/[^/]+)?\/?$/);
+  return url?.host === "linear.app" && match?.[1]?.toUpperCase() === identifier.toUpperCase() ? url.href : null;
+}
+function settledIssueUrl(view) {
+  if (!view.issue) return null;
+  for (const operation of view.operations) {
+    if (operation.type !== "linear-issue" && operation.type !== "linear-state" || operation.status !== "settled" || operation.outcome !== "applied" || !operation.receipt) continue;
+    const reference = operation.receipt.reference;
+    const direct = linearUrl(reference, view.issue);
+    if (direct) return direct;
+    try {
+      const parsed = JSON.parse(reference);
+      if (parsed && typeof parsed === "object" && "url" in parsed && typeof parsed.url === "string") {
+        const url = linearUrl(parsed.url, view.issue);
+        if (url) return url;
+      }
+    } catch {
+    }
+  }
+  return null;
+}
+function prUrls(view) {
+  const github = view.project?.config.github;
+  const receipt = view.deliveryReceipt;
+  if (!github || !receipt || receipt.steps.pr !== "settled" || receipt.repository.toLowerCase() !== github.repository.toLowerCase()) return [];
+  const configuredHost = httpsUrl(`https://${github.host ?? "github.com"}`);
+  if (!configuredHost || configuredHost.pathname !== "/") return [];
+  const candidates = receipt.pr ? [receipt.pr] : [];
+  if (receipt.metadataVerified) candidates.push(...receipt.pendingLinearFollowUps ?? []);
+  const urls = [];
+  for (const candidate of candidates) {
+    const url = httpsUrl(candidate.url);
+    if (!url || url.host !== configuredHost.host || !Number.isSafeInteger(candidate.number) || candidate.number <= 0) continue;
+    if (url.pathname.toLowerCase() !== `/${github.repository}/pull/${candidate.number}`.toLowerCase()) continue;
+    urls.push(url.href);
+  }
+  return [...new Set(urls)];
+}
+function summary(view) {
+  const slices = view.plan?.slices.map((slice) => `${slice.id.replace(/[\x00-\x1f\x7f]/g, " ")}:${slice.status ?? "pending"}`) ?? [];
+  return `${view.phase}; ${view.readiness}${view.pendingGate ? `; gate=${view.pendingGate.kind}` : ""}${slices.length ? `; slices=${slices.join(", ")}` : ""}`;
+}
+function mergeComment(comment, runId, status) {
+  const marker = `[omp-feat-flow:${runId}]`;
+  const replacement = `${marker} ${status}`;
+  let replaced = false;
+  const lines2 = comment.split("\n").filter((line) => {
+    if (line !== marker && !(line.startsWith(marker) && /^\s/.test(line.slice(marker.length)))) return true;
+    if (replaced) return false;
+    replaced = true;
+    return true;
+  }).map((line) => {
+    if (line === marker || line.startsWith(marker) && /^\s/.test(line.slice(marker.length))) return replacement;
+    return line;
+  });
+  if (replaced) return lines2.join("\n");
+  return `${comment}${comment && !comment.endsWith("\n") ? "\n" : ""}${replacement}`;
+}
+function warning(error, action) {
+  const detail = error instanceof Error ? error.message : "Unknown metadata failure";
+  return `Orca progress ${action}: ${detail}`.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 400);
+}
+var OrcaProgress = class {
+  constructor(run, resolveIssueUrl) {
+    this.run = run;
+    this.resolveIssueUrl = resolveIssueUrl;
+    this.client = new OrcaClient(run);
+  }
+  client;
+  metadata = /* @__PURE__ */ new Map();
+  references = /* @__PURE__ */ new Set();
+  successfulSources = /* @__PURE__ */ new Map();
+  issueUrls = /* @__PURE__ */ new Map();
+  async sync(view, isOwner) {
+    if (!isOwner || view.workspace?.host !== "orca") return [];
+    const warnings = [];
+    const report = (error, action) => {
+      if (warnings.length < 3) warnings.push(warning(error, action));
+    };
+    try {
+      const workspace = view.workspace.orca;
+      const receiptIssueUrl = settledIssueUrl(view);
+      const pullRequests = prUrls(view);
+      const source = JSON.stringify([
+        view.worktree,
+        view.commonDir,
+        workspace.workspaceId,
+        workspace.address?.environment,
+        workspace.address?.worktree,
+        workspace.identity,
+        view.phase,
+        view.readiness,
+        view.pendingGate ? [view.pendingGate.kind, view.pendingGate.candidateDigest, view.pendingGate.afterSliceId] : null,
+        view.plan?.slices.map((slice) => [slice.id, slice.status ?? "pending"]),
+        view.issue,
+        receiptIssueUrl,
+        pullRequests,
+        view.deliveryReceipt?.steps.pr === "settled" ? [
+          view.project?.config.github?.host,
+          view.project?.config.github?.repository,
+          view.deliveryReceipt.repository,
+          view.deliveryReceipt.pr,
+          view.deliveryReceipt.metadataVerified ? view.deliveryReceipt.pendingLinearFollowUps?.map((pr) => [pr.number, pr.url]) : null
+        ] : null
+      ]);
+      if (this.successfulSources.get(view.runId) === source) return [];
+      this.successfulSources.delete(view.runId);
+      const target = await this.client.show(view.worktree, workspace.address);
+      if (target.id !== workspace.workspaceId || workspace.identity !== void 0 && target.identity !== workspace.identity) {
+        throw new Error("Saved workspace identity does not match the native route.");
+      }
+      await this.verifyGit(target, view.commonDir);
+      const route = JSON.stringify([target.address, target.identity ?? null]);
+      const metadataKey = JSON.stringify([route, view.runId]);
+      const status = summary(view);
+      const desiredStatus = view.phase === "delivered" ? "completed" : view.pendingGate ? "in-review" : "in-progress";
+      const projection = JSON.stringify([status, desiredStatus]);
+      const needsMetadata = this.metadata.get(metadataKey) !== projection;
+      const urls = [];
+      if (view.issue) {
+        const issueKey = JSON.stringify([view.commonDir, view.runId, view.issue]);
+        let issueUrl = receiptIssueUrl ?? this.issueUrls.get(issueKey) ?? null;
+        if (!issueUrl) {
+          try {
+            const resolved = this.resolveIssueUrl ? await this.resolveIssueUrl(view.issue) : null;
+            issueUrl = resolved ? linearUrl(resolved, view.issue) : null;
+            if (issueUrl) this.issueUrls.set(issueKey, issueUrl);
+            else report(new Error("No exact Linear issue URL is available; no reference was guessed."), "issue URL lookup");
+          } catch (error) {
+            report(error, "issue URL lookup");
+          }
+        }
+        if (issueUrl) urls.push(issueUrl);
+      }
+      urls.push(...pullRequests);
+      const receipt = view.deliveryReceipt;
+      if (receipt?.steps.pr === "settled") {
+        const candidates = receipt.pr ? [receipt.pr] : [];
+        if (receipt.metadataVerified) candidates.push(...receipt.pendingLinearFollowUps ?? []);
+        if (!receipt.pr || candidates.some((pr) => !pullRequests.includes(httpsUrl(pr.url)?.href ?? ""))) {
+          report(new Error("No verified project/host-matching URL is available for a settled PR reference."), "PR URL validation");
+        }
+      }
+      const pendingUrls = urls.filter((url) => !this.references.has(JSON.stringify([route, url])));
+      if (!needsMetadata && pendingUrls.length === 0) {
+        if (warnings.length === 0) this.successfulSources.set(view.runId, source);
+        return warnings;
+      }
+      await this.client.preflight();
+      if (needsMetadata) {
+        const comment = mergeComment(target.comment ?? "", view.runId, status);
+        const args = ["worktree", "set", "--worktree", target.address.worktree];
+        if (comment !== (target.comment ?? "")) args.push("--comment", comment);
+        if (target.workspaceStatus && Object.hasOwn(nativeStatuses, target.workspaceStatus) && target.workspaceStatus !== desiredStatus) {
+          args.push("--workspace-status", desiredStatus);
+        }
+        try {
+          if (args.length > 4) await this.client.call(args);
+          this.metadata.set(metadataKey, projection);
+        } catch (error) {
+          report(error, "workspace update");
+        }
+      }
+      for (const url of pendingUrls) {
+        try {
+          await this.client.call(["reference", "add", url, "--worktree", target.address.worktree]);
+          this.references.add(JSON.stringify([route, url]));
+        } catch (error) {
+          report(error, "reference update");
+        }
+      }
+      if (warnings.length === 0) this.successfulSources.set(view.runId, source);
+    } catch (error) {
+      report(error, "synchronization");
+    }
+    return warnings;
+  }
+  async verifyGit(target, expected) {
+    const result = await this.run("git", ["-C", target.path, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    if (result.code !== 0) throw new Error("Cannot verify the native workspace Git common directory.");
+    if (canonical4(result.stdout.trim()) !== canonical4(expected)) throw new Error("Native workspace belongs to a different Git common directory.");
+  }
+};
+
 // src/flow.ts
-function fallbackAlignmentDoc(scope, summary, decided, slices) {
+function fallbackAlignmentDoc(scope, summary2, decided, slices) {
   const findAns = (cat, fallback) => decided.find((d) => d.category === cat)?.answer ?? fallback;
   return {
-    tldr: summary,
-    problem: findAns("goals", summary),
-    goals: [findAns("goals", summary)],
+    tldr: summary2,
+    problem: findAns("goals", summary2),
+    goals: [findAns("goals", summary2)],
     nonGoals: [findAns("non-goals", "Stay strictly within approved scope.")],
     placement: {
       summary: `Target scope: ${scope}`,
@@ -21129,12 +21856,12 @@ function fallbackAlignmentDoc(scope, summary, decided, slices) {
       edges: []
     },
     mechanism: {
-      overview: summary,
+      overview: summary2,
       contracts: [],
       failureModes: [findAns("error-path", "Fail closed on invalid input.")],
       persistenceOrMigration: "No persistence or migration change unless stated in slices."
     },
-    changeSurface: [{ path: scope, action: "modify", summary }],
+    changeSurface: [{ path: scope, action: "modify", summary: summary2 }],
     decisions: [],
     risksAndAssumptions: [],
     verification: slices.map((s) => s.test).join("; ") || findAns("acceptance", "Unit tests pass.")
@@ -21188,17 +21915,17 @@ function syncAlignmentDocWithDecisions(rawDoc, decided, changedCategories, previ
   };
 }
 function readApprovedSealedDoc(view) {
-  if (view.approvedScope?.contentPath && existsSync12(view.approvedScope.contentPath)) {
-    const raw = readFileSync9(view.approvedScope.contentPath, "utf8");
+  if (view.approvedScope?.contentPath && existsSync14(view.approvedScope.contentPath)) {
+    const raw = readFileSync11(view.approvedScope.contentPath, "utf8");
     if (sha256Hex(raw) !== view.approvedScope.digest) {
       throw new Error("Approved scope material digest mismatch; refusing unverified sealed alignmentDoc.");
     }
     const parsedDoc = parseSealedAlignmentDoc(raw);
     if (parsedDoc) return parsedDoc;
   }
-  if (view.alignmentDocPath && existsSync12(view.alignmentDocPath)) {
+  if (view.alignmentDocPath && existsSync14(view.alignmentDocPath)) {
     try {
-      const parsed = JSON.parse(readFileSync9(view.alignmentDocPath, "utf8"));
+      const parsed = JSON.parse(readFileSync11(view.alignmentDocPath, "utf8"));
       const checked = alignmentDocumentSchema.safeParse(parsed.doc);
       if (checked.success) return checked.data;
     } catch {
@@ -21280,6 +22007,40 @@ async function stopLivePrototypeOnLifecycle(rt) {
 }
 function createFlow(host) {
   const rt = createFlowRuntime(host);
+  const progress = new OrcaProgress(host.workspace.run ?? defaultRun, async (identifier) => {
+    const config = rt.live?.kernel.inspect().project?.config;
+    if (effectiveLinearMode(config) === "disabled" || process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1") return null;
+    const key = await resolveLinearKey();
+    if (!key) return null;
+    const issue = await linearClient(key).describe(identifier);
+    return issue && (!config?.linear?.teamId || config.linear.teamId === issue.teamId) ? issue.url ?? null : null;
+  });
+  let progressTail = Promise.resolve();
+  const syncProgress = async () => {
+    if (host.workspace.kind !== "orca" || !rt.isMainAgent() || rt.disposed) return;
+    const epoch = rt.lifecycleEpoch;
+    const task = progressTail.then(async () => {
+      if (rt.disposed || epoch !== rt.lifecycleEpoch || !rt.live || rt.observed) return;
+      const warnings = await progress.sync(rt.live.kernel.inspect(), true);
+      if (warnings.length) {
+        const message = warnings.join("\n");
+        try {
+          if (host.reportOrca) host.reportOrca(message, "warning");
+          else host.notify(message, "warning");
+        } catch {
+        }
+      }
+    });
+    progressTail = task;
+    await task;
+  };
+  const withProgress = async (action) => {
+    try {
+      return await action();
+    } finally {
+      await syncProgress();
+    }
+  };
   const drainInFlightAction = async () => {
     while (rt.deliveryOrSyncInFlight) {
       await rt.deliveryOrSyncInFlight.catch(() => {
@@ -21372,7 +22133,7 @@ function createFlow(host) {
       releaseGate();
     }
   };
-  return {
+  const controller = {
     async lifecycle(event) {
       if (!rt.isMainAgent()) {
         rt.unavailable = "subagent-context";
@@ -21730,7 +22491,7 @@ function createFlow(host) {
           }
           let viewNow = rt.live.kernel.inspect();
           const proj = viewNow.project?.config ?? readProject(viewNow.commonDir)?.config;
-          const repository = viewNow.deliveryReceipt?.repository ?? proj?.github?.repository;
+          const repository2 = viewNow.deliveryReceipt?.repository ?? proj?.github?.repository;
           if (viewNow.pendingPush) {
             const pPush = viewNow.pendingPush;
             const op = viewNow.operations.find((item) => item.id === pPush.operationId);
@@ -21748,7 +22509,7 @@ function createFlow(host) {
             } else {
               const lsRes2 = await runGitCommand(viewNow.worktree, ["ls-remote", "--heads", pPush.remote, pPush.branch], {
                 identity: pinnedIdentity,
-                repository: pPush.repository ?? repository,
+                repository: pPush.repository ?? repository2,
                 host: proj?.github?.host,
                 remote: pPush.remote
               });
@@ -21800,7 +22561,7 @@ function createFlow(host) {
                       ["fetch", "--no-tags", "--no-write-fetch-head", pPush.remote, `+refs/heads/${pPush.branch}:${reconcileRef}`],
                       {
                         identity: pinnedIdentity,
-                        repository: pPush.repository ?? repository,
+                        repository: pPush.repository ?? repository2,
                         host: proj?.github?.host,
                         remote: pPush.remote
                       }
@@ -21893,7 +22654,7 @@ function createFlow(host) {
           }
           const lsRes = await runGitCommand(freshView.worktree, ["ls-remote", "--heads", remote, branch], {
             identity: pinnedIdentity,
-            repository,
+            repository: repository2,
             host: proj?.github?.host,
             remote
           });
@@ -21918,7 +22679,7 @@ function createFlow(host) {
           const idDisplay = pinnedIdentity ? `${pinnedIdentity.login} @ ${pinnedIdentity.host}` : "(local repository)";
           const confirmed = await ui.confirm(
             `\u786E\u8BA4\u63A8\u9001\u5206\u652F ${branch} \u5230\u8FDC\u7AEF\uFF1F`,
-            `\u76EE\u6807\u4ED3\u5E93\uFF1A${repository ?? remoteUrl} (${remote})
+            `\u76EE\u6807\u4ED3\u5E93\uFF1A${repository2 ?? remoteUrl} (${remote})
 \u5206\u652F\uFF1A${branch} (HEAD ${head.slice(0, 12)})
 \u6267\u884C\u8EAB\u4EFD\uFF1A${idDisplay}
 \u6A21\u5F0F\uFF1Afast-forward only\uFF08\u4E0D\u4F7F\u7528 force\uFF09`
@@ -21931,7 +22692,7 @@ function createFlow(host) {
           if (headAfterConfirm !== head) {
             throw new Error(`Worktree HEAD changed during confirmation (${head.slice(0, 12)} -> ${headAfterConfirm.slice(0, 12)}); retry push.`);
           }
-          const targetLabel = repository ? `${repository}#${branch}` : `${remote}#${branch}`;
+          const targetLabel = repository2 ? `${repository2}#${branch}` : `${remote}#${branch}`;
           const opId = `push-${freshView.revision + 1}-${head.slice(0, 8)}`;
           const intentDigest = sha256Hex(JSON.stringify({
             runId: freshView.runId,
@@ -21948,7 +22709,7 @@ function createFlow(host) {
               branch,
               targetHead: head,
               expectedRemoteTip,
-              repository: repository ?? null
+              repository: repository2 ?? null
             }
           }, rt.live.binding);
           await rt.live.kernel.apply({ kind: "operation.dispatch", operationId: opId }, rt.live.binding);
@@ -21956,7 +22717,7 @@ function createFlow(host) {
           try {
             pushRes = await runGitCommand(freshView.worktree, ["push", remote, `${head}:refs/heads/${branch}`], {
               identity: pinnedIdentity,
-              repository,
+              repository: repository2,
               host: proj?.github?.host,
               remote
             });
@@ -21989,7 +22750,7 @@ function createFlow(host) {
           }
           const verifyRes = await runGitCommand(freshView.worktree, ["ls-remote", "--heads", remote, branch], {
             identity: pinnedIdentity,
-            repository,
+            repository: repository2,
             host: proj?.github?.host,
             remote
           }).catch(() => null);
@@ -22038,7 +22799,7 @@ function createFlow(host) {
                 ["fetch", "--no-tags", "--no-write-fetch-head", remote, `+refs/heads/${branch}:${reconcileRef}`],
                 {
                   identity: pinnedIdentity,
-                  ...repository ? { repository } : {},
+                  ...repository2 ? { repository: repository2 } : {},
                   ...proj?.github?.host ? { host: proj.github.host } : {},
                   remote
                 }
@@ -22257,14 +23018,14 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
             };
           } catch (error) {
             if (sawPrepare && !sawTerminal && isCurrent() && rt.live) {
-              const summary = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
-              const settledStatus = !summary || !summary.hasLiveProcess && !summary.liveProcessUnknown && !summary.active ? "abandoned" : summary.hasLiveProcess || summary.liveProcessUnknown || summary.lifecycleState === "unknown" || summary.lifecycleState === "stopping" || summary.lifecycleState === "preparing" ? "unknown" : "active";
+              const summary2 = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+              const settledStatus = !summary2 || !summary2.hasLiveProcess && !summary2.liveProcessUnknown && !summary2.active ? "abandoned" : summary2.hasLiveProcess || summary2.liveProcessUnknown || summary2.lifecycleState === "unknown" || summary2.lifecycleState === "stopping" || summary2.lifecycleState === "preparing" ? "unknown" : "active";
               await rt.live.kernel.apply({
                 kind: "prototype.settle",
                 action: intent.action.action,
                 status: settledStatus,
-                hasProcess: summary?.hasLiveProcess ?? false,
-                ...summary?.previewPid !== void 0 ? { pid: summary.previewPid } : {}
+                hasProcess: summary2?.hasLiveProcess ?? false,
+                ...summary2?.previewPid !== void 0 ? { pid: summary2.previewPid } : {}
               }, rt.live.binding).catch(() => {
               });
             }
@@ -22401,7 +23162,7 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
         };
         kernelIntent = confirmedIntent;
         const expectedDigest = sha256Hex(JSON.stringify(confirmedIntent));
-        const missingDesign = Boolean(snapView.candidate) && (!snapView.alignmentDocPath || !snapView.techDesignHtmlPath || !existsSync12(snapView.alignmentDocPath) || !existsSync12(snapView.techDesignHtmlPath));
+        const missingDesign = Boolean(snapView.candidate) && (!snapView.alignmentDocPath || !snapView.techDesignHtmlPath || !existsSync14(snapView.alignmentDocPath) || !existsSync14(snapView.techDesignHtmlPath));
         const alreadyConsumed = snapView.outbox?.requestId === requestId || snapView.consumedIntents.includes(expectedDigest);
         if (missingDesign && alreadyConsumed) {
           skipKernelBecauseArtifactRetry = true;
@@ -22542,7 +23303,7 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const existingView = rt.live.kernel.inspect();
-          const missingDesign = (intent.kind === "plan" || intent.kind === "plan.amend" || intent.kind === "boundaries.amend") && Boolean(existingView.candidate) && (!existingView.alignmentDocPath || !existingView.techDesignHtmlPath || !existsSync12(existingView.alignmentDocPath) || !existsSync12(existingView.techDesignHtmlPath));
+          const missingDesign = (intent.kind === "plan" || intent.kind === "plan.amend" || intent.kind === "boundaries.amend") && Boolean(existingView.candidate) && (!existingView.alignmentDocPath || !existingView.techDesignHtmlPath || !existsSync14(existingView.alignmentDocPath) || !existsSync14(existingView.techDesignHtmlPath));
           if (!missingDesign || !/already consumed/i.test(msg)) throw err;
           outcome = { view: existingView };
         }
@@ -22605,10 +23366,10 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
         };
         const readModel = buildAlignmentReadModel(doc, profile, meta);
         rt.cachedReadModels.set(cand.digest, readModel);
-        const materials = join16(v.commonDir, "omp-feat-flow", "runs", v.runId, "materials");
-        await mkdir8(materials, { recursive: true, mode: 448 });
-        const docPath = join16(materials, `alignment-${cand.digest.slice(0, 12)}.json`);
-        const htmlPath = join16(materials, `tech-design-${cand.digest.slice(0, 12)}.html`);
+        const materials = join17(v.commonDir, "omp-feat-flow", "runs", v.runId, "materials");
+        await mkdir10(materials, { recursive: true, mode: 448 });
+        const docPath = join17(materials, `alignment-${cand.digest.slice(0, 12)}.json`);
+        const htmlPath = join17(materials, `tech-design-${cand.digest.slice(0, 12)}.html`);
         await Bun.write(docPath, JSON.stringify({ doc, profile, meta, readModelDigest: readModel.digest }, null, 2) + "\n");
         await Bun.write(htmlPath, renderTechDesignHtml(doc, profile, meta));
         const updated = await rt.live.kernel.apply({
@@ -22741,6 +23502,7 @@ ${warnings.join("\n")}`;
     },
     async dispose(options) {
       rt.disposed = true;
+      await progressTail;
       rt.lifecycleEpoch += 1;
       rt.prototypeEpoch += 1;
       await rt.loading;
@@ -22752,27 +23514,34 @@ ${warnings.join("\n")}`;
       rt.parentContext = null;
     }
   };
+  return {
+    ...controller,
+    command: (name, args) => withProgress(() => controller.command(name, args)),
+    request: (intent, requestId) => withProgress(() => controller.request(intent, requestId)),
+    lifecycle: (event) => withProgress(() => controller.lifecycle(event)),
+    decideGate: (options) => withProgress(() => controller.decideGate(options))
+  };
 }
 
 // src/session-artifacts.ts
-import { readdirSync as readdirSync2, realpathSync as realpathSync7, statSync } from "node:fs";
-import { dirname as dirname11, join as join17 } from "node:path";
+import { readdirSync as readdirSync2, realpathSync as realpathSync10, statSync } from "node:fs";
+import { dirname as dirname13, join as join18 } from "node:path";
 function projectArtifactRoot(path, project) {
-  const root = realpathSync7(path);
-  return dirname11(root) === project && statSync(root).isDirectory() ? root : null;
+  const root = realpathSync10(path);
+  return dirname13(root) === project && statSync(root).isDirectory() ? root : null;
 }
 function resolveSessionArtifacts(input) {
   if (!input.currentSessionId || input.currentSessionId !== input.ownerSessionId || !input.sessionFile) return null;
   const current = input.sourceSessionId === input.currentSessionId;
   if (current ? !input.artifactsDir : !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.sourceSessionId)) return null;
   try {
-    const currentFile = realpathSync7(input.sessionFile);
+    const currentFile = realpathSync10(input.sessionFile);
     if (!statSync(currentFile).isFile()) return null;
-    const project = dirname11(currentFile);
+    const project = dirname13(currentFile);
     if (current) {
       if (!currentFile.endsWith(".jsonl")) return null;
       const root = projectArtifactRoot(input.artifactsDir, project);
-      return root !== null && root === realpathSync7(currentFile.slice(0, -".jsonl".length)) ? root : null;
+      return root !== null && root === realpathSync10(currentFile.slice(0, -".jsonl".length)) ? root : null;
     }
     const suffix = `_${input.sourceSessionId}.jsonl`;
     let match;
@@ -22782,8 +23551,8 @@ function resolveSessionArtifacts(input) {
       match = name;
     }
     if (match === void 0) return null;
-    const sourceFile = realpathSync7(join17(project, match));
-    if (dirname11(sourceFile) !== project || !sourceFile.endsWith(".jsonl") || !statSync(sourceFile).isFile()) return null;
+    const sourceFile = realpathSync10(join18(project, match));
+    if (dirname13(sourceFile) !== project || !sourceFile.endsWith(".jsonl") || !statSync(sourceFile).isFile()) return null;
     return projectArtifactRoot(sourceFile.slice(0, -".jsonl".length), project);
   } catch (error) {
     if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
@@ -22806,7 +23575,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "e660fb48eec72fc6d6fea51944c5c99744c7402ae7449596aa0b2ddca223a86d";
+var BUILD_ID = "8e4528b7323f7aa49853606da58b2afe0135a7dac787304d7268f43665333de6";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -22826,9 +23595,9 @@ function recordedAnswers(value) {
   }
   throw new Error("boundaries must hold an array of {category, answer} or an object with a decided array.");
 }
-function parseJson(text2, field) {
+function parseJson(text3, field) {
   try {
-    return JSON.parse(text2);
+    return JSON.parse(text3);
   } catch {
     throw new Error(`${field} must be valid JSON.`);
   }
@@ -22851,7 +23620,7 @@ async function openFileInBrowser(path) {
 }
 async function readReleaseJsonFromDir(pluginInstallPath) {
   try {
-    const release = JSON.parse(await readFile4(join18(pluginInstallPath, "runtime", "release.json"), "utf8"));
+    const release = JSON.parse(await readFile4(join19(pluginInstallPath, "runtime", "release.json"), "utf8"));
     return typeof release.buildId === "string" && typeof release.version === "string" ? { buildId: release.buildId, version: release.version } : null;
   } catch {
     return null;
@@ -22889,12 +23658,12 @@ async function readInstalledReleaseForCwd(cwd) {
   }
 }
 var INPUT_ESCAPE_RE = /^\/(?:clear|new|exit|quit|compact|btw|status|model|help|feat-flow-(?:status|sync|update|start|approve|finish))(?:\s|$)/i;
-function blocksInteractiveInput(view, text2, source) {
+function blocksInteractiveInput(view, text3, source) {
   if (source !== "interactive" || view?.phase === "delivered" || !view?.contextWrapUp?.checkpointed) return false;
-  return !INPUT_ESCAPE_RE.test(text2.trim());
+  return !INPUT_ESCAPE_RE.test(text3.trim());
 }
 function featFlow(pi) {
-  const processInstanceId = randomUUID4();
+  const processInstanceId = randomUUID5();
   let sessionId = "";
   let context = null;
   let flow = null;
@@ -23073,12 +23842,18 @@ function featFlow(pi) {
       processInstanceId,
       buildId: BUILD_ID,
       agentKind: () => agentKindOf(context),
-      notify: (text2, type) => {
-        pi.logger.info(text2);
-        if (context?.hasUI) context.ui.notify(text2, type);
+      notify: (text3, type) => {
+        pi.logger.info(text3);
+        if (context?.hasUI) context.ui.notify(text3, type);
       },
-      setProgress: (text2) => {
-        helperProgress = text2;
+      reportOrca: (text3, type) => {
+        pi.logger.info(text3);
+        if (workspaceHostKind() === "orca") {
+          pi.sendMessage({ customType: "feat-flow-orca", content: text3, display: true }, { triggerTurn: false });
+        } else if (context?.hasUI) context.ui.notify(text3, type);
+      },
+      setProgress: (text3) => {
+        helperProgress = text3;
         refreshUI(context);
       },
       modelStatus,
@@ -23087,9 +23862,9 @@ function featFlow(pi) {
           const ui = context?.ui;
           return Boolean(context?.hasUI && (ui?.supportsEditor !== false || ui.formDialog));
         },
-        notify: (text2, type) => {
-          pi.logger.info(text2);
-          if (context?.hasUI) context.ui.notify(text2, type);
+        notify: (text3, type) => {
+          pi.logger.info(text3);
+          if (context?.hasUI) context.ui.notify(text3, type);
         },
         confirm: (title, message) => {
           if (!context) throw new Error("The session UI is not available yet.");
@@ -23947,13 +24722,13 @@ function featFlow(pi) {
           if (/^https?:\/\//i.test(prd) || /^[A-Z][A-Z0-9]+-\d+$/i.test(prd)) {
             throw new Error("prdPath must be a local markdown file path, not a Linear URL or issue ID (record confirmed decisions in boundaries instead).");
           }
-          let text2;
+          let text3;
           try {
-            text2 = await readFile4(prd, "utf8");
+            text3 = await readFile4(prd, "utf8");
           } catch {
             throw new Error(`prdPath '${prd}' is not a readable local file; pass confirmed decisions in boundaries instead.`);
           }
-          return grillFromPrd(text2, []).decided;
+          return grillFromPrd(text3, []).decided;
         }
         if (params.boundaries !== void 0) {
           return params.boundaries.decided;
@@ -24049,12 +24824,12 @@ function featFlow(pi) {
         } else if (hasPlan) {
           const planObj = parsedPlanObj;
           const scope = params.proposalScope ?? (params.declaredFiles?.join(", ") || planObj.slices.map((s) => s.id).join(", "));
-          const summary = params.summary ?? parsedAlignmentDoc?.tldr ?? planObj.slices.map((s) => `${s.id}: ${s.behavior}`).join("; ");
+          const summary2 = params.summary ?? parsedAlignmentDoc?.tldr ?? planObj.slices.map((s) => `${s.id}: ${s.behavior}`).join("; ");
           intent = {
             kind: params.amendPlan ? "plan.amend" : "plan",
             plan: planObj,
             scope,
-            summary,
+            summary: summary2,
             ...derivedProfile ? { profile: derivedProfile } : {},
             ...parsedAlignmentDoc ? { alignmentDoc: parsedAlignmentDoc } : {},
             ...params.proposalContent ? { proposalContent: params.proposalContent } : {}

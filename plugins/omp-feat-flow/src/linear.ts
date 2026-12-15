@@ -32,7 +32,7 @@ export interface LinearCreateIssueInput {
 
 export interface LinearClient {
 	getIssue(identifier: string, marker: string): Promise<LinearIssue | null>;
-	describe(identifier: string): Promise<{ identifier: string; state: string; teamId: string; title?: string; description?: string } | null>;
+	describe(identifier: string): Promise<{ identifier: string; state: string; teamId: string; title?: string; description?: string; url?: string } | null>;
 	updateIssue(identifier: string, change: { state?: string; marker: string; prUrl?: string; branch?: string; isFollowUp?: boolean; originalBranch?: string; originalPrUrl?: string }): Promise<void>;
 	reconcileMetadata?(identifier: string, input: { prUrl?: string; branch?: string }): Promise<void>;
 	fetchTeams?(): Promise<{ viewerId: string; teams: LinearTeamSummary[] }>;
@@ -191,8 +191,8 @@ export function linearClient(key: string, options?: LinearClientOptions): Linear
 	};
 	return {
 		async describe(identifier) {
-			const data = await call(`query($id: String!) { issue(id: $id) { identifier title description state { name } team { id } } }`, { id: identifier }) as {
-				issue?: { identifier: string; title?: string; description?: string; state: { name: string }; team: { id: string } } | null;
+			const data = await call(`query($id: String!) { issue(id: $id) { identifier title description url state { name } team { id } } }`, { id: identifier }) as {
+				issue?: { identifier: string; title?: string; description?: string; url?: string; state: { name: string }; team: { id: string } } | null;
 			};
 			if (!data.issue) return null;
 			return {
@@ -201,6 +201,7 @@ export function linearClient(key: string, options?: LinearClientOptions): Linear
 				teamId: data.issue.team.id,
 				...(data.issue.title ? { title: data.issue.title } : {}),
 				...(data.issue.description ? { description: data.issue.description } : {}),
+				...(data.issue.url ? { url: data.issue.url } : {}),
 			};
 		},
 		async getIssue(identifier, marker) {

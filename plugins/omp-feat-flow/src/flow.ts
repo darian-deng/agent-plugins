@@ -47,6 +47,9 @@ import { executeStart } from "./start";
 import { buildParentContextBrief, buildParentContextPrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget, contextClearInstruction, type GitRecoverySnapshot } from "./steering";
 import { buildAlignmentReadModel, renderTechDesignHtml } from "./tech-design";
 import { inspectUpdate } from "./update";
+import { OrcaProgress } from "./orca-progress";
+import { linearClient, resolveLinearKey } from "./linear";
+import { defaultRun } from "./workspace";
 export {
 	effectOf,
 	FeatFlowRecoveryError,
@@ -261,6 +264,37 @@ async function stopLivePrototypeOnLifecycle(rt: FlowRuntime): Promise<void> {
 
 export function createFlow(host: NativeHost): FlowController {
 	const rt = createFlowRuntime(host);
+	const progress = new OrcaProgress(host.workspace.run ?? defaultRun, async identifier => {
+		const config = rt.live?.kernel.inspect().project?.config;
+		if (effectiveLinearMode(config) === "disabled" || process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE === "1") return null;
+		const key = await resolveLinearKey();
+		if (!key) return null;
+		const issue = await linearClient(key).describe(identifier);
+		return issue && (!config?.linear?.teamId || config.linear.teamId === issue.teamId) ? issue.url ?? null : null;
+	});
+	let progressTail: Promise<void> = Promise.resolve();
+	const syncProgress = async (): Promise<void> => {
+		if (host.workspace.kind !== "orca" || !rt.isMainAgent() || rt.disposed) return;
+		const epoch = rt.lifecycleEpoch;
+		const task = progressTail.then(async () => {
+			if (rt.disposed || epoch !== rt.lifecycleEpoch || !rt.live || rt.observed) return;
+			const warnings = await progress.sync(rt.live.kernel.inspect(), true);
+			if (warnings.length) {
+				const message = warnings.join("\n");
+				try {
+					if (host.reportOrca) host.reportOrca(message, "warning");
+					else host.notify(message, "warning");
+				} catch {
+					// A closed notice surface cannot invalidate a persisted workflow transition or its cleanup.
+				}
+			}
+		});
+		progressTail = task;
+		await task;
+	};
+	const withProgress = async <T>(action: () => Promise<T>): Promise<T> => {
+		try { return await action(); } finally { await syncProgress(); }
+	};
 	const drainInFlightAction = async (): Promise<void> => {
 		while (rt.deliveryOrSyncInFlight) {
 			await rt.deliveryOrSyncInFlight.catch(() => {});
@@ -345,7 +379,7 @@ export function createFlow(host: NativeHost): FlowController {
 		}
 	};
 
-	return {
+	const controller: FlowController = {
 		async lifecycle(event) {
 			if (!rt.isMainAgent()) {
 				rt.unavailable = "subagent-context";
@@ -1771,6 +1805,7 @@ export function createFlow(host: NativeHost): FlowController {
 
 		async dispose(options) {
 			rt.disposed = true;
+			await progressTail;
 			rt.lifecycleEpoch += 1;
 			rt.prototypeEpoch += 1;
 			await rt.loading;
@@ -1781,5 +1816,12 @@ export function createFlow(host: NativeHost): FlowController {
 			rt.observed = null;
 			rt.parentContext = null;
 		},
+	};
+	return {
+		...controller,
+		command: (name, args) => withProgress(() => controller.command(name, args)),
+		request: (intent, requestId) => withProgress(() => controller.request(intent, requestId)),
+		lifecycle: event => withProgress(() => controller.lifecycle(event)),
+		decideGate: options => withProgress(() => controller.decideGate(options)),
 	};
 }

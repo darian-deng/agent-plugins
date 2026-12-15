@@ -347,6 +347,12 @@ export default function featFlow(pi: ExtensionAPI): void {
 				pi.logger.info(text);
 				if (context?.hasUI) context.ui.notify(text, type);
 			},
+			reportOrca: (text, type) => {
+				pi.logger.info(text);
+				if (workspaceHostKind() === "orca") {
+					pi.sendMessage({ customType: "feat-flow-orca", content: text, display: true }, { triggerTurn: false });
+				} else if (context?.hasUI) context.ui.notify(text, type);
+			},
 			setProgress: text => {
 				helperProgress = text;
 				refreshUI(context);

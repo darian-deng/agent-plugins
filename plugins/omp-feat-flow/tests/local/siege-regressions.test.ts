@@ -16,6 +16,7 @@ import { alignmentDocumentSchema, deriveRequirementProfile } from "../../src/pro
 import { locateRun, openRun } from "../../src/run";
 import { stripStrictNulls } from "../../src/strict-params";
 import { git, gitFixture, type GitFixture } from "../support/git-fixture";
+import { orcaDiscoveryResponse } from "../support/orca-host";
 
 const fixtures: GitFixture[] = [];
 const flows: FlowController[] = [];
@@ -69,13 +70,26 @@ test("P0-1 & P0-2: Orca launches only AFTER state/locator exist; non-feat-flow s
 
 	let stateExistedWhenLaunched = false;
 	let locatorExistedWhenLaunched = false;
-	const wt = join(fixture.source, "..", "wts", "orca-order");
+	const wt = join(fixture.root, "native-orca-order");
 	const id = `fixture::${wt}`;
+	let comment = "";
 	const orcaRunner = async (command: string, args: string[]) => {
 		if (command === "git") return { code: 0, stdout: loc.commonDir, stderr: "" };
+		const discovery = orcaDiscoveryResponse(args); if (discovery) return discovery;
 		let result: unknown;
-		if (args[0] === "worktree" && args[1] === "show") {
-			result = { worktree: { id, path: wt, hostId: "local", comment: "[omp-feat-flow:orca-order]" } };
+		if (args[0] === "repo" && args[1] === "list") {
+			result = { repos: [{ id: "fixture", path: fixture.source, kind: "git", hostId: "local" }], truncated: false };
+		} else if (args[0] === "worktree" && args[1] === "create") {
+			expect(existsSync(join(loc.commonDir, "omp-feat-flow", "runs", "orca-order", "state.json"))).toBe(false);
+			expect(args).not.toContain("--agent");
+			comment = args[args.indexOf("--comment") + 1]!;
+			await git(fixture.source, ["worktree", "add", "-b", args[args.indexOf("--branch") + 1]!, wt, args[args.indexOf("--base-branch") + 1]!]);
+			result = { worktree: { id, path: wt, hostId: "local", comment } };
+		} else if (args[0] === "worktree" && args[1] === "show") {
+			result = { worktree: { id, path: wt, hostId: "local", comment } };
+		} else if (args[0] === "worktree" && args[1] === "set") {
+			comment = args[args.indexOf("--comment") + 1]!;
+			result = {};
 		} else if (args[0] === "agent" && args[1] === "list") {
 			result = { agents: [], truncated: false };
 		} else if (args[0] === "agent" && args[1] === "launch") {
@@ -113,14 +127,27 @@ test("an unconfirmed Orca launch stays ownerless and never falls back or launche
 		schemaVersion: 2, git: { prBase: "main", worktreeRoot: "../uncertain-runs" },
 		github: { repository: "acme/app" }, linear: { mode: "disabled" },
 	}, 0);
-	const wt = join(fixture.root, "uncertain-runs", "uncertain-launch");
+	const wt = join(fixture.root, "native-uncertain-launch");
 	const id = `fixture::${wt}`;
 	let launches = 0;
+	let creates = 0;
+	let comment = "";
 	const runner = async (command: string, args: string[]) => {
 		if (command === "git") return { code: 0, stdout: loc.commonDir, stderr: "" };
+		const discovery = orcaDiscoveryResponse(args); if (discovery) return discovery;
 		let result: unknown;
-		if (args[0] === "worktree" && args[1] === "show") {
-			result = { worktree: { id, path: wt, hostId: "local", comment: "[omp-feat-flow:uncertain-launch]" } };
+		if (args[0] === "repo" && args[1] === "list") {
+			result = { repos: [{ id: "fixture", path: fixture.source, kind: "git", hostId: "local" }], truncated: false };
+		} else if (args[0] === "worktree" && args[1] === "create") {
+			creates++;
+			comment = args[args.indexOf("--comment") + 1]!;
+			await git(fixture.source, ["worktree", "add", "-b", args[args.indexOf("--branch") + 1]!, wt, args[args.indexOf("--base-branch") + 1]!]);
+			result = { worktree: { id, path: wt, hostId: "local", comment } };
+		} else if (args[0] === "worktree" && args[1] === "show") {
+			result = { worktree: { id, path: wt, hostId: "local", comment } };
+		} else if (args[0] === "worktree" && args[1] === "set") {
+			comment = args[args.indexOf("--comment") + 1]!;
+			result = {};
 		} else if (args[0] === "agent" && args[1] === "list") {
 			result = { agents: [], truncated: false };
 		} else if (args[0] === "agent" && args[1] === "launch") {
@@ -139,6 +166,7 @@ test("an unconfirmed Orca launch stays ownerless and never falls back or launche
 	expect(locateRun(await inspectRepository(wt))?.runId).toBe("uncertain-launch");
 	await expect(launcher.command("start", "uncertain-launch")).rejects.toThrow(/reconcile/i);
 	expect(launches).toBe(1);
+	expect(creates).toBe(1);
 	expect(launcher.context().isOwner).toBe(false);
 	expect((await inspectRepository(fixture.source)).repo).toBe(loc.repo);
 });
