@@ -529,6 +529,12 @@ test("steering guards input-maturity by pack presence, shows prototype blocking,
 	}), undefined, null);
 	expect(protoBlockedGatePrompt).toContain("Blocked by Prototype (active)");
 	expect(protoBlockedGatePrompt).toContain("complete");
+	const authorizationPrompt = buildStagePrompt(baseView({ phase: "alignment", approvedScope: null }), undefined, null);
+	expect(authorizationPrompt).toContain("once per activity");
+	expect(authorizationPrompt).toContain("arbitrary");
+	expect(authorizationPrompt).toContain("stop");
+	expect(authorizationPrompt).toContain("not an OS sandbox");
+	expect(authorizationPrompt).toContain("do not isolate");
 	expect(buildStageWidget(baseView({
 		phase: "alignment",
 		approvedScope: null,

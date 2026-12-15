@@ -18,13 +18,13 @@ function createFakePi() {
 	const handlers = new Map<string, (...args: unknown[]) => unknown>();
 	const commands = new Map<string, { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }>();
 	const sentMessages: Array<{ msg: Record<string, unknown>; options?: Record<string, unknown> | undefined }> = [];
-	let toolDef: { name: string; execute: (id: string, params: unknown) => Promise<unknown> } | null = null;
+	let toolDef: { name: string; parameters: z.ZodTypeAny; execute: (id: string, params: unknown) => Promise<unknown> } | null = null;
 	const pi = {
 		on: (name: string, fn: (...args: unknown[]) => unknown) => { handlers.set(name, fn); },
 		registerCommand: (name: string, def: { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }) => {
 			commands.set(name, def);
 		},
-		registerTool: (def: { name: string; execute: (id: string, params: unknown) => Promise<unknown> }) => {
+		registerTool: (def: { name: string; parameters: z.ZodTypeAny; execute: (id: string, params: unknown) => Promise<unknown> }) => {
 			toolDef = def;
 		},
 		getActiveTools: () => [],
@@ -99,6 +99,14 @@ test("standalone preparation start cannot create a new run from a read-only pare
 	const before = await git(fixture.source, ["worktree", "list", "--porcelain"]);
 	await expect(fake.toolDef.execute("parent-start", { start: "must not start" })).rejects.toThrow(/run.*配置/);
 	expect(await git(fixture.source, ["worktree", "list", "--porcelain"])).toBe(before);
+});
+
+test("prototype tool cannot accept model-supplied execution authority or approval", () => {
+	const { toolDef } = createFakePi();
+	for (const field of ["executionAuthority", "approved", "remember", "skip"]) {
+		expect(toolDef.parameters.safeParse({ prototype: { action: "run", argv: ["node", "-v"], [field]: "grant" } }).success).toBe(false);
+	}
+	expect(toolDef.parameters.safeParse({ prototype: { action: "run", argv: ["node", "-v"] } }).success).toBe(true);
 });
 
 test("preparation tool rejects mixed intents without writing files", async () => {

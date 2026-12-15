@@ -105,6 +105,8 @@ export interface PrototypeStorageContext {
 
 export interface PrototypeContext extends PrototypeStorageContext {
 	worktree: string;
+	/** Host-only owner/session/context binding; never accepted from prototype actions. */
+	executionAuthority: string;
 	confirm(title: string, message: string): Promise<boolean>;
 	select(title: string, options: string[]): Promise<string | undefined>;
 	hasUI: boolean;
@@ -294,6 +296,23 @@ class BoundedOutput {
 	}
 }
 
+interface PrototypeExecutionConsent {
+	executionAuthority: string;
+	attempt: number;
+	prototypeWorktree: string;
+	baseHead: string;
+}
+
+// Deliberately process-local: persisted activity records are not execution authorization.
+const executionConsents = new Map<string, PrototypeExecutionConsent>();
+
+const EXECUTION_CONSENT_SCOPE = [
+	"Authorize any subsequent prototype.run command for this activity without separate command confirmations, not only installation, build, preview, or browser commands.",
+	"SECURITY WARNING: Commands run directly with full local user machine rights, full network access, inherited environment credentials, and possible writes outside the prototype worktree. They may delete files, write the main project, push, or publish; the host will NOT intercept these effects command by command. The isolated git worktree is NOT an OS security sandbox. No node_modules symlink will be created.",
+	"This authorization does not approve flow-level push/PR intents, Gate 1, final variant selection, or snapshot approval; their separate gates do not technically restrict the actual side effects of arbitrary run commands.",
+	"Valid until this activity is completed/discarded, the context is cleared/switched, the owner changes, or this host process exits. Stopping a preview alone does not end authorization. The preview's 15-minute lease is NOT the authorization lifetime.",
+].join("\n");
+
 const liveProcesses = new Map<string, LiveManagedProcess>();
 const runActionMutexes = new Map<string, Promise<void>>();
 const teardownEpochs = new Map<string, number>();
@@ -422,8 +441,49 @@ async function emitLifecycle(
 	await context.onLifecycle(event);
 }
 
+export function revokePrototypeExecutionConsent(context: PrototypeStorageContext, executionAuthority: string): void {
+	const { runKey } = storagePaths(context.commonDir, context.runId);
+	if (executionConsents.get(runKey)?.executionAuthority === executionAuthority) {
+		executionConsents.delete(runKey);
+	}
+}
+
+function sameExecutionActivity(
+	record: PrototypeRecord | null,
+	binding: Pick<PrototypeExecutionConsent, "attempt" | "prototypeWorktree" | "baseHead">,
+): record is PrototypeRecord {
+	return record !== null
+		&& record.status === "active"
+		&& record.attempt === binding.attempt
+		&& record.prototypeWorktree === binding.prototypeWorktree
+		&& record.baseHead === binding.baseHead;
+}
+
+function hasExecutionConsent(paths: PrototypeStoragePaths, authority: string, record: PrototypeRecord | null): boolean {
+	const grant = executionConsents.get(paths.runKey);
+	return grant !== undefined && grant.executionAuthority === authority && sameExecutionActivity(record, grant);
+}
+
+function assertExecutionActivity(
+	context: PrototypeContext,
+	paths: PrototypeStoragePaths,
+	epoch: number,
+	binding: PrototypeExecutionConsent,
+): PrototypeRecord {
+	assertCurrent(context, epoch, paths.runKey);
+	if (context.executionAuthority !== binding.executionAuthority) {
+		throw new Error("Prototype execution authority changed while action was pending.");
+	}
+	const fresh = readPrototypeRecordSync(paths.recordPath);
+	if (!sameExecutionActivity(fresh, binding)) {
+		throw new Error("Prototype activity status, worktree, attempt, or base HEAD changed while action was pending.");
+	}
+	return fresh;
+}
+
 function assertCurrent(context: PrototypeContext, initialTeardownEpoch: number, runKey: string): void {
 	if (context.isCurrent && !context.isCurrent()) {
+		revokePrototypeExecutionConsent(context, context.executionAuthority);
 		throw new Error("Run is no longer current; prototype action aborted.");
 	}
 	if ((teardownEpochs.get(runKey) ?? 0) !== initialTeardownEpoch) {
@@ -1511,13 +1571,16 @@ async function handleStart(
 		throw new Error("Prototype variants must have unique IDs.");
 	}
 
+	const executionAuthority = context.executionAuthority;
 	const realReqWorktree = realpathSync(resolve(context.worktree));
 	const repoTopLevel = realpathSync((await gitCmd(realReqWorktree, ["rev-parse", "--show-toplevel"])).trim());
 	const baseHead = (await gitCmd(realReqWorktree, ["rev-parse", "--verify", "HEAD"])).trim().toLowerCase();
 
+	let priorRecord: PrototypeRecord | null = null;
 	let nextAttempt = 1;
 	await withRecordFileLock(paths, async () => {
 		const existing = readPrototypeRecordSync(paths.recordPath);
+		priorRecord = existing;
 		if (existing && (existing.status === "active" || existing.lifecycleState === "unknown" || existing.activeProcess !== null)) {
 			throw new Error(`A prototype is already ${existing.lifecycleState} for run ${paths.validRunId}; complete, stop, or discard it first.`);
 		}
@@ -1549,14 +1612,14 @@ async function handleStart(
 
 	const variantsSummary = action.variants.map(v => `- ${v.id}: ${v.name} — ${v.rationale}`).join("\n");
 	const confirmed = await context.confirm(
-		"Start isolated prototype?",
+		"Create and authorize this prototype activity?",
 		[
 			`Question: ${action.question}`,
 			`Base HEAD: ${baseHead}`,
 			`Isolated detached worktree: ${resolvedCandidate}`,
 			`Variants:\n${variantsSummary}`,
 			"",
-			"WARNING: The isolated git worktree only keeps prototype edits out of your normal working tree and is NOT an OS security sandbox. Any command you later approve will run with full local machine user rights, network access, inherited credentials, and possible writes outside the worktree. No node_modules symlink will be created.",
+			EXECUTION_CONSENT_SCOPE,
 		].join("\n"),
 	);
 	if (!confirmed) {
@@ -1564,10 +1627,17 @@ async function handleStart(
 	}
 	assertCurrent(context, epoch, paths.runKey);
 
+	if (context.executionAuthority !== executionAuthority) {
+		throw new Error("Prototype execution authority changed while waiting for confirmation.");
+	}
+	if ((await gitCmd(realReqWorktree, ["rev-parse", "--verify", "HEAD"])).trim().toLowerCase() !== baseHead) {
+		throw new Error("Prototype base HEAD changed while waiting for confirmation.");
+	}
 	await withRecordFileLock(paths, async () => {
+		assertCurrent(context, epoch, paths.runKey);
 		const existing = readPrototypeRecordSync(paths.recordPath);
-		if (existing && (existing.status === "active" || existing.lifecycleState === "unknown" || existing.activeProcess !== null)) {
-			throw new Error(`Prototype state changed while waiting for confirmation (now ${existing.lifecycleState}).`);
+		if (context.executionAuthority !== executionAuthority || canonicalJson(existing) !== canonicalJson(priorRecord)) {
+			throw new Error("Prototype state or execution authority changed while waiting for confirmation.");
 		}
 	});
 
@@ -1579,6 +1649,10 @@ async function handleStart(
 	});
 
 	try {
+		assertCurrent(context, epoch, paths.runKey);
+		if (context.executionAuthority !== executionAuthority) {
+			throw new Error("Prototype execution authority changed before activity creation.");
+		}
 		await mkdir(protoParent, { recursive: true, mode: 0o700 });
 		await gitCmd(realReqWorktree, ["worktree", "add", "--detach", "--", resolvedCandidate, baseHead]);
 		const realProtoWorktree = realpathSync(resolvedCandidate);
@@ -1602,6 +1676,10 @@ async function handleStart(
 			updatedAt: now,
 		};
 		await withRecordFileLock(paths, async () => {
+			assertCurrent(context, epoch, paths.runKey);
+			if (context.executionAuthority !== executionAuthority || canonicalJson(readPrototypeRecordSync(paths.recordPath)) !== canonicalJson(priorRecord)) {
+				throw new Error("Prototype state or execution authority changed before activity persistence.");
+			}
 			await writePrototypeRecord(paths, record);
 		});
 		await emitLifecycle(context, {
@@ -1610,6 +1688,14 @@ async function handleStart(
 			state: "active",
 			hasProcess: false,
 		});
+		const grant: PrototypeExecutionConsent = {
+			executionAuthority,
+			attempt: nextAttempt,
+			prototypeWorktree: realProtoWorktree,
+			baseHead,
+		};
+		assertExecutionActivity(context, paths, epoch, grant);
+		executionConsents.set(paths.runKey, grant);
 		return {
 			message: `Started isolated prototype v${nextAttempt} at ${realProtoWorktree} (detached at ${baseHead.slice(0, 8)}).`,
 			hasProcess: false,
@@ -1744,6 +1830,12 @@ async function handleRun(
 	const targetWorktree = record.prototypeWorktree;
 	const targetAttempt = record.attempt;
 	const targetBaseHead = record.baseHead;
+	const binding: PrototypeExecutionConsent = {
+		executionAuthority: context.executionAuthority,
+		attempt: targetAttempt,
+		prototypeWorktree: targetWorktree,
+		baseHead: targetBaseHead,
+	};
 	const isPreview = Boolean(action.preview);
 	const chosenPort = isPreview ? (action.port ?? await allocateFreeLoopbackPort()) : (action.port ?? null);
 	const previewUrl = isPreview && chosenPort !== null ? `http://127.0.0.1:${chosenPort}` : null;
@@ -1751,32 +1843,29 @@ async function handleRun(
 	const cmdTimeoutMs = getCommandTimeoutMs();
 
 	const argvDisplay = JSON.stringify(action.argv);
-	const confirmLines = [
-		`Command argv: ${argvDisplay}`,
-		`Working directory (fixed): ${targetWorktree}`,
-		`Prototype revision: v${targetAttempt} (base HEAD ${targetBaseHead})`,
-		...(isPreview && previewUrl
-			? [
-				`Preview port hint: ${chosenPort} (expected ${previewUrl}, finite lease ${Math.round(leaseMs / 1000)}s). Host passes HOST=127.0.0.1 & PORT=${chosenPort} as env hints, but the command itself controls what address/port it actually binds.`,
-			]
-			: [`Port: ${chosenPort ?? "none"}, timeout: ${Math.round(cmdTimeoutMs / 1000)}s`]),
-		"",
-		"SECURITY WARNING: This command runs directly with your full local user machine rights, full network access, inherited environment credentials, and possible writes outside the prototype worktree. The isolated git worktree is NOT a security sandbox.",
-	];
-	const confirmed = await context.confirm(
-		isPreview ? "Run prototype preview command?" : "Run prototype command?",
-		confirmLines.join("\n"),
-	);
-	if (!confirmed) {
-		throw new Error("Prototype command execution was denied by the user.");
+	const needsConsent = !hasExecutionConsent(paths, binding.executionAuthority, record);
+	if (needsConsent) {
+		const confirmed = await context.confirm(
+			"Authorize subsequent commands for this prototype activity?",
+			[
+				`Question: ${record.question}`,
+				`First command argv: ${argvDisplay}`,
+				`Working directory (fixed): ${targetWorktree}`,
+				`Prototype revision: v${targetAttempt} (base HEAD ${targetBaseHead})`,
+				...(isPreview && previewUrl
+					? [`Preview port hint: ${chosenPort} (expected ${previewUrl}, finite lease ${Math.round(leaseMs / 1000)}s). Host passes HOST=127.0.0.1 & PORT=${chosenPort} as env hints, but the command itself controls what address/port it actually binds.`]
+					: [`Port: ${chosenPort ?? "none"}, timeout: ${Math.round(cmdTimeoutMs / 1000)}s`]),
+				"",
+				EXECUTION_CONSENT_SCOPE,
+			].join("\n"),
+		);
+		if (!confirmed) {
+			throw new Error("Prototype activity execution was denied by the user.");
+		}
 	}
-	assertCurrent(context, epoch, paths.runKey);
 
-	// Re-check state after confirmation.
-	const fresh = readPrototypeRecordSync(paths.recordPath);
-	if (!fresh || fresh.status !== "active" || fresh.prototypeWorktree !== targetWorktree) {
-		throw new Error("Prototype ceased to be active or worktree changed while waiting for command confirmation.");
-	}
+	// Even cached authorization never skips fresh currentness/activity/process checks.
+	const fresh = assertExecutionActivity(context, paths, epoch, binding);
 	const freshLive = liveProcesses.get(paths.runKey);
 	if (fresh.lifecycleState === "unknown" || (fresh.activeProcess && (!freshLive || fresh.activeProcess.hostInstanceId !== HOST_INSTANCE_ID))) {
 		throw new Error("Prototype entered an unknown process state while waiting for confirmation; reconcile with stop first.");
@@ -1797,7 +1886,7 @@ async function handleRun(
 	});
 
 	// Re-check currentness/stop epoch immediately before spawn after async fingerprint & prepare callback.
-	if ((teardownEpochs.get(paths.runKey) ?? 0) !== epoch || (context.isCurrent && !context.isCurrent())) {
+	if ((teardownEpochs.get(paths.runKey) ?? 0) !== epoch || context.executionAuthority !== binding.executionAuthority || (context.isCurrent && !context.isCurrent())) {
 		await emitLifecycle(context, {
 			action: "run",
 			stage: "settle",
@@ -1809,6 +1898,13 @@ async function handleRun(
 		});
 		throw new Error("Prototype was stopped or ceased to be current before process spawn.");
 	}
+
+	const spawnRecord = assertExecutionActivity(context, paths, epoch, binding);
+	const spawnLive = liveProcesses.get(paths.runKey);
+	if (spawnRecord.lifecycleState === "unknown" || (spawnRecord.activeProcess && (!spawnLive || spawnRecord.activeProcess.hostInstanceId !== HOST_INSTANCE_ID))) {
+		throw new Error("Prototype entered an unknown process state before spawn; reconcile with stop first.");
+	}
+	if (needsConsent) executionConsents.set(paths.runKey, binding);
 
 	ensureExitHook();
 	const isWin = process.platform === "win32";
@@ -1975,7 +2071,7 @@ async function handleRun(
 	});
 
 	// Re-check epoch synchronously immediately after handle registration.
-	if ((teardownEpochs.get(paths.runKey) ?? 0) !== epoch || (context.isCurrent && !context.isCurrent())) {
+	if ((teardownEpochs.get(paths.runKey) ?? 0) !== epoch || context.executionAuthority !== binding.executionAuthority || (context.isCurrent && !context.isCurrent())) {
 		live.cancelledByStop = true;
 		const groupCleaned = await teardownProcessGroup(live, { signalLeader: true });
 		await settleStoppedRecord(paths, processToken, groupCleaned);
@@ -2666,15 +2762,44 @@ async function handleDiscard(
 	};
 }
 
+function reconcileExecutionConsent(
+	context: PrototypeContext,
+	paths: PrototypeStoragePaths,
+	executionAuthority: string,
+	previousGrant: PrototypeExecutionConsent | undefined,
+	actionEpoch: number,
+): void {
+	const grant = executionConsents.get(paths.runKey);
+	if (!grant || grant.executionAuthority !== executionAuthority) return;
+
+	let keep = false;
+	try {
+		const record = readPrototypeRecordSync(paths.recordPath);
+		keep = sameExecutionActivity(record, grant)
+			&& context.executionAuthority === executionAuthority
+			&& (!context.isCurrent || context.isCurrent())
+			&& (grant === previousGrant || (teardownEpochs.get(paths.runKey) ?? 0) === actionEpoch);
+	} finally {
+		if (!keep) revokePrototypeExecutionConsent(context, executionAuthority);
+	}
+}
+
 export async function executePrototypeAction(
 	context: PrototypeContext,
 	rawAction: PrototypeAction,
 ): Promise<PrototypeActionResult> {
 	const action = prototypeActionSchema.parse(rawAction);
 	const paths = storagePaths(context.commonDir, context.runId);
+	const executionAuthority = context.executionAuthority;
+	if (typeof executionAuthority !== "string" || executionAuthority.length === 0) {
+		throw new Error("Prototype execution requires a host execution authority.");
+	}
 
 	if (action.action === "status") {
 		const summary = inspectPrototype(context);
+		const current = !context.isCurrent || context.isCurrent();
+		if (!current) revokePrototypeExecutionConsent(context, executionAuthority);
+		const authorized = current && hasExecutionConsent(paths, executionAuthority, readPrototypeRecordSync(paths.recordPath));
 		return {
 			message: [
 				summary ? summary.message : `No prototype has been started for run ${paths.validRunId}.`,
@@ -2689,7 +2814,8 @@ export async function executePrototypeAction(
 					ORCA_DEV_REPO_ROOT: process.env.ORCA_DEV_REPO_ROOT ?? null,
 					cmuxKeys: Object.keys(process.env).filter(key => key.startsWith("CMUX_")).sort(),
 				}),
-				"No command was executed or confirmed. Use read for existing guides; every prototype run command requires separate confirmation.",
+				`Execution authorization: ${authorized ? "active" : "required"}`,
+				"No command was executed or confirmed. Use read for existing guides; execution authorization covers only the current prototype activity and owner/context.",
 			].join("\n"),
 			hasProcess: summary?.hasLiveProcess ?? false,
 		};
@@ -2709,20 +2835,28 @@ export async function executePrototypeAction(
 
 	const actionEpoch = action.action === "stop" ? (teardownEpochs.get(paths.runKey) ?? 0) : initialEpoch;
 	return withRunActionLock(paths.runKey, async () => {
-		assertCurrent(context, actionEpoch, paths.runKey);
-		switch (action.action) {
-			case "start":
-				return handleStart(context, action, paths, actionEpoch);
-			case "write":
-				return handleWrite(context, action, paths, actionEpoch);
-			case "run":
-				return handleRun(context, action, paths, actionEpoch);
-			case "stop":
-				return handleStop(context, paths, actionEpoch);
-			case "complete":
-				return handleComplete(context, action, paths, actionEpoch);
-			case "discard":
-				return handleDiscard(context, paths, actionEpoch);
+		const previousGrant = executionConsents.get(paths.runKey);
+		try {
+			assertCurrent(context, actionEpoch, paths.runKey);
+			if (context.executionAuthority !== executionAuthority) {
+				throw new Error("Prototype execution authority changed while action was queued.");
+			}
+			switch (action.action) {
+				case "start":
+					return await handleStart(context, action, paths, actionEpoch);
+				case "write":
+					return await handleWrite(context, action, paths, actionEpoch);
+				case "run":
+					return await handleRun(context, action, paths, actionEpoch);
+				case "stop":
+					return await handleStop(context, paths, actionEpoch);
+				case "complete":
+					return await handleComplete(context, action, paths, actionEpoch);
+				case "discard":
+					return await handleDiscard(context, paths, actionEpoch);
+			}
+		} finally {
+			reconcileExecutionConsent(context, paths, executionAuthority, previousGrant, actionEpoch);
 		}
 	});
 }

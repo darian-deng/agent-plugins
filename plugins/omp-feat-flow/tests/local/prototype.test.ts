@@ -10,6 +10,7 @@ import {
 	inspectPrototype,
 	prototypeActionSchema,
 	prototypeReferenceSchema,
+	revokePrototypeExecutionConsent,
 	stopPrototype,
 	verifyPrototypeReference,
 	type PrototypeContext,
@@ -63,6 +64,7 @@ function makeCtx(
 		commonDir: env.commonDir,
 		runId: env.runId,
 		worktree: env.reqWorktree,
+		executionAuthority: "test-owner-context",
 		hasUI: true,
 		confirm: async () => true,
 		select: async (_title, options) => options[0],
@@ -92,6 +94,8 @@ test("prototypeActionSchema validates actions and rejects invalid shapes", () =>
 	expect(() => prototypeActionSchema.parse({ action: "start", question: "", variants: [] })).toThrow();
 	expect(() => prototypeActionSchema.parse({ action: "run", argv: [] })).toThrow();
 	expect(() => prototypeActionSchema.parse({ action: "status", extra: true })).toThrow();
+	expect(() => prototypeActionSchema.parse({ action: "run", argv: ["node"], executionAuthority: "model-supplied" })).toThrow();
+	expect(() => prototypeActionSchema.parse({ action: "run", argv: ["node"], approved: true })).toThrow();
 });
 
 test("status reports only in-memory host runtime facts without consent, records, or lifecycle changes", async () => {
@@ -135,7 +139,7 @@ test("status reports only in-memory host runtime facts without consent, records,
 	}
 });
 
-test("every node probe and dependency install requires consent and denial never executes", async () => {
+test("legacy activity denial never executes or caches execution consent", async () => {
 	const env = await setupProtoTest("deny-every-command");
 	const ctx = makeCtx(env);
 	await executePrototypeAction(ctx, {
@@ -144,7 +148,10 @@ test("every node probe and dependency install requires consent and denial never 
 	});
 	const before = inspectPrototype(ctx)!;
 	let confirmations = 0;
-	const denied = makeCtx(env, { confirm: async () => { confirmations++; return false; } });
+	const denied = makeCtx(env, {
+		executionAuthority: "legacy-new-context",
+		confirm: async () => { confirmations++; return false; },
+	});
 	for (const argv of [
 		["node", "-e", "require('fs').writeFileSync('probe-ran.txt','yes')"],
 		["npm", "install", "--package-lock-only", "--ignore-scripts"],
@@ -156,7 +163,343 @@ test("every node probe and dependency install requires consent and denial never 
 	expect(existsSync(join(before.prototypeWorktree, "probe-ran.txt"))).toBe(false);
 	expect(existsSync(join(before.prototypeWorktree, "package-lock.json"))).toBe(false);
 	expect(inspectPrototype(ctx)?.hasLiveProcess).toBe(false);
+	expect((await executePrototypeAction(denied, { action: "status" })).message).toContain("Execution authorization: required");
 });
+
+test("activity execution consent covers two different real commands and stop/run without another prompt", async () => {
+	const env = await setupProtoTest("activity-grant");
+	const prompts: string[] = [];
+	const ctx = makeCtx(env, { confirm: async (_title, message) => { prompts.push(message); return true; } });
+	await executePrototypeAction(ctx, {
+		action: "start", question: "One activity?",
+		variants: [{ id: "a", name: "A", rationale: "Inspect" }],
+	});
+	const worktree = inspectPrototype(ctx)!.prototypeWorktree;
+	await executePrototypeAction(ctx, {
+		action: "run", argv: [process.execPath, "-e", "require('fs').writeFileSync('first.txt', 'first')"],
+	});
+	await executePrototypeAction(ctx, {
+		action: "run", preview: true,
+		argv: [process.execPath, "-e", "require('fs').writeFileSync('second.txt', 'second'); Bun.serve({ hostname: '127.0.0.1', port: Number(process.env.PORT), fetch: () => new Response('second') });"],
+	});
+	expect(inspectPrototype(ctx)!.previewRunning).toBe(true);
+	await executePrototypeAction(ctx, { action: "stop" });
+	expect(inspectPrototype(ctx)!.previewRunning).toBe(false);
+	await executePrototypeAction(ctx, {
+		action: "run", argv: [process.execPath, "-e", "require('fs').appendFileSync('second.txt', '-after-stop')"],
+	});
+	expect(await readFile(join(worktree, "first.txt"), "utf8")).toBe("first");
+	expect(await readFile(join(worktree, "second.txt"), "utf8")).toBe("second-after-stop");
+	expect(prompts).toHaveLength(1);
+	expect((await executePrototypeAction(ctx, { action: "status" })).message).toContain("Execution authorization: active");
+});
+
+for (const field of ["authority", "status", "prototypeWorktree", "attempt", "baseHead"] as const) {
+	test(`start only grants after settled activity ${field} is freshly verified`, async () => {
+		const env = await setupProtoTest(`start-fresh-${field}`);
+		const recordPath = join(env.commonDir, "omp-feat-flow", "runs", env.runId, "prototype.json");
+		let activeRecord = "";
+		const ctx = makeCtx(env, {
+			onLifecycle: async event => {
+				if (event.action !== "start" || event.stage !== "settle") return;
+				activeRecord = await readFile(recordPath, "utf8");
+				if (field === "authority") ctx.executionAuthority = "replaced-authority";
+				else {
+					const record = JSON.parse(activeRecord);
+					record[field] = field === "status" ? "discarded"
+						: field === "prototypeWorktree" ? env.reqWorktree
+						: field === "attempt" ? record.attempt + 1
+						: "f".repeat(40);
+					await writeFile(recordPath, JSON.stringify(record));
+				}
+			},
+		});
+		await expect(executePrototypeAction(ctx, {
+			action: "start", question: "Fresh start?",
+			variants: [{ id: "a", name: "A", rationale: "Inspect" }],
+		})).rejects.toThrow(/changed/);
+		await writeFile(recordPath, activeRecord);
+		ctx.executionAuthority = "test-owner-context";
+		expect((await executePrototypeAction(ctx, { action: "status" })).message).toContain("Execution authorization: required");
+	});
+}
+
+test("stop during start settlement prevents late execution authorization", async () => {
+	const env = await setupProtoTest("stop-start-grant");
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const ctx = makeCtx(env, {
+		onLifecycle: async event => {
+			if (event.action === "start" && event.stage === "settle") {
+				entered.resolve();
+				await release.promise;
+			}
+		},
+	});
+	const pending = executePrototypeAction(ctx, {
+		action: "start", question: "Stop start?",
+		variants: [{ id: "a", name: "A", rationale: "Inspect" }],
+	});
+	await entered.promise;
+	const stopping = executePrototypeAction(ctx, { action: "stop" });
+	release.resolve();
+	await expect(pending).rejects.toThrow(/stopped/);
+	await stopping;
+	expect((await executePrototypeAction(ctx, { action: "status" })).message).toContain("Execution authorization: required");
+});
+
+test("legacy activity gets one catch-up authorization and cached consent never bypasses UI or argument validation", async () => {
+	const env = await setupProtoTest("legacy-grant");
+	let startMessage = "";
+	const original = makeCtx(env, { confirm: async (_title, message) => { startMessage = message; return true; } });
+	await executePrototypeAction(original, {
+		action: "start", question: "Legacy activity?",
+		variants: [{ id: "a", name: "A", rationale: "Inspect" }],
+	});
+	let confirmations = 0;
+	let legacyMessage = "";
+	const ctx = makeCtx(env, {
+		executionAuthority: "new-host-context",
+		confirm: async (_title, message) => { confirmations++; legacyMessage = message; return true; },
+	});
+	for (const name of ["one", "two"]) {
+		await executePrototypeAction(ctx, {
+			action: "run", argv: [process.execPath, "-e", `require('fs').writeFileSync('${name}.txt', '${name}')`],
+		});
+		expect(await readFile(join(inspectPrototype(ctx)!.prototypeWorktree, `${name}.txt`), "utf8")).toBe(name);
+	}
+	expect(confirmations).toBe(1);
+	const scope = startMessage.slice(startMessage.indexOf("Authorize any subsequent"));
+	expect(scope.length).toBeGreaterThan(100);
+	expect(legacyMessage.endsWith(scope)).toBe(true);
+	expect(legacyMessage).toContain("First command argv:");
+	expect(legacyMessage).toContain("push, or publish");
+	expect(legacyMessage).toContain("15-minute lease is NOT the authorization lifetime");
+	const status = await executePrototypeAction(ctx, { action: "status" });
+	expect(status.message).toContain("Execution authorization: active");
+	expect(status.message).not.toContain(ctx.executionAuthority);
+	await expect(executePrototypeAction({ ...ctx, hasUI: false }, {
+		action: "run", argv: [process.execPath, "-e", "throw new Error('must not execute')"],
+	})).rejects.toThrow(/hasUI=true/);
+	await expect(executePrototypeAction(ctx, {
+		action: "run", argv: [process.execPath, "\0"],
+	})).rejects.toThrow(/NUL/);
+	expect(confirmations).toBe(1);
+
+	// Revoking an old owner must not revoke a replacement owner's grant.
+	revokePrototypeExecutionConsent(ctx, original.executionAuthority);
+	expect((await executePrototypeAction(ctx, { action: "status" })).message).toContain("Execution authorization: active");
+	revokePrototypeExecutionConsent(ctx, ctx.executionAuthority);
+	expect((await executePrototypeAction(ctx, { action: "status" })).message).toContain("Execution authorization: required");
+});
+
+test("execution consent cannot cross run, owner authority, or activity attempt", async () => {
+	const env = await setupProtoTest("grant-bindings");
+	const ctx = makeCtx(env);
+	await executePrototypeAction(ctx, {
+		action: "start", question: "Binding?",
+		variants: [{ id: "a", name: "A", rationale: "Inspect" }],
+	});
+	const recordPath = join(env.commonDir, "omp-feat-flow", "runs", env.runId, "prototype.json");
+	const originalRecord = await readFile(recordPath, "utf8");
+	const otherRunId = "copied-other-run";
+	const otherRunDir = join(env.commonDir, "omp-feat-flow", "runs", otherRunId);
+	await mkdir(otherRunDir, { recursive: true });
+	await writeFile(join(otherRunDir, "prototype.json"), JSON.stringify({ ...JSON.parse(originalRecord), runId: otherRunId }));
+	const denied = async () => false;
+	for (const changed of [
+		{ ...ctx, executionAuthority: "different-owner", confirm: denied },
+		{ ...ctx, runId: otherRunId, confirm: denied },
+	]) {
+		expect((await executePrototypeAction(changed, { action: "status" })).message).toContain("Execution authorization: required");
+		await expect(executePrototypeAction(changed, {
+			action: "run", argv: [process.execPath, "-e", "require('fs').writeFileSync('escaped.txt','bad')"],
+		})).rejects.toThrow(/denied/);
+	}
+	await writeFile(recordPath, JSON.stringify({ ...JSON.parse(originalRecord), attempt: 2 }));
+	expect((await executePrototypeAction(ctx, { action: "status" })).message).toContain("Execution authorization: required");
+	await expect(executePrototypeAction({ ...ctx, confirm: denied }, {
+		action: "run", argv: [process.execPath, "-e", "require('fs').writeFileSync('escaped.txt','bad')"],
+	})).rejects.toThrow(/denied/);
+	expect(existsSync(join(inspectPrototype(ctx)!.prototypeWorktree, "escaped.txt"))).toBe(false);
+});
+
+for (const field of ["authority", "status", "prototypeWorktree", "attempt", "baseHead"] as const) {
+	test(`catch-up authorization rejects ${field} changed during confirmation without executing or caching`, async () => {
+		const env = await setupProtoTest(`confirm-change-${field}`);
+		const original = makeCtx(env);
+		await executePrototypeAction(original, {
+			action: "start", question: "Fresh binding?",
+			variants: [{ id: "a", name: "A", rationale: "Inspect" }],
+		});
+		const recordPath = join(env.commonDir, "omp-feat-flow", "runs", env.runId, "prototype.json");
+		const raw = await readFile(recordPath, "utf8");
+		const ctx = makeCtx(env, {
+			executionAuthority: "catch-up-owner",
+			confirm: async () => {
+				if (field === "authority") ctx.executionAuthority = "changed-authority";
+				else {
+					const record = JSON.parse(raw);
+					record[field] = field === "status" ? "discarded"
+						: field === "prototypeWorktree" ? env.reqWorktree
+						: field === "attempt" ? record.attempt + 1
+						: "f".repeat(40);
+					await writeFile(recordPath, JSON.stringify(record));
+				}
+				return true;
+			},
+		});
+		const marker = join(inspectPrototype(original)!.prototypeWorktree, "stale.txt");
+		await expect(executePrototypeAction(ctx, {
+			action: "run", argv: [process.execPath, "-e", `require('fs').writeFileSync(${JSON.stringify(marker)}, 'bad')`],
+		})).rejects.toThrow(/changed/);
+		expect(existsSync(marker)).toBe(false);
+		await writeFile(recordPath, raw);
+		ctx.executionAuthority = "catch-up-owner";
+		expect((await executePrototypeAction(ctx, { action: "status" })).message).toContain("Execution authorization: required");
+	});
+}
+
+for (const phase of ["confirm", "prepare"] as const) {
+	test(`stop preempts catch-up ${phase} without leaving late usable execution consent`, async () => {
+		const env = await setupProtoTest(`stop-grant-${phase}`);
+		const original = makeCtx(env);
+		await executePrototypeAction(original, {
+			action: "start", question: "Fence consent?",
+			variants: [{ id: "a", name: "A", rationale: "Inspect" }],
+		});
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const ctx = makeCtx(env, {
+			executionAuthority: "catch-up-owner",
+			confirm: async () => {
+				if (phase === "confirm") { entered.resolve(); await release.promise; }
+				return true;
+			},
+			onLifecycle: async event => {
+				if (phase === "prepare" && event.action === "run" && event.stage === "prepare") {
+					entered.resolve();
+					await release.promise;
+				}
+			},
+		});
+		const marker = join(inspectPrototype(original)!.prototypeWorktree, "late.txt");
+		const pending = executePrototypeAction(ctx, {
+			action: "run", argv: [process.execPath, "-e", `require('fs').writeFileSync(${JSON.stringify(marker)}, 'bad')`],
+		});
+		await entered.promise;
+		const stopping = executePrototypeAction(ctx, { action: "stop" });
+		release.resolve();
+		await expect(pending).rejects.toThrow(/stopped/);
+		await stopping;
+		expect(existsSync(marker)).toBe(false);
+		expect((await executePrototypeAction(ctx, { action: "status" })).message).toContain("Execution authorization: required");
+	});
+}
+
+test("stale host currentness aborts catch-up confirmation and invalidates existing execution consent", async () => {
+	const env = await setupProtoTest("stale-grant");
+	const ctx = makeCtx(env);
+	await executePrototypeAction(ctx, {
+		action: "start", question: "Current?",
+		variants: [{ id: "a", name: "A", rationale: "Inspect" }],
+	});
+	let current = true;
+	const catchUp = makeCtx(env, {
+		executionAuthority: "next-owner",
+		isCurrent: () => current,
+		confirm: async () => { current = false; return true; },
+	});
+	await expect(executePrototypeAction(catchUp, {
+		action: "run", argv: [process.execPath, "-e", "require('fs').writeFileSync('stale.txt','bad')"],
+	})).rejects.toThrow(/no longer current/);
+	current = true;
+	expect((await executePrototypeAction(catchUp, { action: "status" })).message).toContain("Execution authorization: required");
+	const staleOriginal = { ...ctx, isCurrent: () => false };
+	await expect(executePrototypeAction(staleOriginal, {
+		action: "run", argv: [process.execPath, "-e", "require('fs').writeFileSync('stale.txt','bad')"],
+	})).rejects.toThrow(/no longer current/);
+	expect((await executePrototypeAction(ctx, { action: "status" })).message).toContain("Execution authorization: required");
+	expect(existsSync(join(inspectPrototype(ctx)!.prototypeWorktree, "stale.txt"))).toBe(false);
+});
+
+for (const action of ["complete", "discard"] as const) {
+	test(`${action} persisted terminal state revokes consent even if lifecycle callback fails`, async () => {
+		const env = await setupProtoTest(`terminal-${action}`);
+		const ctx = makeCtx(env);
+		await executePrototypeAction(ctx, {
+			action: "start", question: "Terminal?",
+			variants: [{ id: "a", name: "A", rationale: "Inspect" }],
+		});
+		const recordPath = join(env.commonDir, "omp-feat-flow", "runs", env.runId, "prototype.json");
+		const activeRecord = await readFile(recordPath, "utf8");
+		const broken = makeCtx(env, {
+			onLifecycle: event => { if (event.action === action && event.stage === "settle") throw new Error("terminal callback failed"); },
+		});
+		await expect(executePrototypeAction(broken, action === "complete"
+			? { action, notes: "Inspected", componentRefs: [], states: [], assumptions: [] }
+			: { action })).rejects.toThrow("terminal callback failed");
+		expect(inspectPrototype(ctx)!.status).toBe(action === "complete" ? "completed" : "discarded");
+		expect((await executePrototypeAction(ctx, { action: "status" })).message).toContain("Execution authorization: required");
+		await expect(executePrototypeAction(ctx, {
+			action: "run", argv: [process.execPath, "-e", "throw new Error('terminal must not execute')"],
+		})).rejects.toThrow(/No active prototype/);
+		// Restore the exact former binding to distinguish deletion from merely hiding a stale grant.
+		await writeFile(recordPath, activeRecord);
+		expect((await executePrototypeAction(ctx, { action: "status" })).message).toContain("Execution authorization: required");
+	});
+}
+
+test("new activity attempt requires its own start authorization and does not inherit the ended activity", async () => {
+	const env = await setupProtoTest("new-attempt-consent");
+	let confirmations = 0;
+	const ctx = makeCtx(env, { confirm: async () => { confirmations++; return true; } });
+	const start = {
+		action: "start" as const, question: "Another attempt?",
+		variants: [{ id: "a", name: "A", rationale: "Inspect" }],
+	};
+	await executePrototypeAction(ctx, start);
+	const firstWorktree = inspectPrototype(ctx)!.prototypeWorktree;
+	await executePrototypeAction(ctx, { action: "discard" });
+	expect((await executePrototypeAction(ctx, { action: "status" })).message).toContain("Execution authorization: required");
+	await expect(executePrototypeAction({ ...ctx, confirm: async () => false }, start)).rejects.toThrow(/denied/);
+	expect((await executePrototypeAction(ctx, { action: "status" })).message).toContain("Execution authorization: required");
+	await executePrototypeAction(ctx, start);
+	expect(inspectPrototype(ctx)!.prototypeWorktree).not.toBe(firstWorktree);
+	await executePrototypeAction(ctx, {
+		action: "run", argv: [process.execPath, "-e", "require('fs').writeFileSync('new-attempt.txt', 'new')"],
+	});
+	expect(await readFile(join(inspectPrototype(ctx)!.prototypeWorktree, "new-attempt.txt"), "utf8")).toBe("new");
+	expect(confirmations).toBe(2);
+});
+
+for (const phase of ["selection", "snapshot"] as const) {
+	test(`cancelled completion ${phase} preserves consent for two further commands`, async () => {
+		const env = await setupProtoTest(`cancel-complete-${phase}`);
+		let executionPrompts = 0;
+		const ctx = makeCtx(env, { confirm: async () => { executionPrompts++; return true; } });
+		await executePrototypeAction(ctx, {
+			action: "start", question: "Keep activity?",
+			variants: [{ id: "a", name: "A", rationale: "Inspect" }],
+		});
+		const cancelling = {
+			...ctx,
+			select: phase === "selection" ? async () => undefined : ctx.select,
+			confirm: async () => false,
+		};
+		await expect(executePrototypeAction(cancelling, {
+			action: "complete", notes: "Not final", componentRefs: [], states: [], assumptions: [],
+		})).rejects.toThrow(/cancelled|denied/);
+		expect(inspectPrototype(ctx)!.status).toBe("active");
+		for (const text of ["one", "two"]) {
+			await executePrototypeAction(ctx, {
+				action: "run", argv: [process.execPath, "-e", `require('fs').appendFileSync('after-cancel.txt', '${text}')`],
+			});
+		}
+		expect(await readFile(join(inspectPrototype(ctx)!.prototypeWorktree, "after-cancel.txt"), "utf8")).toBe("onetwo");
+		expect(executionPrompts).toBe(1);
+	});
+}
 
 test("denial, no-UI gate, and post-confirmation isCurrent check abort without side effects", async () => {
 	const env = await setupProtoTest("deny-test");
@@ -300,7 +643,7 @@ test("write enforces realpath containment, symlink rejection, sensitive path rej
 	expect(await readFile(join(summary.prototypeWorktree, "src", "ProtoView.tsx"), "utf8")).toContain("ProtoView");
 });
 
-test("command consent displays argv/cwd/warnings, stop works without UI for owned live process, and discard stops live process", async () => {
+test("activity catch-up consent displays argv/cwd/warnings, stop works without UI for owned live process, and discard stops live process", async () => {
 	const env = await setupProtoTest("run-stop-discard");
 	const confirmPrompts: string[] = [];
 	const ctx = makeCtx(env, {
@@ -317,6 +660,7 @@ test("command consent displays argv/cwd/warnings, stop works without UI for owne
 
 	// Denied run refuses execution.
 	const denyRunCtx = makeCtx(env, {
+		executionAuthority: "unconsented-context",
 		confirm: async (_t, msg) => {
 			confirmPrompts.push(msg);
 			return false;
@@ -329,7 +673,7 @@ test("command consent displays argv/cwd/warnings, stop works without UI for owne
 	const protoWt = inspectPrototype(ctx)!.prototypeWorktree;
 	expect(existsSync(join(protoWt, "ran.txt"))).toBe(false);
 
-	// Verify command consent includes argv, fixed cwd, revision, port, inherited credentials, network, full rights.
+	// Catch-up activity authorization discloses the first argv and full subsequent execution scope.
 	const runPrompt = confirmPrompts[confirmPrompts.length - 1]!;
 	expect(runPrompt).toContain(protoWt);
 	expect(runPrompt).toContain("inherited environment credentials");

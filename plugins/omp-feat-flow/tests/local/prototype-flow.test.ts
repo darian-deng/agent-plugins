@@ -326,6 +326,140 @@ test("partial boundaries preserve user answers and small plans reject unresolved
 	}
 });
 
+test("activity authorization follows the real owner/context and survives commands and stop", async () => {
+	const { wt } = await setupProjectAndRun("activity-owner");
+	const confirmations: string[] = [];
+	const ui = {
+		hasUI: true, notify: () => {},
+		confirm: async (title: string) => { confirmations.push(title); return true; },
+		select: async (_title: string, options: string[]) => options[0],
+		input: async () => undefined,
+	};
+	const flow = createFlow(makeHost(wt, { ui }));
+	flows.push(flow);
+	await flow.lifecycle({ type: "session_start" });
+	await flow.request({ kind: "prototype", action: {
+		action: "start", question: "Activity consent", variants: [{ id: "v1", name: "One", rationale: "Compare" }],
+	} }, "activity-start");
+	const run = (controller: FlowController, text: string) => controller.request({
+		kind: "prototype", action: { action: "run", argv: [process.execPath, "-e", `console.log(${JSON.stringify(text)})`] },
+	}, `activity-${text}`);
+	expect((await run(flow, "first-real-command")).advisory).toContain("first-real-command");
+	expect((await run(flow, "second-real-command")).advisory).toContain("second-real-command");
+	await flow.request({ kind: "prototype", action: { action: "run", argv: [process.execPath, "-e", "require('node:net').createServer().listen(0, '127.0.0.1')"], preview: true } }, "activity-preview");
+	expect(flow.context().view?.prototype?.hasProcess).toBe(true);
+	await flow.request({ kind: "prototype", action: { action: "stop" } }, "activity-stop");
+	expect(flow.context().view?.prototype?.hasProcess).toBe(false);
+	expect((await run(flow, "after-stop")).advisory).toContain("after-stop");
+	expect(confirmations).toHaveLength(1);
+	expect((await flow.request({ kind: "prototype", action: { action: "status" } }, "activity-status")).advisory)
+		.toContain("Execution authorization: active");
+
+	// No preview exists: /clear must still revoke the old activity grant.
+	await flow.lifecycle({ type: "session_clear" });
+	expect((await flow.request({ kind: "prototype", action: { action: "status" } }, "activity-cleared-status")).advisory)
+		.toContain("Execution authorization: required");
+	expect((await run(flow, "new-context-command")).advisory).toContain("new-context-command");
+	expect(confirmations).toHaveLength(2);
+	await flow.dispose({ clean: true });
+
+	// Same process module, different real owner binding: an old grant cannot transfer.
+	const next = createFlow(makeHost(wt, { ui, processInstanceId: "next-proc", sessionId: () => "next-session" }));
+	flows.push(next);
+	await next.lifecycle({ type: "session_start" });
+	expect((await next.request({ kind: "prototype", action: { action: "status" } }, "activity-next-status")).advisory)
+		.toContain("Execution authorization: required");
+	expect((await run(next, "new-owner-command")).advisory).toContain("new-owner-command");
+	expect((await run(next, "new-owner-second-command")).advisory).toContain("new-owner-second-command");
+	expect(confirmations).toHaveLength(3);
+});
+
+test("late activity confirmation is fenced before the next owner can authorize commands", async () => {
+	const { wt, protoRoot } = await setupProjectAndRun("activity-late-owner");
+	let confirmations = 0;
+	const entered = Promise.withResolvers<void>();
+	const consent = Promise.withResolvers<boolean>();
+	const old = createFlow(makeHost(wt, { ui: {
+		hasUI: true, notify: () => {},
+		confirm: async () => {
+			confirmations += 1;
+			if (confirmations === 2) { entered.resolve(); return consent.promise; }
+			return true;
+		},
+		select: async (_title: string, options: string[]) => options[0], input: async () => undefined,
+	} }));
+	flows.push(old);
+	await old.lifecycle({ type: "session_start" });
+	await old.request({ kind: "prototype", action: {
+		action: "start", question: "Late consent", variants: [{ id: "v1", name: "One", rationale: "Compare" }],
+	} }, "late-start");
+	await old.lifecycle({ type: "session_clear" });
+	const marker = join(protoRoot, "stale-command-marker");
+	const pending = old.request({ kind: "prototype", action: {
+		action: "run", argv: [process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'executed')`],
+	} }, "late-run");
+	const rejected = pending.then(
+		() => { throw new Error("Stale activity command unexpectedly executed."); },
+		error => { expect(String(error)).toMatch(/no longer current|context changed/i); },
+	);
+	await entered.promise;
+	await old.dispose({ clean: true });
+
+	let nextConfirmations = 0;
+	const next = createFlow(makeHost(wt, {
+		processInstanceId: "late-next-proc", sessionId: () => "late-next-session",
+		ui: {
+			hasUI: true, notify: () => {},
+			confirm: async () => { nextConfirmations += 1; return true; },
+			select: async (_title: string, options: string[]) => options[0], input: async () => undefined,
+		},
+	}));
+	flows.push(next);
+	await next.lifecycle({ type: "session_start" });
+	// Per-run serialization keeps the new owner's action queued until the stale callback settles.
+	const first = next.request({ kind: "prototype", action: { action: "run", argv: [process.execPath, "-e", "console.log('next-owner-first')"] } }, "late-next-first");
+	consent.resolve(true);
+	await rejected;
+	expect((await first).advisory).toContain("next-owner-first");
+	await expect(readFile(marker, "utf8")).rejects.toThrow(/ENOENT/);
+	expect((await next.request({ kind: "prototype", action: { action: "status" } }, "late-next-status")).advisory)
+		.toContain("Execution authorization: active");
+	const second = await next.request({ kind: "prototype", action: { action: "run", argv: [process.execPath, "-e", "console.log('next-owner-second')"] } }, "late-next-second");
+	expect(second.advisory).toContain("next-owner-second");
+	expect(nextConfirmations).toBe(1);
+});
+
+test("blocked clear revokes activity authorization without a process or context handoff", async () => {
+	const { wt } = await setupProjectAndRun("activity-blocked-clear");
+	let confirmations = 0;
+	const flow = createFlow(makeHost(wt, { ui: {
+		hasUI: true, notify: () => {},
+		confirm: async () => { confirmations += 1; return true; },
+		select: async (_title: string, options: string[]) => options[0], input: async () => undefined,
+	} }));
+	flows.push(flow);
+	await flow.lifecycle({ type: "session_start" });
+	await flow.request({ kind: "prototype", action: {
+		action: "start", question: "Blocked clear", variants: [{ id: "v1", name: "One", rationale: "Compare" }],
+	} }, "blocked-start");
+	const loc = locateRun(await inspectRepository(wt))!;
+	const path = join(loc.repo.commonDir, "omp-feat-flow", "runs", loc.runId, "state.json");
+	const original = JSON.parse(await readFile(path, "utf8"));
+	await writeFile(path, JSON.stringify({ ...original, readiness: "blocked", waitingReason: "fixture-blocked" }));
+	expect(flow.context().readiness).toBe("blocked");
+	await flow.lifecycle({ type: "session_clear" });
+	const afterClear = JSON.parse(await readFile(path, "utf8"));
+	expect(afterClear.owner).toEqual(original.owner);
+	expect(afterClear.ownerEpoch).toBe(original.ownerEpoch);
+	expect(afterClear.readiness).toBe("blocked");
+	await writeFile(path, JSON.stringify({ ...afterClear, readiness: original.readiness, waitingReason: original.waitingReason }));
+	expect((await flow.request({ kind: "prototype", action: { action: "status" } }, "blocked-status")).advisory)
+		.toContain("Execution authorization: required");
+	const run = await flow.request({ kind: "prototype", action: { action: "run", argv: [process.execPath, "-e", "console.log('after-blocked-clear')"] } }, "blocked-run");
+	expect(run.advisory).toContain("after-blocked-clear");
+	expect(confirmations).toBe(2);
+});
+
 test("prototype lifecycle: alignment guards stay closed, active/stop-only blocks Gate 1 (incl small), start/write invalidate unapproved candidate, post-approval blocks until reopen", async () => {
 	const { wt } = await setupProjectAndRun("proto-gates");
 	let pct = 10;
@@ -549,6 +683,7 @@ test("completed ref sealing, tamper & forged certificate rejection, cross-run re
 		commonDir: otherLoc.repo.commonDir,
 		runId: otherLoc.runId,
 		worktree: otherWt,
+		executionAuthority: "raw-core-cross-run-fixture",
 		confirm: async () => true,
 		select: async (_t, opts) => opts[0],
 		hasUI: true,
@@ -561,6 +696,7 @@ test("completed ref sealing, tamper & forged certificate rejection, cross-run re
 		commonDir: otherLoc.repo.commonDir,
 		runId: otherLoc.runId,
 		worktree: otherWt,
+		executionAuthority: "raw-core-cross-run-fixture",
 		confirm: async () => true,
 		select: async (_t, opts) => opts[0],
 		hasUI: true,

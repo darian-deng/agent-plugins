@@ -1,4 +1,4 @@
-# omp-feat-flow (v0.6.1)
+# omp-feat-flow (v0.6.2)
 
 An oh-my-pi requirement-delivery extension: one owned run per requirement worktree,
 with optional Linear integration, conditional product/design alignment, isolated
@@ -188,15 +188,27 @@ Source evidence, human decisions, and assumptions stay distinct.
 
 For uncertain UI, the prototype activity creates a detached, retained worktree
 before Gate 1. It uses the repository's real components, theme, and page context,
-not a generic wireframe renderer. The host confirms creation and every executable
-command. Ordinary alignment `bash`, `eval`, and repository writes remain locked.
-Dependencies must be prepared explicitly; prototype files are not merged.
+not a generic wireframe renderer. Ordinary alignment `bash`, `eval`, and repository
+writes remain locked. Dependencies must be prepared explicitly; prototype files
+are not merged.
 
-Gate 1 approves the implementation plan, not arbitrary executable commands.
-Prototype creation and every `prototype.run` request have separate native
-confirmations, including `node -e`, dependency installation, builds, and preview
-servers. Declining a command leaves it unexecuted; approving an earlier command
-doesn't authorize the next one.
+You grant execution authorization once for the current prototype activity,
+owner, context, and host process. Starting a new activity asks for this native
+authorization; an existing activity without it asks on its first `prototype.run`.
+It covers **every subsequent arbitrary run command**, not only dependency
+installation, builds, previews, or browser actions, without per-command prompts.
+Declining executes nothing and saves no authorization.
+
+Authorization ends when the activity completes or is discarded, you clear or
+switch context, the owner changes, or the host process exits. `prototype.stop`
+only stops the preview and preserves authorization. The preview's 15-minute
+lease is not an execution-authorization lifetime.
+
+Gate 1 approves the implementation plan, not this execution permission. Flow's
+own push/PR intents, Gate 1, final prototype selection, and snapshot approval
+still require their separate native approvals. **Those gates do not isolate or
+intercept arbitrary programs' actual side effects.** For example, an authorized
+script can push or publish without going through the flow's push/PR gate.
 
 For environment questions, first use
 `feat_flow_request({ prototype: { action: "status" } })` and `read` existing
@@ -206,10 +218,14 @@ confirmation or launch commands. It reports the host's in-memory
 `process.execPath`, `process.version`, Bun version, platform, and architecture,
 plus only `ORCA_CLI_COMMAND`, `ORCA_DEV_REPO_ROOT`, and cmux variable names (not
 their values). These are **host runtime facts**, not the version of the `node`
-command found on your PATH.
+command found on your PATH. Status also reports `Execution authorization: active`
+or `Execution authorization: required` for the current activity and owner/context.
 
-The activity is **not an operating-system sandbox**. Commands run with your local
-permissions. Review each command, use sample data, and disconnect real mutations.
+The activity is **not an operating-system sandbox**. Commands inherit your full
+local user permissions, network access, environment, and credentials. They can
+push, publish, delete files, and write the main worktree; after activity
+authorization the host does not prompt for or intercept each command. Review
+that full scope before authorizing, use sample data, and disconnect real mutations.
 The preview is temporary. Session cleanup stops owned processes; retained files
 remain available for inspection instead of being automatically deleted.
 Use foreground preview commands. Cleanup tracks POSIX process groups; programs

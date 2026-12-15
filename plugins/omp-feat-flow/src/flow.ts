@@ -36,6 +36,7 @@ import { verifyBundledMethods } from "./methods";
 import {
 	executePrototypeAction,
 	inspectPrototype,
+	revokePrototypeExecutionConsent,
 	stopPrototype,
 	type PrototypeLifecycleEvent,
 	type PrototypeReference,
@@ -205,10 +206,18 @@ function preserveProductDesignOnAmend(
 	return undefined;
 }
 
+function prototypeExecutionAuthority(binding: HostBinding, ownerEpoch: number): string {
+	return JSON.stringify([binding.processInstanceId, binding.sessionId, binding.contextEpoch, ownerEpoch]);
+}
+
 async function stopLivePrototypeOnLifecycle(rt: FlowRuntime): Promise<void> {
 	rt.prototypeEpoch += 1;
 	if (!rt.live || rt.observed) return;
 	const view = rt.live.kernel.inspect();
+	revokePrototypeExecutionConsent(
+		{ commonDir: view.commonDir, runId: view.runId },
+		prototypeExecutionAuthority(rt.live.binding, view.ownerEpoch),
+	);
 	const liveSummary = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
 	if (!view.prototype?.hasProcess && !liveSummary?.hasLiveProcess) return;
 	try {
@@ -1112,13 +1121,17 @@ export function createFlow(host: NativeHost): FlowController {
 					}
 					const expectedEpoch = rt.lifecycleEpoch;
 					const expectedProtoEpoch = rt.prototypeEpoch;
-					const expectedOwnerEpoch = view.ownerEpoch;
-					const isCurrent = () =>
-						!rt.disposed
-						&& rt.lifecycleEpoch === expectedEpoch
-						&& rt.prototypeEpoch === expectedProtoEpoch
-						&& rt.live !== null
-						&& rt.live.kernel.inspect().ownerEpoch === expectedOwnerEpoch;
+					const expectedOwner = rt.live!;
+					const executionAuthority = prototypeExecutionAuthority(expectedOwner.binding, view.ownerEpoch);
+					const isCurrent = () => {
+						const current = !rt.disposed
+							&& rt.lifecycleEpoch === expectedEpoch
+							&& rt.prototypeEpoch === expectedProtoEpoch
+							&& rt.live === expectedOwner
+							&& prototypeExecutionAuthority(rt.live.binding, rt.live.kernel.inspect().ownerEpoch) === executionAuthority;
+						if (!current) revokePrototypeExecutionConsent({ commonDir: view.commonDir, runId: view.runId }, executionAuthority);
+						return current;
+					};
 					let sawPrepare = false;
 					let sawTerminal = false;
 					const onLifecycle = async (event: PrototypeLifecycleEvent): Promise<void> => {
@@ -1179,6 +1192,7 @@ export function createFlow(host: NativeHost): FlowController {
 							commonDir: view.commonDir,
 							runId: view.runId,
 							worktree: view.worktree,
+							executionAuthority,
 							confirm: (title, message) => ui.confirm(title, message),
 							select: (title, options) => ui.select(title, options),
 							hasUI: ui.hasUI,
@@ -1249,6 +1263,9 @@ export function createFlow(host: NativeHost): FlowController {
 							}, rt.live.binding).catch(() => {});
 						}
 						throw error;
+					} finally {
+						// Also fence rejected/late callbacks, including failures before a prepare event.
+						isCurrent();
 					}
 				})();
 				rt.prototypeInFlight = runProtoPromise;
