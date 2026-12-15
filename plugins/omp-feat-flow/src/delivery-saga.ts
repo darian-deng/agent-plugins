@@ -11,7 +11,7 @@ import { githubClient } from "./github";
 import { runGitCommand, setBranchUpstream, type GithubIdentity } from "./github-auth";
 import { runHelper, type HelperProgress } from "./helpers";
 import { linearClient, resolveLinearKey } from "./linear";
-import type { AlignmentDocument } from "./profile";
+import { parseSealedAlignmentDoc, type AlignmentDocument } from "./profile";
 import { parseArchCheckVerdict, parseReviewVerdict } from "./questions";
 import { reconcileInterruptedSync } from "./reconcile";
 import type { DeliveryReceiptState, RunView } from "./run";
@@ -19,9 +19,9 @@ import { closeWorkspace, defaultRun } from "./workspace";
 import { closeOrcaSession } from "./workspace-orca";
 function buildSpecContextForReview(view: RunView): string {
 	const lines: string[] = [];
-	const revisions = view.boundaryRevisions ?? [];
+	const revisions = (view.boundaryRevisions ?? []).filter(revision => revision.origin !== "alignment");
 	const hasBoundaryRevision = revisions.length > 0;
-	if (view.initialTask) lines.push(`Initial requirement: ${view.initialTask.slice(0, 400)}`);
+	if (view.initialTask) lines.push(`Historical initial requirement (approved scope below is authoritative): ${view.initialTask.slice(0, 400)}`);
 	if (view.approvedScope?.scope) {
 		lines.push(
 			hasBoundaryRevision
@@ -1719,6 +1719,10 @@ async function executeFinishCore(rt: FlowRuntime, options?: { skipAutoDeliverCon
 		}
 	}
 
+	const approvedDoc = postReview.approvedScope
+		? parseSealedAlignmentDoc(readFileSync(postReview.approvedScope.contentPath, "utf8"))
+		: null;
+	const title = approvedDoc?.tldr || postReview.initialTask || `${postReview.branch} (${postReview.runId})`;
 	if (postReview.phase === "implementation") {
 		await rt.live.kernel.apply({ kind: "beginDelivery" }, rt.live.binding);
 		rt.host.notify(`independent review accepted; ${rt.live.runId} entered delivery.`);
@@ -1800,7 +1804,7 @@ async function executeFinishCore(rt: FlowRuntime, options?: { skipAutoDeliverCon
 			...(skipLinearBackwrite ? { skipLinearReason: (hasLinearMcp ? "mcp" : "optional-no-credentials") as "mcp" | "optional-no-credentials" } : {}),
 			expectedRemoteTip: initialReceipt.expectedRemoteTip,
 			reviewState: proj?.linear?.reviewState?.trim() ?? "",
-			title: delivering.initialTask?.replace(/\s+/g, " ").slice(0, 90) || `${delivering.branch} (${delivering.runId})`,
+			title: title.replace(/\s+/g, " ").slice(0, 90),
 			proofs: delivering.proofs,
 			current: {
 				worktree: delivering.worktree,

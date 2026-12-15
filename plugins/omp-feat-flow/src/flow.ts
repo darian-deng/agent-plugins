@@ -1544,6 +1544,11 @@ export function createFlow(host: NativeHost): FlowController {
 				}
 			}
 
+			if (intent.kind === "task" || intent.kind === "boundaries") {
+				rt.backgroundColdRead = null;
+				rt.needsRecoveryBrief = true;
+			}
+
 			if ((intent.kind === "plan" || intent.kind === "plan.amend" || intent.kind === "boundaries.amend") && outcome.view.candidate) {
 				const v = outcome.view;
 				const isAmend = intent.kind === "plan.amend" || intent.kind === "boundaries.amend";

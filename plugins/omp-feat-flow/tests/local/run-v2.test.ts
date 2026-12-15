@@ -12,6 +12,9 @@ import {
 	type RunContext,
 } from "../../src/run";
 import { gitFixture, type GitFixture } from "../support/git-fixture";
+import type { BoundaryCategory } from "../../src/grilling";
+import type { BoundaryRevision, RequestIntent } from "../../src/run";
+import { deriveRequirementProfile } from "../../src/profile";
 
 const kernels: RunKernel[] = [];
 const fixtures: GitFixture[] = [];
@@ -19,6 +22,148 @@ const fixtures: GitFixture[] = [];
 afterEach(async () => {
 	for (const kernel of kernels.splice(0)) await kernel.dispose();
 	for (const fixture of fixtures.splice(0)) await fixture.cleanup();
+});
+
+const answers = ["goals", "non-goals", "business-boundary", "error-path", "acceptance"].map(category => ({
+	category: category as BoundaryCategory, answer: category,
+}));
+const repairPlan = { activities: [], slices: [{ id: "s1", behavior: "export", test: "export succeeds", dependsOn: [] }],
+	invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers" };
+
+async function repairFixture(id: string) {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: id, branch: `feat/${id}`, worktree: join(fixture.root, id) });
+	await provisionRun({ repo, runId: id, buildId: "v2-build", methodDigest: "m".repeat(64), initialTask: "Original requirement",
+		workspace: { workspaceId: "repair-ws", ownedByRun: true, launchNonce: "repair-nonce", verified: true, continuation: "cd w && omp", handoff: "switched" } });
+	const ctx = ctxFor(repo, id, "owner");
+	const kernel = await openRun(ctx); kernels.push(kernel);
+	const submit = (intent: RequestIntent, requestId: string) =>
+		kernel.apply({ kind: "request.submit", intent, requestId, expectedRevision: kernel.inspect().revision }, ctx.binding);
+	return { repo, ctx, kernel, submit };
+}
+
+test("task change invalidates old approval and records pre-candidate alignment history atomically", async () => {
+	const { kernel, submit, ctx } = await repairFixture("task-repair");
+	await submit({ kind: "boundaries", decided: answers, open: [] }, "b1");
+	await submit({ kind: "task", task: "New requirement" }, "t1");
+	expect(kernel.inspect().boundaryRevisions[0]).toMatchObject({ origin: "alignment", candidateRevision: 0,
+		changes: answers.map(x => ({ category: x.category, before: x.answer, after: "" })) });
+	await submit({ kind: "boundaries", decided: answers, open: [] }, "b2");
+	await submit({ kind: "plan", plan: repairPlan, summary: "Old plan", scope: "a.txt" }, "p1");
+	const old = kernel.inspect().candidate!;
+	await kernel.apply({ kind: "task", task: "Newest requirement" }, ctx.binding);
+	expect(kernel.inspect()).toMatchObject({ currentTask: "Newest requirement", candidate: null, plan: null, profile: null,
+		pendingGate: null, gateToken: null, coldReadProof: null, alignmentDocPath: null, techDesignHtmlPath: null, grilling: { decided: [] } });
+	await expect(kernel.apply({ kind: "approve", source: "native-ui", approved: true, runId: ctx.runId,
+		digest: old.digest, candidateRevision: old.revision, ownerEpoch: kernel.inspect().ownerEpoch }, ctx.binding)).rejects.toThrow();
+	await submit({ kind: "boundaries", decided: answers, open: [] }, "b3");
+	const before = kernel.inspect();
+	await expect(submit({ kind: "task", task: "Newest requirement" }, "t2")).rejects.toThrow();
+	await expect(kernel.apply({ kind: "task", task: "Newest requirement" }, ctx.binding)).rejects.toThrow();
+	expect(kernel.inspect()).toEqual(before);
+});
+
+test("explicit open retracts pending candidate, rejects conflicts atomically and permits refill", async () => {
+	const { kernel, submit } = await repairFixture("boundary-repair");
+	await submit({ kind: "boundaries", decided: answers, open: [] }, "b1");
+	await submit({ kind: "plan", plan: repairPlan, summary: "Plan", scope: "a.txt" }, "p1");
+	const before = kernel.inspect();
+	await expect(submit({ kind: "boundaries", decided: [answers[0]!], open: ["goals"] }, "conflict")).rejects.toThrow();
+	expect(kernel.inspect()).toEqual(before);
+	await submit({ kind: "boundaries", decided: [], open: ["goals"] }, "open");
+	expect(kernel.inspect()).toMatchObject({ candidate: null, pendingGate: null, grilling: { open: ["goals"] } });
+	expect(kernel.inspect().boundaryRevisions.at(-1)?.changes).toEqual([{ category: "goals", before: "goals", after: "" }]);
+	await submit({ kind: "boundaries", decided: answers, open: [] }, "b2");
+	const refilled = kernel.inspect();
+	await expect(submit({ kind: "boundaries", decided: [], open: ["goals"] }, "open")).rejects.toThrow(/consumed/);
+	expect(kernel.inspect()).toEqual(refilled);
+	await submit({ kind: "boundaries", decided: [{ category: "acceptance", answer: "New acceptance" }], open: [] }, "changed");
+	expect(kernel.inspect().boundaryRevisions.at(-1)).toMatchObject({ origin: "alignment",
+		changes: [{ category: "acceptance", before: "acceptance", after: "New acceptance" }] });
+});
+
+test("task entries reject knowledge gates and approved implementation without mutation", async () => {
+	const { kernel, submit, ctx } = await repairFixture("task-guards");
+	await submit({ kind: "knowledge", path: "README.md", reason: "reason", proposed: "text" }, "k1");
+	const knowledge = kernel.inspect();
+	await expect(submit({ kind: "task", task: "changed" }, "t1")).rejects.toThrow();
+	await expect(kernel.apply({ kind: "task", task: "changed" }, ctx.binding)).rejects.toThrow();
+	await expect(submit({ kind: "boundaries", decided: answers, open: [] }, "b0")).rejects.toThrow();
+	expect(kernel.inspect()).toEqual(knowledge);
+	await submit({ kind: "knowledge.cancel" }, "kc");
+	await submit({ kind: "propose", content: "Plan", scope: "a.txt" }, "p1");
+	const c = kernel.inspect().candidate!;
+	await kernel.apply({ kind: "approve", source: "native-ui", approved: true, runId: ctx.runId,
+		digest: c.digest, candidateRevision: c.revision, ownerEpoch: kernel.inspect().ownerEpoch }, ctx.binding);
+	const approved = kernel.inspect();
+	await expect(submit({ kind: "task", task: "changed" }, "t2")).rejects.toThrow();
+	await expect(kernel.apply({ kind: "task", task: "changed" }, ctx.binding)).rejects.toThrow();
+	expect(kernel.inspect()).toEqual(approved);
+});
+
+test("alignment reopen preserves idle prototype and task, rejects live state and replay", async () => {
+	const { kernel, submit, ctx } = await repairFixture("reopen-repair");
+	await submit({ kind: "task", task: "Current requirement" }, "t1");
+	await submit({ kind: "boundaries", decided: answers, open: [] }, "b1");
+	await kernel.apply({ kind: "prototype.prepare", action: "write", status: "active", hasProcess: false, invalidateCandidate: false }, ctx.binding);
+	const prototype = kernel.inspect().prototype;
+	await submit({ kind: "propose", content: "Plan", scope: "a.txt" }, "p1");
+	await kernel.apply({ kind: "reopenAlignment" }, ctx.binding);
+	expect(kernel.inspect()).toMatchObject({ currentTask: "Current requirement", prototype, candidate: null, grilling: { decided: [] } });
+	await submit({ kind: "boundaries", decided: answers, open: [] }, "b2");
+	const refilled = kernel.inspect();
+	await expect(kernel.apply({ kind: "reopenAlignment" }, ctx.binding)).rejects.toThrow();
+	expect(kernel.inspect()).toEqual(refilled);
+	for (const status of ["active", "preparing", "stopping"] as const) {
+		await kernel.apply({ kind: "prototype.prepare", action: "run", status, hasProcess: status === "active", invalidateCandidate: false }, ctx.binding);
+		await submit({ kind: "propose", content: `Plan ${status}`, scope: "a.txt" }, `p-${status}`);
+		const live = kernel.inspect();
+		await expect(kernel.apply({ kind: "reopenAlignment" }, ctx.binding)).rejects.toThrow(/prototype|process/i);
+		expect(kernel.inspect()).toEqual(live);
+	}
+});
+
+test("alignment history accepts zero candidate revision without weakening legacy implementation validation", async () => {
+	const { repo } = await repairFixture("history-schema");
+	const state = readRunState(join(repo.commonDir, "omp-feat-flow", "runs", "history-schema", "state.json"))!;
+	const path = join(repo.commonDir, "omp-feat-flow", "runs", "history-schema", "history-test.json");
+	const history: BoundaryRevision = { revision: 1, candidateRevision: 0, origin: "alignment", changes: [{ category: "goals", before: "old", after: "" }],
+		scopeBefore: "", scopeAfter: "" };
+	await writeFile(path, JSON.stringify({ ...state, boundaryRevisions: [history] }));
+	expect(readRunState(path)?.boundaryRevisions).toEqual([history]);
+	for (const origin of [undefined, "implementation"]) {
+		await writeFile(path, JSON.stringify({ ...state, boundaryRevisions: [{ ...history, origin }] }));
+		expect(() => readRunState(path)).toThrow();
+		await writeFile(path, JSON.stringify({ ...state, boundaryRevisions: [{ ...history, origin, candidateRevision: 1 }] }));
+		expect(readRunState(path)?.boundaryRevisions[0]?.candidateRevision).toBe(1);
+	}
+});
+
+test("task changes preserve prototype and initialTask; unknown prototype prevents alignment reopen", async () => {
+	const { kernel, submit, ctx } = await repairFixture("task-prototype");
+	await kernel.apply({ kind: "prototype.settle", action: "write", status: "unknown", hasProcess: false }, ctx.binding);
+	const prototype = kernel.inspect().prototype;
+	const initialTask = kernel.inspect().initialTask;
+	await submit({ kind: "task", task: "Changed goal" }, "t1");
+	expect(kernel.inspect()).toMatchObject({ prototype, initialTask, currentTask: "Changed goal" });
+	await submit({ kind: "propose", content: "Plan", scope: "a.txt" }, "p1");
+	const before = kernel.inspect();
+	await expect(kernel.apply({ kind: "reopenAlignment" }, ctx.binding)).rejects.toThrow(/prototype|process/i);
+	expect(kernel.inspect()).toEqual(before);
+});
+
+test("small plan cannot silently resolve explicitly open boundaries", async () => {
+	const { kernel, submit } = await repairFixture("small-open");
+	const profile = deriveRequirementProfile({
+		signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+		declaredFiles: ["a.txt"],
+	});
+	await submit({ kind: "plan", plan: repairPlan, profile, summary: "Plan", scope: "a.txt" }, "p1");
+	await submit({ kind: "boundaries", decided: [], open: ["goals"] }, "b1");
+	const before = kernel.inspect();
+	await expect(submit({ kind: "plan", plan: repairPlan, profile, summary: "Plan", scope: "a.txt" }, "p2")).rejects.toThrow(/boundary/);
+	expect(kernel.inspect()).toEqual(before);
 });
 
 function ctxFor(repo: PreparedWorktree, runId: string, procId: string, sessionId = procId): RunContext {

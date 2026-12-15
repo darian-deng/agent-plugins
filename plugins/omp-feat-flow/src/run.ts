@@ -17,7 +17,7 @@ import type { DeliveryStepStates } from "./delivery";
 import type { ProofKind } from "./evidence";
 import { boundConflictedFiles, boundSchemaText, probeAncestry, readConflictGitSnapshot, type PreparedWorktree, type RepositoryLocation } from "./git";
 import { githubIdentitySchema, type GithubIdentity } from "./github-auth";
-import { fillMissingBoundaries, mergeBoundaryDecisions, type BoundaryCategory, type BoundaryDecision } from "./grilling";
+import { BOUNDARY_CATEGORIES, fillMissingBoundaries, mergeBoundaryDecisions, type BoundaryCategory, type BoundaryDecision } from "./grilling";
 import { validatePlan, type ImplementationPlan, type SliceStatus } from "./plan";
 import { alignmentDocumentSchema, parseSealedAlignmentDoc, preserveAmendedReviewOverrides, requirementProfileSchema, type AlignmentDocument, type RequirementProfile } from "./profile";
 import { inspectPrototype, verifyPrototypeReference, type PrototypeAction, type PrototypeReference } from "./prototype";
@@ -170,6 +170,7 @@ export interface LastRecoveryNotice {
 	deliveryGateEpoch: number;
 }
 export interface BoundaryRevision {
+	origin?: "alignment" | "implementation" | undefined;
 	revision: number;
 	candidateRevision: number;
 	changes: Array<{ category: BoundaryCategory; before: string; after: string }>;
@@ -506,8 +507,9 @@ const grillingSchema = z.object({
 	open: z.array(boundaryCategorySchema).max(8),
 }).strict();
 const boundaryRevisionSchema: z.ZodType<BoundaryRevision> = z.object({
+	origin: z.enum(["alignment", "implementation"]).optional(),
 	revision: z.number().int().positive(),
-	candidateRevision: z.number().int().positive(),
+	candidateRevision: z.number().int().nonnegative(),
 	changes: z.array(z.object({
 		category: boundaryCategorySchema,
 		before: z.string(),
@@ -515,7 +517,9 @@ const boundaryRevisionSchema: z.ZodType<BoundaryRevision> = z.object({
 	}).strict()),
 	scopeBefore: z.string(),
 	scopeAfter: z.string(),
-}).strict();
+}).strict().refine(value => value.origin === "alignment" || value.candidateRevision > 0, {
+	message: "Implementation boundary revisions require a positive candidate revision.",
+});
 const proofSchema = z.object({
 	kind: z.enum(["check", "review"]),
 	name: z.string().min(1).max(200),
@@ -1864,6 +1868,47 @@ export class RunKernel {
 		state.alignmentCandidateEpoch = (state.alignmentCandidateEpoch ?? 0) + 1;
 	}
 
+	#requireUnapprovedAlignment(state: RunState): void {
+		if (state.phase !== "alignment" || state.approvedScope) {
+			throw new Error("Requirement changes are only permitted during unapproved alignment.");
+		}
+		if (state.pendingGate && state.pendingGate.kind !== "plan-approval") {
+			throw new Error(`Cannot change requirements while gate "${state.pendingGate.kind}" is pending.`);
+		}
+	}
+
+	#recordAlignmentBoundaryChanges(state: RunState, decided: readonly BoundaryDecision[]): void {
+		const next = new Map(decided.map(item => [item.category, item.answer]));
+		const changes = (state.grilling?.decided ?? []).flatMap(item => {
+			const after = next.get(item.category) ?? "";
+			return after === item.answer ? [] : [{ category: item.category, before: item.answer, after }];
+		});
+		if (changes.length === 0) return;
+		const scope = state.candidate?.scope ?? "";
+		state.boundaryRevisions = [...state.boundaryRevisions, {
+			origin: "alignment" as const,
+			revision: state.revision + 1,
+			candidateRevision: state.candidateRevision,
+			changes,
+			scopeBefore: scope,
+			scopeAfter: scope,
+		}].slice(-32);
+	}
+
+	#reopenAlignmentBoundaries(state: RunState): void {
+		this.#recordAlignmentBoundaryChanges(state, []);
+		this.#invalidateUnapprovedCandidate(state);
+		state.grilling = { decided: [], open: [...BOUNDARY_CATEGORIES] };
+	}
+
+	#changeTask(state: RunState, task: string): void {
+		this.#requireUnapprovedAlignment(state);
+		if (state.readiness !== "ready") throw new Error("Recovery is blocked; cannot change the requirement.");
+		if (state.currentTask === task) throw new Error("An identical model request was already consumed; no further advance is permitted.");
+		this.#reopenAlignmentBoundaries(state);
+		state.currentTask = task;
+	}
+
 	async #verifyPrototypeCertificate(state: RunState, ref: PrototypeReference): Promise<void> {
 		const granted = (state.prototypeCertificates ?? []).some(
 			c => c.snapshotDigest === ref.digest && c.selectionDigest === ref.selectionDigest && c.selectedId === ref.selectedId,
@@ -2043,7 +2088,7 @@ export class RunKernel {
 				}
 			}
 			switch (request.kind) {
-				case "task": state.currentTask = request.task; break;
+				case "task": this.#changeTask(state, request.task); break;
 				case "propose": {
 					let corruptApproved = false;
 					if (state.approvedScope) {
@@ -2063,7 +2108,7 @@ export class RunKernel {
 						? { intent, gateEpoch: state.deliveryGateEpoch }
 						: intent.kind === "knowledge" || intent.kind === "knowledge.cancel"
 							? { intent, gateEpoch: state.knowledgeGateEpoch }
-							: intent.kind === "plan" || intent.kind === "propose"
+							: intent.kind === "plan" || intent.kind === "propose" || intent.kind === "task" || intent.kind === "boundaries"
 								? { intent, alignmentCandidateEpoch: state.alignmentCandidateEpoch ?? 0 }
 								: intent.kind === "linear.ack"
 									? {
@@ -2082,7 +2127,7 @@ export class RunKernel {
 						throw new Error("An identical model request was already consumed; no further advance is permitted.");
 					}
 					if (intent.kind === "task") {
-						state.currentTask = intent.task;
+						this.#changeTask(state, intent.task);
 					} else if (intent.kind === "issue.bind") {
 						if (state.phase !== "alignment" || state.approvedScope) {
 							throw new Error("Issue binding via feat_flow_request is only permitted during alignment before Gate 1 approval.");
@@ -2179,15 +2224,20 @@ export class RunKernel {
 							candidateDigest: kDigest,
 						};
 					} else if (intent.kind === "boundaries") {
-						if (state.phase !== "alignment" || state.approvedScope) throw new Error("Boundaries can only change while the design is unapproved.");
-						if (state.pendingGate) throw new Error(`Cannot change boundaries while gate "${state.pendingGate.kind}" is pending.`);
-						const merged = mergeBoundaryDecisions(state.grilling?.decided ?? [], intent.decided);
-						const decidedSet = new Set(merged.decided.map(d => d.category));
-						state.grilling = {
-							decided: merged.decided,
-							open: intent.open.filter(cat => !decidedSet.has(cat)),
-						};
-						state.plan = null;
+						this.#requireUnapprovedAlignment(state);
+						const merged = mergeBoundaryDecisions(state.grilling?.decided ?? [], intent.decided, intent.open);
+						const grilling = { decided: merged.decided, open: merged.open.map(item => item.category) };
+						const previous = state.grilling;
+						const changed = previous === null
+							|| previous.decided.length !== grilling.decided.length
+							|| previous.open.length !== grilling.open.length
+							|| grilling.decided.some(item => !previous.decided.some(old => old.category === item.category && old.answer === item.answer))
+							|| grilling.open.some(category => !previous.open.includes(category));
+						if (changed) {
+							this.#recordAlignmentBoundaryChanges(state, merged.decided);
+							this.#invalidateUnapprovedCandidate(state);
+						}
+						state.grilling = grilling;
 					} else if (intent.kind === "boundaries.amend") {
 						if (state.phase !== "implementation" || !state.approvedScope || !state.plan) {
 							throw new Error("Mid-implementation boundary updates are only permitted during approved implementation.");
@@ -2344,7 +2394,7 @@ export class RunKernel {
 							}
 						}
 						if (!state.grilling || state.grilling.open.length > 0) {
-							if (intent.profile?.tier === "small") {
+							if (state.grilling === null && intent.profile?.tier === "small") {
 								const proposedDefaults: Record<BoundaryCategory, string> = {
 									goals: `[Small-tier proposed default] ${intent.summary ?? intent.plan.invariant}`,
 									"non-goals": "[Small-tier proposed default] Scoped strictly to declared small fix files.",
@@ -2352,7 +2402,7 @@ export class RunKernel {
 									"error-path": "[Small-tier proposed default] Preserve existing fail-closed guards.",
 									acceptance: `[Small-tier proposed default] ${intent.plan.slices.map(s => s.test).join("; ")}`,
 								};
-								const filled = fillMissingBoundaries(state.grilling?.decided ?? [], proposedDefaults);
+								const filled = fillMissingBoundaries([], proposedDefaults);
 								state.grilling = { decided: filled.decided, open: [] };
 							} else {
 								throw new Error("A plan needs every boundary resolved first.");
@@ -2777,7 +2827,27 @@ export class RunKernel {
 					break;
 				}
 				case "reopenAlignment": {
-					if (state.phase === "alignment") throw new Error("Run is already in alignment phase.");
+					if (state.phase === "alignment") {
+						this.#requireUnapprovedAlignment(state);
+						if (state.readiness !== "ready") throw new Error("Cannot reopen while recovery is blocked.");
+						if (state.operations.some(op => op.status === "dispatched" || op.status === "unknown")) {
+							throw new Error("Cannot reopen alignment while external operations remain unsettled; reconcile first.");
+						}
+						if (state.plan?.slices.some(slice => slice.status === "done")) {
+							throw new Error("Cannot reopen alignment after slices have already been committed.");
+						}
+						if (!state.candidate && state.pendingGate?.kind !== "plan-approval") {
+							throw new Error("No unapproved candidate to reopen; use explicit open boundaries instead.");
+						}
+						const prototype = inspectPrototype({ commonDir: state.commonDir, runId: state.runId });
+						if (state.prototype?.hasProcess || prototype?.hasLiveProcess || prototype?.liveProcessUnknown
+							|| ["unknown", "preparing", "stopping"].includes(state.prototype?.status ?? "")
+							|| ["unknown", "preparing", "stopping"].includes(prototype?.lifecycleState ?? "")) {
+							throw new Error("Stop or reconcile the live or unsettled prototype process before reopening alignment.");
+						}
+						this.#reopenAlignmentBoundaries(state);
+						break;
+					}
 					if (state.phase === "delivered") throw new Error("Delivered runs cannot be reopened; start a new run instead.");
 					if (state.readiness !== "ready") throw new Error(`Cannot reopen while recovery is blocked (${state.waitingReason ?? state.readiness}).`);
 					if (state.operations.some(op => op.status === "dispatched" || op.status === "unknown")) {

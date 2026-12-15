@@ -7,6 +7,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { z } from "zod";
+import { buildGitLocalEnv } from "./github-auth";
 
 const execute = promisify(execFile);
 
@@ -337,7 +338,7 @@ export async function saveProject(
 
 export async function mainCheckoutRoot(cwd: string): Promise<string> {
 	const { stdout } = await execute("git", ["-C", cwd, "worktree", "list", "--porcelain"], {
-		env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+		env: buildGitLocalEnv(),
 	});
 	const firstLine = stdout.split(/\r?\n/).find(line => line.startsWith("worktree "));
 	const root = firstLine ? firstLine.slice("worktree ".length).trim() : cwd;

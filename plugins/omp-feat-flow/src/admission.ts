@@ -11,6 +11,7 @@ import {
 	type NativeToolAttempt,
 } from "./flow-context";
 import type { Admission, RequestIntent } from "./run";
+import { buildGitLocalEnv } from "./github-auth";
 
 const FORBIDDEN_LINEAR_COMMENT_KEYS = new Set([
 	"id",
@@ -1498,7 +1499,7 @@ export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIn
 			throw new Error(`Slice commitSha ${intent.commitSha || "(empty)"} is not a valid commit SHA.`);
 		}
 		const rev = Bun.spawnSync(["git", "-C", currentView.worktree, "rev-parse", "--verify", "--end-of-options", `${trimmed}^{commit}`], {
-			env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+			env: buildGitLocalEnv(),
 		});
 		if (rev.exitCode !== 0) {
 			throw new Error(`Slice commitSha ${trimmed} does not resolve to a commit in ${currentView.worktree}.`);
@@ -1506,13 +1507,13 @@ export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIn
 		targetSha = rev.stdout.toString().trim().toLowerCase();
 	}
 	const descendsBase = (await Bun.spawn(["git", "-C", currentView.worktree, "merge-base", "--is-ancestor", currentView.currentIntegrationSha, targetSha],
-		{ stdout: "ignore", stderr: "ignore" }).exited) === 0;
+		{ stdout: "ignore", stderr: "ignore", env: buildGitLocalEnv() }).exited) === 0;
 	if (!descendsBase || targetSha === currentView.currentIntegrationSha.toLowerCase()) {
 		throw new Error("Slice completion requires a new commit descending from the current integration base.");
 	}
 	const ancestorOfHead = targetSha === head
 		|| (await Bun.spawn(["git", "-C", currentView.worktree, "merge-base", "--is-ancestor", targetSha, head],
-			{ stdout: "ignore", stderr: "ignore" }).exited) === 0;
+			{ stdout: "ignore", stderr: "ignore", env: buildGitLocalEnv() }).exited) === 0;
 	if (!ancestorOfHead) {
 		throw new Error(`Slice commitSha ${targetSha.slice(0, 12)} is not an ancestor of worktree HEAD ${head.slice(0, 12)}.`);
 	}

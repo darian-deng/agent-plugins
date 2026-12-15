@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
 import type { RunView } from "../../src/run";
-import { buildPostDeliveryWakePrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget } from "../../src/steering";
+import { buildParentContextBrief, buildPostDeliveryWakePrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget } from "../../src/steering";
 import { displayWidth } from "../../src/tech-design";
 
 function baseView(overrides: Partial<RunView> = {}): RunView {
@@ -113,6 +113,35 @@ function baseView(overrides: Partial<RunView> = {}): RunView {
 		...overrides,
 	};
 }
+
+test("alignment recovery and stage prompts use the revised requirement, never an implementation slice as the goal", () => {
+	const revised = baseView({
+		phase: "alignment",
+		approvedScope: null,
+		initialTask: "Only implement the old CLI",
+		currentTask: "Explore the whole workbench and UI",
+	});
+	const snapshot = { head: "1".repeat(40), logOneline: [], dirtyFiles: [] };
+	for (const text of [
+		buildRecoveryBrief(revised, snapshot, null),
+		buildParentContextBrief(revised),
+		buildStagePrompt(revised, undefined, null),
+	]) {
+		expect(text).toContain("Explore the whole workbench and UI");
+		expect(text).not.toContain("Only implement the old CLI");
+	}
+	const implementation = baseView({
+		initialTask: "Deliver the approved workbench",
+		currentTask: "s2",
+	});
+	for (const text of [
+		buildRecoveryBrief(implementation, snapshot, null),
+		buildParentContextBrief(implementation),
+	]) {
+		expect(text).toContain("Deliver the approved workbench");
+		expect(text).not.toContain("Requirement: s2");
+	}
+});
 
 test("buildStageWidget renders 2-line above-editor guidance across all stages without duplicate bottom status", () => {
 	const implWidget = buildStageWidget(baseView(), { tokens: 34000, contextWindow: 100000, percent: 34 });

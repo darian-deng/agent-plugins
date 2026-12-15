@@ -23,7 +23,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, open, realpath, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve as resolve2 } from "node:path";
 import { promisify } from "node:util";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 
@@ -4068,323 +4068,9 @@ var coerce = {
 };
 var NEVER = INVALID;
 
-// src/config.ts
-var execute = promisify(execFile);
-var ONBOARDING_STEPS = ["welcome", "models", "linear", "github", "cmux"];
-var roleEffortSchema = external_exports.enum(["off", "minimal", "low", "medium", "high", "xhigh"]);
-var roleModelSpecSchema = external_exports.object({
-  model: external_exports.string().min(1),
-  effort: roleEffortSchema
-}).strict();
-var userConfigSchemaV1 = external_exports.object({
-  schemaVersion: external_exports.literal(1),
-  onboarding: external_exports.object({
-    status: external_exports.enum(["not_started", "in_progress", "completed"]),
-    completedSteps: external_exports.array(external_exports.enum(ONBOARDING_STEPS)).max(8),
-    completedAt: external_exports.string().optional()
-  }).strict(),
-  roles: external_exports.object({
-    author: roleModelSpecSchema.nullable().optional(),
-    scout: roleModelSpecSchema,
-    coldReader: roleModelSpecSchema,
-    reviewer: roleModelSpecSchema
-  }).strict(),
-  integrations: external_exports.object({
-    linear: external_exports.object({
-      enabled: external_exports.boolean(),
-      credentialSource: external_exports.enum(["env", "keychain", "none"]),
-      defaultTeamId: external_exports.string().min(1).optional(),
-      defaultTeamKey: external_exports.string().regex(/^[A-Z][A-Z0-9]+$/).optional()
-    }).strict(),
-    githubCliChecked: external_exports.boolean(),
-    cmuxPreference: external_exports.enum(["auto", "enabled", "disabled"])
-  }).strict(),
-  methods: external_exports.object({
-    allowUserOverrides: external_exports.boolean().default(false)
-  }).strict().optional(),
-  observedEnv: external_exports.object({
-    configuredProviders: external_exports.array(external_exports.string()),
-    ghUser: external_exports.string().optional(),
-    linearViewerId: external_exports.string().optional(),
-    checkedAt: external_exports.string()
-  }).strict().optional()
-}).strict();
-var linearPromptFieldSchema = external_exports.enum(["project", "milestone", "release", "labels", "priority", "cycle"]);
-var projectConfigSchemaV2 = external_exports.object({
-  schemaVersion: external_exports.literal(2).default(2),
-  revision: external_exports.number().int().nonnegative().default(1),
-  git: external_exports.object({
-    prBase: external_exports.string().min(1),
-    remote: external_exports.string().min(1).optional(),
-    startRef: external_exports.string().min(1).optional(),
-    worktreeRoot: external_exports.string().min(1).optional()
-  }).strict(),
-  github: external_exports.object({
-    host: external_exports.string().min(1).optional(),
-    account: external_exports.string().min(1).optional(),
-    repository: external_exports.string().regex(/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/)
-  }).strict().optional(),
-  linear: external_exports.object({
-    mode: external_exports.enum(["required", "optional", "disabled"]).default("required"),
-    teamId: external_exports.string().min(1).optional(),
-    teamKey: external_exports.string().regex(/^[A-Z][A-Z0-9]+$/).optional(),
-    reviewState: external_exports.string().min(1).optional(),
-    promptFields: external_exports.array(linearPromptFieldSchema).optional(),
-    routingMetadata: external_exports.boolean().optional()
-  }).strict().nullable().optional(),
-  knowledge: external_exports.object({
-    entryPaths: external_exports.array(external_exports.string().min(1)).max(64)
-  }).strict().optional(),
-  context: external_exports.object({
-    stageClearPct: external_exports.number().int().min(10).max(50).default(25),
-    betweenSlicePct: external_exports.number().int().min(25).max(70).optional(),
-    wrapUpPct: external_exports.number().int().min(40).max(85).default(55)
-  }).strict().optional()
-}).strict();
-var legacyProjectSnapshotSchemaV1 = external_exports.object({
-  schemaVersion: external_exports.literal(1),
-  revision: external_exports.number().int().positive(),
-  digest: external_exports.string().regex(/^[a-f0-9]{64}$/),
-  defaults: external_exports.object({
-    git: external_exports.object({
-      remote: external_exports.string().min(1),
-      startRef: external_exports.string().min(1),
-      prBase: external_exports.string().min(1),
-      worktreeRoot: external_exports.string().min(1)
-    }),
-    github: external_exports.object({
-      host: external_exports.string().optional(),
-      repository: external_exports.string().regex(/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/)
-    }),
-    linear: external_exports.object({
-      workspaceId: external_exports.string().optional(),
-      teamId: external_exports.string().min(1),
-      statusMapping: external_exports.object({
-        inProgress: external_exports.string().optional(),
-        inReview: external_exports.string().min(1),
-        done: external_exports.string().optional()
-      })
-    }).nullable().optional(),
-    models: external_exports.unknown().optional(),
-    knowledge: external_exports.object({ entryPaths: external_exports.array(external_exports.string().min(1)).max(64) }).optional()
-  })
-});
-function missing(error) {
-  return error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT";
-}
-function canonicalJson(value) {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const keys = Object.keys(value).sort();
-  const entries = keys.filter((key) => value[key] !== void 0).map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`);
-  return `{${entries.join(",")}}`;
-}
-function sha256Hex(content) {
-  return createHash("sha256").update(content).digest("hex");
-}
-async function writeAtomic(path, content) {
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  try {
-    const file = await open(temporary, "wx", 384);
-    try {
-      await file.writeFile(content);
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await rename(temporary, path);
-    const directory = await open(dirname(path), "r");
-    try {
-      await directory.sync();
-    } finally {
-      await directory.close();
-    }
-  } finally {
-    await rm(temporary, { force: true });
-  }
-}
-function userConfigPath(customPath) {
-  if (customPath) return customPath;
-  return process.env.OMP_FEAT_FLOW_USER_CONFIG || join(homedir(), ".omp", "agent", "omp-feat-flow.json");
-}
-function readUserConfigSafe(customPath) {
-  const path = userConfigPath(customPath);
-  let raw;
-  try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
-  } catch (error) {
-    if (missing(error)) return { ok: true, config: null };
-    return { ok: false, path, error: error instanceof Error ? error.message : String(error) };
-  }
-  const parsed = userConfigSchemaV1.safeParse(raw);
-  if (!parsed.success) {
-    return { ok: false, path, error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") };
-  }
-  return { ok: true, config: parsed.data };
-}
-function readUserConfig(customPath) {
-  const result = readUserConfigSafe(customPath);
-  if (!result.ok) throw new Error(`Invalid user config at ${result.path}: ${result.error}`);
-  return result.config;
-}
-async function saveUserConfig(config, customPath) {
-  const parsed = userConfigSchemaV1.parse(config);
-  const path = userConfigPath(customPath);
-  await mkdir(dirname(path), { recursive: true, mode: 448 });
-  await writeAtomic(path, JSON.stringify(parsed, null, 2) + "\n");
-  return parsed;
-}
-async function detectUserDrift(config, probe) {
-  const missingModels = [];
-  const unauthenticatedModels = [];
-  const roleEntries = [
-    ["author", config.roles.author],
-    ["scout", config.roles.scout],
-    ["coldReader", config.roles.coldReader],
-    ["reviewer", config.roles.reviewer]
-  ];
-  for (const [role, spec] of roleEntries) {
-    if (!spec) continue;
-    if (!probe.resolveModel(spec.model)) {
-      missingModels.push(`${role}:${spec.model}`);
-      continue;
-    }
-    if (!await probe.hasProviderKey(spec.model)) {
-      unauthenticatedModels.push(`${role}:${spec.model}`);
-    }
-  }
-  const linearMissing = config.integrations.linear.enabled ? !await probe.hasLinearKey() : false;
-  return {
-    drifted: missingModels.length > 0 || unauthenticatedModels.length > 0 || linearMissing,
-    missingModels,
-    unauthenticatedModels,
-    linearMissing
-  };
-}
-function projectConfigPath(commonDir2) {
-  return join(commonDir2, "omp-feat-flow", "project.json");
-}
-function policyDigestFor(config) {
-  const { revision: _rev, github, ...rest } = config;
-  const sanitizedGithub = github ? (() => {
-    const { account: _account, ...githubRest } = github;
-    return githubRest;
-  })() : void 0;
-  const policy = sanitizedGithub !== void 0 ? { ...rest, github: sanitizedGithub } : rest;
-  return sha256Hex(canonicalJson(policy));
-}
-function readProject(commonDir2) {
-  const path = projectConfigPath(commonDir2);
-  let raw;
-  try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
-  } catch (error) {
-    if (missing(error)) return null;
-    throw error;
-  }
-  if (raw !== null && typeof raw === "object" && "schemaVersion" in raw && raw.schemaVersion === 1) {
-    const legacy = legacyProjectSnapshotSchemaV1.parse(raw);
-    const config = projectConfigSchemaV2.parse({
-      schemaVersion: 2,
-      revision: legacy.revision,
-      git: {
-        prBase: legacy.defaults.git.prBase,
-        remote: legacy.defaults.git.remote,
-        startRef: legacy.defaults.git.startRef,
-        worktreeRoot: legacy.defaults.git.worktreeRoot
-      },
-      github: {
-        ...legacy.defaults.github.host ? { host: legacy.defaults.github.host } : {},
-        repository: legacy.defaults.github.repository
-      },
-      linear: legacy.defaults.linear ? {
-        mode: "required",
-        teamId: legacy.defaults.linear.teamId,
-        reviewState: legacy.defaults.linear.statusMapping.inReview
-      } : null,
-      knowledge: legacy.defaults.knowledge
-    });
-    return { config, revision: legacy.revision, policyDigest: policyDigestFor(config), legacyV1: true };
-  }
-  const parsed = projectConfigSchemaV2.parse(raw);
-  return { config: parsed, revision: parsed.revision, policyDigest: policyDigestFor(parsed), legacyV1: false };
-}
-async function saveProject(commonDir2, config, expectedRevision) {
-  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
-    throw new Error("A valid expected project revision is required.");
-  }
-  const directory = join(await realpath(commonDir2), "omp-feat-flow");
-  await mkdir(directory, { recursive: true, mode: 448 });
-  const path = join(directory, "project.json");
-  return withFileLock(path, async () => {
-    const current = readProject(commonDir2);
-    if ((current?.revision ?? 0) !== expectedRevision) {
-      throw new Error("Project defaults changed while this choice was pending; reload before saving.");
-    }
-    const nextRevision = expectedRevision + 1;
-    const validated = projectConfigSchemaV2.parse({ ...config, schemaVersion: 2, revision: nextRevision });
-    await writeAtomic(path, JSON.stringify(validated, null, 2) + "\n");
-    return { config: validated, revision: nextRevision, policyDigest: policyDigestFor(validated), legacyV1: false };
-  }, { retries: 50, retryDelayMs: 10 });
-}
-async function mainCheckoutRoot(cwd) {
-  const { stdout } = await execute("git", ["-C", cwd, "worktree", "list", "--porcelain"], {
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }
-  });
-  const firstLine = stdout.split(/\r?\n/).find((line) => line.startsWith("worktree "));
-  const root = firstLine ? firstLine.slice("worktree ".length).trim() : cwd;
-  return realpath(root);
-}
-async function resolveWorktreeRoot(cwd, config) {
-  const mainRoot = await mainCheckoutRoot(cwd);
-  const configured = config.git.worktreeRoot ?? `../${basename(mainRoot)}-worktrees`;
-  const resolved = isAbsolute(configured) ? resolve(configured) : resolve(mainRoot, configured);
-  return realpath(resolved).catch(() => resolved);
-}
-function effectiveRemote(config) {
-  return config.git.remote ?? "origin";
-}
-function effectiveStartRef(config) {
-  return config.git.startRef ?? `${effectiveRemote(config)}/${config.git.prBase}`;
-}
-function effectiveRoutingMetadata(config) {
-  return config?.linear?.routingMetadata ?? true;
-}
-async function detectProjectDrift(_cwd, config, probe) {
-  const remote = effectiveRemote(config);
-  const missingPrBase = !await probe.hasRemoteBranch(remote, config.git.prBase);
-  let missingLinearTeam = false;
-  let missingLinearReviewState = false;
-  if (config.linear && config.linear.mode !== "disabled" && config.linear.teamId && config.linear.reviewState) {
-    const check = await probe.verifyLinear(config.linear.teamId, config.linear.reviewState);
-    if (check) {
-      missingLinearTeam = !check.teamExists;
-      missingLinearReviewState = check.teamExists && !check.reviewStateExists;
-    }
-  }
-  return {
-    drifted: missingPrBase || missingLinearTeam || missingLinearReviewState,
-    missingPrBase,
-    missingLinearTeam,
-    missingLinearReviewState
-  };
-}
-
-// src/preparation.ts
-import { lstat as lstat2, readFile } from "node:fs/promises";
-import { dirname as dirname4, join as join5, resolve as resolve6 } from "node:path";
-
-// src/git.ts
-import { execFile as execFile2 } from "node:child_process";
-import { randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync as existsSync2, readFileSync as readFileSync2, realpathSync, writeFileSync } from "node:fs";
-import { lstat, readdir, realpath as realpath2, rm as rm2 } from "node:fs/promises";
-import { join as join2, resolve as resolve3 } from "node:path";
-import { promisify as promisify2 } from "node:util";
-
 // src/github-auth.ts
 import { existsSync } from "node:fs";
-import { resolve as resolve2 } from "node:path";
+import { resolve } from "node:path";
 var REPOSITORY_PATTERN = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
 var HOST_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?::(\d{1,5}))?$/;
 var IPV6_HOST_PATTERN = /^\[([0-9a-fA-F:]+)\](?::(\d{1,5}))?$/;
@@ -4662,10 +4348,31 @@ function buildGhTokenEnv(host, token) {
   }
   return env;
 }
+var GIT_REPOSITORY_ENV_KEYS = {
+  GIT_DIR: true,
+  GIT_COMMON_DIR: true,
+  GIT_WORK_TREE: true,
+  GIT_IMPLICIT_WORK_TREE: true,
+  GIT_INDEX_FILE: true,
+  GIT_OBJECT_DIRECTORY: true,
+  GIT_ALTERNATE_OBJECT_DIRECTORIES: true,
+  GIT_QUARANTINE_PATH: true,
+  GIT_NAMESPACE: true,
+  GIT_PREFIX: true,
+  GIT_CEILING_DIRECTORIES: true,
+  GIT_DISCOVERY_ACROSS_FILESYSTEM: true,
+  GIT_SHALLOW_FILE: true,
+  GIT_REPLACE_REF_BASE: true,
+  GIT_CONFIG: true,
+  GIT_CONFIG_PARAMETERS: true,
+  GIT_CONFIG_COUNT: true
+};
 function buildGitLocalEnv() {
   const env = {};
   for (const [key, val] of Object.entries(process.env)) {
     if (val === void 0) continue;
+    const upper = key.toUpperCase();
+    if (GIT_REPOSITORY_ENV_KEYS[upper] || /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(upper) || upper.startsWith("GIT_PUSH_OPTION_")) continue;
     if (GH_AMBIENT_ENV_KEYS.includes(key)) continue;
     if (key === "SSH_ASKPASS" || key === "SSH_ASKPASS_REQUIRE" || key === "GIT_ASKPASS") continue;
     if (key.startsWith("GIT_TRACE") || key === "GIT_CURL_VERBOSE" || key === "GIT_DEBUG") continue;
@@ -4970,10 +4677,10 @@ async function parseRemoteTargetUrl(rawUrl, cwd) {
     if (parsed.hostname && parsed.hostname.toLowerCase() !== "localhost") {
       throw new Error("Unsupported remote file:// host.");
     }
-    return { kind: "local", path: resolve2(cwd, decodeURIComponent(parsed.pathname)) };
+    return { kind: "local", path: resolve(cwd, decodeURIComponent(parsed.pathname)) };
   }
   if (isExplicitLocalPath(trimmed)) {
-    return { kind: "local", path: resolve2(cwd, trimmed) };
+    return { kind: "local", path: resolve(cwd, trimmed) };
   }
   if (trimmed.includes("://")) {
     let parsed;
@@ -5014,7 +4721,7 @@ async function parseRemoteTargetUrl(rawUrl, cwd) {
     return { kind: "remote", host: canonicalHost, repository, transport: "ssh" };
   }
   if (!trimmed.includes(":") && !trimmed.includes("@")) {
-    const candidate = resolve2(cwd, trimmed);
+    const candidate = resolve(cwd, trimmed);
     if (existsSync(candidate)) {
       return { kind: "local", path: candidate };
     }
@@ -5758,7 +5465,319 @@ async function runGitCommand(cwd, args, options) {
   );
 }
 
+// src/config.ts
+var execute = promisify(execFile);
+var ONBOARDING_STEPS = ["welcome", "models", "linear", "github", "cmux"];
+var roleEffortSchema = external_exports.enum(["off", "minimal", "low", "medium", "high", "xhigh"]);
+var roleModelSpecSchema = external_exports.object({
+  model: external_exports.string().min(1),
+  effort: roleEffortSchema
+}).strict();
+var userConfigSchemaV1 = external_exports.object({
+  schemaVersion: external_exports.literal(1),
+  onboarding: external_exports.object({
+    status: external_exports.enum(["not_started", "in_progress", "completed"]),
+    completedSteps: external_exports.array(external_exports.enum(ONBOARDING_STEPS)).max(8),
+    completedAt: external_exports.string().optional()
+  }).strict(),
+  roles: external_exports.object({
+    author: roleModelSpecSchema.nullable().optional(),
+    scout: roleModelSpecSchema,
+    coldReader: roleModelSpecSchema,
+    reviewer: roleModelSpecSchema
+  }).strict(),
+  integrations: external_exports.object({
+    linear: external_exports.object({
+      enabled: external_exports.boolean(),
+      credentialSource: external_exports.enum(["env", "keychain", "none"]),
+      defaultTeamId: external_exports.string().min(1).optional(),
+      defaultTeamKey: external_exports.string().regex(/^[A-Z][A-Z0-9]+$/).optional()
+    }).strict(),
+    githubCliChecked: external_exports.boolean(),
+    cmuxPreference: external_exports.enum(["auto", "enabled", "disabled"])
+  }).strict(),
+  methods: external_exports.object({
+    allowUserOverrides: external_exports.boolean().default(false)
+  }).strict().optional(),
+  observedEnv: external_exports.object({
+    configuredProviders: external_exports.array(external_exports.string()),
+    ghUser: external_exports.string().optional(),
+    linearViewerId: external_exports.string().optional(),
+    checkedAt: external_exports.string()
+  }).strict().optional()
+}).strict();
+var linearPromptFieldSchema = external_exports.enum(["project", "milestone", "release", "labels", "priority", "cycle"]);
+var projectConfigSchemaV2 = external_exports.object({
+  schemaVersion: external_exports.literal(2).default(2),
+  revision: external_exports.number().int().nonnegative().default(1),
+  git: external_exports.object({
+    prBase: external_exports.string().min(1),
+    remote: external_exports.string().min(1).optional(),
+    startRef: external_exports.string().min(1).optional(),
+    worktreeRoot: external_exports.string().min(1).optional()
+  }).strict(),
+  github: external_exports.object({
+    host: external_exports.string().min(1).optional(),
+    account: external_exports.string().min(1).optional(),
+    repository: external_exports.string().regex(/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/)
+  }).strict().optional(),
+  linear: external_exports.object({
+    mode: external_exports.enum(["required", "optional", "disabled"]).default("required"),
+    teamId: external_exports.string().min(1).optional(),
+    teamKey: external_exports.string().regex(/^[A-Z][A-Z0-9]+$/).optional(),
+    reviewState: external_exports.string().min(1).optional(),
+    promptFields: external_exports.array(linearPromptFieldSchema).optional(),
+    routingMetadata: external_exports.boolean().optional()
+  }).strict().nullable().optional(),
+  knowledge: external_exports.object({
+    entryPaths: external_exports.array(external_exports.string().min(1)).max(64)
+  }).strict().optional(),
+  context: external_exports.object({
+    stageClearPct: external_exports.number().int().min(10).max(50).default(25),
+    betweenSlicePct: external_exports.number().int().min(25).max(70).optional(),
+    wrapUpPct: external_exports.number().int().min(40).max(85).default(55)
+  }).strict().optional()
+}).strict();
+var legacyProjectSnapshotSchemaV1 = external_exports.object({
+  schemaVersion: external_exports.literal(1),
+  revision: external_exports.number().int().positive(),
+  digest: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  defaults: external_exports.object({
+    git: external_exports.object({
+      remote: external_exports.string().min(1),
+      startRef: external_exports.string().min(1),
+      prBase: external_exports.string().min(1),
+      worktreeRoot: external_exports.string().min(1)
+    }),
+    github: external_exports.object({
+      host: external_exports.string().optional(),
+      repository: external_exports.string().regex(/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/)
+    }),
+    linear: external_exports.object({
+      workspaceId: external_exports.string().optional(),
+      teamId: external_exports.string().min(1),
+      statusMapping: external_exports.object({
+        inProgress: external_exports.string().optional(),
+        inReview: external_exports.string().min(1),
+        done: external_exports.string().optional()
+      })
+    }).nullable().optional(),
+    models: external_exports.unknown().optional(),
+    knowledge: external_exports.object({ entryPaths: external_exports.array(external_exports.string().min(1)).max(64) }).optional()
+  })
+});
+function missing(error) {
+  return error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT";
+}
+function canonicalJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  const entries = keys.filter((key) => value[key] !== void 0).map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`);
+  return `{${entries.join(",")}}`;
+}
+function sha256Hex(content) {
+  return createHash("sha256").update(content).digest("hex");
+}
+async function writeAtomic(path, content) {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    const file = await open(temporary, "wx", 384);
+    try {
+      await file.writeFile(content);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await rename(temporary, path);
+    const directory = await open(dirname(path), "r");
+    try {
+      await directory.sync();
+    } finally {
+      await directory.close();
+    }
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+function userConfigPath(customPath) {
+  if (customPath) return customPath;
+  return process.env.OMP_FEAT_FLOW_USER_CONFIG || join(homedir(), ".omp", "agent", "omp-feat-flow.json");
+}
+function readUserConfigSafe(customPath) {
+  const path = userConfigPath(customPath);
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    if (missing(error)) return { ok: true, config: null };
+    return { ok: false, path, error: error instanceof Error ? error.message : String(error) };
+  }
+  const parsed = userConfigSchemaV1.safeParse(raw);
+  if (!parsed.success) {
+    return { ok: false, path, error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") };
+  }
+  return { ok: true, config: parsed.data };
+}
+function readUserConfig(customPath) {
+  const result = readUserConfigSafe(customPath);
+  if (!result.ok) throw new Error(`Invalid user config at ${result.path}: ${result.error}`);
+  return result.config;
+}
+async function saveUserConfig(config, customPath) {
+  const parsed = userConfigSchemaV1.parse(config);
+  const path = userConfigPath(customPath);
+  await mkdir(dirname(path), { recursive: true, mode: 448 });
+  await writeAtomic(path, JSON.stringify(parsed, null, 2) + "\n");
+  return parsed;
+}
+async function detectUserDrift(config, probe) {
+  const missingModels = [];
+  const unauthenticatedModels = [];
+  const roleEntries = [
+    ["author", config.roles.author],
+    ["scout", config.roles.scout],
+    ["coldReader", config.roles.coldReader],
+    ["reviewer", config.roles.reviewer]
+  ];
+  for (const [role, spec] of roleEntries) {
+    if (!spec) continue;
+    if (!probe.resolveModel(spec.model)) {
+      missingModels.push(`${role}:${spec.model}`);
+      continue;
+    }
+    if (!await probe.hasProviderKey(spec.model)) {
+      unauthenticatedModels.push(`${role}:${spec.model}`);
+    }
+  }
+  const linearMissing = config.integrations.linear.enabled ? !await probe.hasLinearKey() : false;
+  return {
+    drifted: missingModels.length > 0 || unauthenticatedModels.length > 0 || linearMissing,
+    missingModels,
+    unauthenticatedModels,
+    linearMissing
+  };
+}
+function projectConfigPath(commonDir2) {
+  return join(commonDir2, "omp-feat-flow", "project.json");
+}
+function policyDigestFor(config) {
+  const { revision: _rev, github, ...rest } = config;
+  const sanitizedGithub = github ? (() => {
+    const { account: _account, ...githubRest } = github;
+    return githubRest;
+  })() : void 0;
+  const policy = sanitizedGithub !== void 0 ? { ...rest, github: sanitizedGithub } : rest;
+  return sha256Hex(canonicalJson(policy));
+}
+function readProject(commonDir2) {
+  const path = projectConfigPath(commonDir2);
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    if (missing(error)) return null;
+    throw error;
+  }
+  if (raw !== null && typeof raw === "object" && "schemaVersion" in raw && raw.schemaVersion === 1) {
+    const legacy = legacyProjectSnapshotSchemaV1.parse(raw);
+    const config = projectConfigSchemaV2.parse({
+      schemaVersion: 2,
+      revision: legacy.revision,
+      git: {
+        prBase: legacy.defaults.git.prBase,
+        remote: legacy.defaults.git.remote,
+        startRef: legacy.defaults.git.startRef,
+        worktreeRoot: legacy.defaults.git.worktreeRoot
+      },
+      github: {
+        ...legacy.defaults.github.host ? { host: legacy.defaults.github.host } : {},
+        repository: legacy.defaults.github.repository
+      },
+      linear: legacy.defaults.linear ? {
+        mode: "required",
+        teamId: legacy.defaults.linear.teamId,
+        reviewState: legacy.defaults.linear.statusMapping.inReview
+      } : null,
+      knowledge: legacy.defaults.knowledge
+    });
+    return { config, revision: legacy.revision, policyDigest: policyDigestFor(config), legacyV1: true };
+  }
+  const parsed = projectConfigSchemaV2.parse(raw);
+  return { config: parsed, revision: parsed.revision, policyDigest: policyDigestFor(parsed), legacyV1: false };
+}
+async function saveProject(commonDir2, config, expectedRevision) {
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+    throw new Error("A valid expected project revision is required.");
+  }
+  const directory = join(await realpath(commonDir2), "omp-feat-flow");
+  await mkdir(directory, { recursive: true, mode: 448 });
+  const path = join(directory, "project.json");
+  return withFileLock(path, async () => {
+    const current = readProject(commonDir2);
+    if ((current?.revision ?? 0) !== expectedRevision) {
+      throw new Error("Project defaults changed while this choice was pending; reload before saving.");
+    }
+    const nextRevision = expectedRevision + 1;
+    const validated = projectConfigSchemaV2.parse({ ...config, schemaVersion: 2, revision: nextRevision });
+    await writeAtomic(path, JSON.stringify(validated, null, 2) + "\n");
+    return { config: validated, revision: nextRevision, policyDigest: policyDigestFor(validated), legacyV1: false };
+  }, { retries: 50, retryDelayMs: 10 });
+}
+async function mainCheckoutRoot(cwd) {
+  const { stdout } = await execute("git", ["-C", cwd, "worktree", "list", "--porcelain"], {
+    env: buildGitLocalEnv()
+  });
+  const firstLine = stdout.split(/\r?\n/).find((line) => line.startsWith("worktree "));
+  const root = firstLine ? firstLine.slice("worktree ".length).trim() : cwd;
+  return realpath(root);
+}
+async function resolveWorktreeRoot(cwd, config) {
+  const mainRoot = await mainCheckoutRoot(cwd);
+  const configured = config.git.worktreeRoot ?? `../${basename(mainRoot)}-worktrees`;
+  const resolved = isAbsolute(configured) ? resolve2(configured) : resolve2(mainRoot, configured);
+  return realpath(resolved).catch(() => resolved);
+}
+function effectiveRemote(config) {
+  return config.git.remote ?? "origin";
+}
+function effectiveStartRef(config) {
+  return config.git.startRef ?? `${effectiveRemote(config)}/${config.git.prBase}`;
+}
+function effectiveRoutingMetadata(config) {
+  return config?.linear?.routingMetadata ?? true;
+}
+async function detectProjectDrift(_cwd, config, probe) {
+  const remote = effectiveRemote(config);
+  const missingPrBase = !await probe.hasRemoteBranch(remote, config.git.prBase);
+  let missingLinearTeam = false;
+  let missingLinearReviewState = false;
+  if (config.linear && config.linear.mode !== "disabled" && config.linear.teamId && config.linear.reviewState) {
+    const check = await probe.verifyLinear(config.linear.teamId, config.linear.reviewState);
+    if (check) {
+      missingLinearTeam = !check.teamExists;
+      missingLinearReviewState = check.teamExists && !check.reviewStateExists;
+    }
+  }
+  return {
+    drifted: missingPrBase || missingLinearTeam || missingLinearReviewState,
+    missingPrBase,
+    missingLinearTeam,
+    missingLinearReviewState
+  };
+}
+
+// src/preparation.ts
+import { lstat as lstat2, readFile } from "node:fs/promises";
+import { dirname as dirname4, join as join5, resolve as resolve6 } from "node:path";
+
 // src/git.ts
+import { execFile as execFile2 } from "node:child_process";
+import { randomUUID as randomUUID2 } from "node:crypto";
+import { existsSync as existsSync2, readFileSync as readFileSync2, realpathSync, writeFileSync } from "node:fs";
+import { lstat, readdir, realpath as realpath2, rm as rm2 } from "node:fs/promises";
+import { join as join2, resolve as resolve3 } from "node:path";
+import { promisify as promisify2 } from "node:util";
 var execute2 = promisify2(execFile2);
 async function git(cwd, args, options) {
   const res = await runGitCommand(cwd, args, {
@@ -5782,7 +5801,7 @@ async function gitNoLock(cwd, args, timeoutMs = 5e3) {
     ...args
   ], {
     cwd,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+    env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" },
     maxBuffer: 16 * 1024 * 1024,
     timeout: timeoutMs
   });
@@ -5807,7 +5826,7 @@ async function probeAncestry(worktree, ancestorSha, descendantRef = "HEAD", time
     ], {
       stdout: "ignore",
       stderr: "ignore",
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" }
+      env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" }
     });
     const code = await Promise.race([
       proc.exited,
@@ -6190,13 +6209,21 @@ function grillFromConversation(answers, facts) {
   }
   return { decided: answers, open: openBoundaries(answers, facts) };
 }
-function mergeBoundaryDecisions(existing, incoming) {
+function mergeBoundaryDecisions(existing, incoming, reopened = []) {
   const validatedIncoming = grillFromConversation([...incoming], []);
+  const open2 = new Set(reopened);
+  for (const category of open2) {
+    if (!BOUNDARY_CATEGORIES.includes(category)) throw new Error(`Unknown boundary category: ${category}`);
+    if (validatedIncoming.decided.some((item) => item.category === category)) {
+      throw new Error(`Boundary ${category} cannot be both decided and open.`);
+    }
+  }
   const byCategory = /* @__PURE__ */ new Map();
   for (const item of existing) {
     if (!BOUNDARY_CATEGORIES.includes(item.category) || !item.answer.trim()) continue;
     byCategory.set(item.category, { category: item.category, answer: item.answer });
   }
+  for (const category of open2) byCategory.delete(category);
   for (const item of validatedIncoming.decided) {
     byCategory.set(item.category, item);
   }
@@ -6576,7 +6603,7 @@ async function gitCmd(cwd, args, timeoutMs = 15e3) {
     ...args
   ], {
     cwd,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+    env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" },
     maxBuffer: 16 * 1024 * 1024,
     timeout: timeoutMs
   });
@@ -8532,7 +8559,21 @@ async function executePrototypeAction(context, rawAction) {
   if (action.action === "status") {
     const summary = inspectPrototype(context);
     return {
-      message: summary ? summary.message : `No prototype has been started for run ${paths.validRunId}.`,
+      message: [
+        summary ? summary.message : `No prototype has been started for run ${paths.validRunId}.`,
+        "Host runtime (in-memory facts only; not a node CLI version probe):",
+        JSON.stringify({
+          execPath: process.execPath,
+          version: process.version,
+          bunVersion: typeof Bun === "undefined" ? null : Bun.version,
+          platform: process.platform,
+          arch: process.arch,
+          ORCA_CLI_COMMAND: process.env.ORCA_CLI_COMMAND ?? null,
+          ORCA_DEV_REPO_ROOT: process.env.ORCA_DEV_REPO_ROOT ?? null,
+          cmuxKeys: Object.keys(process.env).filter((key) => key.startsWith("CMUX_")).sort()
+        }),
+        "No command was executed or confirmed. Use read for existing guides; every prototype run command requires separate confirmation."
+      ].join("\n"),
       hasProcess: summary?.hasLiveProcess ?? false
     };
   }
@@ -8801,8 +8842,9 @@ var grillingSchema = external_exports.object({
   open: external_exports.array(boundaryCategorySchema).max(8)
 }).strict();
 var boundaryRevisionSchema = external_exports.object({
+  origin: external_exports.enum(["alignment", "implementation"]).optional(),
   revision: external_exports.number().int().positive(),
-  candidateRevision: external_exports.number().int().positive(),
+  candidateRevision: external_exports.number().int().nonnegative(),
   changes: external_exports.array(external_exports.object({
     category: boundaryCategorySchema,
     before: external_exports.string(),
@@ -8810,7 +8852,9 @@ var boundaryRevisionSchema = external_exports.object({
   }).strict()),
   scopeBefore: external_exports.string(),
   scopeAfter: external_exports.string()
-}).strict();
+}).strict().refine((value) => value.origin === "alignment" || value.candidateRevision > 0, {
+  message: "Implementation boundary revisions require a positive candidate revision."
+});
 var proofSchema = external_exports.object({
   kind: external_exports.enum(["check", "review"]),
   name: external_exports.string().min(1).max(200),
@@ -10115,6 +10159,43 @@ var RunKernel = class _RunKernel {
     if (state.gateToken?.kind === "plan-approval") state.gateToken = null;
     state.alignmentCandidateEpoch = (state.alignmentCandidateEpoch ?? 0) + 1;
   }
+  #requireUnapprovedAlignment(state) {
+    if (state.phase !== "alignment" || state.approvedScope) {
+      throw new Error("Requirement changes are only permitted during unapproved alignment.");
+    }
+    if (state.pendingGate && state.pendingGate.kind !== "plan-approval") {
+      throw new Error(`Cannot change requirements while gate "${state.pendingGate.kind}" is pending.`);
+    }
+  }
+  #recordAlignmentBoundaryChanges(state, decided) {
+    const next = new Map(decided.map((item) => [item.category, item.answer]));
+    const changes = (state.grilling?.decided ?? []).flatMap((item) => {
+      const after = next.get(item.category) ?? "";
+      return after === item.answer ? [] : [{ category: item.category, before: item.answer, after }];
+    });
+    if (changes.length === 0) return;
+    const scope = state.candidate?.scope ?? "";
+    state.boundaryRevisions = [...state.boundaryRevisions, {
+      origin: "alignment",
+      revision: state.revision + 1,
+      candidateRevision: state.candidateRevision,
+      changes,
+      scopeBefore: scope,
+      scopeAfter: scope
+    }].slice(-32);
+  }
+  #reopenAlignmentBoundaries(state) {
+    this.#recordAlignmentBoundaryChanges(state, []);
+    this.#invalidateUnapprovedCandidate(state);
+    state.grilling = { decided: [], open: [...BOUNDARY_CATEGORIES] };
+  }
+  #changeTask(state, task) {
+    this.#requireUnapprovedAlignment(state);
+    if (state.readiness !== "ready") throw new Error("Recovery is blocked; cannot change the requirement.");
+    if (state.currentTask === task) throw new Error("An identical model request was already consumed; no further advance is permitted.");
+    this.#reopenAlignmentBoundaries(state);
+    state.currentTask = task;
+  }
   async #verifyPrototypeCertificate(state, ref) {
     const granted = (state.prototypeCertificates ?? []).some(
       (c) => c.snapshotDigest === ref.digest && c.selectionDigest === ref.selectionDigest && c.selectedId === ref.selectedId
@@ -10232,7 +10313,7 @@ var RunKernel = class _RunKernel {
       }
       switch (request.kind) {
         case "task":
-          state.currentTask = request.task;
+          this.#changeTask(state, request.task);
           break;
         case "propose": {
           let corruptApproved = false;
@@ -10253,7 +10334,7 @@ var RunKernel = class _RunKernel {
           if (state.readiness !== "ready") throw new Error("Recovery is blocked; a model request cannot bypass it.");
           if (request.expectedRevision !== state.revision) throw new Error("This model request observed a stale revision; inspect the run and submit it again.");
           const intent = request.intent;
-          const digestPayload = intent.kind === "ready_for_delivery" || intent.kind === "delivery.cancel" ? { intent, gateEpoch: state.deliveryGateEpoch } : intent.kind === "knowledge" || intent.kind === "knowledge.cancel" ? { intent, gateEpoch: state.knowledgeGateEpoch } : intent.kind === "plan" || intent.kind === "propose" ? { intent, alignmentCandidateEpoch: state.alignmentCandidateEpoch ?? 0 } : intent.kind === "linear.ack" ? {
+          const digestPayload = intent.kind === "ready_for_delivery" || intent.kind === "delivery.cancel" ? { intent, gateEpoch: state.deliveryGateEpoch } : intent.kind === "knowledge" || intent.kind === "knowledge.cancel" ? { intent, gateEpoch: state.knowledgeGateEpoch } : intent.kind === "plan" || intent.kind === "propose" || intent.kind === "task" || intent.kind === "boundaries" ? { intent, alignmentCandidateEpoch: state.alignmentCandidateEpoch ?? 0 } : intent.kind === "linear.ack" ? {
             intent,
             targetHead: state.deliveryReceipt?.targetHead ?? null,
             linearState: state.deliveryReceipt?.steps.linearState ?? null,
@@ -10265,7 +10346,7 @@ var RunKernel = class _RunKernel {
             throw new Error("An identical model request was already consumed; no further advance is permitted.");
           }
           if (intent.kind === "task") {
-            state.currentTask = intent.task;
+            this.#changeTask(state, intent.task);
           } else if (intent.kind === "issue.bind") {
             if (state.phase !== "alignment" || state.approvedScope) {
               throw new Error("Issue binding via feat_flow_request is only permitted during alignment before Gate 1 approval.");
@@ -10353,15 +10434,16 @@ var RunKernel = class _RunKernel {
               candidateDigest: kDigest
             };
           } else if (intent.kind === "boundaries") {
-            if (state.phase !== "alignment" || state.approvedScope) throw new Error("Boundaries can only change while the design is unapproved.");
-            if (state.pendingGate) throw new Error(`Cannot change boundaries while gate "${state.pendingGate.kind}" is pending.`);
-            const merged = mergeBoundaryDecisions(state.grilling?.decided ?? [], intent.decided);
-            const decidedSet = new Set(merged.decided.map((d) => d.category));
-            state.grilling = {
-              decided: merged.decided,
-              open: intent.open.filter((cat) => !decidedSet.has(cat))
-            };
-            state.plan = null;
+            this.#requireUnapprovedAlignment(state);
+            const merged = mergeBoundaryDecisions(state.grilling?.decided ?? [], intent.decided, intent.open);
+            const grilling = { decided: merged.decided, open: merged.open.map((item) => item.category) };
+            const previous = state.grilling;
+            const changed = previous === null || previous.decided.length !== grilling.decided.length || previous.open.length !== grilling.open.length || grilling.decided.some((item) => !previous.decided.some((old) => old.category === item.category && old.answer === item.answer)) || grilling.open.some((category) => !previous.open.includes(category));
+            if (changed) {
+              this.#recordAlignmentBoundaryChanges(state, merged.decided);
+              this.#invalidateUnapprovedCandidate(state);
+            }
+            state.grilling = grilling;
           } else if (intent.kind === "boundaries.amend") {
             if (state.phase !== "implementation" || !state.approvedScope || !state.plan) {
               throw new Error("Mid-implementation boundary updates are only permitted during approved implementation.");
@@ -10505,7 +10587,7 @@ var RunKernel = class _RunKernel {
               }
             }
             if (!state.grilling || state.grilling.open.length > 0) {
-              if (intent.profile?.tier === "small") {
+              if (state.grilling === null && intent.profile?.tier === "small") {
                 const proposedDefaults = {
                   goals: `[Small-tier proposed default] ${intent.summary ?? intent.plan.invariant}`,
                   "non-goals": "[Small-tier proposed default] Scoped strictly to declared small fix files.",
@@ -10513,7 +10595,7 @@ var RunKernel = class _RunKernel {
                   "error-path": "[Small-tier proposed default] Preserve existing fail-closed guards.",
                   acceptance: `[Small-tier proposed default] ${intent.plan.slices.map((s) => s.test).join("; ")}`
                 };
-                const filled = fillMissingBoundaries(state.grilling?.decided ?? [], proposedDefaults);
+                const filled = fillMissingBoundaries([], proposedDefaults);
                 state.grilling = { decided: filled.decided, open: [] };
               } else {
                 throw new Error("A plan needs every boundary resolved first.");
@@ -10929,7 +11011,25 @@ var RunKernel = class _RunKernel {
           break;
         }
         case "reopenAlignment": {
-          if (state.phase === "alignment") throw new Error("Run is already in alignment phase.");
+          if (state.phase === "alignment") {
+            this.#requireUnapprovedAlignment(state);
+            if (state.readiness !== "ready") throw new Error("Cannot reopen while recovery is blocked.");
+            if (state.operations.some((op) => op.status === "dispatched" || op.status === "unknown")) {
+              throw new Error("Cannot reopen alignment while external operations remain unsettled; reconcile first.");
+            }
+            if (state.plan?.slices.some((slice) => slice.status === "done")) {
+              throw new Error("Cannot reopen alignment after slices have already been committed.");
+            }
+            if (!state.candidate && state.pendingGate?.kind !== "plan-approval") {
+              throw new Error("No unapproved candidate to reopen; use explicit open boundaries instead.");
+            }
+            const prototype = inspectPrototype({ commonDir: state.commonDir, runId: state.runId });
+            if (state.prototype?.hasProcess || prototype?.hasLiveProcess || prototype?.liveProcessUnknown || ["unknown", "preparing", "stopping"].includes(state.prototype?.status ?? "") || ["unknown", "preparing", "stopping"].includes(prototype?.lifecycleState ?? "")) {
+              throw new Error("Stop or reconcile the live or unsettled prototype process before reopening alignment.");
+            }
+            this.#reopenAlignmentBoundaries(state);
+            break;
+          }
           if (state.phase === "delivered") throw new Error("Delivered runs cannot be reopened; start a new run instead.");
           if (state.readiness !== "ready") throw new Error(`Cannot reopen while recovery is blocked (${state.waitingReason ?? state.readiness}).`);
           if (state.operations.some((op) => op.status === "dispatched" || op.status === "unknown")) {
@@ -12307,7 +12407,8 @@ function workspaceHostKind(preference = "auto") {
   return isCmuxEnabled(preference) ? "cmux" : "none";
 }
 var defaultRun = async (command, args) => {
-  const env = workspaceHostKind() === "orca" ? Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("CMUX_"))) : process.env;
+  const baseEnv = command === "git" ? buildGitLocalEnv() : process.env;
+  const env = workspaceHostKind() === "orca" ? Object.fromEntries(Object.entries(baseEnv).filter(([key]) => !key.startsWith("CMUX_"))) : baseEnv;
   const child = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe", env });
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -13303,7 +13404,7 @@ function createFlowRuntime(host) {
     },
     gitHead: (worktree) => {
       const result = Bun.spawnSync(["git", "-C", worktree, "--no-optional-locks", "-c", "core.fsmonitor=false", "rev-parse", "HEAD"], {
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" }
+        env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" }
       });
       if (result.exitCode !== 0) throw new Error(`cannot read HEAD in ${worktree}: ${result.stderr.toString().slice(-300)}`);
       return result.stdout.toString().trim();
@@ -15268,7 +15369,7 @@ async function verifySliceDone(rt, intent) {
       throw new Error(`Slice commitSha ${intent.commitSha || "(empty)"} is not a valid commit SHA.`);
     }
     const rev = Bun.spawnSync(["git", "-C", currentView.worktree, "rev-parse", "--verify", "--end-of-options", `${trimmed}^{commit}`], {
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }
+      env: buildGitLocalEnv()
     });
     if (rev.exitCode !== 0) {
       throw new Error(`Slice commitSha ${trimmed} does not resolve to a commit in ${currentView.worktree}.`);
@@ -15277,14 +15378,14 @@ async function verifySliceDone(rt, intent) {
   }
   const descendsBase = await Bun.spawn(
     ["git", "-C", currentView.worktree, "merge-base", "--is-ancestor", currentView.currentIntegrationSha, targetSha],
-    { stdout: "ignore", stderr: "ignore" }
+    { stdout: "ignore", stderr: "ignore", env: buildGitLocalEnv() }
   ).exited === 0;
   if (!descendsBase || targetSha === currentView.currentIntegrationSha.toLowerCase()) {
     throw new Error("Slice completion requires a new commit descending from the current integration base.");
   }
   const ancestorOfHead = targetSha === head || await Bun.spawn(
     ["git", "-C", currentView.worktree, "merge-base", "--is-ancestor", targetSha, head],
-    { stdout: "ignore", stderr: "ignore" }
+    { stdout: "ignore", stderr: "ignore", env: buildGitLocalEnv() }
   ).exited === 0;
   if (!ancestorOfHead) {
     throw new Error(`Slice commitSha ${targetSha.slice(0, 12)} is not an ancestor of worktree HEAD ${head.slice(0, 12)}.`);
@@ -17077,9 +17178,9 @@ function githubClient(repository, host, identity) {
 // src/delivery-saga.ts
 function buildSpecContextForReview(view) {
   const lines2 = [];
-  const revisions = view.boundaryRevisions ?? [];
+  const revisions = (view.boundaryRevisions ?? []).filter((revision) => revision.origin !== "alignment");
   const hasBoundaryRevision = revisions.length > 0;
-  if (view.initialTask) lines2.push(`Initial requirement: ${view.initialTask.slice(0, 400)}`);
+  if (view.initialTask) lines2.push(`Historical initial requirement (approved scope below is authoritative): ${view.initialTask.slice(0, 400)}`);
   if (view.approvedScope?.scope) {
     lines2.push(
       hasBoundaryRevision ? `Current Approved Scope (human-amended mid-implementation; Gate 1 original: ${revisions[0].scopeBefore}): ${view.approvedScope.scope}` : `Gate 1 Approved Scope (immutable): ${view.approvedScope.scope}`
@@ -18614,6 +18715,8 @@ Return ONLY strict JSON: {"needsUpdate":false,"targets":[],"reason":"..."} or {"
       throw new FeatFlowRecoveryError("auto-deliver-reopened", driftReason, null, afterDrift.deliveryGateEpoch);
     }
   }
+  const approvedDoc = postReview.approvedScope ? parseSealedAlignmentDoc(readFileSync7(postReview.approvedScope.contentPath, "utf8")) : null;
+  const title = approvedDoc?.tldr || postReview.initialTask || `${postReview.branch} (${postReview.runId})`;
   if (postReview.phase === "implementation") {
     await rt.live.kernel.apply({ kind: "beginDelivery" }, rt.live.binding);
     rt.host.notify(`independent review accepted; ${rt.live.runId} entered delivery.`);
@@ -18681,7 +18784,7 @@ Return ONLY strict JSON: {"needsUpdate":false,"targets":[],"reason":"..."} or {"
       ...skipLinearBackwrite ? { skipLinearReason: hasLinearMcp ? "mcp" : "optional-no-credentials" } : {},
       expectedRemoteTip: initialReceipt.expectedRemoteTip,
       reviewState: proj?.linear?.reviewState?.trim() ?? "",
-      title: delivering.initialTask?.replace(/\s+/g, " ").slice(0, 90) || `${delivering.branch} (${delivering.runId})`,
+      title: title.replace(/\s+/g, " ").slice(0, 90),
       proofs: delivering.proofs,
       current: {
         worktree: delivering.worktree,
@@ -19769,8 +19872,22 @@ async function executeStart(rt, arguments_) {
     if (!rt.live) await rt.ensureLoaded();
     if (!rt.live) throw new Error(`No run is available to reopen: ${rt.unavailable ?? "run-loading"}.`);
     const view = rt.live.kernel.inspect();
-    if (view.phase === "alignment") throw new Error("Run is already in alignment phase.");
     if (view.phase === "delivered") throw new Error("Delivered runs cannot be reopened; start a new run instead.");
+    if (rt.gateInFlight || rt.prototypeInFlight) {
+      throw new Error("A gate or prototype action is in flight; finish or cancel it before reopening alignment.");
+    }
+    if (view.phase === "alignment") {
+      if (view.pendingGate && view.pendingGate.kind !== "plan-approval") {
+        throw new Error(`Cannot reopen while gate "${view.pendingGate.kind}" is pending.`);
+      }
+      if (!view.candidate && view.pendingGate?.kind !== "plan-approval") {
+        throw new Error("No pending alignment candidate to withdraw; submit boundaries with explicit open categories to reconsider answers.");
+      }
+      const prototype = inspectPrototype(view);
+      if (view.prototype?.hasProcess || view.prototype && ["preparing", "stopping", "unknown"].includes(view.prototype.status) || prototype?.hasLiveProcess || prototype?.liveProcessUnknown || prototype && ["preparing", "stopping", "unknown"].includes(prototype.lifecycleState)) {
+        throw new Error("Stop or reconcile the prototype process before reopening alignment.");
+      }
+    }
     if (view.readiness !== "ready") throw new Error(`Cannot reopen while recovery is blocked (${view.waitingReason ?? view.readiness}).`);
     if (view.operations.some((op) => op.status === "dispatched" || op.status === "unknown")) {
       throw new Error("Cannot reopen while external operations remain unsettled; run /feat-flow-sync or /feat-flow-approve first.");
@@ -20499,6 +20616,9 @@ function readAlignmentSummaryForBrief(view) {
     return [];
   }
 }
+function requirementGoal(view) {
+  return view.phase === "alignment" && !view.approvedScope ? view.currentTask ?? view.initialTask : view.initialTask;
+}
 function buildRecoveryBrief(view, gitSnap, packDir, options) {
   let liveProto = null;
   try {
@@ -20520,7 +20640,7 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
     `Phase: ${view.phase} | Readiness: ${view.readiness}${view.waitingReason ? ` (${view.waitingReason})` : ""}`,
     `Issue: ${view.issue ?? "unbound"} | Branch: ${view.branch} -> ${view.git.prBase} | HEAD: ${gitSnap.head.slice(0, 12)}`,
     `GitHub Identity: ${view.githubIdentity ? `${view.githubIdentity.login}@${view.githubIdentity.host}` : view.project?.config.github?.repository ? "UNBOUND (UNKNOWN \u2014 owner /feat-flow-start required before GitHub remote ops)" : "none"}`,
-    ...view.initialTask ? [`Initial Requirement: ${view.initialTask}`] : [],
+    ...requirementGoal(view) ? [`Requirement: ${requirementGoal(view)}`] : [],
     `Approved Scope: ${view.approvedScope?.scope ?? "(not yet approved)"}`,
     ...view.pendingGate?.kind === "checkpoint-review" && view.midCheckpointAfterSliceId ? [`Mid-Checkpoint: after ${view.midCheckpointAfterSliceId} (pending)`] : [],
     "",
@@ -20584,7 +20704,7 @@ function buildParentContextBrief(view) {
     `=== feat-flow Parent Feature Context (${view.runId} r${view.revision}) ===`,
     "Context Mode: Independent worktree referencing parent feat-flow run (NO feat-flow workflow locks active here).",
     `Parent Issue: ${view.issue ?? "unbound"} | Parent Branch: ${view.branch} -> ${view.git.prBase}`,
-    ...view.initialTask ? [`Parent Requirement: ${view.initialTask}`] : [],
+    ...requirementGoal(view) ? [`Parent Requirement: ${requirementGoal(view)}`] : [],
     `Approved Scope: ${view.approvedScope?.scope ?? "(not yet approved)"}`,
     "",
     "Parent Decided Boundaries:",
@@ -20819,7 +20939,7 @@ function buildStagePrompt(view, usage, packDir, options) {
         `[feat-flow \xB7 Plan Gate Pending \xB7 ${view.runId}]`,
         "Plan candidate is submitted and awaiting human review. Repo code writes stay CLOSED, while read-only tools, allowed review/vision subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`), and `write` to `local://<name>.md` scratch docs remain OPEN.",
         `Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, share the HTML alignment doc path if present, then clearly tell the user: ask/discuss any impacts or changes directly in chat, or type \`/feat-flow-approve\` to enter the implementation stage.${missingLinearNote}`,
-        `If the user asks to revise or translate the design/HTML or requests deeper exploration, keep researching directly and re-submit ${STEERING_INTENT_HINTS.alignFastOrFull} with updated plan + signals + alignmentDoc (do NOT re-submit boundaries or edit .html via write/eval).`,
+        `If the user changes the requirement, record it using feat_flow_request({ task }); this withdraws the old candidate and reopens boundaries. To revise decided boundaries, submit boundaries with changed answers or explicit open categories; this also withdraws the old candidate. For presentation-only changes, re-submit ${STEERING_INTENT_HINTS.alignFastOrFull} with updated plan + signals + alignmentDoc. Never edit the generated .html directly.`,
         jit,
         ...view.techDesignHtmlPath ? [`HTML alignment doc generated at: ${view.techDesignHtmlPath}`] : []
       ].join("\n");
@@ -20837,11 +20957,13 @@ function buildStagePrompt(view, usage, packDir, options) {
     const protoNote = view.prototype ? `Prototype state: ${view.prototype.status}${view.prototype.hasProcess ? " (process active)" : ""}${view.prototype.selectedId ? ` | selectedId=${view.prototype.selectedId}` : ""}${view.prototype.snapshotDigest ? ` | digest=${view.prototype.snapshotDigest.slice(0, 12)}` : ""}.` : null;
     return [
       `[feat-flow \xB7 Align Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
-      ...view.initialTask ? [`Requirement goal: ${view.initialTask}`] : [],
+      ...requirementGoal(view) ? [`Requirement goal: ${requirementGoal(view)}`] : [],
       issueHint,
       ...protoNote ? [protoNote] : [],
       "Repo writes and `bash`/`eval` are CLOSED in alignment. Read-only tools (`read`/`grep`/`glob`/read-only MCP), read-only/review/vision subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`) + `wait`, and `write` to `local://<name>.md` standalone scratch docs are OPEN.",
       `For real pre-Gate 1 UI/interaction exploration when needed, use host-controlled ${STEERING_INTENT_HINTS.prototype} (actions: \`start\`/\`write\`/\`run\`/\`stop\`/\`complete\`/\`discard\`/\`status\`); record the completed prototype reference in \`alignmentDoc.productDesign.prototype\` (active/unknown prototypes block Gate 1 approval).`,
+      "Read existing skill guides with read and use prototype status for host-runtime facts before requesting executable probes. Status does not inspect an external Node CLI. Every arbitrary prototype run command still needs native confirmation because a worktree is not an OS sandbox; do not describe it as another plan approval or claim blanket execution permission.",
+      "Explicit open boundary categories withdraw old answers; do not re-ask settled preferences. /feat-flow-start reopen withdraws a pending candidate; without one, submit explicit open boundaries instead.",
       `Method reference (read on demand, private pack): ${alignMethodRefs.join(", ")}.`,
       "Design for simplicity & reuse: search existing repo helpers/modules before proposing new files or abstractions; apply the deletion test (reject single-caller pass-through wrappers, speculative options, and duplicate conventions).",
       `Open boundaries (${open2.length}): ${open2.join(", ") || "none"}.`,
@@ -22385,6 +22507,10 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
           outcome = { view: existingView };
         }
       }
+      if (intent.kind === "task" || intent.kind === "boundaries") {
+        rt.backgroundColdRead = null;
+        rt.needsRecoveryBrief = true;
+      }
       if ((intent.kind === "plan" || intent.kind === "plan.amend" || intent.kind === "boundaries.amend") && outcome.view.candidate) {
         const v = outcome.view;
         const isAmend = intent.kind === "plan.amend" || intent.kind === "boundaries.amend";
@@ -22582,7 +22708,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "31e742d689d6dc0d3fa810fb6974145cfd553b09986e0feaebd4485cc6d0588a";
+var BUILD_ID = "96a63d1589eb2c47f123b99f89b083beeff917fd30e70fc78fe32838beec5c1a";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -23601,7 +23727,7 @@ function featFlow(pi) {
       knowledgeReason: pi.zod.string().min(1).optional(),
       knowledgeProposed: pi.zod.string().optional(),
       prototype: pi.zod.object({
-        action: pi.zod.enum(["start", "write", "run", "stop", "complete", "discard", "status"]).describe("Action: start(question,variants) | write(files) | run(argv,preview?,port?) | stop | complete(notes,componentRefs,states,assumptions) | discard | status"),
+        action: pi.zod.enum(["start", "write", "run", "stop", "complete", "discard", "status"]).describe("Action: start(question,variants) | write(files) | run(argv,preview?,port?) | stop | complete(notes,componentRefs,states,assumptions) | discard | status. Prefer status for host runtime facts (not node CLI version) and read for existing guides; status executes nothing. Every run command still requires native confirmation."),
         question: pi.zod.string().min(1).max(2e3).optional().describe("Required for start (1..2000 chars): product/design question the prototype evaluates."),
         variants: pi.zod.array(pi.zod.object({
           id: pi.zod.string().min(1).max(64),
@@ -23707,9 +23833,11 @@ function featFlow(pi) {
       };
       const resolveBoundaries = async () => {
         const existing = controller().context().view?.grilling?.decided ?? [];
-        return mergeBoundaryDecisions(existing, await resolveIncomingBoundaries());
+        return mergeBoundaryDecisions(existing, await resolveIncomingBoundaries(), params.boundaries?.open ?? []);
       };
-      const currentPhase = controller().context().phase;
+      const beforeRequest = controller().context();
+      const currentPhase = beforeRequest.phase;
+      const alignmentEpochBefore = beforeRequest.view?.alignmentCandidateEpoch ?? 0;
       const inImplementation = currentPhase === "implementation";
       const parsedPlanObj = hasPlan ? params.plan ?? parseJson(await readFile4(params.planPath, "utf8"), "planPath") : void 0;
       if (hasPlan && !params.signals && params.plan) {
@@ -23839,10 +23967,14 @@ function featFlow(pi) {
       const receipt = recoveryReceipt(controller().context());
       const advisorySuffix = outcome.advisory ? `
 ADVISORY: ${outcome.advisory}` : "";
+      const alignmentChanged = currentPhase === "alignment" && (intent.kind === "task" || hasBoundaries) && (view.alignmentCandidateEpoch ?? 0) !== alignmentEpochBefore;
+      const pendingPlan = view.phase === "alignment" && view.pendingGate?.kind === "plan-approval";
+      const changeSuffix = alignmentChanged ? pendingPlan ? "\n\u8FB9\u754C\u5DF2\u66F4\u65B0\uFF1B\u65E7\u7684\u672A\u6279\u51C6\u5019\u9009\uFF08\u5982\u6709\uFF09\u5DF2\u5931\u6548\uFF1B\u672C\u6B21\u65B9\u6848\u5DF2\u91CD\u65B0\u5BF9\u9F50\u5E76\u63D0\u4EA4\u3002" : "\n\u9700\u6C42\u6216\u8FB9\u754C\u5DF2\u66F4\u65B0\uFF1B\u65E7\u7684\u672A\u6279\u51C6\u5019\u9009\uFF08\u5982\u6709\uFF09\u5DF2\u5931\u6548\uFF0C\u9700\u8981\u91CD\u65B0\u5BF9\u9F50\u5E76\u63D0\u4EA4\u65B9\u6848\uFF0C\u5F53\u524D\u4ECD\u672A\u6279\u51C6\u3002" : "";
+      const approvalSuffix = pendingPlan ? "\n\u65B9\u6848\u5C1A\u672A\u6279\u51C6\u3002\u8BF7\u5148\u67E5\u770B\u4E0A\u8FF0 HTML\uFF0C\u518D\u8F93\u5165 /feat-flow-approve \u6279\u51C6\uFF1B\u5982\u9700\u4FEE\u6539\uFF0C\u53EF\u7EE7\u7EED\u8BA8\u8BBA\u540E\u91CD\u65B0\u63D0\u4EA4\u65B9\u6848\u3002" : "";
       return {
         content: [{
           type: "text",
-          text: `accepted: ${receipt}${view.techDesignHtmlPath ? `; html: ${view.techDesignHtmlPath}` : ""}${advisorySuffix}`
+          text: `accepted: ${receipt}${view.techDesignHtmlPath ? `; html: ${view.techDesignHtmlPath}` : ""}${changeSuffix}${approvalSuffix}${advisorySuffix}`
         }],
         details: {
           runId: view.runId,

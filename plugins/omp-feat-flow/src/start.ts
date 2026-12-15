@@ -18,6 +18,7 @@ import { linearClient, resolveLinearKey } from "./linear";
 import { verifyBundledMethods } from "./methods";
 import { ensureProjectOnboarding, ensureUserOnboarding } from "./onboarding";
 import { requirePreparedProject } from "./preparation";
+import { inspectPrototype } from "./prototype";
 import { assertOrcaOwnerAvailable, attachOrcaWorkspace, ensureOrcaWorkspace } from "./workspace-orca";
 import { locateRun, openRun, provisionRun, readRunState, recordProvisionedWorkspace, type HostBinding } from "./run";
 import {
@@ -260,8 +261,25 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		if (!rt.live) await rt.ensureLoaded();
 		if (!rt.live) throw new Error(`No run is available to reopen: ${rt.unavailable ?? "run-loading"}.`);
 		const view = rt.live.kernel.inspect();
-		if (view.phase === "alignment") throw new Error("Run is already in alignment phase.");
 		if (view.phase === "delivered") throw new Error("Delivered runs cannot be reopened; start a new run instead.");
+		if (rt.gateInFlight || rt.prototypeInFlight) {
+			throw new Error("A gate or prototype action is in flight; finish or cancel it before reopening alignment.");
+		}
+		if (view.phase === "alignment") {
+			if (view.pendingGate && view.pendingGate.kind !== "plan-approval") {
+				throw new Error(`Cannot reopen while gate "${view.pendingGate.kind}" is pending.`);
+			}
+			if (!view.candidate && view.pendingGate?.kind !== "plan-approval") {
+				throw new Error("No pending alignment candidate to withdraw; submit boundaries with explicit open categories to reconsider answers.");
+			}
+			const prototype = inspectPrototype(view);
+			if (view.prototype?.hasProcess
+				|| (view.prototype && ["preparing", "stopping", "unknown"].includes(view.prototype.status))
+				|| prototype?.hasLiveProcess || prototype?.liveProcessUnknown
+				|| (prototype && ["preparing", "stopping", "unknown"].includes(prototype.lifecycleState))) {
+				throw new Error("Stop or reconcile the prototype process before reopening alignment.");
+			}
+		}
 		if (view.readiness !== "ready") throw new Error(`Cannot reopen while recovery is blocked (${view.waitingReason ?? view.readiness}).`);
 		if (view.operations.some(op => op.status === "dispatched" || op.status === "unknown")) {
 			throw new Error("Cannot reopen while external operations remain unsettled; run /feat-flow-sync or /feat-flow-approve first.");

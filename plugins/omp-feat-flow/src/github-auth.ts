@@ -343,10 +343,20 @@ function buildGhTokenEnv(host: string, token: string): Record<string, string> {
 	return env;
 }
 
-function buildGitLocalEnv(): Record<string, string> {
+const GIT_REPOSITORY_ENV_KEYS: Record<string, true> = {
+	GIT_DIR: true, GIT_COMMON_DIR: true, GIT_WORK_TREE: true, GIT_IMPLICIT_WORK_TREE: true,
+	GIT_INDEX_FILE: true, GIT_OBJECT_DIRECTORY: true, GIT_ALTERNATE_OBJECT_DIRECTORIES: true,
+	GIT_QUARANTINE_PATH: true, GIT_NAMESPACE: true, GIT_PREFIX: true, GIT_CEILING_DIRECTORIES: true,
+	GIT_DISCOVERY_ACROSS_FILESYSTEM: true, GIT_SHALLOW_FILE: true, GIT_REPLACE_REF_BASE: true,
+	GIT_CONFIG: true, GIT_CONFIG_PARAMETERS: true, GIT_CONFIG_COUNT: true,
+};
+
+export function buildGitLocalEnv(): Record<string, string> {
 	const env: Record<string, string> = {};
 	for (const [key, val] of Object.entries(process.env)) {
 		if (val === undefined) continue;
+		const upper = key.toUpperCase();
+		if (GIT_REPOSITORY_ENV_KEYS[upper] || /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(upper) || upper.startsWith("GIT_PUSH_OPTION_")) continue;
 		if ((GH_AMBIENT_ENV_KEYS as readonly string[]).includes(key)) continue;
 		if (key === "SSH_ASKPASS" || key === "SSH_ASKPASS_REQUIRE" || key === "GIT_ASKPASS") continue;
 		if (key.startsWith("GIT_TRACE") || key === "GIT_CURL_VERBOSE" || key === "GIT_DEBUG") continue;

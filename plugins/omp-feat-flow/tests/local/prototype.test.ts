@@ -94,6 +94,70 @@ test("prototypeActionSchema validates actions and rejects invalid shapes", () =>
 	expect(() => prototypeActionSchema.parse({ action: "status", extra: true })).toThrow();
 });
 
+test("status reports only in-memory host runtime facts without consent, records, or lifecycle changes", async () => {
+	const env = await setupProtoTest("host-status");
+	const names = ["ORCA_CLI_COMMAND", "ORCA_DEV_REPO_ROOT", "CMUX_STATUS_TEST", "PRIVATE_STATUS_TEST"];
+	const saved = names.map(name => process.env[name]);
+	try {
+		process.env.ORCA_CLI_COMMAND = "/fixture/orca";
+		process.env.ORCA_DEV_REPO_ROOT = "/fixture/repo";
+		process.env.CMUX_STATUS_TEST = "do-not-expose-cmux-value";
+		process.env.PRIVATE_STATUS_TEST = "do-not-expose-private-value";
+		const ctx = makeCtx(env, {
+			hasUI: false,
+			confirm: async () => { throw new Error("status must not confirm"); },
+		});
+		const before = await git(env.reqWorktree, ["status", "--porcelain"]);
+		const result = await executePrototypeAction(ctx, { action: "status" });
+		expect(result.message).toContain("Host runtime");
+		expect(result.message).toContain("not a node CLI version probe");
+		expect(result.message).toContain(process.execPath);
+		expect(result.message).toContain(process.version);
+		expect(result.message).toContain(Bun.version);
+		expect(result.message).toContain(process.platform);
+		expect(result.message).toContain(process.arch);
+		expect(result.message).toContain("/fixture/orca");
+		expect(result.message).toContain("/fixture/repo");
+		expect(result.message).toContain("CMUX_STATUS_TEST");
+		expect(result.message).not.toContain("do-not-expose-cmux-value");
+		expect(result.message).not.toContain("PRIVATE_STATUS_TEST");
+		expect(result.message).not.toContain("do-not-expose-private-value");
+		expect(result.hasProcess).toBe(false);
+		expect(inspectPrototype(ctx)).toBeNull();
+		expect(env.events).toEqual([]);
+		expect(await git(env.reqWorktree, ["status", "--porcelain"])).toBe(before);
+		expect(existsSync(join(process.env.OMP_FEAT_FLOW_PROTOTYPE_ROOT!, env.runId))).toBe(false);
+	} finally {
+		names.forEach((name, i) => {
+			if (saved[i] === undefined) delete process.env[name];
+			else process.env[name] = saved[i];
+		});
+	}
+});
+
+test("every node probe and dependency install requires consent and denial never executes", async () => {
+	const env = await setupProtoTest("deny-every-command");
+	const ctx = makeCtx(env);
+	await executePrototypeAction(ctx, {
+		action: "start", question: "Command consent?",
+		variants: [{ id: "a", name: "A", rationale: "Inspect" }],
+	});
+	const before = inspectPrototype(ctx)!;
+	let confirmations = 0;
+	const denied = makeCtx(env, { confirm: async () => { confirmations++; return false; } });
+	for (const argv of [
+		["node", "-e", "require('fs').writeFileSync('probe-ran.txt','yes')"],
+		["npm", "install", "--package-lock-only", "--ignore-scripts"],
+		["node", "-e", "require('fs').writeFileSync('probe-ran.txt','again')"],
+	]) {
+		await expect(executePrototypeAction(denied, { action: "run", argv })).rejects.toThrow(/denied/);
+	}
+	expect(confirmations).toBe(3);
+	expect(existsSync(join(before.prototypeWorktree, "probe-ran.txt"))).toBe(false);
+	expect(existsSync(join(before.prototypeWorktree, "package-lock.json"))).toBe(false);
+	expect(inspectPrototype(ctx)?.hasLiveProcess).toBe(false);
+});
+
 test("denial, no-UI gate, and post-confirmation isCurrent check abort without side effects", async () => {
 	const env = await setupProtoTest("deny-test");
 

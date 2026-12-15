@@ -4,7 +4,7 @@ import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { lstat, readdir, realpath, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { runGitCommand, type GithubIdentity } from "./github-auth";
+import { buildGitLocalEnv, runGitCommand, type GithubIdentity } from "./github-auth";
 const execute = promisify(execFile);
 
 export interface PrepareInput {
@@ -60,7 +60,7 @@ export async function gitNoLock(cwd: string, args: string[], timeoutMs = 5000): 
     ...args,
   ], {
     cwd,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+    env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" },
     maxBuffer: 16 * 1024 * 1024,
     timeout: timeoutMs,
   });
@@ -85,7 +85,7 @@ export async function probeAncestry(worktree: string, ancestorSha: string, desce
     ], {
       stdout: "ignore",
       stderr: "ignore",
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+      env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" },
     });
     const code = await Promise.race([
       proc.exited,

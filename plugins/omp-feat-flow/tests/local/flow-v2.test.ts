@@ -1568,3 +1568,73 @@ test("v0.2.19: /feat-flow-finish reopen unlocks delivery gate without creating a
 		input: { command: "gh run watch 123" },
 	})).toMatchObject({ allow: true, reason: "allowed-post-delivery" });
 });
+
+test("alignment reopen withdraws the pending plan once without erasing the revised task or later answers", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	const loc = await inspectRepository(fixture.source);
+	await saveProject(loc.commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "main", remote: "origin", startRef: "origin/main", worktreeRoot: "../wts" },
+		github: { repository: "acme/app" },
+		linear: { mode: "disabled" },
+	}, 0);
+	const launcher = createFlow(makeHost(fixture.source));
+	flows.push(launcher);
+	await launcher.lifecycle({ type: "session_start" });
+	await launcher.command("start", "alignment-withdrawal");
+	const wt = join(fixture.source, "..", "wts", "alignment-withdrawal");
+	const confirmEntered = Promise.withResolvers<void>();
+	const confirmation = Promise.withResolvers<boolean>();
+	const flow = createFlow(makeHost(wt, {
+		ui: {
+			hasUI: true,
+			notify: () => {},
+			confirm: async () => { confirmEntered.resolve(); return confirmation.promise; },
+			select: async () => undefined,
+			input: async () => undefined,
+		},
+	}));
+	flows.push(flow);
+	await flow.lifecycle({ type: "session_start" });
+	await flow.request({ kind: "task", task: "Explore the complete workbench" }, "task");
+	await flow.request({
+		kind: "boundaries",
+		decided: [
+			{ category: "goals", answer: "Explore UI" },
+			{ category: "non-goals", answer: "No business writes" },
+			{ category: "business-boundary", answer: "Personal workbench" },
+			{ category: "error-path", answer: "Report failures" },
+			{ category: "acceptance", answer: "Inspect prototype" },
+		],
+		open: [],
+	}, "bounds");
+	await flow.request({ kind: "propose", content: "First design", scope: "Whole workbench" }, "plan");
+	expect(flow.context().view?.pendingGate?.kind).toBe("plan-approval");
+	const startingPrototype = flow.request({
+		kind: "prototype",
+		action: { action: "start", question: "Which layout?", variants: [{ id: "list", name: "List", rationale: "Scan tasks" }] },
+	}, "pending-prototype");
+	await confirmEntered.promise;
+	try {
+		await expect(flow.command("start", "reopen")).rejects.toThrow(/in flight/i);
+	} finally {
+		confirmation.resolve(false);
+	}
+	await expect(startingPrototype).rejects.toThrow(/denied/i);
+	expect(flow.context().view?.pendingGate?.kind).toBe("plan-approval");
+	await flow.command("start", "reopen");
+	expect(flow.context().view).toMatchObject({
+		phase: "alignment",
+		currentTask: "Explore the complete workbench",
+		candidate: null,
+		approvedScope: null,
+		pendingGate: null,
+	});
+	expect(flow.context().view?.grilling?.decided).toEqual([]);
+	expect(flow.context().view?.grilling?.open).toHaveLength(5);
+	await flow.request({ kind: "boundaries", decided: [{ category: "goals", answer: "New UI answer" }], open: [] }, "new-bounds");
+	await expect(flow.command("start", "reopen")).rejects.toThrow(/candidate|候选|open/i);
+	expect(flow.context().view?.grilling?.decided).toEqual([{ category: "goals", answer: "New UI answer" }]);
+	expect(flow.beforeTool({ toolCallId: "not-approved", toolName: "write", input: { path: "product.ts" } }).allow).toBe(false);
+});

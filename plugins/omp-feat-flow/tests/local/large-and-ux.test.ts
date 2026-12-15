@@ -439,6 +439,7 @@ test("plan.amend preserves approvedScope on rejection/restart, enforces immutabl
 				findPullRequests: async () => [],
 				createPullRequest: async (inp: { head: string; base: string; title: string; body: string }) => {
 					const h = (await git(worktree, ["rev-parse", "HEAD"])).trim();
+					expect(inp.title).toBe("Refactor auth token refresh with retry queue.");
 					return { number: 12, url: "https://example.invalid/pr/12", headRefOid: h, body: inp.body, base: inp.base, state: "OPEN" };
 				},
 			},

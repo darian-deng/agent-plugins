@@ -1,4 +1,4 @@
-# omp-feat-flow (v0.6.0)
+# omp-feat-flow (v0.6.1)
 
 An oh-my-pi requirement-delivery extension: one owned run per requirement worktree,
 with optional Linear integration, conditional product/design alignment, isolated
@@ -140,6 +140,11 @@ stored remote uses SSH. The remote and SSH configuration stay unchanged, as does
 the commit author. Global `gh` account switching is unnecessary. A normal
 set-upstream push still records its original named remote for that feature branch.
 
+Local Git commands target their explicit checkout even when OMP starts from a
+Git hook. Inherited repository, index, object-store, and inline-config selectors
+cannot redirect those commands to the hook's repository. Commit author/editor
+settings and normal global/system config selection remain unchanged.
+
 To push intermediate commits for CI, ask the agent to submit
 `feat_flow_request({ push: true })`; the host confirms the pinned identity, target,
 branch, and HEAD. This pushes only the run's feature branch and does not open a PR.
@@ -187,6 +192,22 @@ not a generic wireframe renderer. The host confirms creation and every executabl
 command. Ordinary alignment `bash`, `eval`, and repository writes remain locked.
 Dependencies must be prepared explicitly; prototype files are not merged.
 
+Gate 1 approves the implementation plan, not arbitrary executable commands.
+Prototype creation and every `prototype.run` request have separate native
+confirmations, including `node -e`, dependency installation, builds, and preview
+servers. Declining a command leaves it unexecuted; approving an earlier command
+doesn't authorize the next one.
+
+For environment questions, first use
+`feat_flow_request({ prototype: { action: "status" } })` and `read` existing
+guides instead of repeatedly executing probes. Status works without an existing
+prototype, doesn't create one, doesn't invalidate a plan, and doesn't ask for
+confirmation or launch commands. It reports the host's in-memory
+`process.execPath`, `process.version`, Bun version, platform, and architecture,
+plus only `ORCA_CLI_COMMAND`, `ORCA_DEV_REPO_ROOT`, and cmux variable names (not
+their values). These are **host runtime facts**, not the version of the `node`
+command found on your PATH.
+
 The activity is **not an operating-system sandbox**. Commands run with your local
 permissions. Review each command, use sample data, and disconnect real mutations.
 The preview is temporary. Session cleanup stops owned processes; retained files
@@ -203,6 +224,30 @@ including for small changes. Selection survives plan amendments. Prototype code
 is design evidence, not tested production code; the handoff records tasks, key
 states, interaction/accessibility rules, component reuse, and remaining unknowns.
 
+
+### Changing an unapproved requirement
+
+Before Gate 1 approval, submit `task` alone to replace the current requirement.
+This invalidates any old unapproved candidate and reopens all five boundaries;
+old answers aren't silently treated as decisions for the new requirement.
+Repeating the same task is refused rather than clearing newly recorded answers.
+Task updates aren't an implementation-stage scope-change mechanism.
+
+Boundary submissions merge by category. To reopen a previously decided category,
+pass it explicitly in `boundaries.open`; omitted categories retain their answers.
+Don't submit a category in both `decided` and `open`. An alignment boundary change
+invalidates the old pending candidate and requires a newly aligned plan. Small
+plans don't fill unresolved boundaries once alignment answers exist.
+
+`/feat-flow-start reopen` can withdraw a pending, unapproved alignment candidate
+and reopen its boundaries while retaining the current task and prototype evidence.
+Stop any running prototype command first. If there's no candidate to withdraw,
+use explicit `boundaries.open` instead; repeating reopen must not erase fresh
+answers. Implementation-stage reopen keeps its existing worktree safety checks.
+
+A plan submission receipt links its HTML and names `/feat-flow-approve`. Until
+you approve through that command, implementation remains locked. Discussion,
+task changes, and boundary changes aren't approval.
 
 ## Workflow, Gates, & Context Continuity
 
@@ -222,6 +267,12 @@ states, interaction/accessibility rules, component reuse, and remaining unknowns
 
 ```bash
 npm run typecheck
-npm test                 # isolated local cases; never inherits a live Orca/cmux identity
+npm test                 # isolated local cases; cleans Git/Orca/cmux before Bun starts
 npm run build:runtime    # writes runtime/index.mjs and runtime/release.json
 ```
+
+Use `npm test` for local cases, including from Git hooks. Its launcher starts a
+new Bun process with an explicitly cleaned environment. A preload alone cannot
+clean the startup environment inherited by `Bun.spawn` calls without `env`.
+`npm test -- --test-name-pattern '<pattern>'` forwards filters to the same runner.
+`test:live` is a separate, explicitly authorized real-system entry point.

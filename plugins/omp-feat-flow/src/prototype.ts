@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { z } from "zod";
 import { sha256Hex, writeAtomic } from "./config";
+import { buildGitLocalEnv } from "./github-auth";
 
 const execFileAsync = promisify(execFile);
 const HOST_INSTANCE_ID = randomUUID();
@@ -438,7 +439,7 @@ async function gitCmd(cwd: string, args: string[], timeoutMs = 15_000): Promise<
 		...args,
 	], {
 		cwd,
-		env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+		env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" },
 		maxBuffer: 16 * 1024 * 1024,
 		timeout: timeoutMs,
 	});
@@ -2675,7 +2676,21 @@ export async function executePrototypeAction(
 	if (action.action === "status") {
 		const summary = inspectPrototype(context);
 		return {
-			message: summary ? summary.message : `No prototype has been started for run ${paths.validRunId}.`,
+			message: [
+				summary ? summary.message : `No prototype has been started for run ${paths.validRunId}.`,
+				"Host runtime (in-memory facts only; not a node CLI version probe):",
+				JSON.stringify({
+					execPath: process.execPath,
+					version: process.version,
+					bunVersion: typeof Bun === "undefined" ? null : Bun.version,
+					platform: process.platform,
+					arch: process.arch,
+					ORCA_CLI_COMMAND: process.env.ORCA_CLI_COMMAND ?? null,
+					ORCA_DEV_REPO_ROOT: process.env.ORCA_DEV_REPO_ROOT ?? null,
+					cmuxKeys: Object.keys(process.env).filter(key => key.startsWith("CMUX_")).sort(),
+				}),
+				"No command was executed or confirmed. Use read for existing guides; every prototype run command requires separate confirmation.",
+			].join("\n"),
 			hasProcess: summary?.hasLiveProcess ?? false,
 		};
 	}

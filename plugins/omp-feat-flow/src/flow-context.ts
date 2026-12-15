@@ -14,6 +14,7 @@ import {
 import type { DeliveryPorts } from "./delivery";
 import { inspectRepository, type PreparedWorktree, type RepositoryLocation } from "./git";
 import {
+	buildGitLocalEnv,
 	inspectGitRemoteTarget,
 	listGithubAccounts,
 	resolveGhHost,
@@ -389,7 +390,7 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 
 		gitHead: (worktree: string): string => {
 			const result = Bun.spawnSync(["git", "-C", worktree, "--no-optional-locks", "-c", "core.fsmonitor=false", "rev-parse", "HEAD"], {
-				env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+				env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" },
 			});
 			if (result.exitCode !== 0) throw new Error(`cannot read HEAD in ${worktree}: ${result.stderr.toString().slice(-300)}`);
 			return result.stdout.toString().trim();

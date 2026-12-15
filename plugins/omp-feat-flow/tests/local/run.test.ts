@@ -516,11 +516,11 @@ test("boundaries persist, and a plan is refused while any boundary is open", asy
   const plan = { activities: [], slices: [{ id: "s1", behavior: "a", test: "ta", dependsOn: [] }], invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers" };
   await kernel.apply({ kind: "request.submit", requestId: "b1", expectedRevision: kernel.inspect().revision,
     intent: { kind: "boundaries", decided: [{ category: "non-goals", answer: "No new table." }], open: ["business-boundary", "error-path"] } }, ctx.binding);
-  expect(kernel.inspect()).toMatchObject({ grilling: { open: ["business-boundary", "error-path"] }, plan: null, approvedScope: null });
+  expect(kernel.inspect()).toMatchObject({ grilling: { open: ["goals", "business-boundary", "error-path", "acceptance"] }, plan: null, approvedScope: null });
   await expect(kernel.apply({ kind: "request.submit", requestId: "p1", expectedRevision: kernel.inspect().revision,
     intent: { kind: "plan", plan } }, ctx.binding)).rejects.toBeInstanceOf(Error);
   await kernel.apply({ kind: "request.submit", requestId: "b2", expectedRevision: kernel.inspect().revision,
-    intent: { kind: "boundaries", decided: [{ category: "business-boundary", answer: "Owning team." }, { category: "error-path", answer: "503." },
+    intent: { kind: "boundaries", decided: [{ category: "goals", answer: "Export." }, { category: "business-boundary", answer: "Owning team." }, { category: "error-path", answer: "503." },
       { category: "non-goals", answer: "No new table." }, { category: "acceptance", answer: "Under two minutes." }], open: [] } }, ctx.binding);
   await kernel.apply({ kind: "request.submit", requestId: "p2", expectedRevision: kernel.inspect().revision,
     intent: { kind: "plan", plan } }, ctx.binding);
@@ -605,7 +605,7 @@ test("an unchanged sync settled as not-applied can be prepared again; an applied
 		.rejects.toThrow(/already exists/);
 });
 
-test("a replayed boundaries request after an unrelated request does not clear the plan", async () => {
+test("a task change clears prior boundaries but permits reconfirmation without requestId replay", async () => {
 	const fixture = await gitFixture(); fixtures.push(fixture);
 	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
 		runId: "replay", branch: "feat/replay", worktree: join(fixture.root, "replay") });
@@ -617,8 +617,14 @@ test("a replayed boundaries request after an unrelated request does not clear th
 		expectedRevision: kernel.inspect().revision, intent: intent as never }, ctx.binding);
 	await submit(boundaries, "b1");
 	await submit({ kind: "task", task: "implement the seam" }, "t1");
-	await expect(submit(boundaries, "b2")).rejects.toThrow(/already consumed/);
+	expect(kernel.inspect().grilling?.decided).toEqual([]);
+	expect(kernel.inspect().grilling?.open).toHaveLength(5);
+	await submit(boundaries, "b2");
 	expect(kernel.inspect().grilling?.decided).toHaveLength(1);
+	const refilled = kernel.inspect();
+	await expect(submit({ kind: "task", task: "implement the seam" }, "t2")).rejects.toThrow(/already consumed/);
+	await expect(submit(boundaries, "b1")).rejects.toThrow(/already consumed/);
+	expect(kernel.inspect()).toEqual(refilled);
 });
 
 test("plan validation rejects short invariant, parallel writers, and post-approval mutation", async () => {

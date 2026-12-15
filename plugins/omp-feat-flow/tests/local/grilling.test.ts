@@ -16,6 +16,14 @@ const prd = `# Export requirement
 - authorization: not decided here, this line is outside the decisions block.
 `;
 
+test("explicit open withdraws prior answers and rejects simultaneous answers", () => {
+	const existing = [{ category: "goals" as const, answer: "Old scope" }, { category: "acceptance" as const, answer: "Green" }];
+	const reopened = mergeBoundaryDecisions(existing, [], ["goals"]);
+	expect(reopened.decided).toEqual([existing[1]!]);
+	expect(reopened.open.map(x => x.category)).toEqual(["goals", "non-goals", "business-boundary", "error-path"]);
+	expect(() => mergeBoundaryDecisions(existing, [existing[0]!], ["goals"])).toThrow(/open|conflict/i);
+});
+
 test("a PRD with reliable answers still exposes its unresolved boundaries", () => {
 	const result = grillFromPrd(prd, ["Exports are under 50 MB."]);
 	expect(result.decided.map(decision => decision.category)).toEqual(["non-goals", "acceptance"]);

@@ -76,13 +76,22 @@ export function grillFromConversation(answers: BoundaryDecision[], facts: string
 export function mergeBoundaryDecisions(
 	existing: readonly BoundaryDecision[],
 	incoming: readonly BoundaryDecision[],
+	reopened: readonly BoundaryCategory[] = [],
 ): GrillResult {
 	const validatedIncoming = grillFromConversation([...incoming], []);
+	const open = new Set(reopened);
+	for (const category of open) {
+		if (!BOUNDARY_CATEGORIES.includes(category)) throw new Error(`Unknown boundary category: ${category}`);
+		if (validatedIncoming.decided.some(item => item.category === category)) {
+			throw new Error(`Boundary ${category} cannot be both decided and open.`);
+		}
+	}
 	const byCategory = new Map<BoundaryCategory, BoundaryDecision>();
 	for (const item of existing) {
 		if (!BOUNDARY_CATEGORIES.includes(item.category) || !item.answer.trim()) continue;
 		byCategory.set(item.category, { category: item.category, answer: item.answer });
 	}
+	for (const category of open) byCategory.delete(category);
 	for (const item of validatedIncoming.decided) {
 		byCategory.set(item.category, item);
 	}

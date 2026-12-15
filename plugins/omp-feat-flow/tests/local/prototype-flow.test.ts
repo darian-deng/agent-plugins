@@ -212,7 +212,7 @@ async function setupProjectAndRun(runSlug: string, linearCfg: { mode: "disabled"
 	return { fixture, loc, wt, protoRoot };
 }
 
-test("partial boundaries merge by category in tool & kernel and small-tier synthesis fills ONLY missing categories", async () => {
+test("partial boundaries preserve user answers and small plans reject unresolved boundaries", async () => {
 	const { wt } = await setupProjectAndRun("partial-small");
 	const origCwd = process.cwd();
 	process.chdir(wt);
@@ -249,8 +249,8 @@ test("partial boundaries merge by category in tool & kernel and small-tier synth
 				],
 			},
 		});
-		// Atomic partial boundaries + small plan adds error-path, leaving ONLY acceptance missing -> synthesized default fills ONLY acceptance!
-		await toolDef.execute("bp-small", {
+		// A small plan must not silently decide the user's remaining acceptance boundary.
+		const partialPlan = {
 			boundaries: {
 				decided: [{ category: "error-path", answer: "User error R3" }],
 			},
@@ -263,20 +263,63 @@ test("partial boundaries merge by category in tool & kernel and small-tier synth
 				slices: [{ id: "s1", behavior: "fix a", test: "bun test a.test.ts", dependsOn: [] }],
 				invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
 			},
-		});
+		};
+		await expect(toolDef.execute("bp-small", partialPlan)).rejects.toThrow(/boundar|open|acceptance/i);
+		const accepted = await toolDef.execute("bp-complete", {
+			...partialPlan,
+			boundaries: { decided: [{ category: "acceptance", answer: "User acceptance R4" }] },
+		}) as { content: Array<{ text: string }> };
+		expect(accepted.content[0]?.text).toContain("/feat-flow-approve");
+		expect(accepted.content[0]?.text).toContain("未批准");
+		expect(accepted.content[0]?.text).toContain("html:");
+		expect(accepted.content[0]?.text).toContain("失效");
+		expect(accepted.content[0]?.text).toContain("重新对齐");
+		const unchangedBoundaries = await toolDef.execute("bp-unchanged", {
+			...partialPlan,
+			summary: "Small partial fix with clearer presentation",
+			boundaries: { decided: [{ category: "acceptance", answer: "User acceptance R4" }] },
+		}) as { content: Array<{ text: string }> };
+		expect(unchangedBoundaries.content[0]?.text).toContain("/feat-flow-approve");
+		expect(unchangedBoundaries.content[0]?.text).not.toContain("边界已更新");
 
 		const loc = locateRun(await inspectRepository(wt))!;
 		const k = await openRun({ repo: loc.repo, runId: loc.runId, buildId: "v050", mode: "inspect", binding: { processInstanceId: "p", sessionId: "s", contextEpoch: 0 } });
 		kernels.push(k);
 		const view = k.inspect();
+		const candidateBeforeStatus = view.candidate;
+		const tokenBeforeStatus = view.gateToken;
+		const status = await toolDef.execute("host-status", { prototype: { action: "status" } }) as { content: Array<{ text: string }> };
+		expect(status.content[0]?.text).toContain("Host runtime");
+		expect(k.inspect().candidate).toEqual(candidateBeforeStatus);
+		expect(k.inspect().gateToken).toEqual(tokenBeforeStatus);
+		expect(k.inspect().prototype).toBeNull();
 		expect(view.grilling?.open).toEqual([]);
 		const byCat = new Map(view.grilling?.decided.map(d => [d.category, d.answer]));
 		expect(byCat.get("goals")).toBe("User goal R2");
 		expect(byCat.get("non-goals")).toBe("User non-goal R1");
 		expect(byCat.get("business-boundary")).toBe("User biz R2");
 		expect(byCat.get("error-path")).toBe("User error R3");
-		expect(byCat.get("acceptance")).toContain("proposed default");
-		expect(byCat.get("acceptance")).toContain("bun test a.test.ts");
+		expect(byCat.get("acceptance")).toBe("User acceptance R4");
+		const reopened = await toolDef.execute("b-reopen", {
+			boundaries: { decided: [], open: ["goals"] },
+		}) as { content: Array<{ text: string }> };
+		expect(reopened.content[0]?.text).toContain("失效");
+		expect(reopened.content[0]?.text).toContain("重新对齐");
+		expect(k.inspect().grilling?.open).toEqual(["goals"]);
+		expect(k.inspect().grilling?.decided.some(d => d.category === "goals")).toBe(false);
+		await expect(toolDef.execute("bp-reopen", {
+			...partialPlan,
+			boundaries: { decided: [], open: ["acceptance"] },
+		})).rejects.toThrow(/boundar|open|acceptance/i);
+		expect(k.inspect().grilling?.open).toContain("acceptance");
+		await expect(toolDef.execute("b-conflict", {
+			boundaries: { decided: [{ category: "goals", answer: "Conflicting goal" }], open: ["goals"] },
+		})).rejects.toThrow();
+		const changedTask = await toolDef.execute("task-change", { task: "A different requirement" }) as { content: Array<{ text: string }> };
+		expect(changedTask.content[0]?.text).toContain("失效");
+		expect(changedTask.content[0]?.text).toContain("重新对齐");
+		expect(changedTask.content[0]?.text).toContain("未批准");
+		expect(k.inspect().grilling?.decided).toEqual([]);
 		await (handlers.get("session_shutdown") as (e: unknown, c: unknown) => Promise<void>)({ type: "session_shutdown" }, ctx);
 	} finally {
 		process.chdir(origCwd);

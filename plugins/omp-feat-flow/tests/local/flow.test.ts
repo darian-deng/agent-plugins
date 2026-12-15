@@ -262,6 +262,7 @@ test("finish syncs, reviews the synced state, records proof, delivers once, then
 	await withDefaults(fixture);
 
 	const created: PullRequestHandle[] = [];
+	const titles: string[] = [];
 	let linearUpdates = 0;
 	let markerApplied = false;
 	let reviewPrompts: string[] = [];
@@ -292,6 +293,7 @@ test("finish syncs, reviews the synced state, records proof, delivers once, then
 		github: {
 			findPullRequests: async () => created,
 			createPullRequest: async (input) => {
+				titles.push(input.title);
 				const head = Bun.spawnSync(["git", "-C", worktree, "rev-parse", "HEAD"]).stdout.toString().trim();
 				const handle: PullRequestHandle = { number: created.length + 1, url: "https://example.invalid/pr/1",
 					headRefOid: head, body: input.body, base: input.base, state: "OPEN" };
@@ -313,6 +315,12 @@ test("finish syncs, reviews the synced state, records proof, delivers once, then
 		helperSdk: () => fakeSdk as never, deliveryPorts, activeTools: () => ["mcp__linear_get_issue", "mcp__linear_update_issue"] });
 	flows.push(flow);
 	await flow.lifecycle({ type: "session_start" });
+	await flow.request({ kind: "boundaries", decided: [{ category: "goals", answer: "Old direction" }], open: [] }, "old-boundary");
+	await flow.request({ kind: "task", task: "Deliver the revised fixture" }, "revised-task");
+	expect(flow.context().view?.boundaryRevisions).toContainEqual(expect.objectContaining({
+		origin: "alignment",
+		candidateRevision: 0,
+	}));
 	// Propose, then approve through the flow so the run is really in implementation.
 	await flow.request({ kind: "propose", content: "Change only the fixture file.", scope: "fixture" }, "r1");
 	await flow.command("approve", "");
@@ -331,6 +339,9 @@ test("finish syncs, reviews the synced state, records proof, delivers once, then
 	expect(reviews[0]).toContain("change.txt");
 	expect(reviews[0]).toContain("Project context");
 	expect(reviews[0]).toContain("delivery**: the single PR handoff");
+	expect(reviews[0]).toContain("Gate 1 Approved Scope (immutable): fixture");
+	expect(reviews[0]).not.toContain("Mid-Implementation Human-Confirmed Revisions:");
+	expect(titles).toEqual(["feat/desk-1 (desk-1)"]);
 	expect(flow.context().phase).toBe("delivered");
 
 	// A second finish reconciles instead of duplicating the PR or the backwrite.

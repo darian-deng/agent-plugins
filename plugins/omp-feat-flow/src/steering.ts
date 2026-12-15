@@ -211,6 +211,12 @@ function readAlignmentSummaryForBrief(view: RunView): string[] {
 	}
 }
 
+function requirementGoal(view: RunView): string | null {
+	return view.phase === "alignment" && !view.approvedScope
+		? view.currentTask ?? view.initialTask
+		: view.initialTask;
+}
+
 export function buildRecoveryBrief(
 	view: RunView,
 	gitSnap: GitRecoverySnapshot,
@@ -243,7 +249,7 @@ export function buildRecoveryBrief(
 		`Phase: ${view.phase} | Readiness: ${view.readiness}${view.waitingReason ? ` (${view.waitingReason})` : ""}`,
 		`Issue: ${view.issue ?? "unbound"} | Branch: ${view.branch} -> ${view.git.prBase} | HEAD: ${gitSnap.head.slice(0, 12)}`,
 		`GitHub Identity: ${view.githubIdentity ? `${view.githubIdentity.login}@${view.githubIdentity.host}` : (view.project?.config.github?.repository ? "UNBOUND (UNKNOWN — owner /feat-flow-start required before GitHub remote ops)" : "none")}`,
-		...(view.initialTask ? [`Initial Requirement: ${view.initialTask}`] : []),
+		...(requirementGoal(view) ? [`Requirement: ${requirementGoal(view)}`] : []),
 		`Approved Scope: ${view.approvedScope?.scope ?? "(not yet approved)"}`,
 		...(view.pendingGate?.kind === "checkpoint-review" && view.midCheckpointAfterSliceId ? [`Mid-Checkpoint: after ${view.midCheckpointAfterSliceId} (pending)`] : []),
 		"",
@@ -308,7 +314,7 @@ export function buildParentContextBrief(view: RunView): string {
 		`=== feat-flow Parent Feature Context (${view.runId} r${view.revision}) ===`,
 		"Context Mode: Independent worktree referencing parent feat-flow run (NO feat-flow workflow locks active here).",
 		`Parent Issue: ${view.issue ?? "unbound"} | Parent Branch: ${view.branch} -> ${view.git.prBase}`,
-		...(view.initialTask ? [`Parent Requirement: ${view.initialTask}`] : []),
+		...(requirementGoal(view) ? [`Parent Requirement: ${requirementGoal(view)}`] : []),
 		`Approved Scope: ${view.approvedScope?.scope ?? "(not yet approved)"}`,
 		"",
 		"Parent Decided Boundaries:",
@@ -620,7 +626,7 @@ export function buildStagePrompt(
 				`[feat-flow · Plan Gate Pending · ${view.runId}]`,
 				"Plan candidate is submitted and awaiting human review. Repo code writes stay CLOSED, while read-only tools, allowed review/vision subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`), and `write` to `local://<name>.md` scratch docs remain OPEN.",
 				`Summarize scope, tier, Security/Performance review flags, and slices in <=6 lines, share the HTML alignment doc path if present, then clearly tell the user: ask/discuss any impacts or changes directly in chat, or type \`/feat-flow-approve\` to enter the implementation stage.${missingLinearNote}`,
-				`If the user asks to revise or translate the design/HTML or requests deeper exploration, keep researching directly and re-submit ${STEERING_INTENT_HINTS.alignFastOrFull} with updated plan + signals + alignmentDoc (do NOT re-submit boundaries or edit .html via write/eval).`,
+				`If the user changes the requirement, record it using feat_flow_request({ task }); this withdraws the old candidate and reopens boundaries. To revise decided boundaries, submit boundaries with changed answers or explicit open categories; this also withdraws the old candidate. For presentation-only changes, re-submit ${STEERING_INTENT_HINTS.alignFastOrFull} with updated plan + signals + alignmentDoc. Never edit the generated .html directly.`,
 				jit,
 				...(view.techDesignHtmlPath ? [`HTML alignment doc generated at: ${view.techDesignHtmlPath}`] : []),
 			].join("\n");
@@ -646,11 +652,13 @@ export function buildStagePrompt(
 			: null;
 		return [
 			`[feat-flow · Align Stage · ${view.runId} · ctx ${pct}]`,
-			...(view.initialTask ? [`Requirement goal: ${view.initialTask}`] : []),
+			...(requirementGoal(view) ? [`Requirement goal: ${requirementGoal(view)}`] : []),
 			issueHint,
 			...(protoNote ? [protoNote] : []),
 			"Repo writes and `bash`/`eval` are CLOSED in alignment. Read-only tools (`read`/`grep`/`glob`/read-only MCP), read-only/review/vision subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`) + `wait`, and `write` to `local://<name>.md` standalone scratch docs are OPEN.",
 			`For real pre-Gate 1 UI/interaction exploration when needed, use host-controlled ${STEERING_INTENT_HINTS.prototype} (actions: \`start\`/\`write\`/\`run\`/\`stop\`/\`complete\`/\`discard\`/\`status\`); record the completed prototype reference in \`alignmentDoc.productDesign.prototype\` (active/unknown prototypes block Gate 1 approval).`,
+			"Read existing skill guides with read and use prototype status for host-runtime facts before requesting executable probes. Status does not inspect an external Node CLI. Every arbitrary prototype run command still needs native confirmation because a worktree is not an OS sandbox; do not describe it as another plan approval or claim blanket execution permission.",
+			"Explicit open boundary categories withdraw old answers; do not re-ask settled preferences. /feat-flow-start reopen withdraws a pending candidate; without one, submit explicit open boundaries instead.",
 			`Method reference (read on demand, private pack): ${alignMethodRefs.join(", ")}.`,
 			"Design for simplicity & reuse: search existing repo helpers/modules before proposing new files or abstractions; apply the deletion test (reject single-caller pass-through wrappers, speculative options, and duplicate conventions).",
 			`Open boundaries (${open.length}): ${open.join(", ") || "none"}.`,

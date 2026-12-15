@@ -1194,7 +1194,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 			knowledgeProposed: pi.zod.string().optional(),
 			prototype: pi.zod.object({
 				action: pi.zod.enum(["start", "write", "run", "stop", "complete", "discard", "status"])
-					.describe("Action: start(question,variants) | write(files) | run(argv,preview?,port?) | stop | complete(notes,componentRefs,states,assumptions) | discard | status"),
+					.describe("Action: start(question,variants) | write(files) | run(argv,preview?,port?) | stop | complete(notes,componentRefs,states,assumptions) | discard | status. Prefer status for host runtime facts (not node CLI version) and read for existing guides; status executes nothing. Every run command still requires native confirmation."),
 				question: pi.zod.string().min(1).max(2000).optional()
 					.describe("Required for start (1..2000 chars): product/design question the prototype evaluates."),
 				variants: pi.zod.array(pi.zod.object({
@@ -1311,10 +1311,12 @@ export default function featFlow(pi: ExtensionAPI): void {
 			};
 			const resolveBoundaries = async () => {
 				const existing = controller().context().view?.grilling?.decided ?? [];
-				return mergeBoundaryDecisions(existing, await resolveIncomingBoundaries());
+				return mergeBoundaryDecisions(existing, await resolveIncomingBoundaries(), params.boundaries?.open ?? []);
 			};
 
-			const currentPhase = controller().context().phase;
+			const beforeRequest = controller().context();
+			const currentPhase = beforeRequest.phase;
+			const alignmentEpochBefore = beforeRequest.view?.alignmentCandidateEpoch ?? 0;
 			const inImplementation = currentPhase === "implementation";
 			const parsedPlanObj = hasPlan
 				? ((params.plan ?? parseJson(await readFile(params.planPath!, "utf8"), "planPath")) as ImplementationPlan)
@@ -1457,10 +1459,22 @@ export default function featFlow(pi: ExtensionAPI): void {
 			const view = outcome.view;
 			const receipt = recoveryReceipt(controller().context());
 			const advisorySuffix = outcome.advisory ? `\nADVISORY: ${outcome.advisory}` : "";
+			const alignmentChanged = currentPhase === "alignment"
+				&& (intent.kind === "task" || hasBoundaries)
+				&& (view.alignmentCandidateEpoch ?? 0) !== alignmentEpochBefore;
+			const pendingPlan = view.phase === "alignment" && view.pendingGate?.kind === "plan-approval";
+			const changeSuffix = alignmentChanged
+				? pendingPlan
+					? "\n边界已更新；旧的未批准候选（如有）已失效；本次方案已重新对齐并提交。"
+					: "\n需求或边界已更新；旧的未批准候选（如有）已失效，需要重新对齐并提交方案，当前仍未批准。"
+				: "";
+			const approvalSuffix = pendingPlan
+				? "\n方案尚未批准。请先查看上述 HTML，再输入 /feat-flow-approve 批准；如需修改，可继续讨论后重新提交方案。"
+				: "";
 			return {
 				content: [{
 					type: "text" as const,
-					text: `accepted: ${receipt}${view.techDesignHtmlPath ? `; html: ${view.techDesignHtmlPath}` : ""}${advisorySuffix}`,
+					text: `accepted: ${receipt}${view.techDesignHtmlPath ? `; html: ${view.techDesignHtmlPath}` : ""}${changeSuffix}${approvalSuffix}${advisorySuffix}`,
 				}],
 				details: {
 					runId: view.runId,

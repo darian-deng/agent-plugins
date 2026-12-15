@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { basename } from "node:path";
+import { buildGitLocalEnv } from "./github-auth";
 
 /** A command runner, injectable so absence of cmux is testable without a fake terminal. */
 export type Run = (command: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
@@ -69,9 +70,10 @@ export function workspaceHostKind(preference: "auto" | "enabled" | "disabled" = 
 }
 
 export const defaultRun: Run = async (command, args) => {
+	const baseEnv = command === "git" ? buildGitLocalEnv() : process.env;
 	const env = workspaceHostKind() === "orca"
-		? Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("CMUX_")))
-		: process.env;
+		? Object.fromEntries(Object.entries(baseEnv).filter(([key]) => !key.startsWith("CMUX_")))
+		: baseEnv;
 	const child = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe", env });
 	let timedOut = false;
 	const timer = setTimeout(() => { timedOut = true; child.kill(); }, 15_000);

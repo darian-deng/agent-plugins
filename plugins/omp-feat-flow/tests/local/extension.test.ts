@@ -303,7 +303,7 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		});
 		expect(commands.get("feat-flow-status")).toBeDefined();
 
-		await toolDef.execute("req-1", {
+		const planReceipt = await toolDef.execute("req-1", {
 			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
 			declaredFiles: ["a.txt"],
 			plan: {
@@ -312,6 +312,11 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 				invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
 			},
 		});
+		const parsedReceipt = z.object({ content: z.array(z.object({ text: z.string() })) }).parse(planReceipt);
+		const planText = parsedReceipt.content[0]!.text;
+		expect(planText).toContain("/feat-flow-approve");
+		expect(planText).toContain("未批准");
+		expect(planText).toContain("html:");
 		const agentEnd = handlers.get("agent_end") as (e: unknown, c: unknown) => void;
 		agentEnd({ type: "agent_end", willContinue: false, awaitingAsyncWork: false }, dynCtx());
 		await new Promise(r => setTimeout(r, 20));
@@ -333,6 +338,13 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		expect(sentMessages[0]?.msg).toMatchObject({ attribution: "user", display: true });
 		expect(sentMessages[0]?.options).toMatchObject({ triggerTurn: true });
 		// Manual /clear without an active wrap-up does NOT auto-fire a turn, even if a prior checkpoint/handoff exists.
+		confirmAnswer = true;
+		const boundaryReceipt = await toolDef.execute("req-boundary-amend", {
+			boundaries: { decided: [{ category: "goals", answer: "Updated approved goal" }], open: [] },
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+		}) as { content: Array<{ text: string }> };
+		expect(boundaryReceipt.content[0]?.text).not.toContain("未批准");
+		const confirmationsAfterBoundaryUpdate = confirmCalls;
 		await toolDef.execute("req-chk-manual", {
 			checkpoint: { reason: "between-slices", activeSliceId: "s1", currentState: "manual save" },
 		});
@@ -355,7 +367,7 @@ test("session_switch updates sessionId, agent_end guides without modal hijack, a
 		const { writeFile } = await import("node:fs/promises");
 		await writeFile(join(wt, "dirty-reopen.txt"), "wip\n");
 		await commands.get("feat-flow-start")!.handler("reopen stash", dynCtx());
-		expect(confirmCalls).toBe(0);
+		expect(confirmCalls).toBe(confirmationsAfterBoundaryUpdate);
 		await new Promise(r => setTimeout(r, 70));
 		expect(sentMessages.length).toBe(3);
 		expect(sentMessages[2]?.msg).toMatchObject({ customType: "feat-flow-start-reopen", attribution: "user", display: true });
