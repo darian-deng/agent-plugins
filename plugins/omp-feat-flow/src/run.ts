@@ -3230,6 +3230,10 @@ export class RunKernel {
 					break;
 				}
 				case "coldRead.record": {
+					const candidate = state.pendingAmendment?.candidate ?? state.candidate;
+					if (!candidate || candidate.digest !== request.proof.candidateDigest) {
+						throw new Error("Cold-read candidate mismatch; stale coldRead.record refused.");
+					}
 					state.coldReadProof = request.proof;
 					break;
 				}

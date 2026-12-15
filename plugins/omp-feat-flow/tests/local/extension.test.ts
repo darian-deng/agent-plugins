@@ -14,7 +14,7 @@ afterEach(async () => {
 	for (const f of fixtures.splice(0)) await f.cleanup();
 });
 
-function createFakePi() {
+function createFakePi(onMessage?: (msg: Record<string, unknown>) => void, sdk: Record<string, unknown> = {}) {
 	const handlers = new Map<string, (...args: unknown[]) => unknown>();
 	const commands = new Map<string, { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }>();
 	const sentMessages: Array<{ msg: Record<string, unknown>; options?: Record<string, unknown> | undefined }> = [];
@@ -32,10 +32,11 @@ function createFakePi() {
 		setThinkingLevel: () => {},
 		sendMessage: (msg: Record<string, unknown>, options?: Record<string, unknown>) => {
 			sentMessages.push({ msg, options });
+			onMessage?.(msg);
 		},
 		logger: { info: () => {} },
 		zod: z,
-		pi: {},
+		pi: sdk,
 	};
 	featFlow(pi as never);
 	return { handlers, commands, sentMessages, toolDef: toolDef! };
@@ -68,6 +69,92 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
 		},
 	};
 }
+
+test("ACP approve failures are durable, concurrent commands are fenced before startup, and a later approval can recover", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "approve-recovery", branch: "feat/approve-recovery", worktree: join(fixture.root, "approve-recovery") });
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2, git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+	const wake = Promise.withResolvers<void>();
+	const fake = createFakePi(msg => { if (msg.customType === "feat-flow-approve-wake") wake.resolve(); });
+	const base = makeCtx();
+	const ctx = makeCtx({ cwd: repo.worktree, hasUI: true, ui: { ...base.ui, supportsEditor: false } });
+	const approve = fake.commands.get("feat-flow-approve")!.handler;
+	try {
+		await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+		const outcomes = await Promise.allSettled([approve("", ctx), approve("", ctx)]);
+		expect(outcomes.filter(outcome => outcome.status === "rejected")).toHaveLength(1);
+		const duplicateMessages = fake.sentMessages.filter(entry => String(entry.msg.content).includes("上一条 /feat-flow-approve"));
+		expect(duplicateMessages).toHaveLength(1);
+		expect(duplicateMessages[0]?.options?.triggerTurn).toBe(false);
+		const failureMessages = fake.sentMessages.filter(entry => String(entry.msg.content).includes("There is no candidate proposal"));
+		expect(failureMessages).toHaveLength(1);
+		expect(failureMessages[0]?.msg.display).toBe(true);
+		expect(failureMessages[0]?.options?.triggerTurn).toBe(false);
+		expect(fake.sentMessages.some(entry => String(entry.msg.content).includes("已收到 /feat-flow-approve"))).toBe(true);
+
+		await fake.toolDef.execute("recover-plan", {
+			boundaries: { decided: ["goals", "non-goals", "business-boundary", "error-path", "acceptance"].map(category => ({ category, answer: category })), open: [] },
+			plan: { activities: [], slices: [{ id: "s1", behavior: "recover after failure", test: "write remains scoped", dependsOn: [] }], invariant: "single writer" },
+			proposalScope: "one local file", summary: "Recover after the user supplies a plan.",
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["a.txt"],
+		});
+		await approve("", ctx);
+		const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
+		expect(readRunState(statePath)?.phase).toBe("implementation");
+		expect(readRunState(statePath)?.approvedScope).not.toBeNull();
+		await wake.promise;
+		const wakeMessages = fake.sentMessages.filter(entry => entry.msg.customType === "feat-flow-approve-wake");
+		expect(wakeMessages).toHaveLength(1);
+		expect(wakeMessages[0]?.options?.triggerTurn).toBe(true);
+	} finally {
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
+});
+
+test("ACP cold-read cancellation persists progress and defer messages without triggering an AI turn", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "approve-cancel", branch: "feat/approve-cancel", worktree: join(fixture.root, "approve-cancel") });
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2, git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+	const fake = createFakePi(undefined, {
+		SessionManager: { inMemory: () => ({}) },
+		createAgentSession: async () => ({ session: {
+			model: { provider: "p", id: "cold" },
+			prompt: async () => { throw new Error("Cancelled helper prompt."); },
+			waitForIdle: async () => {}, getLastAssistantText: () => undefined, dispose: () => {},
+		} }),
+	});
+	const base = makeCtx();
+	const ctx = makeCtx({ cwd: repo.worktree, hasUI: true, ui: { ...base.ui, supportsEditor: false } });
+	try {
+		await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+		await fake.toolDef.execute("cancel-plan", {
+			boundaries: { decided: ["goals", "non-goals", "business-boundary", "error-path", "acceptance"].map(category => ({ category, answer: category })), open: [] },
+			plan: { activities: [], slices: [{ id: "s1", behavior: "read facts", test: "facts are complete", dependsOn: [] }], invariant: "single writer" },
+			proposalScope: "src/a.ts", summary: "Read facts without mutation.",
+			signals: { expectedFiles: 4, distinctModules: 2, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+		});
+		await expect(fake.commands.get("feat-flow-approve")!.handler("", ctx)).rejects.toThrow(/Cancelled helper/);
+		expect(fake.sentMessages.some(entry => entry.msg.customType === "feat-flow-command-progress")).toBe(true);
+		expect(String(fake.sentMessages.at(-1)?.msg.content)).toContain("已留在方案讨论阶段");
+		expect(fake.sentMessages.every(entry => entry.options?.triggerTurn === false)).toBe(true);
+		const state = readRunState(join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json"))!;
+		expect(state.phase).toBe("alignment");
+		expect(state.approvedScope).toBeNull();
+	} finally {
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
+});
 
 test("plan tool preserves full proposal text in sealed material, read model and escaped HTML", async () => {
 	const fixture = await gitFixture(); fixtures.push(fixture);

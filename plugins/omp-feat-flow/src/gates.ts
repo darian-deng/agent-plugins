@@ -20,6 +20,20 @@ import { inspectPrototype, verifyPrototypeReference } from "./prototype";
 import type { ColdReadProof, RunCandidate, RunView } from "./run";
 import type { AlignmentReadModel } from "./tech-design";
 
+function captureApproval(rt: FlowRuntime) {
+	const source = rt.live;
+	if (!source) throw new Error("No run is available for approval.");
+	const binding = source.binding;
+	const lifecycleEpoch = rt.lifecycleEpoch;
+	const live = { ...source, binding: { ...binding } };
+	return () => {
+		if (rt.disposed || rt.live !== source || source.binding !== binding || rt.lifecycleEpoch !== lifecycleEpoch) {
+			throw new Error("Approval context changed while checking; approve again in the current session.");
+		}
+		return live;
+	};
+}
+
 function escapeHtml(raw: string): string {
 	return raw
 		.replace(/&/g, "&amp;")
@@ -124,9 +138,7 @@ export async function validateCandidatePrototypeForApproval(view: RunView, candi
 	}
 }
 export async function runColdReadForCandidate(rt: FlowRuntime, view: RunView, readModel?: AlignmentReadModel): Promise<ColdReadProof> {
-	const activeAmend = view.pendingAmendment && view.pendingAmendment.candidate.digest === view.candidate?.digest
-		? view.pendingAmendment
-		: null;
+	const activeAmend = view.pendingAmendment;
 	const candidate = activeAmend?.candidate ?? view.candidate!;
 	const effectiveProfile = activeAmend?.profile ?? view.profile;
 	const effectivePlan = activeAmend?.plan ?? view.plan;
@@ -168,24 +180,35 @@ export async function runColdReadForCandidate(rt: FlowRuntime, view: RunView, re
 	}
 
 	const helperCfg = rt.roleModelAndEffort("coldReader");
-	const docCold = await runHelper(rt.host.helperSdk(), {
-		kind: "cold-read",
-		cwd: view.worktree,
-		prompt: alignmentColdReadPrompt(modelToRead),
-		...helperCfg,
-		binding: { taskId: view.runId, epoch: view.ownerEpoch, snapshotDigest: view.scopePolicyDigest },
-	});
-	const docVerdict = parseAlignmentColdReadVerdict(docCold.text, modelToRead);
-	if (docVerdict.verdict !== "PASS") {
-		throw new Error(`Alignment document cold-read failed (${docVerdict.verdict}): ${docVerdict.missing.concat(docVerdict.bloat).join("; ")}`);
-	}
-	return {
-		kind: "alignment-doc",
-		candidateDigest: candidate.digest,
-		readModelDigest: modelToRead.digest,
-		verdict: "PASS",
-		summary: docVerdict.summary,
+	const binding = rt.live?.binding;
+	const setProgress = (text: string | null) => {
+		if (rt.live?.binding === binding) rt.host.setProgress?.(text);
 	};
+	setProgress("⏳ cold-read：正在初始化方案冷读…");
+	try {
+		const docCold = await runHelper(rt.host.helperSdk(), {
+			kind: "cold-read",
+			cwd: view.worktree,
+			prompt: alignmentColdReadPrompt(modelToRead),
+			...helperCfg,
+			binding: { taskId: view.runId, epoch: view.ownerEpoch, snapshotDigest: view.scopePolicyDigest },
+			onProgress: progress => setProgress(`⏳ cold-read：方案冷读进行中（${Math.round(progress.elapsedMs / 1000)}s）`),
+		});
+		const docVerdict = parseAlignmentColdReadVerdict(docCold.text, modelToRead);
+		if (docVerdict.verdict !== "PASS") {
+			const details = [docVerdict.summary, ...docVerdict.missing, ...docVerdict.contradictions, ...docVerdict.bloat];
+			throw new Error(`Alignment document cold-read failed (${docVerdict.verdict}): ${details.join("; ")}\n方案仍未批准；请核对上述证据并修订候选后重新审批。`);
+		}
+		return {
+			kind: "alignment-doc",
+			candidateDigest: candidate.digest,
+			readModelDigest: modelToRead.digest,
+			verdict: "PASS",
+			summary: docVerdict.summary,
+		};
+	} finally {
+		setProgress(null);
+	}
 }
 
 export async function ensureLinearIssueForApproval(
@@ -196,6 +219,7 @@ export async function ensureLinearIssueForApproval(
 	const linearMode = effectiveLinearMode(proj);
 	const unsettledIssueOp = view.operations.find(op => op.type === "linear-issue" && (op.status === "dispatched" || op.status === "unknown"));
 	if (linearMode === "disabled" && !unsettledIssueOp) return;
+	const approval = captureApproval(rt);
 	const teamId = proj?.linear?.teamId;
 	if (!teamId && linearMode === "required" && !view.issue) {
 		throw new Error("Linear issue required before implementation, but project.linear.teamId is not configured.");
@@ -214,7 +238,7 @@ export async function ensureLinearIssueForApproval(
 				);
 				const id = rawId?.trim().toUpperCase();
 				if (id && /^[A-Z][A-Z0-9]+-\d+$/.test(id)) {
-					await rt.live!.kernel.apply({ kind: "bindIssue", issue: id, issueId: null }, rt.live!.binding);
+					await approval().kernel.apply({ kind: "bindIssue", issue: id, issueId: null }, approval().binding);
 					rt.host.notify(`已绑定 Linear 单 ${id}。`);
 					return;
 				}
@@ -237,22 +261,22 @@ export async function ensureLinearIssueForApproval(
 			if (view.issue && view.issue !== found[0]!.identifier) {
 				throw new Error(`Reconciliation found ${found[0]!.identifier}, conflicting with bound issue ${view.issue}.`);
 			}
-			await rt.live!.kernel.apply({
+			await approval().kernel.apply({
 				kind: "operation.settle",
 				operationId: unsettledIssueOp.id,
 				outcome: "applied",
 				receipt: { target: unsettledIssueOp.target, intentDigest: unsettledIssueOp.intentDigest, reference: found[0]!.identifier },
 				boundIssue: { identifier: found[0]!.identifier, id: found[0]!.id },
-			}, rt.live!.binding);
+			}, approval().binding);
 			rt.host.notify(`已对账并绑定 ${found[0]!.identifier} (${found[0]!.url})`);
 			return;
 		}
-		await rt.live!.kernel.apply({
+		await approval().kernel.apply({
 			kind: "operation.settle",
 			operationId: unsettledIssueOp.id,
 			outcome: "not-applied",
 			receipt: { target: unsettledIssueOp.target, intentDigest: unsettledIssueOp.intentDigest, reference: "reconciled-absent" },
-		}, rt.live!.binding);
+		}, approval().binding);
 	}
 	if (linearMode === "disabled" || view.issue) return;
 	if (linearMode === "optional") {
@@ -277,7 +301,7 @@ export async function ensureLinearIssueForApproval(
 		const desc = await client.describe(id).catch(() => null);
 		if (!desc) throw new Error(`${id} is not readable with the available Linear credential.`);
 		if (desc.teamId !== teamId) throw new Error(`${desc.identifier} belongs to another Linear team.`);
-		await rt.live!.kernel.apply({ kind: "bindIssue", issue: desc.identifier, issueId: null }, rt.live!.binding);
+		await approval().kernel.apply({ kind: "bindIssue", issue: desc.identifier, issueId: null }, approval().binding);
 		return;
 	}
 
@@ -389,22 +413,23 @@ export async function ensureLinearIssueForApproval(
 		`\n<!-- ${originMarker} -->`,
 	].join("\n");
 
-	const freshView = rt.live!.kernel.inspect();
+	const freshView = approval().kernel.inspect();
 	const intentDigest = sha256Hex(JSON.stringify({ teamId, title, originMarker }));
 	const preparedOp = freshView.operations.find(op => op.type === "linear-issue" && op.status === "prepared" && op.intentDigest === intentDigest);
 	const opId = preparedOp?.id ?? `linear-issue-${freshView.runId}-r${freshView.revision + 1}`;
 	if (preparedOp) {
-		await rt.live!.kernel.apply({ kind: "operation.resume", operationId: opId, intentDigest }, rt.live!.binding);
+		await approval().kernel.apply({ kind: "operation.resume", operationId: opId, intentDigest }, approval().binding);
 	} else {
-		await rt.live!.kernel.apply({ kind: "operation.prepare", operation: { id: opId, type: "linear-issue", target: teamId, intentDigest } }, rt.live!.binding);
+		await approval().kernel.apply({ kind: "operation.prepare", operation: { id: opId, type: "linear-issue", target: teamId, intentDigest } }, approval().binding);
 	}
-	await rt.live!.kernel.apply({ kind: "operation.dispatch", operationId: opId }, rt.live!.binding);
+	await approval().kernel.apply({ kind: "operation.dispatch", operationId: opId }, approval().binding);
 
 	let created: { id: string; identifier: string; url: string } | undefined;
 	try {
 		const prior = await client.findByOriginMarker(teamId, originMarker);
+		approval();
 		if (prior.length > 1) {
-			await rt.live!.kernel.apply({ kind: "operation.unknown", operationId: opId, reason: "Multiple issues match originMarker." }, rt.live!.binding);
+			await approval().kernel.apply({ kind: "operation.unknown", operationId: opId, reason: "Multiple issues match originMarker." }, approval().binding);
 			throw new Error(`Multiple Linear issues match ${originMarker}; resolve manually.`);
 		}
 		created = prior[0] ?? (await client.createIssue({
@@ -423,24 +448,25 @@ export async function ensureLinearIssueForApproval(
 		if (reconciled && reconciled.length === 1) {
 			created = reconciled[0]!;
 		} else {
-			const activeOp = rt.live!.kernel.inspect().operations.find(op => op.id === opId);
+			const activeOp = approval().kernel.inspect().operations.find(op => op.id === opId);
 			if (activeOp?.status === "dispatched") {
-				await rt.live!.kernel.apply({ kind: "operation.unknown", operationId: opId, reason: error instanceof Error ? error.message : String(error) }, rt.live!.binding);
+				await approval().kernel.apply({ kind: "operation.unknown", operationId: opId, reason: error instanceof Error ? error.message : String(error) }, approval().binding);
 			}
 			throw error;
 		}
 	}
-	await rt.live!.kernel.apply({
+	await approval().kernel.apply({
 		kind: "operation.settle",
 		operationId: opId,
 		outcome: "applied",
 		receipt: { target: teamId, intentDigest, reference: created.identifier },
 		boundIssue: { identifier: created.identifier, id: created.id },
-	}, rt.live!.binding);
+	}, approval().binding);
 	rt.host.notify(`已创建并绑定 ${created.identifier} (${created.url})`);
 }
 
 async function executeKnowledgeApprove(rt: FlowRuntime, before: RunView): Promise<void> {
+	const approval = captureApproval(rt);
 	const knowledge = before.knowledgeCandidate;
 	if (!knowledge) throw new Error("No knowledge candidate is pending approval.");
 	const root = resolve(before.worktree);
@@ -448,44 +474,59 @@ async function executeKnowledgeApprove(rt: FlowRuntime, before: RunView): Promis
 	const expectedKnowledgeHash = existsSync(targetAbs) ? sha256Hex(readFileSync(targetAbs, "utf8")) : null;
 	const proposal = await proposeKnowledge({ root, candidates: [knowledge] });
 	if (!proposal.change) {
-		await rt.live!.kernel.apply({ kind: "knowledge.cancel" }, rt.live!.binding);
+		await approval().kernel.apply({ kind: "knowledge.cancel" }, approval().binding);
 		rt.host.notify(`${knowledge.path} 已无需要合入的变更（${proposal.reason}），已关闭审批。`);
 		return;
 	}
 	const diffText = proposal.changes.map(change => `## ${change.path} (${change.status})\n${change.diff.join("\n")}`).join("\n\n");
-	const cold = await runHelper(rt.host.helperSdk(), {
-		kind: "cold-read",
-		cwd: before.worktree,
-		prompt: knowledgeColdReadPrompt({ path: knowledge.path, reason: knowledge.reason, diffText }),
-		...rt.roleModelAndEffort("coldReader"),
-		binding: { taskId: rt.live!.runId, epoch: before.ownerEpoch, snapshotDigest: before.configDigest },
-	});
-	const verdict = parseKnowledgeColdReadVerdict(cold.text);
-	if (verdict.verdict !== "PASS") {
-		throw new Error(`Knowledge cold-read failed (${verdict.verdict}): ${verdict.summary ?? verdict.rationale ?? "missing/bloat"}`);
+	let coldText: string;
+	const binding = rt.live?.binding;
+	const setProgress = (text: string | null) => {
+		if (rt.live?.binding === binding) rt.host.setProgress?.(text);
+	};
+	setProgress("⏳ cold-read：正在初始化知识变更冷读…");
+	try {
+		const cold = await runHelper(rt.host.helperSdk(), {
+			kind: "cold-read",
+			cwd: before.worktree,
+			prompt: knowledgeColdReadPrompt({ path: knowledge.path, reason: knowledge.reason, diffText }),
+			...rt.roleModelAndEffort("coldReader"),
+			binding: { taskId: approval().runId, epoch: before.ownerEpoch, snapshotDigest: before.configDigest },
+			onProgress: progress => setProgress(`⏳ cold-read：知识变更冷读进行中（${Math.round(progress.elapsedMs / 1000)}s）`),
+		});
+		coldText = cold.text;
+	} finally {
+		setProgress(null);
 	}
-	const after = rt.live!.kernel.inspect();
+	const verdict = parseKnowledgeColdReadVerdict(coldText);
+	if (verdict.verdict !== "PASS") {
+		const details = [verdict.summary ?? verdict.rationale, ...verdict.missing, ...verdict.contradictions, ...verdict.bloat].filter(Boolean);
+		throw new Error(`Knowledge cold-read failed (${verdict.verdict}): ${details.join("; ")}\n知识变更尚未写入；请核对证据并修订后重新审批。`);
+	}
+	const after = approval().kernel.inspect();
 	if (after.knowledgeCandidate?.path !== knowledge.path) {
 		throw new Error("The knowledge candidate changed while you were deciding; approve it again.");
 	}
-	await rt.live!.kernel.apply({
-		kind: "approve", source: "native-ui", approved: true, runId: rt.live!.runId,
+	await approval().kernel.apply({
+		kind: "approve", source: "native-ui", approved: true, runId: approval().runId,
 		digest: sha256Hex(JSON.stringify(knowledge)),
 		candidateRevision: 0, ownerEpoch: after.ownerEpoch,
 		expectedKnowledgeHash,
 		...(after.gateToken ? { gateTokenId: after.gateToken.id } : {}),
-	}, rt.live!.binding);
+	}, approval().binding);
 	rt.host.notify(`applied the knowledge correction to ${knowledge.path}; nothing else was granted.`);
 }
 
 async function executeCheckpointReview(rt: FlowRuntime, before: RunView): Promise<void> {
+	const approval = captureApproval(rt);
 	const slices = before.plan?.slices ?? [];
 	const remaining = slices.filter(s => s.status !== "done");
-	await rt.live!.kernel.apply({ kind: "checkpoint.continue" }, rt.live!.binding);
+	await approval().kernel.apply({ kind: "checkpoint.continue" }, approval().binding);
 	rt.host.notify(`Mid-Checkpoint 已通过，继续执行剩余 ${remaining.length} 个切片。`);
 }
 
 async function executeAmendmentApprove(rt: FlowRuntime, before: RunView): Promise<void> {
+	const approval = captureApproval(rt);
 	const amend = before.pendingAmendment;
 	if (!amend) throw new Error("No pending plan amendment to approve.");
 	const cand = amend.candidate;
@@ -499,30 +540,31 @@ async function executeAmendmentApprove(rt: FlowRuntime, before: RunView): Promis
 			} else {
 				coldProof = await runColdReadForCandidate(rt, before, rt.loadAlignmentReadModel(before));
 			}
-			await rt.live!.kernel.apply({ kind: "coldRead.record", proof: coldProof }, rt.live!.binding);
+			await approval().kernel.apply({ kind: "coldRead.record", proof: coldProof }, approval().binding);
 		} catch (err) {
 			coldError = err instanceof Error ? err.message : String(err);
 		}
 	}
 	if (coldError) {
-		await rt.live!.kernel.apply({ kind: "amendment.cancel" }, rt.live!.binding);
+		await approval().kernel.apply({ kind: "amendment.cancel" }, approval().binding);
 		throw new Error(coldError);
 	}
 
-	const after = rt.live!.kernel.inspect();
-	await rt.live!.kernel.apply({
-		kind: "approve", source: "native-ui", approved: true, runId: rt.live!.runId,
+	const after = approval().kernel.inspect();
+	await approval().kernel.apply({
+		kind: "approve", source: "native-ui", approved: true, runId: approval().runId,
 		digest: cand.digest, candidateRevision: cand.revision, ownerEpoch: after.ownerEpoch,
 		...(after.gateToken ? { gateTokenId: after.gateToken.id } : {}),
-	}, rt.live!.binding);
-	rt.host.notify(`approved plan amendment r${cand.revision} for ${rt.live!.runId}.`);
+	}, approval().binding);
+	rt.host.notify(`approved plan amendment r${cand.revision} for ${approval().runId}.`);
 }
 
 async function executeApproveInternal(rt: FlowRuntime): Promise<void> {
 	const loadP = rt.ensureLoaded();
 	if (loadP) await loadP;
 	if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
-	const before = rt.live.kernel.inspect();
+	const approval = captureApproval(rt);
+	const before = approval().kernel.inspect();
 	const gateKind = before.pendingGate?.kind ?? before.gateToken?.kind
 		?? (before.knowledgeCandidate ? "knowledge-approval" : "plan-approval");
 
@@ -556,7 +598,7 @@ async function executeApproveInternal(rt: FlowRuntime): Promise<void> {
 	if (onlyLinearUnsettled) {
 		await ensureLinearIssueForApproval(rt, before, proj);
 	}
-	const readyBefore = rt.live.kernel.inspect();
+	const readyBefore = approval().kernel.inspect();
 	if (readyBefore.readiness !== "ready") {
 		throw new Error(`Recovery is not ready (${readyBefore.waitingReason ?? readyBefore.readiness}); approve is refused.`);
 	}
@@ -569,46 +611,49 @@ async function executeApproveInternal(rt: FlowRuntime): Promise<void> {
 		} else {
 			coldProof = await runColdReadForCandidate(rt, readyBefore, rt.loadAlignmentReadModel(readyBefore));
 		}
-		await rt.live.kernel.apply({ kind: "coldRead.record", proof: coldProof }, rt.live.binding);
+		await approval().kernel.apply({ kind: "coldRead.record", proof: coldProof }, approval().binding);
 	}
 
 	const profile = readyBefore.profile;
 	if (readyBefore.midCheckpointAfterSliceId !== null) {
-		await rt.live.kernel.apply({ kind: "cadence.set", midCheckpointAfterSliceId: null }, rt.live.binding);
+		await approval().kernel.apply({ kind: "cadence.set", midCheckpointAfterSliceId: null }, approval().binding);
 	}
 
 	if (profile && (Boolean(readyBefore.autoDeliverGrant) || Boolean(profile.autoDeliver))) {
-		await rt.live.kernel.apply({ kind: "profile.override", profile: { ...profile, autoDeliver: false }, autoDeliverGrant: null }, rt.live.binding);
+		await approval().kernel.apply({ kind: "profile.override", profile: { ...profile, autoDeliver: false }, autoDeliverGrant: null }, approval().binding);
 	}
 
-	await ensureLinearIssueForApproval(rt, rt.live.kernel.inspect(), proj);
+	await ensureLinearIssueForApproval(rt, approval().kernel.inspect(), proj);
 
 	if (rt.prototypeInFlight) {
 		throw new Error("A prototype action is currently in flight; finish or cancel it before approving.");
 	}
-	const after = rt.live.kernel.inspect();
+	const after = approval().kernel.inspect();
 	if (after.readiness !== "ready" || after.candidate?.digest !== candidate.digest || after.candidate.revision !== candidate.revision) {
 		throw new Error("The candidate changed while you were deciding; approve the current one again.");
 	}
-	await rt.live.kernel.apply({
-		kind: "approve", source: "native-ui", approved: true, runId: rt.live.runId,
+	await approval().kernel.apply({
+		kind: "approve", source: "native-ui", approved: true, runId: approval().runId,
 		digest: candidate.digest, candidateRevision: candidate.revision, ownerEpoch: after.ownerEpoch,
 		clearAutoDeliverGrant: true,
 		...(after.gateToken ? { gateTokenId: after.gateToken.id } : {}),
-	}, rt.live.binding);
+	}, approval().binding);
 	const usage = rt.host.contextUsage?.();
 	const scopeNotice = "写入仅限已批准范围，禁止 merge/push/deliver。";
 	const highCtxSuffix = usage && usage.percent >= 55
 		? `（当前上下文已达 ${Math.round(usage.percent)}%，稍后 AI 做好接续断点即可 /clear 续跑）`
 		: "";
-	rt.host.notify(`approved ${rt.live.runId} r${candidate.revision}（${scopeNotice}正在自动开始第 1 切片…）${highCtxSuffix}`);
+	rt.host.notify(`approved ${approval().runId} r${candidate.revision}（${scopeNotice}正在自动开始第 1 切片…）${highCtxSuffix}`);
 }
 
 export async function executeApprove(rt: FlowRuntime): Promise<void> {
+	const priorApproval = rt.live ? captureApproval(rt) : null;
 	const loadP = rt.ensureLoaded();
 	if (loadP) await loadP;
+	priorApproval?.();
 	if (rt.gateInFlight) {
 		await rt.gateInFlight.catch(() => {});
+		priorApproval?.();
 	}
 	if (rt.prototypeInFlight) {
 		throw new Error("A prototype action is currently in flight; finish or cancel it before approving.");
@@ -624,17 +669,19 @@ export async function executeApprove(rt: FlowRuntime): Promise<void> {
 
 export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; silentAuto?: boolean }): Promise<boolean> {
 	if (!rt.isMainAgent() || !rt.live) return false;
+	const approval = captureApproval(rt);
 	if (rt.gateInFlight) {
 		if (options?.silentAuto) return false;
 		await rt.gateInFlight.catch(() => {});
+		approval();
 	}
 	if (rt.prototypeInFlight) {
 		if (options?.silentAuto) return false;
 		throw new Error("A prototype action is currently in flight; finish or cancel it before approving.");
 	}
 	const runGate = async (): Promise<boolean> => {
-		if (!rt.isMainAgent() || !rt.live) return false;
-		const view = rt.live.kernel.inspect();
+		if (!rt.isMainAgent()) return false;
+		const view = approval().kernel.inspect();
 		const token = view.gateToken;
 		if (!token) return false;
 		if (options?.tokenId && token.id !== options.tokenId) return false;
@@ -661,12 +708,17 @@ export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; 
 					const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain=v1", "-uall"])).trim();
 					const slicesDone = !view.plan || view.plan.slices.every(s => s.status === "done");
 					const checkOk = Boolean(view.plan?.slices.some(s => s.status === "done" && s.commitSha === head));
+					approval();
 					const scopeCheck = await rt.checkChangedFilesWithinDeclared(view, head, grant.declaredFiles);
+					approval();
 					if (!dirty && slicesDone && checkOk && scopeCheck.ok) {
-						await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => executeFinish(rt, { skipAutoDeliverConfirm: true }));
+						await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => {
+							approval();
+							return executeFinish(rt, { skipAutoDeliverConfirm: true });
+						});
 						return true;
 					}
-					await rt.live.kernel.apply({ kind: "autoDeliver.revoke" }, rt.live.binding);
+					await approval().kernel.apply({ kind: "autoDeliver.revoke" }, approval().binding);
 					rt.host.notify(
 						`Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "uncommitted or post-slice HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); run /feat-flow-finish to deliver.`,
 						"warning",
@@ -680,11 +732,15 @@ export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; 
 						return false;
 					}
 					const dirty = (await rt.gitText(view.worktree, ["status", "--porcelain=v1", "-uall"])).trim();
+					approval();
 					const slicesDone = !view.plan || view.plan.slices.every(s => s.status === "done");
 					if (!dirty && slicesDone) {
-						await rt.live.kernel.apply({ kind: "finishContinuation.consume" }, rt.live.binding);
+						await approval().kernel.apply({ kind: "finishContinuation.consume" }, approval().binding);
 						rt.host.notify("⏳ 阻塞项已修复，自动继续执行 /feat-flow-finish 交付检查…", "info");
-						await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => executeFinish(rt, { autoResumed: true }));
+						await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => {
+							approval();
+							return executeFinish(rt, { autoResumed: true });
+						});
 						return true;
 					}
 				}
@@ -692,7 +748,10 @@ export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; 
 			}
 			const inFlightWrites = reconcileAsyncWriteJobs(rt);
 			if (inFlightWrites.blocked) throw new Error(inFlightWrites.reason ?? "Write work is in flight.");
-			await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => executeFinish(rt));
+			await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => {
+				approval();
+				return executeFinish(rt);
+			});
 			return true;
 		}
 		return false;

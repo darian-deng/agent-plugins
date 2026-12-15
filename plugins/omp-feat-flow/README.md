@@ -309,6 +309,21 @@ A plan submission receipt links its HTML and names `/feat-flow-approve`. Until
 you approve through that command, implementation remains locked. Discussion,
 task changes, and boundary changes aren't approval.
 
+Approval commands persist acknowledgement, cold-read progress, cancellation and
+failure messages without starting an AI turn. OMP 19.6.0's ACP transport does not
+forward these custom messages live to Orca Chat; the transcript can show them on
+reload. Live display requires an upstream OMP fix. Until then, use the terminal
+UI or inspect the session log when a Chat command appears silent; do not assume
+it succeeded or repeatedly approve.
+A rejected cold-read retains its evidence and keeps the gate closed; review and
+revise the candidate before approving again. Structured findings retain their
+quoted evidence. A `PASS` with outstanding findings or a missing answer is refused.
+Concurrent commands, including automatic delivery, are fenced from startup;
+after a failure, you can retry.
+Clearing or switching the session during approval invalidates that in-flight
+decision; approve again in the current session. Old work cannot approve or record
+a cold-read proof against the replacement owner or another candidate.
+
 When `proposalContent` accompanies `plan`, its complete original text is sealed
 with the canonical candidate and appears in the read model and HTML appendix.
 The bounded summary is navigation, not a replacement for the full proposal.

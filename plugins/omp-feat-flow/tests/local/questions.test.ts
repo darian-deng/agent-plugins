@@ -79,7 +79,7 @@ test("knowledge diff cold-read rejects bare prose and accepts prose-wrapped cali
 	expect(parseKnowledgeColdReadVerdict(wrapped).verdict).toBe("PASS");
 });
 
-test("alignment doc cold-read requires ALL core sections with verbatim quotes and rejects prose spoofing", () => {
+function coldReadFixture() {
 	const doc: AlignmentDocument = {
 		tldr: "Add cache TTL.",
 		problem: "Stale items persist indefinitely.",
@@ -95,10 +95,14 @@ test("alignment doc cold-read requires ALL core sections with verbatim quotes an
 	const profile = deriveRequirementProfile({
 		signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
 	});
-	const readModel = buildAlignmentReadModel(doc, profile, {
+	return buildAlignmentReadModel(doc, profile, {
 		runId: "r-1", candidateRevision: 1, baseSha: "abc", linearMode: "optional", issue: null,
 		slices: [{ id: "s1", behavior: "Add TTL", test: "cache.test.ts", dependsOn: [] }],
 	});
+}
+
+test("alignment doc cold-read requires ALL core sections with verbatim quotes and rejects prose spoofing", () => {
+	const readModel = coldReadFixture();
 	const prompt = alignmentColdReadPrompt(readModel);
 	expect(prompt).toContain("FAIL_MISSING");
 	expect(prompt).toContain("FAIL_BLOAT");
@@ -140,6 +144,61 @@ test("alignment doc cold-read requires ALL core sections with verbatim quotes an
 	})}`;
 	const valid = parseAlignmentColdReadVerdict(fullProse, readModel);
 	expect(valid.verdict).toBe("PASS");
+});
+
+for (const field of ["missing", "contradictions", "bloat"] as const) {
+	test(`cold readers preserve structured ${field} evidence without converting rejection to approval`, () => {
+		const finding = {
+			sectionId: "verification",
+			quote: 'Evidence with "quotes" and {braces}',
+			reason: "The decision needs a correction.",
+			alternatives: ["First interpretation", "Second interpretation"],
+		};
+		const verdict = field === "bloat" ? "FAIL_BLOAT" : "FAIL_MISSING";
+		const payload = {
+			verdict, questionResults: [],
+			missing: [], contradictions: [], bloat: [],
+			[field]: [finding, "A separate plain-text finding"],
+			summary: "Correct the documented decision.",
+		};
+		const alignment = parseAlignmentColdReadVerdict(JSON.stringify(payload), coldReadFixture());
+		expect(alignment.verdict).toBe(verdict);
+		expect(JSON.parse(alignment[field][0]!)).toEqual(finding);
+		expect(alignment[field][1]).toBe("A separate plain-text finding");
+		const { questionResults: _, ...knowledgePayload } = payload;
+		const knowledge = parseKnowledgeColdReadVerdict(JSON.stringify(knowledgePayload));
+		expect(knowledge.verdict).toBe(verdict);
+		expect(JSON.parse(knowledge[field][0]!)).toEqual(finding);
+		expect(knowledge[field][1]).toBe("A separate plain-text finding");
+
+		const inconsistent = { ...payload, verdict: "PASS" };
+		expect(() => parseAlignmentColdReadVerdict(JSON.stringify(inconsistent), coldReadFixture())).toThrow(/PASS while listing/);
+		const { questionResults: __, ...inconsistentKnowledge } = inconsistent;
+		expect(() => parseKnowledgeColdReadVerdict(JSON.stringify(inconsistentKnowledge))).toThrow(/PASS while listing/);
+	});
+
+	test(`cold readers reject malformed ${field} findings rather than treating them as empty evidence`, () => {
+		for (const finding of [null, false, 42, [], {}]) {
+			const payload = {
+				verdict: "FAIL_MISSING", questionResults: [],
+				missing: [], contradictions: [], bloat: [], [field]: [finding], summary: "Needs correction.",
+			};
+			expect(() => parseAlignmentColdReadVerdict(JSON.stringify(payload), coldReadFixture())).toThrow(/invalid JSON verdict/);
+			const { questionResults: _, ...knowledgePayload } = payload;
+			expect(() => parseKnowledgeColdReadVerdict(JSON.stringify(knowledgePayload))).toThrow(/invalid JSON verdict/);
+		}
+	});
+}
+
+test("alignment PASS cannot hide a missing answer behind duplicate answered core sections", () => {
+	const model = coldReadFixture();
+	const questionResults = model.coreSections.map(section => ({
+		questionId: section.sectionId, status: "ANSWERED", sectionId: section.sectionId, quote: section.text,
+	}));
+	questionResults.push({ questionId: "unresolved", status: "MISSING", sectionId: "mechanism", quote: "" });
+	expect(() => parseAlignmentColdReadVerdict(JSON.stringify({
+		verdict: "PASS", questionResults, missing: [], contradictions: [], bloat: [], summary: "All answered.",
+	}), model)).toThrow(/PASS.*MISSING/);
 });
 
 test("parseReviewVerdict accepts strict JSON, structured finding objects, extra keys, and legacy ACCEPT headings while rejecting invalid prose", () => {

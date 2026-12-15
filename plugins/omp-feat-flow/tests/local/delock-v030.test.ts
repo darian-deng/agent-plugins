@@ -2155,6 +2155,7 @@ test("v0.4.1: loadAlignmentReadModel validates legacy v0.4.0 artifacts without c
 	expect(flowAmend.context().view?.pendingAmendment).toBeNull();
 	expect(flowAmend.context().view?.pendingGate).toBeNull();
 	expect(flowAmend.context().view?.approvedScope?.digest).toBe(amendCandDigest);
+	expect(flowAmend.context().view?.coldReadProof?.candidateDigest).toBe(amendCandDigest);
 });
 
 test("v0.4.1+: unfinished 2nd tab is read-only observer with full docs/brief; finished 2nd tab unlocks writes, sync, follow-up finish & linearAck under action.lock", async () => {

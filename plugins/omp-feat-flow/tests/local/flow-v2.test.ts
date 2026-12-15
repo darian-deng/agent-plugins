@@ -404,6 +404,7 @@ test("omitted linear section defaults consistently to required at Plan Gate and 
 	}, 0);
 
 	let coldJson = "PROSE NOT JSON";
+	const progress: Array<string | null> = [];
 	const launcher = createFlow(makeHost(fixture.source));
 	flows.push(launcher);
 	await launcher.lifecycle({ type: "session_start" });
@@ -411,6 +412,7 @@ test("omitted linear section defaults consistently to required at Plan Gate and 
 	const wt = join(fixture.source, "..", "wts", "omitted-linear");
 
 	const flow = createFlow(makeHost(wt, {
+		setProgress: (text: string | null) => { progress.push(text); },
 		helperSdk: () => ({
 			SessionManager: { inMemory: () => ({}) },
 			createAgentSession: async () => ({
@@ -458,6 +460,22 @@ test("omitted linear section defaults consistently to required at Plan Gate and 
 	expect(html).toContain("Linear: required");
 	await expect(flow.command("approve", "")).rejects.toThrow(/cold reader|JSON/i);
 
+	for (const field of ["missing", "contradictions", "bloat"] as const) {
+		coldJson = JSON.stringify({
+			verdict: field === "bloat" ? "FAIL_BLOAT" : "FAIL_MISSING",
+			questionResults: [], missing: [], contradictions: [], bloat: [],
+			[field]: [{ sectionId: "mechanism", quote: "Do a", reason: `Concrete ${field} evidence` }],
+			summary: "The plan needs correction.",
+		});
+		await expect(flow.command("approve", "")).rejects.toThrow(`Concrete ${field} evidence`);
+		expect(flow.context().phase).toBe("alignment");
+		expect(flow.context().view?.approvedScope).toBeNull();
+		expect(flow.context().view?.pendingGate?.kind).toBe("plan-approval");
+		expect(flow.beforeTool({ toolCallId: `blocked-${field}`, toolName: "write" }).allow).toBe(false);
+		expect(progress.some(text => text?.includes("cold-read"))).toBe(true);
+		expect(progress.at(-1)).toBeNull();
+	}
+
 	coldJson = JSON.stringify({
 		verdict: "PASS",
 		questionResults: [
@@ -484,6 +502,82 @@ test("omitted linear section defaults consistently to required at Plan Gate and 
 	}, "p2");
 	await expect(flow.command("approve", "")).rejects.toThrow(/Linear issue required/i);
 });
+
+for (const reason of ["new", "resume"] as const) {
+	test(`in-flight approval cannot follow an owner change on session_switch ${reason}`, async () => {
+		const fixture = await gitFixture(); fixtures.push(fixture);
+		const loc = await inspectRepository(fixture.source);
+		await saveProject(loc.commonDir, {
+			schemaVersion: 2,
+			git: { prBase: "main", remote: "origin", startRef: "origin/main", worktreeRoot: "../wts" },
+			github: { repository: "acme/app" }, linear: { mode: "disabled" },
+		}, 0);
+		const launcher = createFlow(makeHost(fixture.source)); flows.push(launcher);
+		await launcher.lifecycle({ type: "session_start" });
+		await launcher.command("start", "scoped-approval");
+		let sessionId = "session-A";
+		const helper = Promise.withResolvers<void>();
+		const helperStarted = Promise.withResolvers<void>();
+		let foreground = false;
+		const flow = createFlow(makeHost(join(fixture.source, "..", "wts", "scoped-approval"), {
+			sessionId: () => sessionId,
+			helperSdk: () => ({
+				SessionManager: { inMemory: () => ({}) },
+				createAgentSession: async () => {
+					const pause = foreground;
+					return { session: {
+					model: { provider: "p", id: "cold" },
+					prompt: async () => { if (pause) helperStarted.resolve(); return true; },
+					waitForIdle: () => pause ? helper.promise : Promise.resolve(),
+					getLastAssistantText: () => !pause ? "PROSE NOT JSON" : JSON.stringify({
+						verdict: "PASS",
+						questionResults: [
+							{ questionId: "tldr", status: "ANSWERED", sectionId: "tldr", quote: "Scoped approval" },
+							{ questionId: "workflow", status: "ANSWERED", sectionId: "workflow", quote: "Gate 1" },
+							{ questionId: "goals", status: "ANSWERED", sectionId: "goals", quote: "g" },
+							{ questionId: "placement", status: "ANSWERED", sectionId: "placement", quote: "src/a.ts" },
+							{ questionId: "mechanism", status: "ANSWERED", sectionId: "mechanism", quote: "Scoped approval" },
+							{ questionId: "change-surface", status: "ANSWERED", sectionId: "change-surface", quote: "src/a.ts" },
+							{ questionId: "verification", status: "ANSWERED", sectionId: "verification", quote: "t1" },
+						], missing: [], contradictions: [], bloat: [], summary: "Clear.",
+					}),
+					dispose: () => {},
+					} };
+				},
+			}),
+		})); flows.push(flow);
+		try {
+			await flow.lifecycle({ type: "session_start" });
+			await flow.request({ kind: "boundaries", decided: [
+				{ category: "goals", answer: "g" }, { category: "non-goals", answer: "n" },
+				{ category: "business-boundary", answer: "b" }, { category: "error-path", answer: "e" },
+				{ category: "acceptance", answer: "a" },
+			], open: [] }, "b1");
+			await flow.request({
+				kind: "plan", scope: "src/a.ts", summary: "Scoped approval",
+				profile: deriveRequirementProfile({ signals: {
+					expectedFiles: 4, distinctModules: 2, riskFlags: [], externalEffects: false, estimatedSlices: 1,
+				} }),
+				plan: { activities: [], slices: [{ id: "s1", behavior: "read", test: "t1", dependsOn: [] }], invariant: "single writer" },
+			}, "p1");
+			await expect(flow.command("approve", "")).rejects.toThrow(/invalid JSON verdict/);
+			foreground = true;
+			const result = flow.command("approve", "").then(() => null, error => error);
+			await helperStarted.promise;
+			sessionId = "session-B";
+			await flow.lifecycle({ type: "session_switch", reason });
+			helper.resolve();
+			const error = await result;
+			expect(error).toBeInstanceOf(Error);
+			expect(error.message).toContain("Approval context changed");
+			expect(flow.context().view?.approvedScope).toBeNull();
+			expect(flow.context().view?.coldReadProof).toBeNull();
+			expect(flow.beforeTool({ toolCallId: "old-approve-write", toolName: "write" }).allow).toBe(false);
+		} finally {
+			helper.resolve();
+		}
+	});
+}
 
 test("foreign session cannot bypass owner-authorization-required via /clear", async () => {
 	const fixture = await gitFixture();

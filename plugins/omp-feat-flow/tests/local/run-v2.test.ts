@@ -15,6 +15,8 @@ import { gitFixture, type GitFixture } from "../support/git-fixture";
 import type { BoundaryCategory } from "../../src/grilling";
 import type { BoundaryRevision, RequestIntent } from "../../src/run";
 import { deriveRequirementProfile } from "../../src/profile";
+import { createFlowRuntime } from "../../src/flow-context";
+import { decideGate } from "../../src/gates";
 
 const kernels: RunKernel[] = [];
 const fixtures: GitFixture[] = [];
@@ -43,6 +45,78 @@ async function repairFixture(id: string) {
 		kernel.apply({ kind: "request.submit", intent, requestId, expectedRevision: kernel.inspect().revision }, ctx.binding);
 	return { repo, ctx, kernel, submit };
 }
+
+for (const mode of ["grant", "continuation"] as const) {
+	test(`silentAuto ${mode} cannot follow an owner change during status checks`, async () => {
+		const { kernel, submit, ctx, repo } = await repairFixture(`stale-auto-${mode}`);
+		await submit({ kind: "boundaries", decided: answers, open: [] }, "b1");
+		await submit({ kind: "plan", plan: repairPlan, summary: "Plan", scope: "a.txt" }, "p1");
+		const candidate = kernel.inspect().candidate!;
+		await kernel.apply({ kind: "approve", source: "native-ui", approved: true, runId: ctx.runId,
+			digest: candidate.digest, candidateRevision: candidate.revision, ownerEpoch: kernel.inspect().ownerEpoch }, ctx.binding);
+		await submit({ kind: "slice.update", sliceId: "s1", status: "done", commitSha: repo.startSha }, "s1");
+		if (mode === "grant") {
+			await kernel.apply({
+				kind: "profile.override",
+				profile: deriveRequirementProfile({ signals: {
+					expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1,
+				} }),
+				autoDeliverGrant: { candidateDigest: candidate.digest, declaredFiles: ["a.txt"], grantedByHuman: true, revoked: false },
+			}, ctx.binding);
+		} else {
+			await kernel.apply({ kind: "finishContinuation.arm", remainingAutoRetries: 2 }, ctx.binding);
+		}
+		await submit({ kind: "ready_for_delivery" }, "delivery");
+		const rt = createFlowRuntime({
+			cwd: () => repo.worktree, sessionId: () => ctx.binding.sessionId,
+			processInstanceId: ctx.binding.processInstanceId, buildId: "v2-build",
+			notify: () => {}, confirm: async () => { throw new Error("Stale delivery must not prompt."); },
+			modelStatus: async () => ({ ready: true, reason: "ready", provider: "p", model: "m", guidance: null }),
+			workspace: { kind: "none" }, installedRelease: async () => null, activeTools: () => [],
+			helperSdk: () => { throw new Error("Stale delivery must not dispatch a helper."); },
+			modelRegistry: () => undefined, model: () => undefined,
+		});
+		rt.live = { kernel, binding: { ...ctx.binding }, runId: ctx.runId };
+		const statusStarted = Promise.withResolvers<void>();
+		const status = Promise.withResolvers<string>();
+		rt.gitHead = () => repo.startSha;
+		rt.gitText = async (_worktree, command) => {
+			if (command[0] !== "status") throw new Error("Unexpected external operation.");
+			statusStarted.resolve();
+			return status.promise;
+		};
+		const result = decideGate(rt, { silentAuto: true }).then(() => null, error => error);
+		try {
+			await statusStarted.promise;
+			await kernel.apply({ kind: "context.handoff", contextEpoch: 1, sessionId: "replacement-owner" }, ctx.binding);
+			rt.live.binding = { ...ctx.binding, contextEpoch: 1, sessionId: "replacement-owner" };
+			rt.lifecycleEpoch += 1;
+			const before = kernel.inspect();
+			status.resolve(mode === "grant" ? " M unapproved.txt\n" : "");
+			const error = await result;
+			expect(error).toBeInstanceOf(Error);
+			expect(error.message).toContain("Approval context changed");
+			expect(kernel.inspect()).toEqual(before);
+			expect(kernel.inspect().phase).toBe("implementation");
+		} finally {
+			status.resolve("");
+		}
+	});
+}
+
+test("cold-read proof from a different candidate is refused without mutating the active gate", async () => {
+	const { kernel, submit, ctx } = await repairFixture("foreign-cold-proof");
+	await submit({ kind: "boundaries", decided: answers, open: [] }, "b1");
+	await submit({ kind: "plan", plan: repairPlan, summary: "Plan", scope: "a.txt" }, "p1");
+	const before = kernel.inspect();
+	const proof = { kind: "packet" as const, candidateDigest: "f".repeat(64),
+		readModelDigest: "e".repeat(64), verdict: "PASS" as const, summary: "All clear." };
+	await expect(kernel.apply({ kind: "coldRead.record", proof }, ctx.binding)).rejects.toThrow(/candidate mismatch/);
+	expect(kernel.inspect()).toEqual(before);
+	await kernel.apply({ kind: "coldRead.record", proof: { ...proof, candidateDigest: before.candidate!.digest } }, ctx.binding);
+	expect(kernel.inspect().coldReadProof?.candidateDigest).toBe(before.candidate!.digest);
+	expect(kernel.inspect().approvedScope).toBeNull();
+});
 
 test("task change invalidates old approval and records pre-candidate alignment history atomically", async () => {
 	const { kernel, submit, ctx } = await repairFixture("task-repair");

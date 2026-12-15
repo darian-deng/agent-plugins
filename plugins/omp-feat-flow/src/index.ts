@@ -19,7 +19,7 @@ import { countProvidedIntents, isAllowedIntentCombination } from "./intents";
 import type { ImplementationPlan } from "./plan";
 import { alignmentDocumentSchema, deriveRequirementProfile, PRODUCT_DESIGN_EVIDENCE_BASES, PRODUCT_DESIGN_ROUTES, type RiskFlag } from "./profile";
 import { prototypeActionSchema } from "./prototype";
-import type { FlowRequestIntent } from "./run";
+import type { FlowRequestIntent, GateKind } from "./run";
 import { buildPostDeliveryWakePrompt, contextClearInstruction } from "./steering";
 import { resolveSessionArtifacts } from "./session-artifacts";
 import { stripStrictNulls } from "./strict-params";
@@ -148,6 +148,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 	let wakingStage: string | null = null;
 	let helperProgress: string | null = null;
 	let inFlightCommand: string | null = null;
+	let commandSessionId: string | null = null;
+	let commandEpoch = 0;
 	let deferredDeliveryAutoResume = false;
 	let lastApprovedAt = 0;
 	let wakeScheduledKey: string | null = null;
@@ -354,8 +356,12 @@ export default function featFlow(pi: ExtensionAPI): void {
 				} else if (context?.hasUI) context.ui.notify(text, type);
 			},
 			setProgress: text => {
+				if (helperProgress === text) return;
 				helperProgress = text;
 				refreshUI(context);
+				if (text && runningCommand === "approve" && commandSessionId === sessionId && context?.hasUI && context.ui.supportsEditor === false) {
+					pi.sendMessage({ customType: "feat-flow-command-progress", content: text, display: true }, { triggerTurn: false });
+				}
 			},
 			modelStatus,
 			ui: {
@@ -524,6 +530,9 @@ export default function featFlow(pi: ExtensionAPI): void {
 		runningCommand = null;
 		wakingStage = null;
 		inFlightCommand = null;
+		commandSessionId = null;
+		helperProgress = null;
+		commandEpoch += 1;
 		lastApprovedAt = 0;
 		wakeScheduledKey = null;
 		await flow?.lifecycle({ type: "session_switch", reason: event.reason }).catch(err => {
@@ -555,6 +564,9 @@ export default function featFlow(pi: ExtensionAPI): void {
 		runningCommand = null;
 		wakingStage = null;
 		inFlightCommand = null;
+		commandSessionId = null;
+		helperProgress = null;
+		commandEpoch += 1;
 		lastApprovedAt = 0;
 		wakeScheduledKey = null;
 		await flow?.dispose({ clean: true });
@@ -762,11 +774,15 @@ export default function featFlow(pi: ExtensionAPI): void {
 			deferredDeliveryAutoResume = false;
 			promptedGateId = token.id;
 			inFlightCommand = "feat-flow-finish";
+			const expectedCommandEpoch = ++commandEpoch;
+			commandSessionId = scheduledSessionId;
 			runningCommand = "finish";
 			refreshUI(ctx);
 			void activeCtrl.decideGate({ tokenId: token.id, silentAuto: true })
 				.then(decided => {
-					if (inFlightCommand === "feat-flow-finish") inFlightCommand = null;
+					if (commandEpoch !== expectedCommandEpoch) return;
+					inFlightCommand = null;
+					commandSessionId = null;
 					runningCommand = null;
 					helperProgress = null;
 					if (!decided) {
@@ -794,7 +810,9 @@ export default function featFlow(pi: ExtensionAPI): void {
 					refreshUI(ctx);
 				})
 				.catch(err => {
-					if (inFlightCommand === "feat-flow-finish") inFlightCommand = null;
+					if (commandEpoch !== expectedCommandEpoch) return;
+					inFlightCommand = null;
+					commandSessionId = null;
 					runningCommand = null;
 					helperProgress = null;
 					promptedGateId = null;
@@ -831,54 +849,71 @@ export default function featFlow(pi: ExtensionAPI): void {
 		pi.registerCommand(`feat-flow-${name}`, {
 			description: flowCommandDescription(name),
 			handler: async (args, ctx) => {
+				const expectedSessionId = ctx.sessionManager.getSessionId();
+				const commandNotice = (text: string, type: "info" | "error") => {
+					if (sessionId && sessionId !== expectedSessionId) return;
+					ctx.ui.notify(text, type);
+					if (ctx.hasUI && ctx.ui.supportsEditor === false) {
+						pi.sendMessage({ customType: "feat-flow-command-result", content: text, display: true }, { triggerTurn: false });
+					}
+				};
 				if (inFlightCommand) {
-					ctx.ui.notify(`⏳ 上一条 /${inFlightCommand} 正在执行中，请稍候（无需重复提交）。`, "info");
+					commandNotice(`⏳ 上一条 /${inFlightCommand} 正在执行中，请稍候（无需重复提交）。`, "info");
 					return;
 				}
-				await start(ctx);
-				const activeCtrl = controller();
-				const beforeSnap = activeCtrl.context();
-				const beforeGateKind = beforeSnap.view?.pendingGate?.kind
-					?? beforeSnap.gateToken?.kind
-					?? (beforeSnap.view?.knowledgeCandidate ? "knowledge-approval" : undefined);
-				if (
-					name === "approve"
-					&& !beforeSnap.view?.pendingGate
-					&& !beforeSnap.gateToken
-					&& !beforeSnap.view?.knowledgeCandidate
-					&& beforeSnap.phase === "implementation"
-					&& (wakeScheduledKey?.startsWith("approve:") || (lastApprovedAt > 0 && Date.now() - lastApprovedAt < 15_000))
-				) {
-					ctx.ui.notify("✓ 方案刚刚已批准，AI 正在启动第 1 切片（无需重复输入 /feat-flow-approve）。", "info");
-					return;
-				}
-				const finishSub = name === "finish" ? args.trim().toLowerCase() : "";
-				const cmdTag: "approve" | "finish" | "finishReopen" | "sync" | "reopen" | null = name === "approve"
-					? "approve"
-					: name === "finish" && finishSub === "reopen"
-						? "finishReopen"
-						: name === "finish" && finishSub !== "close"
-							? "finish"
-							: name === "sync"
-								? "sync"
-								: name === "start" && /^reopen(?:\s+stash)?$/i.test(args.trim())
-									? "reopen"
-									: null;
 				inFlightCommand = `feat-flow-${name}`;
-				runningCommand = cmdTag;
-				if (cmdTag) {
-					refreshUI(ctx);
-					const ackMap = {
-						approve: "⏳ 已收到 /feat-flow-approve，正在核验并解锁…",
-						finish: "⏳ 已收到 /feat-flow-finish，正在准备同步与交付检查…",
-						finishReopen: "⏳ 已收到 /feat-flow-finish reopen，正在解锁交付门并退回实施…",
-						sync: "⏳ 已收到 /feat-flow-sync，正在同步最新基线…",
-						reopen: "⏳ 已收到 /feat-flow-start reopen，正在清理并退回对齐…",
-					} as const;
-					ctx.ui.notify(ackMap[cmdTag], "info");
-				}
+				const expectedCommandEpoch = ++commandEpoch;
+				commandSessionId = expectedSessionId;
+				let activeCtrl: FlowController | undefined;
+				let beforeGateKind: GateKind | undefined;
 				try {
+					await start(ctx);
+					if (commandEpoch !== expectedCommandEpoch) return;
+					activeCtrl = controller();
+					const beforeSnap = activeCtrl.context();
+					beforeGateKind = beforeSnap.view?.pendingGate?.kind
+						?? beforeSnap.gateToken?.kind
+						?? (beforeSnap.view?.knowledgeCandidate ? "knowledge-approval" : undefined);
+					if (
+						name === "approve"
+						&& !beforeSnap.view?.pendingGate
+						&& !beforeSnap.gateToken
+						&& !beforeSnap.view?.knowledgeCandidate
+						&& beforeSnap.phase === "implementation"
+						&& (wakeScheduledKey?.startsWith("approve:") || (lastApprovedAt > 0 && Date.now() - lastApprovedAt < 15_000))
+					) {
+						commandNotice("✓ 方案刚刚已批准，AI 正在启动第 1 切片（无需重复输入 /feat-flow-approve）。", "info");
+						return;
+					}
+					const finishSub = name === "finish" ? args.trim().toLowerCase() : "";
+					const cmdTag: "approve" | "finish" | "finishReopen" | "sync" | "reopen" | null = name === "approve"
+						? "approve"
+						: name === "finish" && finishSub === "reopen"
+							? "finishReopen"
+							: name === "finish" && finishSub !== "close"
+								? "finish"
+								: name === "sync"
+									? "sync"
+									: name === "start" && /^reopen(?:\s+stash)?$/i.test(args.trim())
+										? "reopen"
+										: null;
+					runningCommand = cmdTag;
+					if (cmdTag) {
+						refreshUI(ctx);
+						const ackMap = {
+							approve: "⏳ 已收到 /feat-flow-approve，正在核验并解锁…",
+							finish: "⏳ 已收到 /feat-flow-finish，正在准备同步与交付检查…",
+							finishReopen: "⏳ 已收到 /feat-flow-finish reopen，正在解锁交付门并退回实施…",
+							sync: "⏳ 已收到 /feat-flow-sync，正在同步最新基线…",
+							reopen: "⏳ 已收到 /feat-flow-start reopen，正在清理并退回对齐…",
+						} as const;
+						commandNotice(ackMap[cmdTag], "info");
+						if (cmdTag === "approve" && helperProgress && ctx.hasUI && ctx.ui.supportsEditor === false) {
+							pi.sendMessage({ customType: "feat-flow-command-progress", content: helperProgress, display: true }, { triggerTurn: false });
+						}
+					}
 					await activeCtrl.command(name, args);
+					if (commandEpoch !== expectedCommandEpoch) return;
 					runningCommand = null;
 					const afterSnap = activeCtrl.context();
 					const afterView = afterSnap.view;
@@ -1037,6 +1072,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 					}
 					refreshUI(ctx);
 				} catch (error) {
+					if (commandEpoch !== expectedCommandEpoch) throw error;
 					runningCommand = null;
 					if (name === "start" && error instanceof ProjectPreparationRequired) {
 						pi.sendMessage({
@@ -1048,7 +1084,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 					}
 					if (error instanceof FeatFlowRecoveryError) {
 						ctx.ui.notify(error.message, "warning");
-						if (triggerRecoveryWake(ctx, activeCtrl, error)) {
+						if (activeCtrl && triggerRecoveryWake(ctx, activeCtrl, error)) {
 							refreshUI(ctx);
 							return;
 						}
@@ -1056,19 +1092,22 @@ export default function featFlow(pi: ExtensionAPI): void {
 					const msg = error instanceof Error ? error.message : String(error);
 					pi.logger.info(`feat-flow-${name} error: ${msg}`);
 					if ((name === "approve" || name === "finish") && /(?:Cancelled|was cancelled)/i.test(msg)) {
-						ctx.ui.notify(deferHint(beforeGateKind), "info");
+						commandNotice(deferHint(beforeGateKind), "info");
 					} else {
-						ctx.ui.notify(msg, "error");
+						commandNotice(`/feat-flow-${name} 执行失败：${msg}`, "error");
 					}
 					throw error;
 				} finally {
-					inFlightCommand = null;
-					runningCommand = null;
-					helperProgress = null;
-					refreshUI(ctx);
-					if (deferredDeliveryAutoResume) {
-						deferredDeliveryAutoResume = false;
-						scheduleDeliveryAutoResume(ctx);
+					if (commandEpoch === expectedCommandEpoch) {
+						inFlightCommand = null;
+						commandSessionId = null;
+						runningCommand = null;
+						helperProgress = null;
+						refreshUI(ctx);
+						if (deferredDeliveryAutoResume) {
+							deferredDeliveryAutoResume = false;
+							scheduleDeliveryAutoResume(ctx);
+						}
 					}
 				}
 			},
