@@ -164,8 +164,9 @@ test("clear guidance preserves TUI auto-resume, requires Chat continuation and e
 		buildStageWidget(view, undefined).lines[1],
 		buildStagePrompt(view, undefined, null),
 	]) {
-		expect(text).toContain("清空后发送“继续”接续");
-		expect(text).not.toContain("后自动接续和执行");
+		expect(text).toContain("/feat-flow-clear");
+		expect(text).toContain("继续");
+		expect(text).not.toContain("自动接续和执行");
 	}
 	view.contextWrapUp = { mode: "wrap_up", atPct: 60, thresholdPct: 55, latchedAtRevision: 3, checkpointed: true };
 	for (const text of [
@@ -332,7 +333,7 @@ test("buildStageWidget renders 2-line above-editor guidance across all stages wi
 	const wrapSaved = buildStageWidget(baseView({
 		contextWrapUp: { mode: "finalizing_slice", atPct: 58, thresholdPct: 55, latchedAtRevision: 3, checkpointed: true, sourceSessionId: "s1" },
 	}), undefined);
-	expect(wrapSaved.lines[1]).toContain("清空后发送“继续”接续");
+	expect(wrapSaved.lines[1]).toContain("/feat-flow-clear");
 	expect(wrapSaved.lines[1]).not.toContain("自动续跑");
 
 	const autoResumeWidget = buildStageWidget(baseView(), undefined, { autoResuming: true });

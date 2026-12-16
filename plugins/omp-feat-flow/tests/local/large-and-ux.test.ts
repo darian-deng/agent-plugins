@@ -241,6 +241,7 @@ test("commands prune feat-flow-design and feat-flow-config, and plan auto-opens 
 		"feat-flow-sync",
 		"feat-flow-finish",
 		"feat-flow-update",
+		"feat-flow-clear",
 	]);
 	expect(registered).not.toContain("feat-flow-design");
 	expect(registered).not.toContain("feat-flow-config");

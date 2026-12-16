@@ -691,11 +691,234 @@ test("blocksInteractiveInput gates ordinary prompts after a saved checkpoint whi
 	for (const text of ["/clearly keep editing", "/new-session keep editing", "/compacted keep editing", "/quit-later keep editing"]) {
 		expect(blocksInteractiveInput(saved, text, "interactive")).toBe(true);
 	}
-	for (const text of ["/clear", "/new", "/exit", "/quit", "/compact", "/btw why", "/status", "/model", "/help", "/feat-flow-status", "/feat-flow-sync now"]) {
+	for (const text of ["/clear", "/new", "/exit", "/quit", "/compact", "/btw why", "/status", "/model", "/help", "/feat-flow-status", "/feat-flow-sync now", "/feat-flow-clear"]) {
 		expect(blocksInteractiveInput(saved, text, "interactive")).toBe(false);
 	}
 	expect(blocksInteractiveInput(saved, "继续", "extension")).toBe(false);
 	expect(blocksInteractiveInput({ contextWrapUp: { checkpointed: false } }, "继续", "interactive")).toBe(false);
 	expect(blocksInteractiveInput({ contextWrapUp: null }, "继续", "interactive")).toBe(false);
 	expect(blocksInteractiveInput(null, "继续", "interactive")).toBe(false);
+});
+
+test("ACP /feat-flow-clear rotates context via ctx.newSession(), preserves approved authority, and auto-resumes via sendUserMessage", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "acp-clear-cmd", branch: "feat/acp-clear-cmd", worktree: join(fixture.root, "acp-clear-cmd") });
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2, git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	let currentSess = "sess-before-clear";
+	let currentPct = 10;
+	let newSessionCalls = 0;
+	const fake = createFakePi();
+	const base = makeCtx();
+	const makeAcpCtx = () => makeCtx({
+		cwd: repo.worktree,
+		hasUI: true,
+		ui: { ...base.ui, supportsEditor: false },
+		sessionManager: { getSessionId: () => currentSess },
+		getContextUsage: () => ({ tokens: currentPct * 1000, contextWindow: 100000, percent: currentPct }),
+		newSession: async () => {
+			newSessionCalls += 1;
+			currentSess = "sess-after-clear";
+			currentPct = 2;
+			await fake.handlers.get("session_switch")!({ type: "session_switch", reason: "new" }, makeAcpCtx());
+			return { cancelled: false };
+		},
+	});
+	const ctx = makeAcpCtx();
+	const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
+	try {
+		await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+		await fake.toolDef.execute("plan-1", {
+			boundaries: { decided: ["goals", "non-goals", "business-boundary", "error-path", "acceptance"].map(category => ({ category, answer: category })), open: [] },
+			plan: { activities: [], slices: [{ id: "s1", behavior: "build feature", test: "feature passes", dependsOn: [] }], invariant: "single writer" },
+			proposalScope: "a.txt", summary: "Clear command test plan.",
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["a.txt"],
+		});
+		await fake.commands.get("feat-flow-approve")!.handler("", ctx);
+		const approvedDigest = readRunState(statePath)!.approvedScope?.digest;
+		expect(approvedDigest).toBeTruthy();
+
+		// Trigger contextWrapUp latch at 58% without checkpoint yet -> /feat-flow-clear MUST refuse without calling newSession.
+		currentPct = 58;
+		await fake.handlers.get("tool_result")!({ type: "tool_result", toolCallId: "r1", toolName: "read", input: {}, isError: false }, ctx);
+		const beforeCount = fake.sentUserMessages.length;
+		await fake.commands.get("feat-flow-clear")!.handler("", ctx);
+		expect(newSessionCalls).toBe(0);
+		expect(fake.sentUserMessages.length).toBe(beforeCount + 1);
+		expect(fake.sentUserMessages.at(-1)?.content).toContain("尚未保存 checkpoint");
+
+		// Save checkpoint -> notice recommends /feat-flow-clear, and /feat-flow-clear clears + wakes live in one step.
+		const ck = await fake.toolDef.execute("ck-1", {
+			checkpoint: { reason: "context-wrap-up", activeSliceId: "s1", currentState: "implementing s1", remainingInSlice: "finish test" },
+		}) as { content: Array<{ text: string }> };
+		expect(ck.content[0]?.text).toContain("/feat-flow-clear");
+
+		const beforeClearTurns = fake.sentUserMessages.length;
+		await fake.commands.get("feat-flow-clear")!.handler("", ctx);
+		expect(newSessionCalls).toBe(1);
+		const afterState = readRunState(statePath)!;
+		expect(afterState.owner?.sessionId).toBe("sess-after-clear");
+		expect(afterState.owner?.contextEpoch).toBe(1);
+		expect(afterState.contextWrapUp).toBeNull();
+		expect(afterState.approvedScope?.digest).toBe(approvedDigest);
+		expect(afterState.readiness).toBe("ready");
+		expect(fake.sentUserMessages.length).toBe(beforeClearTurns + 1);
+		expect(fake.sentUserMessages.at(-1)?.content).toContain("/feat-flow-clear");
+		expect(fake.sentUserMessages.at(-1)?.content).toContain("feat-flow-recovery");
+
+		// Verify next turn receives feat-flow-recovery automatically.
+		const nextTurn = await fake.handlers.get("before_agent_start")!({ type: "before_agent_start", prompt: "resume", systemPrompt: [] }, makeAcpCtx()) as {
+			message?: { customType: string; content: Array<{ type: string; text: string }> };
+		};
+		expect(nextTurn.message?.customType).toBe("feat-flow-recovery");
+		expect(nextTurn.message?.content.map(b => b.text).join("\n")).toContain("implementing s1");
+	} finally {
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, makeAcpCtx());
+	}
+});
+
+test("ACP /feat-flow-clear respects cancelled newSession and never auto-approves a pending human gate", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "acp-clear-gate", branch: "feat/acp-clear-gate", worktree: join(fixture.root, "acp-clear-gate") });
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+	let currentSess = "sess-gate-1";
+	let shouldCancel = true;
+	const fake = createFakePi();
+	const base = makeCtx();
+	const makeAcpCtx = () => makeCtx({
+		cwd: repo.worktree,
+		hasUI: true,
+		ui: { ...base.ui, supportsEditor: false },
+		sessionManager: { getSessionId: () => currentSess },
+		newSession: async () => {
+			if (shouldCancel) return { cancelled: true };
+			currentSess = "sess-gate-2";
+			await fake.handlers.get("session_switch")!({ type: "session_switch", reason: "new" }, makeAcpCtx());
+			return { cancelled: false };
+		},
+	});
+	const ctx = makeAcpCtx();
+	const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
+	try {
+		await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+		await fake.toolDef.execute("plan-gate", {
+			boundaries: { decided: ["goals", "non-goals", "business-boundary", "error-path", "acceptance"].map(category => ({ category, answer: category })), open: [] },
+			plan: { activities: [], slices: [{ id: "s1", behavior: "b", test: "t", dependsOn: [] }], invariant: "single writer" },
+			proposalScope: "a.txt", summary: "Pending Gate 1 plan.",
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["a.txt"],
+		});
+
+		// Cancelled newSession must not start an AI turn or change sessionId.
+		await fake.commands.get("feat-flow-clear")!.handler("", ctx);
+		expect(fake.sentUserMessages).toHaveLength(0);
+		expect(readRunState(statePath)!.owner?.sessionId).toBe("sess-gate-1");
+
+		// Uncancelled newSession while waiting on Gate 1 clears context and reports pending gate WITHOUT approving.
+		shouldCancel = false;
+		await fake.commands.get("feat-flow-clear")!.handler("", ctx);
+		const state = readRunState(statePath)!;
+		expect(state.owner?.sessionId).toBe("sess-gate-2");
+		expect(state.approvedScope).toBeNull();
+		expect(state.pendingGate?.kind).toBe("plan-approval");
+		expect(fake.sentUserMessages).toHaveLength(1);
+		expect(fake.sentUserMessages[0]?.content).toContain("plan-approval");
+		expect(fake.sentUserMessages[0]?.content).toContain("不得替用户批准");
+	} finally {
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, makeAcpCtx());
+	}
+});
+
+test("ACP /feat-flow-clear never rebuilds context when the session switches while it waits for the agent to go idle", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "acp-clear-switch", branch: "feat/acp-clear-switch", worktree: join(fixture.root, "acp-clear-switch") });
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+	let currentSess = "sess-switch-1";
+	let newSessionCalls = 0;
+	const fake = createFakePi();
+	const base = makeCtx();
+	const makeAcpCtx = () => makeCtx({
+		cwd: repo.worktree,
+		hasUI: true,
+		ui: { ...base.ui, supportsEditor: false },
+		sessionManager: { getSessionId: () => currentSess },
+		newSession: async () => {
+			newSessionCalls += 1;
+			return { cancelled: false };
+		},
+		waitForIdle: async () => {
+			currentSess = "sess-switch-2";
+			await fake.handlers.get("session_switch")!({ type: "session_switch", reason: "resume" }, makeAcpCtx());
+		},
+	});
+	const ctx = makeAcpCtx();
+	try {
+		await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+		await fake.toolDef.execute("plan-switch", {
+			boundaries: { decided: ["goals", "non-goals", "business-boundary", "error-path", "acceptance"].map(category => ({ category, answer: category })), open: [] },
+			plan: { activities: [], slices: [{ id: "s1", behavior: "b", test: "t", dependsOn: [] }], invariant: "single writer" },
+			proposalScope: "a.txt", summary: "Switch during clear.",
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["a.txt"],
+		});
+		await fake.commands.get("feat-flow-clear")!.handler("", ctx);
+		expect(newSessionCalls).toBe(0);
+		expect(fake.sentUserMessages).toHaveLength(0);
+	} finally {
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, makeAcpCtx());
+	}
+});
+
+test("ACP /feat-flow-clear refuses legacy unknown-source checkpoints without calling newSession", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "acp-clear-legacy", branch: "feat/acp-clear-legacy", worktree: join(fixture.root, "acp-clear-legacy") });
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2, git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+	const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
+	const fake = createFakePi();
+	const base = makeCtx();
+	let newSessionCalls = 0;
+	const ctx = makeCtx({
+		cwd: repo.worktree,
+		hasUI: true,
+		ui: { ...base.ui, supportsEditor: false },
+		sessionManager: { getSessionId: () => "sess-legacy-owner" },
+		newSession: async () => { newSessionCalls += 1; return { cancelled: false }; },
+	});
+	try {
+		await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+		const disk = JSON.parse(await readFile(statePath, "utf8")) as Record<string, unknown>;
+		disk.contextWrapUp = { mode: "wrap_up", atPct: 60, thresholdPct: 55, latchedAtRevision: 1, checkpointed: true };
+		await writeFile(statePath, JSON.stringify(disk, null, 2) + "\n");
+
+		const fresh = createFakePi();
+		await fresh.handlers.get("session_start")!({ type: "session_start" }, ctx);
+		try {
+			await fresh.commands.get("feat-flow-clear")!.handler("", ctx);
+			expect(newSessionCalls).toBe(0);
+			const after = readRunState(statePath)!;
+			expect(after.contextWrapUp?.checkpointed).toBe(true);
+			expect(after.contextWrapUp?.sourceSessionId).toBeUndefined();
+			expect(fresh.sentUserMessages).toHaveLength(1);
+			expect(fresh.sentUserMessages[0]?.content).toContain("[feat-flow command failure] /feat-flow-clear");
+			expect(fresh.sentUserMessages[0]?.content).toContain("无法核实旧断点所属上下文");
+			expect(fresh.sentUserMessages[0]?.content).not.toContain("feat-flow-recovery");
+		} finally {
+			await fresh.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+		}
+	} finally {
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
 });

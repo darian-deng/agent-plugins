@@ -290,13 +290,13 @@
 <!-- step 5 -->
 <section id="s5">
   <h2><span class="n">5</span>上下文快满了怎么办？（55% / <code>/clear</code> / <code>compact</code> / 关窗续跑）</h2>
-  <div class="story"><b>场景故事：</b>大需求做到第 2 个切片时，上下文涨到 61%。先保存断点，再 <code>/clear</code>；Orca Chat 中还需发一句「继续」启动下一轮，终端 TUI 保留自动接续。</div>
+  <div class="story"><b>场景故事：</b>大需求做到第 2 个切片时，上下文涨到 61%。保存断点后，在 Orca Chat 执行 <code>/feat-flow-clear</code> 一键原地重置模型上下文并自动续跑；终端 TUI 直接 <code>/clear</code> 或 <code>/feat-flow-clear</code> 均可自动接续。</div>
   <table>
     <tr><th>触发场景 / 阈值</th><th>插件自动做什么</th><th>开发者只需要做什么</th></tr>
     <tr>
       <td><b>上下文 ≥ <code>55%</code></b>（含实现期 <code>FINALIZING_SLICE</code> 与非实现期 <code>WRAP_UP</code>）</td>
-      <td>达阈值后 55%–74% 窗口仍允许做完当前收尾并提交，但要求尽快保存 <code>checkpoint</code>（把当前进展、未决问题、真实 <code>gitHead</code> 写入 <code>handoff</code>）；一旦断点已保存，立即弹窗/提示并锁死普通对话输入（仅放行 <code>/clear</code> / <code>/feat-flow-*</code> 等少数命令）。</td>
-      <td>保存断点后执行 <code>/clear</code>。Orca Chat 再发「继续」，下一轮注入恢复材料；不保证 Chat 自动开启 turn。终端 TUI 仍自动接续。</td>
+      <td>达阈值后 55%–74% 窗口仍允许做完当前收尾并提交，但要求尽快保存 <code>checkpoint</code>（把当前进展、未决问题、真实 <code>gitHead</code> 写入 <code>handoff</code>）；一旦断点已保存，立即弹窗/提示并锁死普通对话输入（仅放行 <code>/clear</code> / <code>/feat-flow-clear</code> / 其他 <code>/feat-flow-*</code> 等少数命令）。</td>
+      <td>在 Orca Chat 保存断点后执行 <code>/feat-flow-clear</code>，原地新建干净模型上下文并立即自动继续（旧聊天气泡仍保留在界面，若改用宿主原生 <code>/clear</code> 则清空后需再发「继续」）。终端 TUI 直接 <code>/clear</code> 即自动接续。</td>
     </tr>
     <tr>
       <td><b>直接 <code>/clear</code> 或自动 <code>compact</code></b></td>

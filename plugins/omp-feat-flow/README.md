@@ -221,6 +221,7 @@ packs; a plugin update doesn't silently replace their methods.
 | `/feat-flow-sync [abort]` | Rebases the owned worktree onto the latest `prBase` (atomically handing conflicts to AI via `syncConflict` without locking repo writes, or use `abort` for a flow-started rebase). |
 | `/feat-flow-finish [reopen \| close]` | Delivery Gate: syncs latest `prBase` (carries forward pre-delivery CR proof on clean identical-diff rebases) -> runs Scheme A architecture-maintenance check -> pushes & opens 1 PR (or when already `delivered`, pushes updates to an `OPEN` PR or cherry-picks follow-up commits onto a fresh branch for a new PR if the prior PR is `MERGED`, always with explicit confirmation). |
 | `/feat-flow-update` | Verifies bundled private method integrity, upstream ref (`resources/skills-manifest.json`), and loaded vs installed build identity. |
+| `/feat-flow-clear` | Resets model context in place through a fresh session and immediately resumes from the saved checkpoint (Orca Chat: one step, no manual "continue"). Refuses when the run is not owned and ready, has unsettled remote operations, or holds a latched context wrap-up without a saved checkpoint. |
 
 ## Product and design alignment
 
@@ -342,11 +343,15 @@ Checkpoints retain run-owned snapshots of referenced `local://` materials and
 completed agent reports. Recovery shows the actual source and any warnings;
 missing or unreadable references are not presented as successfully saved reports.
 
-In Orca Chat, run `/clear`, then send **continue** to start the next turn and
-receive the recovery brief. Automatic turn startup is not guaranteed there.
-The terminal TUI retains automatic continuation. If an older latch has an unknown
-source and blocks recovery, first exit the Chat holding the run lock, then start
-terminal OMP in the same worktree and run `/clear`; do not start a second owner.
+In Orca Chat, run `/feat-flow-clear` to reset the model context in place via
+`ctx.newSession()` and automatically resume from the saved checkpoint in one
+step (prior chat UI bubbles stay visible in the panel while the model context
+starts fresh). If you instead use Orca's native `/clear`, send **continue** to
+start the next turn and receive the recovery brief. The terminal TUI retains
+automatic continuation for both `/clear` and `/feat-flow-clear`. If an older
+latch has an unknown source and blocks recovery, first exit the Chat holding the
+run lock, then start terminal OMP in the same worktree and run `/clear`; do not
+start a second owner.
 
 Version 0.7.0 does not understand native provisioning's `prepared` launch state
 or identity/address fields. Restart existing sessions after updating; downgrade
@@ -362,7 +367,7 @@ this does not mean every newly written plain-terminal state is unreadable.
   - **Align (non-gate)**: Read-only exploration (`scout` allowed in both flat and batch `tasks[]` forms) + `ask` rounds + `knowledge` diff proposals for `GLOSSARY.md` / ADRs, paired with `codebase-design` & `simplify` guidance (reuse existing repo utilities and apply the deletion test before locking new abstractions). Small-tier fixes may submit `plan` (or `boundaries` + `plan`) concisely in one call; Medium/Large converge 5 boundaries then submit inline `plan` + `signals` + `alignmentDoc` (no temp JSON files needed).
   - **Plan Gate (Gate 1)**: Host builds offline `tech-design.html` (showing this run's exact tier `small|medium|large`, scrollable Workflow Map SVG displaying ONLY steps active for this requirement — enabled Security/Performance audits and conditional Architecture Maintenance check when repo/directory candidate docs exist — plus Placement SVG, review badges with trigger reasons, change surface, and decision ledger) and **auto-opens it in the browser once generated** in interactive sessions. Approval enforces deterministic host integrity checks (packet, sealed read-model, prototype certificates, Linear binding); background JSON cold-read runs on Medium/Large plans as a persisted, non-blocking advisory check.
   - **Implement `k/N` + Simplify Pass + Pre-Delivery Quality Chain**: Serial TDD slices with `realpath` worktree containment (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`, and `local://<name>.md` remain available), fail-closed MCP admission, and workflow-guard protection for remote git/gh mutations (`GIT_EDITOR=true git rebase --continue` allowed for conflict continuation; `async`/`notify` background `bash` jobs and `name`/`ready` supervised services like `pnpm dev` are allowed). After each slice goes green and across the full `git diff` before `readyForDelivery`, AI runs a `simplify` pass (Reuse, Quality/Deletion Test, Efficiency); `readyForDelivery` then runs independent Code Review (explicitly auditing Spec, Standards, and Simplify/Anti-Rot + Security/Performance when triggered) with live progress heartbeats and inactivity/max watchdogs **before** opening the Delivery Gate, then advises prompting via `ask` to confirm/skip developer self-testing (`selfTest: "passed" | "skipped"`). During pending Delivery Gate, repo `edit`/`write` stay locked while `bash` remains open.
-  - **Context budget and continuity**: Latches `FINALIZING_SLICE` / `WRAP_UP` at `55%` (with an independent hard cutoff at `75%` that atomically creates/marks `contextWrapUp` on `checkpoint`), preserves authority across same-process `/clear`, `compact`, and clean local sessions (`cleanRelease: true`), re-mints durable `pendingGate` tokens across restarts, and injects a **Recovery Brief** via `before_agent_start`. After `/clear`, send **continue** in Orca Chat; the terminal TUI continues automatically.
+  - **Context budget and continuity**: Latches `FINALIZING_SLICE` / `WRAP_UP` at `55%` (with an independent hard cutoff at `75%` that atomically creates/marks `contextWrapUp` on `checkpoint`), preserves authority across same-process `/clear`, `/feat-flow-clear`, `compact`, and clean local sessions (`cleanRelease: true`), re-mints durable `pendingGate` tokens across restarts, and injects a **Recovery Brief** via `before_agent_start`. In Orca Chat, `/feat-flow-clear` resets model context in place and resumes automatically; native `/clear` still requires sending **continue**.
   - **Delivery Gate (Gate 2) & post-delivery freedom**: `/feat-flow-finish` syncs the
     configured base, checks review and architecture evidence, pushes the feature
     branch, and opens or updates its PR. GitHub-only runs need no Linear backwrite.

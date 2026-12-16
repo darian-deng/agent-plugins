@@ -43,7 +43,7 @@ function activeSlice(view: RunView) {
 export function contextClearInstruction(autoResumeSupported: boolean): string {
 	return autoResumeSupported
 		? "请 /clear 后自动接续和执行"
-		: "请 /clear，清空后发送“继续”接续（当前聊天宿主不能自动开启下一轮）";
+		: "请执行 /feat-flow-clear 一键清空上下文并自动继续（若使用宿主 /clear，清空后需再发“继续”）";
 }
 
 function checkpointClearInstruction(view: RunView, autoResumeSupported: boolean): string {
