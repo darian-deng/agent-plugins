@@ -310,12 +310,15 @@ test("ACP-style fresh session resumes a checkpoint without session_clear, repeat
 		getContextUsage: () => ({ tokens: 56000, contextWindow: 100000, percent: 56 }),
 	});
 	await old.handlers.get("session_start")!({ type: "session_start" }, oldCtx);
-	await old.handlers.get("tool_result")!({ type: "tool_result", toolCallId: "read", toolName: "read", input: {}, isError: false }, oldCtx);
+	const wrapUpResult = await old.handlers.get("tool_result")!({ type: "tool_result", toolCallId: "read", toolName: "read", input: {}, isError: false }, oldCtx) as { additionalContext?: string } | undefined;
+	expect(wrapUpResult?.additionalContext ?? "").toContain("请执行 /feat-flow-clear 自动接续和执行");
+	expect(wrapUpResult?.additionalContext ?? "").not.toContain("请 /clear");
 	const checkpointResult = await old.toolDef.execute("checkpoint-acp", {
 		checkpoint: { reason: "context-wrap-up", activeSliceId: null, currentState: "local://audit.md", remainingInSlice: "finish fidelity audit only" },
 	}) as { content: Array<{ text: string }> };
-	expect(checkpointResult.content[0]?.text).toContain("继续");
-	expect(checkpointResult.content[0]?.text).not.toContain("自动接续和执行");
+	expect(checkpointResult.content[0]?.text).toContain("请执行 /feat-flow-clear 自动接续和执行");
+	expect(checkpointResult.content[0]?.text).not.toContain("请 /clear");
+	expect(checkpointResult.content[0]?.text).not.toContain("发送“继续”");
 	await old.handlers.get("session_shutdown")!({ type: "session_shutdown" }, oldCtx);
 
 	const fresh = createFakePi();

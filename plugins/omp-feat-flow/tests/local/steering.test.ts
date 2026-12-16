@@ -164,10 +164,15 @@ test("clear guidance preserves TUI auto-resume, requires Chat continuation and e
 		buildStageWidget(view, undefined).lines[1],
 		buildStagePrompt(view, undefined, null),
 	]) {
-		expect(text).toContain("/feat-flow-clear");
-		expect(text).toContain("继续");
-		expect(text).not.toContain("自动接续和执行");
+		expect(text).toContain("请执行 /feat-flow-clear 自动接续和执行");
+		expect(text).not.toContain("请 /clear");
+		expect(text).not.toContain("发送“继续”");
 	}
+	const uncheckpointed = baseView({
+		contextWrapUp: { mode: "wrap_up", atPct: 60, thresholdPct: 55, latchedAtRevision: 3, checkpointed: false, sourceSessionId: "s1" },
+	});
+	expect(buildStageWidget(uncheckpointed, undefined).lines[1]).toContain("先勿 /feat-flow-clear");
+	expect(buildStageWidget(uncheckpointed, undefined, { autoResumeSupported: true }).lines[1]).toContain("先勿 /clear");
 	view.contextWrapUp = { mode: "wrap_up", atPct: 60, thresholdPct: 55, latchedAtRevision: 3, checkpointed: true };
 	for (const text of [
 		buildStageWidget(view, undefined).lines[1],
@@ -328,7 +333,10 @@ test("buildStageWidget renders 2-line above-editor guidance across all stages wi
 		contextWrapUp: { mode: "finalizing_slice", atPct: 56, thresholdPct: 55, latchedAtRevision: 3, checkpointed: false },
 	}), undefined);
 	expect(wrapSaving.lines[1]).toContain("≥55%");
-	expect(wrapSaving.lines[1]).toContain("先勿 /clear");
+	expect(wrapSaving.lines[1]).toContain("先勿 /feat-flow-clear");
+	expect(buildStageWidget(baseView({
+		contextWrapUp: { mode: "finalizing_slice", atPct: 56, thresholdPct: 55, latchedAtRevision: 3, checkpointed: false },
+	}), undefined, { autoResumeSupported: true }).lines[1]).toContain("先勿 /clear");
 
 	const wrapSaved = buildStageWidget(baseView({
 		contextWrapUp: { mode: "finalizing_slice", atPct: 58, thresholdPct: 55, latchedAtRevision: 3, checkpointed: true, sourceSessionId: "s1" },

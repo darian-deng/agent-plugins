@@ -44,7 +44,7 @@ import {
 import { alignmentDocumentSchema, deriveRequirementProfile, parseSealedAlignmentDoc, preserveAmendedReviewOverrides, type AlignmentDocument } from "./profile";
 import { openRun, RunBusyError, type HostBinding, type RequestIntent, type RunKernel, type RunOutcome } from "./run";
 import { executeStart } from "./start";
-import { buildParentContextBrief, buildParentContextPrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget, contextClearInstruction, type GitRecoverySnapshot } from "./steering";
+import { buildParentContextBrief, buildParentContextPrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget, clearCommandLabel, contextClearInstruction, type GitRecoverySnapshot } from "./steering";
 import { buildAlignmentReadModel, renderTechDesignHtml } from "./tech-design";
 import { inspectUpdate } from "./update";
 import { OrcaProgress } from "./orca-progress";
@@ -540,14 +540,15 @@ export function createFlow(host: NativeHost): FlowController {
 				throw error;
 			}
 			const hardHit = usage.percent >= 75;
+			const clearHint = contextClearInstruction(host.autoResumeSupported?.() === true);
 			return {
 				latched: true,
 				mode,
 				advisory: hardHit
-					? `Context reached ${Math.round(usage.percent)}% (>=75% hard cutoff): repo writes and bash are paused to prevent context rot. Immediately call feat_flow_request({ checkpoint }) with your current state (even if the worktree is dirty) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`
+					? `Context reached ${Math.round(usage.percent)}% (>=75% hard cutoff): repo writes and bash are paused to prevent context rot. Immediately call feat_flow_request({ checkpoint }) with your current state (even if the worktree is dirty) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，${clearHint}`
 					: mode === "finalizing_slice"
-						? `Context reached ${Math.round(usage.percent)}% (>=${Math.round(effectiveThreshold)}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below 75% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`
-						: `Context reached ${Math.round(usage.percent)}% (>=${Math.round(effectiveThreshold)}%, WRAP_UP): prepare handoff cleanly. Finish any wrap-up needed, then call feat_flow_request({ checkpoint }) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，请 /clear 后自动接续和执行`,
+						? `Context reached ${Math.round(usage.percent)}% (>=${Math.round(effectiveThreshold)}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below 75% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，${clearHint}`
+						: `Context reached ${Math.round(usage.percent)}% (>=${Math.round(effectiveThreshold)}%, WRAP_UP): prepare handoff cleanly. Finish any wrap-up needed, then call feat_flow_request({ checkpoint }) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，${clearHint}`,
 			};
 		},
 
@@ -685,12 +686,13 @@ export function createFlow(host: NativeHost): FlowController {
 						&& rt.live.kernel.mode === "owner"
 						&& rt.live.kernel.inspect().ownerEpoch === startOwnerEpoch;
 
+					const clearCmd = clearCommandLabel(host.autoResumeSupported?.() === true);
 					if (startView.contextWrapUp?.checkpointed) {
-						throw new Error("Checkpoint is already saved; /clear before continuing.");
+						throw new Error(`Checkpoint is already saved; run ${clearCmd} before continuing.`);
 					}
 					const usage = host.contextUsage?.();
 					if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= 75) {
-						throw new Error("Context usage >= 75% hard cutoff: save checkpoint and /clear before pushing.");
+						throw new Error(`Context usage >= 75% hard cutoff: save checkpoint and run ${clearCmd} before pushing.`);
 					}
 					if (startView.phase !== "implementation" && startView.phase !== "delivered") {
 						throw new Error(`Controlled branch push is only permitted during implementation or delivered phase (current: ${startView.phase}).`);
@@ -1133,13 +1135,14 @@ export function createFlow(host: NativeHost): FlowController {
 						try { await rt.wrapUpPersist; } finally { rt.wrapUpPersist = null; }
 					}
 					const view = rt.live!.kernel.inspect();
+					const clearCmd = clearCommandLabel(host.autoResumeSupported?.() === true);
 					if (view.contextWrapUp?.checkpointed) {
-						throw new Error("Checkpoint is already saved; /clear before continuing.");
+						throw new Error(`Checkpoint is already saved; run ${clearCmd} before continuing.`);
 					}
 					if (intent.action.action !== "stop" && intent.action.action !== "status") {
 						const usage = host.contextUsage?.();
 						if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= 75) {
-							throw new Error("Context usage >= 75% hard cutoff: save checkpoint and /clear before running prototype actions.");
+							throw new Error(`Context usage >= 75% hard cutoff: save checkpoint and run ${clearCmd} before running prototype actions.`);
 						}
 					}
 					if (view.readiness !== "ready") {

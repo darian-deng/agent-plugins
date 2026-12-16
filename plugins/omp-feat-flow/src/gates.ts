@@ -16,6 +16,7 @@ import {
 import { parseSealedAlignmentDoc } from "./profile";
 import { inspectPrototype, verifyPrototypeReference } from "./prototype";
 import type { ColdReadProof, RunCandidate, RunView } from "./run";
+import { clearCommandLabel } from "./steering";
 import type { AlignmentReadModel } from "./tech-design";
 
 function captureApproval(rt: FlowRuntime) {
@@ -615,7 +616,7 @@ async function executeApproveInternal(rt: FlowRuntime): Promise<void> {
 	const usage = rt.host.contextUsage?.();
 	const scopeNotice = "写入仅限已批准范围，禁止 merge/push/deliver。";
 	const highCtxSuffix = usage && usage.percent >= 55
-		? `（当前上下文已达 ${Math.round(usage.percent)}%，稍后 AI 做好接续断点即可 /clear 续跑）`
+		? `（当前上下文已达 ${Math.round(usage.percent)}%，稍后 AI 做好接续断点即可 ${clearCommandLabel(rt.host.autoResumeSupported?.() === true)} 续跑）`
 		: "";
 	rt.host.notify(`approved ${approval().runId} r${candidate.revision}（${scopeNotice}正在自动开始第 1 切片…）${highCtxSuffix}`);
 }

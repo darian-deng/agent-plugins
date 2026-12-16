@@ -40,10 +40,14 @@ function activeSlice(view: RunView) {
 	return view.plan.slices.find(s => s.status !== "done") ?? null;
 }
 
+export function clearCommandLabel(autoResumeSupported: boolean): string {
+	return autoResumeSupported ? "/clear" : "/feat-flow-clear";
+}
+
 export function contextClearInstruction(autoResumeSupported: boolean): string {
 	return autoResumeSupported
 		? "请 /clear 后自动接续和执行"
-		: "请执行 /feat-flow-clear 一键清空上下文并自动继续（若使用宿主 /clear，清空后需再发“继续”）";
+		: "请执行 /feat-flow-clear 自动接续和执行";
 }
 
 function checkpointClearInstruction(view: RunView, autoResumeSupported: boolean): string {
@@ -132,7 +136,7 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 		if (view.contextWrapUp.checkpointed) {
 			line2 = `⏸ ${checkpointClearInstruction(view, status?.autoResumeSupported === true)}`;
 		} else {
-			line2 = `⏳ 上下文已达 ${Math.round(view.contextWrapUp.atPct)}%（≥${Math.round(view.contextWrapUp.thresholdPct)}%）：AI 正在收尾并保存断点，先勿 /clear`;
+			line2 = `⏳ 上下文已达 ${Math.round(view.contextWrapUp.atPct)}%（≥${Math.round(view.contextWrapUp.thresholdPct)}%）：AI 正在收尾并保存断点，先勿 ${clearCommandLabel(status?.autoResumeSupported === true)}`;
 		}
 	} else if (status?.autoResuming) {
 		line2 = "⏳ 上下文已清空，正在从断点自动接续当前任务…";
