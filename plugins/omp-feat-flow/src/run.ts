@@ -2631,8 +2631,11 @@ export class RunKernel {
 						if (intent.commitSha !== undefined && intent.commitSha !== null && !/^[a-f0-9]{7,64}$/i.test(intent.commitSha.trim())) {
 							throw new Error(`Slice commitSha ${intent.commitSha || "(empty)"} must be a valid hex commit SHA.`);
 						}
+						if (slice.status === "done" && intent.status !== "done") {
+							throw new Error(`Cannot reopen already-done slice "${intent.sliceId}" to "${intent.status}"; record follow-up work in a subsequent slice or amend the plan.`);
+						}
 						if (intent.status === "done") {
-							if (firstIncompleteIdx >= 0 && sliceIdx !== firstIncompleteIdx) {
+							if (firstIncompleteIdx >= 0 && sliceIdx > firstIncompleteIdx) {
 								const expectedId = state.plan.slices[firstIncompleteIdx]!.id;
 								throw new Error(`Slices must complete sequentially; finish slice "${expectedId}" before marking "${intent.sliceId}" done.`);
 							}
@@ -2641,7 +2644,11 @@ export class RunKernel {
 						if (intent.commitSha !== undefined) slice.commitSha = intent.commitSha;
 						if (intent.testProof !== undefined) slice.testProof = intent.testProof;
 						if (intent.remaining !== undefined) slice.remaining = intent.remaining;
-						state.currentTask = intent.status === "done" ? null : intent.sliceId;
+						if (intent.status === "done") {
+							if (state.currentTask === intent.sliceId) state.currentTask = null;
+						} else {
+							state.currentTask = intent.sliceId;
+						}
 						if (intent.status === "done" || intent.status === "in_progress") {
 							state.lastRecoveryNotice = null;
 						}

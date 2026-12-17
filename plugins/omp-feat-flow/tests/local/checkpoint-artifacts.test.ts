@@ -183,3 +183,20 @@ test("rejects an existing destination symlink rather than reading its referent",
  await expect(persistCheckpointReferences(args)).rejects.toThrow();
  expect(dirname(target)).toContain("/agent");
 });
+
+test("stops local:// and agent:// references before adjacent CJK ideographs without rejecting the checkpoint", async () => {
+ const f = await fixture();
+ await writeFile(join(f.artifactsDir, "local", "s10-continuation.md"), "参考agent://review结论即可");
+ await writeFile(join(f.artifactsDir, "review.md"), "reviewed ok");
+ const result = await persistCheckpointReferences({
+  ...f,
+  checkpoint: {
+   currentState: "最新全文local://s10-continuation.md须随checkpoint保全并恢复全文读；另见agent://review结果",
+  },
+ });
+ expect(result.warnings).toEqual([]);
+ expect(result.checkpoint.currentState).not.toContain("local://");
+ expect(result.checkpoint.currentState).not.toContain("agent://");
+ expect(result.checkpoint.currentState).toContain("s10-continuation.md须随checkpoint保全并恢复全文读");
+ expect(result.checkpoint.currentState).toContain("review.md结果");
+});

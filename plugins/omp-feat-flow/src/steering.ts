@@ -403,7 +403,7 @@ function jitCommandGuidance(view: RunView): string {
 	return [
 		"Just-in-time user guidance (no modal hijacking — explain impact/answers first, then give the exact command):",
 		`- ${syncHint}`,
-		"- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`), which asks the user once via inline confirmation; (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
+		"- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` directly (never inside `eval`, which auto-backgrounds after 60s and detaches confirmations) with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`), which asks the user once via inline confirmation; (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` (+ `plan` & `signals`) or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
 		`- Intermediate feature-branch push: call ${STEERING_INTENT_HINTS.push} (owner only, requests native confirmation, uses pinned GitHub identity; no force).`,
 		"- Deliver PR: `/feat-flow-finish` (syncs latest base -> architecture maintenance if needed -> pushes & opens/updates PR; quality review + self-test confirmation run before handoff).",
 		tailCmds,

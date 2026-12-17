@@ -1319,8 +1319,12 @@ export function createFlow(host: NativeHost): FlowController {
 			}
 			let normalizedIntent = intent;
 			if (intent.kind === "slice.update" && intent.status === "done") {
-				const resolvedSha = await verifySliceDone(rt, intent);
-				normalizedIntent = { ...intent, commitSha: resolvedSha };
+				const existingSlice = rt.live.kernel.inspect().plan?.slices.find(s => s.id === intent.sliceId);
+				const preserveExistingDoneSha = existingSlice?.status === "done" && intent.commitSha === undefined;
+				if (!preserveExistingDoneSha) {
+					const resolvedSha = await verifySliceDone(rt, intent);
+					normalizedIntent = { ...intent, commitSha: resolvedSha };
+				}
 			}
 			if (intent.kind === "checkpoint") {
 				const currentView = rt.live.kernel.inspect();
@@ -1466,8 +1470,36 @@ export function createFlow(host: NativeHost): FlowController {
 					}
 					const diffLines: string[] = [];
 					for (const cat of boundaryChangedCats) {
+						const prevVal = boundaryPrevAnswers.get(cat);
 						const nextVal = intent.decided.find(d => d.category === cat)?.answer ?? "";
-						diffLines.push(`• [${cat}] ${boundaryPrevAnswers.get(cat) ?? "(unset)"}  →  ${nextVal}`);
+						if (prevVal && prevVal.length >= 120 && nextVal.startsWith(prevVal)) {
+							const added = nextVal.slice(prevVal.length).trim();
+							diffLines.push(`• [${cat}]（保留原边界，追加）：\n  + ${added || "(empty)"}`);
+						} else if (prevVal && prevVal.length >= 120 && nextVal.length >= 120) {
+							let prefix = 0;
+							const minLen = Math.min(prevVal.length, nextVal.length);
+							while (prefix < minLen && prevVal[prefix] === nextVal[prefix]) prefix += 1;
+							let suffix = 0;
+							while (
+								suffix < minLen - prefix
+								&& prevVal[prevVal.length - 1 - suffix] === nextVal[nextVal.length - 1 - suffix]
+							) {
+								suffix += 1;
+							}
+							if (prefix + suffix >= 120) {
+								const removed = prevVal.slice(prefix, prevVal.length - suffix).trim();
+								const added = nextVal.slice(prefix, nextVal.length - suffix).trim();
+								diffLines.push(
+									`• [${cat}]（保留未变前后文，差异如下）：`
+									+ (removed ? `\n  - ${removed}` : "")
+									+ (added ? `\n  + ${added}` : ""),
+								);
+							} else {
+								diffLines.push(`• [${cat}] ${prevVal}  →  ${nextVal}`);
+							}
+						} else {
+							diffLines.push(`• [${cat}] ${prevVal ?? "(unset)"}  →  ${nextVal}`);
+						}
 					}
 					if (scopeAfter !== boundaryPrevScope) {
 						diffLines.push(`• [scope] ${boundaryPrevScope}  →  ${scopeAfter}`);
@@ -1757,7 +1789,12 @@ export function createFlow(host: NativeHost): FlowController {
 		},
 
 		stagePrompt() {
-			if (!rt.isMainAgent()) return null;
+			if (!rt.isMainAgent()) {
+				if (rt.subagentInFeatFlow && !(rt.subagentRunPhase === "delivered" && rt.subagentRunReadiness === "ready")) {
+					return "feat-flow read-only subagent: `bash`, `write`, `edit`, and `feat_flow_request` are blocked in this bound worktree; inspect files and git history via `read`, `grep`, `glob`, `lsp`, `web_search`, and `git://` URIs (`git://status`, `git://diff`, `git://log`, `git://show/<rev>:<path>`).";
+				}
+				return null;
+			}
 			const kernel = activeKernel(rt);
 			if (!kernel) {
 				return rt.parentContext ? buildParentContextPrompt(rt.parentContext.kernel.inspect()) : null;

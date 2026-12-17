@@ -15,9 +15,10 @@ export const CHECKPOINT_ARTIFACT_LIMITS = {
 	files: 32, fileBytes: 256 * 1024, totalBytes: 2 * 1024 * 1024,
 	uniqueReferences: 128, occurrencesPerText: 1024,
 } as const;
-// CJK prose punctuation (\u3000-\u303f, \uff00-\uffef: 、，。；：！？ and full-width brackets/quotes) ends a
-// reference; trailing ASCII . , ; : ! ? may belong to a file name, so they are trimmed instead.
-const references = /\b(local|agent):\/\/[^\s<>"'`\[\](){}\u3000-\u303f\uff00-\uffef]+/g;
+// Non-ASCII characters (including CJK punctuation \u3000-\u303f/\uff00-\uffef and CJK ideographs) end a
+// reference because ownedPath permits only ASCII [A-Za-z0-9_.-]+ segments; trailing ASCII . , ; : ! ? may
+// belong to a file name, so they are trimmed instead.
+const references = /\b(local|agent):\/\/[^\s<>"'`\[\](){}\u0080-\uffff]+/g;
 const referenceBudgetWarning = "UNSAVED: reference budget exceeded; additional references were not preserved";
 const referenceBudgetMarker = "[UNSAVED: reference budget exceeded]";
 interface Reference { uri: string; kind: "local" | "agent"; name: string; dynamic: boolean }

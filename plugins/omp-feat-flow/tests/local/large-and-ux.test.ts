@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import featFlow from "../../src/index";
@@ -362,6 +362,21 @@ test("gate state machine enforces write locks, blocks unguarded propose, persist
 	expect(sess2.context().gateToken).toBeNull();
 	expect(sess2.beforeTool({ toolCallId: "w-unlocked", toolName: "write", input: { path: "f3.txt" } }))
 		.toMatchObject({ allow: true });
+
+	// Earlier done slice: reopening to in_progress/partial is rejected; updating testProof preserves original commitSha and active currentTask.
+	const s1OriginalSha = sess2.context().view?.plan?.slices.find(s => s.id === "s1")?.commitSha;
+	expect(s1OriginalSha).toBeTruthy();
+	await sess2.request({ kind: "slice.update", sliceId: "s2", status: "in_progress" }, "start-s2");
+	expect(sess2.context().view?.currentTask).toBe("s2");
+	await expect(sess2.request({ kind: "slice.update", sliceId: "s1", status: "in_progress" }, "reopen-s1"))
+		.rejects.toThrow(/reopen|already-done/i);
+	await writeFile(join(wt, "f2-uncommitted.txt"), "wip\n");
+	await sess2.request({ kind: "slice.update", sliceId: "s1", status: "done", testProof: "post-review recheck green" }, "amend-s1-proof");
+	const s1AfterProof = sess2.context().view?.plan?.slices.find(s => s.id === "s1");
+	expect(s1AfterProof?.commitSha).toBe(s1OriginalSha);
+	expect(s1AfterProof?.testProof).toBe("post-review recheck green");
+	expect(sess2.context().view?.currentTask).toBe("s2");
+	await rm(join(wt, "f2-uncommitted.txt"));
 
 	// Restart cleanly preserves implementation authority with zero phantom gate!
 	await sess2.dispose({ clean: true });

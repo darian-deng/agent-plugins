@@ -617,7 +617,11 @@ export default function featFlow(pi: ExtensionAPI): void {
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		context = ctx;
-		if (agentKindOf(ctx) !== "main") return;
+		if (agentKindOf(ctx) !== "main") {
+			await start(ctx);
+			const promptBlock = controller().stagePrompt();
+			return promptBlock ? { systemPrompt: [...event.systemPrompt, promptBlock] } : undefined;
+		}
 		awaitingManualContinue = false;
 		autoResuming = false;
 		await start(ctx);
@@ -709,10 +713,16 @@ export default function featFlow(pi: ExtensionAPI): void {
 		if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
 		pi.logger.info(`denied ${event.toolName} (${effectOf(event.toolName, input)}): ${admission.reason}`);
 		const hintSuffix = admission.reason === "delivered-remote-mutation-blocked"
-			? " (raw bash remote git/gh mutations are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)"
+			? " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)"
 			: admission.reason === "workflow-guard"
-				? " (raw bash remote git/gh mutations are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)"
-				: "";
+				? (event.toolName.startsWith("mcp__")
+					? " (non-readonly MCP tools are blocked while bound; only MCP tools declaring mcpReadOnlyHint: true are permitted, plus Linear issue comments during implementation)"
+					: " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)")
+				: admission.reason === "subagent-not-readonly"
+					? " (feat-flow permits only read-only/review subagents: scout, adversarial-review-*, reviewer, security-reviewer, vision-describer; specify `agent` explicitly)"
+					: admission.reason === "subagent-read-only"
+						? " (all bash, write, edit, and feat_flow_request calls are disabled in feat-flow read-only subagents; use read, grep, glob, lsp, web_search, or git:// URIs instead)"
+						: "";
 		return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}${hintSuffix}` };
 	});
 
@@ -1354,6 +1364,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 		loadMode: "essential",
 		strict: true,
 		description: "Prepare/retry a project with standalone setup/start, or submit an intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), prototype, sliceUpdate, push, checkpoint, readyForDelivery, knowledge, or task. "
+			+ "Call directly — never wrap interactive requests (boundaries, push, prototype, setup) inside eval (eval auto-backgrounds after 60s and detaches confirmation dialogs). "
 			+ "Pass null for unused fields. Small-tier runs may submit boundaries + plan together. Never write temp JSON files in alignment.",
 		parameters: pi.zod.object({
 			start: pi.zod.string().min(1).max(1200).optional().describe("Standalone: retry requirement start after AI-led project preparation; never bypasses repository, identity or approval gates."),
@@ -1383,7 +1394,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 				invariant: pi.zod.string().min(8),
 			}).strict().optional(),
 			planPath: pi.zod.string().min(1).optional().describe("Legacy read-only JSON plan path."),
-			amendPlan: pi.zod.boolean().optional().describe("Optional non-blocking update to remaining slices during implementation (preserves Gate 1 scope/boundaries, completed slices, and review flags without pausing writes). Routine in-slice fixes need no amendPlan."),
+			amendPlan: pi.zod.boolean().optional().describe("Optional non-blocking update to remaining slices during implementation; requires inline `plan` + `signals` (preserves Gate 1 scope/boundaries, completed slices, and review flags without pausing writes). Routine in-slice fixes need no amendPlan."),
 			proposalContent: pi.zod.string().min(1).optional(),
 			proposalScope: pi.zod.string().min(1).optional(),
 			summary: pi.zod.string().min(1).optional(),
@@ -1459,21 +1470,21 @@ export default function featFlow(pi: ExtensionAPI): void {
 				status: pi.zod.enum(["pending", "in_progress", "partial", "done"]),
 				commitSha: pi.zod.string().nullable().optional(),
 				testProof: pi.zod.string().nullable().optional(),
-				remaining: pi.zod.string().nullable().optional(),
+				remaining: pi.zod.string().max(1000).nullable().optional(),
 			}).strict().optional(),
 			checkpoint: pi.zod.object({
 				reason: pi.zod.enum(["stage-boundary", "between-slices", "context-wrap-up", "manual"]),
 				activeSliceId: pi.zod.string().nullable(),
-				currentState: pi.zod.string().min(1),
-				remainingInSlice: pi.zod.string().nullable().optional(),
-				discoveries: pi.zod.array(pi.zod.string()).optional(),
-				pendingQuestions: pi.zod.array(pi.zod.string()).optional(),
-				lastVerification: pi.zod.string().nullable().optional(),
+				currentState: pi.zod.string().min(1).max(1000),
+				remainingInSlice: pi.zod.string().max(1000).nullable().optional(),
+				discoveries: pi.zod.array(pi.zod.string().max(400)).max(12).optional(),
+				pendingQuestions: pi.zod.array(pi.zod.string().max(400)).max(8).optional(),
+				lastVerification: pi.zod.string().max(500).nullable().optional(),
 			}).strict().optional(),
 			readyForDelivery: pi.zod.union([
 				pi.zod.literal(true),
 				pi.zod.object({
-					summary: pi.zod.string().optional(),
+					summary: pi.zod.string().max(4000).optional(),
 					selfTest: pi.zod.enum(["passed", "skipped"]).optional(),
 					archMaintenance: pi.zod.enum(["updated", "skipped"]).optional(),
 				}).strict(),
@@ -1544,9 +1555,13 @@ export default function featFlow(pi: ExtensionAPI): void {
 					throw error;
 				}
 			}
+			const beforeRequest = controller().context();
+			const currentPhase = beforeRequest.phase;
+			const alignmentEpochBefore = beforeRequest.view?.alignmentCandidateEpoch ?? 0;
+			const inImplementation = currentPhase === "implementation";
 			const hasPlan = params.plan !== undefined || params.planPath !== undefined;
 			const hasBoundaries = params.boundaries !== undefined || params.boundariesPath !== undefined || params.prdPath !== undefined;
-			const hasPropose = (params.proposalContent !== undefined || params.proposalScope !== undefined) && !hasPlan;
+			const hasPropose = (params.proposalContent !== undefined || params.proposalScope !== undefined) && !hasPlan && !(inImplementation && hasBoundaries);
 			const hasReadyForDelivery = params.readyForDelivery !== undefined;
 			const providedIntents = countProvidedIntents({
 				boundaries: hasBoundaries ? true : undefined,
@@ -1610,15 +1625,11 @@ export default function featFlow(pi: ExtensionAPI): void {
 				return mergeBoundaryDecisions(existing, await resolveIncomingBoundaries(), params.boundaries?.open ?? []);
 			};
 
-			const beforeRequest = controller().context();
-			const currentPhase = beforeRequest.phase;
-			const alignmentEpochBefore = beforeRequest.view?.alignmentCandidateEpoch ?? 0;
-			const inImplementation = currentPhase === "implementation";
 			const parsedPlanObj = hasPlan
 				? ((params.plan ?? parseJson(await readFile(params.planPath!, "utf8"), "planPath")) as ImplementationPlan)
 				: undefined;
 			if (hasPlan && !params.signals && params.plan) {
-				throw new Error("Submitting an inline plan requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices).");
+				throw new Error("Submitting an inline plan (including amendPlan: true) requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices).");
 			}
 			if (params.amendPlan && !inImplementation) {
 				throw new Error("amendPlan is only valid during implementation.");

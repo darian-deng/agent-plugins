@@ -8947,7 +8947,7 @@ var CHECKPOINT_ARTIFACT_LIMITS = {
   uniqueReferences: 128,
   occurrencesPerText: 1024
 };
-var references = /\b(local|agent):\/\/[^\s<>"'`\[\](){}\u3000-\u303f\uff00-\uffef]+/g;
+var references = /\b(local|agent):\/\/[^\s<>"'`\[\](){}\u0080-\uffff]+/g;
 var referenceBudgetWarning = "UNSAVED: reference budget exceeded; additional references were not preserved";
 var referenceBudgetMarker = "[UNSAVED: reference budget exceeded]";
 function missing3(error) {
@@ -11134,8 +11134,11 @@ var RunKernel = class _RunKernel {
             if (intent.commitSha !== void 0 && intent.commitSha !== null && !/^[a-f0-9]{7,64}$/i.test(intent.commitSha.trim())) {
               throw new Error(`Slice commitSha ${intent.commitSha || "(empty)"} must be a valid hex commit SHA.`);
             }
+            if (slice.status === "done" && intent.status !== "done") {
+              throw new Error(`Cannot reopen already-done slice "${intent.sliceId}" to "${intent.status}"; record follow-up work in a subsequent slice or amend the plan.`);
+            }
             if (intent.status === "done") {
-              if (firstIncompleteIdx >= 0 && sliceIdx !== firstIncompleteIdx) {
+              if (firstIncompleteIdx >= 0 && sliceIdx > firstIncompleteIdx) {
                 const expectedId = state.plan.slices[firstIncompleteIdx].id;
                 throw new Error(`Slices must complete sequentially; finish slice "${expectedId}" before marking "${intent.sliceId}" done.`);
               }
@@ -11144,7 +11147,11 @@ var RunKernel = class _RunKernel {
             if (intent.commitSha !== void 0) slice.commitSha = intent.commitSha;
             if (intent.testProof !== void 0) slice.testProof = intent.testProof;
             if (intent.remaining !== void 0) slice.remaining = intent.remaining;
-            state.currentTask = intent.status === "done" ? null : intent.sliceId;
+            if (intent.status === "done") {
+              if (state.currentTask === intent.sliceId) state.currentTask = null;
+            } else {
+              state.currentTask = intent.sliceId;
+            }
             if (intent.status === "done" || intent.status === "in_progress") {
               state.lastRecoveryNotice = null;
             }
@@ -15648,7 +15655,7 @@ function admitToolCall(rt, call) {
       const reason = isStrictlyScoutSpawn(call.input) ? "allowed-scout" : "allowed-readonly-subagent";
       return { allow: true, reason, runId: initialView.runId, revision: initialView.revision, ownerEpoch: initialView.ownerEpoch };
     }
-    return rt.deny("scope-not-approved");
+    return rt.deny(initialView.phase === "implementation" ? "subagent-not-readonly" : "scope-not-approved");
   }
   const view = initialView;
   if (rt.syncOrFinishHoldingLock) {
@@ -17262,7 +17269,7 @@ function jitCommandGuidance(view) {
   return [
     "Just-in-time user guidance (no modal hijacking \u2014 explain impact/answers first, then give the exact command):",
     `- ${syncHint}`,
-    "- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`), which asks the user once via inline confirmation; (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
+    "- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` directly (never inside `eval`, which auto-backgrounds after 60s and detaches confirmations) with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`), which asks the user once via inline confirmation; (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` (+ `plan` & `signals`) or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
     `- Intermediate feature-branch push: call ${STEERING_INTENT_HINTS.push} (owner only, requests native confirmation, uses pinned GitHub identity; no force).`,
     "- Deliver PR: `/feat-flow-finish` (syncs latest base -> architecture maintenance if needed -> pushes & opens/updates PR; quality review + self-test confirmation run before handoff).",
     tailCmds
@@ -23066,8 +23073,12 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
       }
       let normalizedIntent = intent;
       if (intent.kind === "slice.update" && intent.status === "done") {
-        const resolvedSha = await verifySliceDone(rt, intent);
-        normalizedIntent = { ...intent, commitSha: resolvedSha };
+        const existingSlice = rt.live.kernel.inspect().plan?.slices.find((s) => s.id === intent.sliceId);
+        const preserveExistingDoneSha = existingSlice?.status === "done" && intent.commitSha === void 0;
+        if (!preserveExistingDoneSha) {
+          const resolvedSha = await verifySliceDone(rt, intent);
+          normalizedIntent = { ...intent, commitSha: resolvedSha };
+        }
       }
       if (intent.kind === "checkpoint") {
         const currentView = rt.live.kernel.inspect();
@@ -23200,8 +23211,34 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
           }
           const diffLines = [];
           for (const cat of boundaryChangedCats) {
+            const prevVal = boundaryPrevAnswers.get(cat);
             const nextVal = intent.decided.find((d) => d.category === cat)?.answer ?? "";
-            diffLines.push(`\u2022 [${cat}] ${boundaryPrevAnswers.get(cat) ?? "(unset)"}  \u2192  ${nextVal}`);
+            if (prevVal && prevVal.length >= 120 && nextVal.startsWith(prevVal)) {
+              const added = nextVal.slice(prevVal.length).trim();
+              diffLines.push(`\u2022 [${cat}]\uFF08\u4FDD\u7559\u539F\u8FB9\u754C\uFF0C\u8FFD\u52A0\uFF09\uFF1A
+  + ${added || "(empty)"}`);
+            } else if (prevVal && prevVal.length >= 120 && nextVal.length >= 120) {
+              let prefix = 0;
+              const minLen = Math.min(prevVal.length, nextVal.length);
+              while (prefix < minLen && prevVal[prefix] === nextVal[prefix]) prefix += 1;
+              let suffix = 0;
+              while (suffix < minLen - prefix && prevVal[prevVal.length - 1 - suffix] === nextVal[nextVal.length - 1 - suffix]) {
+                suffix += 1;
+              }
+              if (prefix + suffix >= 120) {
+                const removed = prevVal.slice(prefix, prevVal.length - suffix).trim();
+                const added = nextVal.slice(prefix, nextVal.length - suffix).trim();
+                diffLines.push(
+                  `\u2022 [${cat}]\uFF08\u4FDD\u7559\u672A\u53D8\u524D\u540E\u6587\uFF0C\u5DEE\u5F02\u5982\u4E0B\uFF09\uFF1A` + (removed ? `
+  - ${removed}` : "") + (added ? `
+  + ${added}` : "")
+                );
+              } else {
+                diffLines.push(`\u2022 [${cat}] ${prevVal}  \u2192  ${nextVal}`);
+              }
+            } else {
+              diffLines.push(`\u2022 [${cat}] ${prevVal ?? "(unset)"}  \u2192  ${nextVal}`);
+            }
           }
           if (scopeAfter !== boundaryPrevScope) {
             diffLines.push(`\u2022 [scope] ${boundaryPrevScope}  \u2192  ${scopeAfter}`);
@@ -23462,7 +23499,12 @@ ${warnings.join("\n")}`;
       return decideGate(rt, options);
     },
     stagePrompt() {
-      if (!rt.isMainAgent()) return null;
+      if (!rt.isMainAgent()) {
+        if (rt.subagentInFeatFlow && !(rt.subagentRunPhase === "delivered" && rt.subagentRunReadiness === "ready")) {
+          return "feat-flow read-only subagent: `bash`, `write`, `edit`, and `feat_flow_request` are blocked in this bound worktree; inspect files and git history via `read`, `grep`, `glob`, `lsp`, `web_search`, and `git://` URIs (`git://status`, `git://diff`, `git://log`, `git://show/<rev>:<path>`).";
+        }
+        return null;
+      }
       const kernel = activeKernel(rt);
       if (!kernel) {
         return rt.parentContext ? buildParentContextPrompt(rt.parentContext.kernel.inspect()) : null;
@@ -23622,7 +23664,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "eae6a18e31e13f4b421f5a9e486a4dd2eea0e318c3c36d6d1f6e7157be7bd1b2";
+var BUILD_ID = "2dd6f1cb92fe6f54d714a766b3b2ba647195a772e4bb425472c2260870e3d3c0";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -24141,7 +24183,11 @@ function featFlow(pi) {
   });
   pi.on("before_agent_start", async (event, ctx) => {
     context = ctx;
-    if (agentKindOf(ctx) !== "main") return;
+    if (agentKindOf(ctx) !== "main") {
+      await start(ctx);
+      const promptBlock2 = controller().stagePrompt();
+      return promptBlock2 ? { systemPrompt: [...event.systemPrompt, promptBlock2] } : void 0;
+    }
     awaitingManualContinue = false;
     autoResuming = false;
     await start(ctx);
@@ -24226,7 +24272,7 @@ function featFlow(pi) {
     }
     if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
     pi.logger.info(`denied ${event.toolName} (${effectOf(event.toolName, input)}): ${admission.reason}`);
-    const hintSuffix = admission.reason === "delivered-remote-mutation-blocked" ? " (raw bash remote git/gh mutations are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)" : admission.reason === "workflow-guard" ? " (raw bash remote git/gh mutations are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)" : "";
+    const hintSuffix = admission.reason === "delivered-remote-mutation-blocked" ? " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)" : admission.reason === "workflow-guard" ? event.toolName.startsWith("mcp__") ? " (non-readonly MCP tools are blocked while bound; only MCP tools declaring mcpReadOnlyHint: true are permitted, plus Linear issue comments during implementation)" : " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)" : admission.reason === "subagent-not-readonly" ? " (feat-flow permits only read-only/review subagents: scout, adversarial-review-*, reviewer, security-reviewer, vision-describer; specify `agent` explicitly)" : admission.reason === "subagent-read-only" ? " (all bash, write, edit, and feat_flow_request calls are disabled in feat-flow read-only subagents; use read, grep, glob, lsp, web_search, or git:// URIs instead)" : "";
     return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}${hintSuffix}` };
   });
   pi.on("tool_execution_end", (event, ctx) => {
@@ -24781,7 +24827,7 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
     label: "Feat Flow Request",
     loadMode: "essential",
     strict: true,
-    description: "Prepare/retry a project with standalone setup/start, or submit an intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), prototype, sliceUpdate, push, checkpoint, readyForDelivery, knowledge, or task. Pass null for unused fields. Small-tier runs may submit boundaries + plan together. Never write temp JSON files in alignment.",
+    description: "Prepare/retry a project with standalone setup/start, or submit an intent to the active feat-flow run: boundaries, plan (+ alignmentDoc/signals), prototype, sliceUpdate, push, checkpoint, readyForDelivery, knowledge, or task. Call directly \u2014 never wrap interactive requests (boundaries, push, prototype, setup) inside eval (eval auto-backgrounds after 60s and detaches confirmation dialogs). Pass null for unused fields. Small-tier runs may submit boundaries + plan together. Never write temp JSON files in alignment.",
     parameters: pi.zod.object({
       start: pi.zod.string().min(1).max(1200).optional().describe("Standalone: retry requirement start after AI-led project preparation; never bypasses repository, identity or approval gates."),
       setup: pi.zod.object({ projectJson: pi.zod.string().min(1).max(16384) }).strict().optional().describe("Standalone preparation helper: JSON-encoded project config, validated by the canonical schema and saved only after native confirmation; forbidden in an existing run."),
@@ -24810,7 +24856,7 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
         invariant: pi.zod.string().min(8)
       }).strict().optional(),
       planPath: pi.zod.string().min(1).optional().describe("Legacy read-only JSON plan path."),
-      amendPlan: pi.zod.boolean().optional().describe("Optional non-blocking update to remaining slices during implementation (preserves Gate 1 scope/boundaries, completed slices, and review flags without pausing writes). Routine in-slice fixes need no amendPlan."),
+      amendPlan: pi.zod.boolean().optional().describe("Optional non-blocking update to remaining slices during implementation; requires inline `plan` + `signals` (preserves Gate 1 scope/boundaries, completed slices, and review flags without pausing writes). Routine in-slice fixes need no amendPlan."),
       proposalContent: pi.zod.string().min(1).optional(),
       proposalScope: pi.zod.string().min(1).optional(),
       summary: pi.zod.string().min(1).optional(),
@@ -24886,21 +24932,21 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
         status: pi.zod.enum(["pending", "in_progress", "partial", "done"]),
         commitSha: pi.zod.string().nullable().optional(),
         testProof: pi.zod.string().nullable().optional(),
-        remaining: pi.zod.string().nullable().optional()
+        remaining: pi.zod.string().max(1e3).nullable().optional()
       }).strict().optional(),
       checkpoint: pi.zod.object({
         reason: pi.zod.enum(["stage-boundary", "between-slices", "context-wrap-up", "manual"]),
         activeSliceId: pi.zod.string().nullable(),
-        currentState: pi.zod.string().min(1),
-        remainingInSlice: pi.zod.string().nullable().optional(),
-        discoveries: pi.zod.array(pi.zod.string()).optional(),
-        pendingQuestions: pi.zod.array(pi.zod.string()).optional(),
-        lastVerification: pi.zod.string().nullable().optional()
+        currentState: pi.zod.string().min(1).max(1e3),
+        remainingInSlice: pi.zod.string().max(1e3).nullable().optional(),
+        discoveries: pi.zod.array(pi.zod.string().max(400)).max(12).optional(),
+        pendingQuestions: pi.zod.array(pi.zod.string().max(400)).max(8).optional(),
+        lastVerification: pi.zod.string().max(500).nullable().optional()
       }).strict().optional(),
       readyForDelivery: pi.zod.union([
         pi.zod.literal(true),
         pi.zod.object({
-          summary: pi.zod.string().optional(),
+          summary: pi.zod.string().max(4e3).optional(),
           selfTest: pi.zod.enum(["passed", "skipped"]).optional(),
           archMaintenance: pi.zod.enum(["updated", "skipped"]).optional()
         }).strict()
@@ -24960,9 +25006,13 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
           throw error;
         }
       }
+      const beforeRequest = controller().context();
+      const currentPhase = beforeRequest.phase;
+      const alignmentEpochBefore = beforeRequest.view?.alignmentCandidateEpoch ?? 0;
+      const inImplementation = currentPhase === "implementation";
       const hasPlan = params.plan !== void 0 || params.planPath !== void 0;
       const hasBoundaries = params.boundaries !== void 0 || params.boundariesPath !== void 0 || params.prdPath !== void 0;
-      const hasPropose = (params.proposalContent !== void 0 || params.proposalScope !== void 0) && !hasPlan;
+      const hasPropose = (params.proposalContent !== void 0 || params.proposalScope !== void 0) && !hasPlan && !(inImplementation && hasBoundaries);
       const hasReadyForDelivery = params.readyForDelivery !== void 0;
       const providedIntents = countProvidedIntents({
         boundaries: hasBoundaries ? true : void 0,
@@ -25024,13 +25074,9 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
         const existing = controller().context().view?.grilling?.decided ?? [];
         return mergeBoundaryDecisions(existing, await resolveIncomingBoundaries(), params.boundaries?.open ?? []);
       };
-      const beforeRequest = controller().context();
-      const currentPhase = beforeRequest.phase;
-      const alignmentEpochBefore = beforeRequest.view?.alignmentCandidateEpoch ?? 0;
-      const inImplementation = currentPhase === "implementation";
       const parsedPlanObj = hasPlan ? params.plan ?? parseJson(await readFile4(params.planPath, "utf8"), "planPath") : void 0;
       if (hasPlan && !params.signals && params.plan) {
-        throw new Error("Submitting an inline plan requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices).");
+        throw new Error("Submitting an inline plan (including amendPlan: true) requires `signals` (expectedFiles, distinctModules, riskFlags, externalEffects, estimatedSlices).");
       }
       if (params.amendPlan && !inImplementation) {
         throw new Error("amendPlan is only valid during implementation.");

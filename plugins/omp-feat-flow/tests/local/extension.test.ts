@@ -925,3 +925,105 @@ test("ACP /feat-flow-clear refuses legacy unknown-source checkpoints without cal
 		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
 	}
 });
+
+test("extension supports boundaries + proposalScope in implementation, delta confirm diff, accurate denial hints, bound subagent notice, and schema max limits", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "audit-fixes", branch: "feat/audit-fixes", worktree: join(fixture.root, "audit-fixes") });
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2, git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+
+	const fake = createFakePi();
+	const base = makeCtx();
+	const confirmMessages: string[] = [];
+	const ctx = makeCtx({
+		cwd: repo.worktree,
+		hasUI: true,
+		ui: {
+			...base.ui,
+			confirm: async (_title: string, msg: string) => { confirmMessages.push(msg); return true; },
+		},
+		sessionManager: { getSessionId: () => "sess-audit-fixes" },
+	});
+	try {
+		await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+		const longBoundary = "既有边界条款：".repeat(30); // > 120 chars
+		await fake.toolDef.execute("align-1", {
+			boundaries: {
+				decided: [
+					{ category: "goals", answer: "g1" },
+					{ category: "non-goals", answer: "ng1" },
+					{ category: "business-boundary", answer: longBoundary },
+					{ category: "error-path", answer: "e1" },
+					{ category: "acceptance", answer: "a1" },
+				],
+				open: [],
+			},
+			plan: { activities: [], slices: [{ id: "s1", behavior: "b1", test: "t1", dependsOn: [] }], invariant: "single writer" },
+			proposalScope: "old scope",
+			summary: "Initial plan.",
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["a.txt"],
+		});
+		await fake.commands.get("feat-flow-approve")!.handler("", ctx);
+
+		// C1 + C10: boundaries + proposalScope without plan succeeds in implementation and shows append delta in confirm dialog.
+		await fake.toolDef.execute("amend-b1", {
+			boundaries: {
+				decided: [{ category: "business-boundary", answer: `${longBoundary}\n\n新增例外：私有分析会话可保留全文。` }],
+				open: [],
+			},
+			proposalScope: "updated scope with private session retention",
+			summary: "Append private retention rule",
+			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+		});
+		expect(confirmMessages).toHaveLength(1);
+		expect(confirmMessages[0]).toContain("保留原边界，追加");
+		expect(confirmMessages[0]).toContain("新增例外：私有分析会话可保留全文。");
+		expect(confirmMessages[0]).not.toContain(longBoundary);
+		const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
+		expect(readRunState(statePath)?.approvedScope?.scope).toBe("updated scope with private session retention");
+
+		// C4 + C5: accurate hints for implementation task spawn and non-readonly MCP denials.
+		const toolCall = fake.handlers.get("tool_call") as (e: unknown, c: unknown) => Promise<{ block?: boolean; reason?: string } | undefined>;
+		const mcpDenied = await toolCall({ toolCallId: "m1", toolName: "mcp__linear_whoami", input: {} }, ctx);
+		expect(mcpDenied?.block).toBe(true);
+		expect(mcpDenied?.reason).toContain("non-readonly MCP tools are blocked");
+		expect(mcpDenied?.reason).not.toContain("raw bash remote git/gh");
+
+		const spawnDenied = await toolCall({ toolCallId: "t1", toolName: "task", input: { context: "c", tasks: [{ task: "t", solutionSpace: "s" }] } }, ctx);
+		expect(spawnDenied?.block).toBe(true);
+		expect(spawnDenied?.reason).toContain("subagent-not-readonly");
+		expect(spawnDenied?.reason).toContain("specify `agent` explicitly");
+
+		// C8: tool schema advertises kernel length limits on checkpoint fields.
+		const schemaParams = fake.toolDef.parameters as { safeParse: (v: unknown) => { success: boolean } };
+		expect(schemaParams.safeParse({
+			checkpoint: { reason: "manual", activeSliceId: "s1", currentState: "ok", lastVerification: "x".repeat(501) },
+		}).success).toBe(false);
+		expect(schemaParams.safeParse({
+			checkpoint: { reason: "manual", activeSliceId: "s1", currentState: "ok", discoveries: ["y".repeat(401)] },
+		}).success).toBe(false);
+
+		// C6: bound pre-delivery subagent gets read-only systemPrompt notice and accurate bash denial hint.
+		const subFake = createFakePi();
+		const subCtx = makeCtx({
+			cwd: repo.worktree,
+			agent: { kind: "sub", id: "1-Review", name: "adversarial-review-glm", depth: 1 },
+		});
+		const subStart = subFake.handlers.get("before_agent_start") as (e: unknown, c: unknown) => Promise<{ systemPrompt?: string[] } | undefined>;
+		const subRes = await subStart({ type: "before_agent_start", reason: "prompt", prompt: "review", systemPrompt: ["base"] }, subCtx);
+		expect(subRes?.systemPrompt?.at(-1)).toContain("feat-flow read-only subagent");
+		expect(subRes?.systemPrompt?.at(-1)).toContain("git://");
+		const subToolCall = subFake.handlers.get("tool_call") as (e: unknown, c: unknown) => Promise<{ block?: boolean; reason?: string } | undefined>;
+		const subBashDenied = await subToolCall({ toolCallId: "sb1", toolName: "bash", input: { command: "git status" } }, subCtx);
+		expect(subBashDenied?.block).toBe(true);
+		expect(subBashDenied?.reason).toContain("subagent-read-only");
+		expect(subBashDenied?.reason).toContain("all bash, write, edit");
+	} finally {
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
+});

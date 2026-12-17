@@ -916,6 +916,33 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 		toolName: "mcp__slack_send_message",
 		input: { channel: "C1", text: "hi" },
 	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+	// Implementation-phase non-readonly task spawn returns dedicated reason (not scope-not-approved).
+	expect(wtFlow.beforeTool({
+		toolCallId: "impl-writable-spawn",
+		toolName: "task",
+		input: { context: "review", tasks: [{ task: "check", solutionSpace: "narrow" }] },
+	})).toMatchObject({ allow: false, reason: "subagent-not-readonly" });
+	// workflow-guard preserves credential/identity isolation and fail-closed heredoc guards while allowing plain read-only gh api GET.
+	expect(wtFlow.beforeTool({
+		toolCallId: "impl-gh-get-ok",
+		toolName: "bash",
+		input: { command: "gh api --method GET /user --jq '{login}'" },
+	})).toMatchObject({ allow: true });
+	expect(wtFlow.beforeTool({
+		toolCallId: "impl-gh-token-override",
+		toolName: "bash",
+		input: { command: 'GH_TOKEN="$(gh auth token --hostname github.com --user other)" gh api --method GET /user' },
+	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "impl-gh-auth-token",
+		toolName: "bash",
+		input: { command: "gh auth token --hostname github.com --user other" },
+	})).toMatchObject({ allow: false, reason: "workflow-guard" });
+	expect(wtFlow.beforeTool({
+		toolCallId: "impl-heredoc-gh",
+		toolName: "bash",
+		input: { command: "node --input-type=module <<'JS'\nexecFile('gh', ['pr', 'create']);\nJS" },
+	})).toMatchObject({ allow: false, reason: "workflow-guard" });
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "s1-done");
 	await expect(wtFlow.command("start", "reopen")).rejects.toThrow(/已完成切片|完成切片|committed/i);
 

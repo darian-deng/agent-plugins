@@ -1321,7 +1321,7 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			const reason = isStrictlyScoutSpawn(call.input) ? "allowed-scout" : "allowed-readonly-subagent";
 			return { allow: true, reason, runId: initialView.runId, revision: initialView.revision, ownerEpoch: initialView.ownerEpoch };
 		}
-		return rt.deny("scope-not-approved");
+		return rt.deny(initialView.phase === "implementation" ? "subagent-not-readonly" : "scope-not-approved");
 	}
 
 	const view = initialView;
