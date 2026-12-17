@@ -15638,8 +15638,14 @@ function admitToolCall(rt, call) {
       return { allow: true, reason: "allowed-readonly-mcp", runId: rt.live.runId, revision: null, ownerEpoch: null };
     }
     const mcpView = initialView;
+    if (rt.syncOrFinishHoldingLock || isActionLockHeld(mcpView)) return rt.deny("delivery-or-sync-in-flight");
     if (mcpView.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
-    if (mcpView.phase === "implementation" && mcpView.readiness === "ready" && !mcpView.pendingGate && effectiveLinearMode(mcpView.project?.config) !== "disabled" && mcpView.issue && call.toolName === "mcp__linear_save_comment" && isAllowedPostDeliveryLinearCall(call.toolName, call.input, mcpView.issue, mcpView.issueId)) {
+    const mcpUsage = rt.host.contextUsage?.();
+    if (mcpUsage && mcpUsage.contextWindow > 0 && Number.isFinite(mcpUsage.percent) && mcpUsage.percent >= 75) {
+      return rt.deny("context-wrap-up");
+    }
+    if (mcpView.readiness !== "ready") return rt.deny(mcpView.waitingReason ?? "recovery-not-ready");
+    if (mcpView.phase === "implementation" && !mcpView.pendingGate && effectiveLinearMode(mcpView.project?.config) !== "disabled" && mcpView.issue && call.toolName === "mcp__linear_save_comment" && isAllowedPostDeliveryLinearCall(call.toolName, call.input, mcpView.issue, mcpView.issueId)) {
       return {
         allow: true,
         reason: "allowed-implementation-linear-comment",
@@ -23667,7 +23673,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "554fe559ddc670e31bd459b07f59fe5ba259fc31e72bf801a1fd83239c1cc837";
+var BUILD_ID = "77602bdf36b45e8b671225a46311219530c14bfe427a351e02e42fb7a6528d05";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -23751,6 +23757,43 @@ async function readInstalledReleaseForCwd(cwd) {
 }
 var INPUT_ESCAPE_RE = /^\/(?:clear|new|exit|quit|compact|btw|status|model|help|feat-flow-(?:status|sync|update|start|approve|finish|clear))(?:\s|$)/i;
 var CLEAR_RESUME_MARKER = "\u8BF7\u5148\u8BFB feat-flow-recovery \u4E2D\u7684\u5B8C\u6574\u6750\u6599\u4E0E\u6301\u4E45\u65AD\u70B9";
+var MCP_SENSITIVE_KEY_RE = /token|secret|password|passwd|api[_-]?key|auth|cookie|credential|private[_-]?key/i;
+var MCP_BEARER_VALUE_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+var MCP_QUERY_SECRET_RE = /([?&](?:access_token|refresh_token|id_token|token|api[_-]?key|secret|password)=)[^&\s#]+/gi;
+function redactMcpValue(value, depth = 0, stack = /* @__PURE__ */ new Set()) {
+  if (depth > 4) return "[truncated]";
+  if (typeof value === "bigint") return `${value}n`;
+  if (typeof value === "string") {
+    const sanitized = value.replace(MCP_BEARER_VALUE_RE, "Bearer [redacted]").replace(MCP_QUERY_SECRET_RE, "$1[redacted]");
+    return sanitized.length > 200 ? `${sanitized.slice(0, 200)}\u2026(${sanitized.length} chars)` : sanitized;
+  }
+  if (!value || typeof value !== "object") return value;
+  if (stack.has(value)) return "[circular]";
+  stack.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.slice(0, 12).map((item) => redactMcpValue(item, depth + 1, stack));
+    }
+    const out = /* @__PURE__ */ Object.create(null);
+    const entries = Object.entries(value);
+    for (const [k, v] of entries.slice(0, 20)) {
+      out[k] = MCP_SENSITIVE_KEY_RE.test(k) ? "[redacted]" : redactMcpValue(v, depth + 1, stack);
+    }
+    if (entries.length > 20) out._omittedKeys = entries.length - 20;
+    return out;
+  } finally {
+    stack.delete(value);
+  }
+}
+function summarizeMcpInputForConfirm(input) {
+  if (!input || Object.keys(input).length === 0) return "{}";
+  try {
+    const text3 = JSON.stringify(redactMcpValue(input));
+    return text3.length > 600 ? `${text3.slice(0, 600)}\u2026` : text3;
+  } catch {
+    return "[unserializable input]";
+  }
+}
 function blocksInteractiveInput(view, text3, source) {
   if (source !== "interactive" || view?.phase === "delivered" || !view?.contextWrapUp?.checkpointed) return false;
   return !INPUT_ESCAPE_RE.test(text3.trim());
@@ -23771,6 +23814,9 @@ function featFlow(pi) {
   let pendingImplementationContinuation = false;
   let implementationStopContinuations = 0;
   const MAX_IMPLEMENTATION_STOP_CONTINUATIONS = 3;
+  let mcpConfirmEpoch = 0;
+  let mcpConfirmSeq = 0;
+  let activeMcpConfirmToken = null;
   let runningCommand = null;
   let wakingStage = null;
   let helperProgress = null;
@@ -24119,6 +24165,8 @@ function featFlow(pi) {
     turnHadInteractiveDecline = false;
     pendingImplementationContinuation = false;
     implementationStopContinuations = 0;
+    mcpConfirmEpoch += 1;
+    activeMcpConfirmToken = null;
     const activeCtrl = controller();
     try {
       await activeCtrl.lifecycle({ type: "session_clear" });
@@ -24150,6 +24198,8 @@ function featFlow(pi) {
     turnHadInteractiveDecline = false;
     pendingImplementationContinuation = false;
     implementationStopContinuations = 0;
+    mcpConfirmEpoch += 1;
+    activeMcpConfirmToken = null;
     if (!clearCommandActive) {
       runningCommand = null;
       inFlightCommand = null;
@@ -24190,6 +24240,8 @@ function featFlow(pi) {
     turnHadInteractiveDecline = false;
     pendingImplementationContinuation = false;
     implementationStopContinuations = 0;
+    mcpConfirmEpoch += 1;
+    activeMcpConfirmToken = null;
     runningCommand = null;
     wakingStage = null;
     inFlightCommand = null;
@@ -24294,14 +24346,98 @@ function featFlow(pi) {
     await start(ctx);
     const ctrl = controller();
     const input = event.input;
-    const admission = ctrl.beforeTool({ toolCallId: event.toolCallId, toolName: event.toolName, input });
+    let admission = ctrl.beforeTool({ toolCallId: event.toolCallId, toolName: event.toolName, input });
     if (admission.allow) {
       ctrl.noteWriteToolStart(event.toolCallId, event.toolName, input, admission);
       return;
     }
+    if (agentKindOf(ctx) === "main" && event.toolName.startsWith("mcp__") && admission.reason === "workflow-guard" && ctx.hasUI && typeof ctx.ui?.confirm === "function") {
+      if (activeMcpConfirmToken !== null) {
+        if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
+        pi.logger.info(`denied ${event.toolName} (write): mcp-confirmation-pending`);
+        return {
+          block: true,
+          reason: `feat-flow denied this write: mcp-confirmation-pending (another non-readonly MCP confirmation is already open; invoke non-readonly MCP tools sequentially)`
+        };
+      }
+      const preSnap = controller().context();
+      if (preSnap.isOwner && preSnap.view && preSnap.view.readiness === "ready") {
+        const confirmEpoch = mcpConfirmEpoch;
+        const confirmToken = ++mcpConfirmSeq;
+        activeMcpConfirmToken = confirmToken;
+        try {
+          const gateTag = preSnap.view.pendingGate ? ` \xB7 \u5F85\u6279\u95E8\u7981\uFF1A${preSnap.view.pendingGate.kind}` : "";
+          const confirmBody = [
+            `\u5DE5\u5177\uFF1A${event.toolName}`,
+            `\u9700\u6C42\uFF1A${preSnap.view.runId}\uFF08\u9636\u6BB5\uFF1A${preSnap.view.phase}${gateTag}\uFF09`,
+            `\u53C2\u6570\u6458\u8981\uFF1A${summarizeMcpInputForConfirm(input)}`,
+            "\u4EC5\u653E\u884C\u8FD9\u4E00\u6B21\u8C03\u7528\uFF1B\u4E0D\u4F1A\u4FEE\u6539\u5168\u5C40\u767D\u540D\u5355\u6216\u6301\u4E45\u6743\u9650\u3002"
+          ].join("\n");
+          let confirmed;
+          try {
+            confirmed = await ctx.ui.confirm("\u5141\u8BB8\u672C\u6B21\u975E\u53EA\u8BFB MCP \u8C03\u7528\uFF1F", confirmBody);
+          } catch {
+            if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
+            pi.logger.info(`denied ${event.toolName} (write): mcp-confirmation-error`);
+            return {
+              block: true,
+              reason: `feat-flow denied this write: mcp-confirmation-error (interactive confirmation dialog failed for non-readonly MCP tool ${event.toolName})`
+            };
+          }
+          if (confirmEpoch !== mcpConfirmEpoch) {
+            if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
+            pi.logger.info(`denied ${event.toolName} (write): turn-already-settled`);
+            return {
+              block: true,
+              reason: `feat-flow denied this write: turn-already-settled (session lifecycle changed before confirmation completed for ${event.toolName})`
+            };
+          }
+          if (confirmed !== true) {
+            turnHadInteractiveDecline = true;
+            if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
+            pi.logger.info(`denied ${event.toolName} (write): mcp-confirmation-declined`);
+            return {
+              block: true,
+              reason: `feat-flow denied this write: mcp-confirmation-declined (user declined one-shot confirmation for non-readonly MCP tool ${event.toolName})`
+            };
+          }
+          if (typeof ctx.isIdle === "function" && ctx.isIdle()) {
+            if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
+            pi.logger.info(`denied ${event.toolName} (write): turn-already-settled`);
+            return {
+              block: true,
+              reason: `feat-flow denied this write: turn-already-settled (turn settled before confirmation completed for ${event.toolName})`
+            };
+          }
+          const postSnap = controller().context();
+          const recheck = controller().beforeTool({ toolCallId: event.toolCallId, toolName: event.toolName, input });
+          if (recheck.allow) {
+            controller().noteWriteToolStart(event.toolCallId, event.toolName, input, recheck);
+            return;
+          }
+          if (recheck.reason === "workflow-guard" && postSnap.isOwner && postSnap.view && postSnap.view.readiness === "ready") {
+            const confirmedAdmission = {
+              allow: true,
+              reason: "allowed-user-confirmed-mcp",
+              runId: postSnap.view.runId,
+              revision: postSnap.view.revision,
+              ownerEpoch: postSnap.view.ownerEpoch
+            };
+            pi.logger.info(`confirmed one-shot non-readonly MCP ${event.toolName} (run=${postSnap.view.runId}, rev=${postSnap.view.revision})`);
+            controller().noteWriteToolStart(event.toolCallId, event.toolName, input, confirmedAdmission);
+            return;
+          }
+          admission = recheck;
+        } finally {
+          if (activeMcpConfirmToken === confirmToken) {
+            activeMcpConfirmToken = null;
+          }
+        }
+      }
+    }
     if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
     pi.logger.info(`denied ${event.toolName} (${effectOf(event.toolName, input)}): ${admission.reason}`);
-    const hintSuffix = admission.reason === "delivered-remote-mutation-blocked" ? " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)" : admission.reason === "workflow-guard" ? event.toolName.startsWith("mcp__") ? " (non-readonly MCP tools are blocked while bound; only MCP tools declaring mcpReadOnlyHint: true are permitted, plus Linear issue comments during implementation)" : " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)" : admission.reason === "subagent-not-readonly" ? " (feat-flow permits only read-only/review subagents: scout, adversarial-review-*, reviewer, security-reviewer, vision-describer; specify `agent` explicitly)" : admission.reason === "subagent-read-only" ? " (all bash, write, edit, and feat_flow_request calls are disabled in feat-flow read-only subagents; use read, grep, glob, lsp, web_search, or git:// URIs instead)" : "";
+    const hintSuffix = admission.reason === "delivered-remote-mutation-blocked" ? " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)" : admission.reason === "workflow-guard" ? event.toolName.startsWith("mcp__") ? " (non-readonly MCP tools require interactive one-shot confirmation while bound, and no interactive UI is available; only MCP tools declaring mcpReadOnlyHint: true are auto-permitted, plus Linear issue comments during implementation)" : " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)" : admission.reason === "subagent-not-readonly" ? " (feat-flow permits only read-only/review subagents: scout, adversarial-review-*, reviewer, security-reviewer, vision-describer; specify `agent` explicitly)" : admission.reason === "subagent-read-only" ? " (all bash, write, edit, and feat_flow_request calls are disabled in feat-flow read-only subagents; use read, grep, glob, lsp, web_search, or git:// URIs instead)" : "";
     return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}${hintSuffix}` };
   });
   pi.on("tool_execution_end", (event, ctx) => {
@@ -25010,11 +25146,11 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
       checkpoint: pi.zod.object({
         reason: pi.zod.enum(["stage-boundary", "between-slices", "context-wrap-up", "manual"]),
         activeSliceId: pi.zod.string().nullable(),
-        currentState: pi.zod.string().min(1).max(1e3),
-        remainingInSlice: pi.zod.string().max(1e3).nullable().optional(),
-        discoveries: pi.zod.array(pi.zod.string().max(400)).max(12).optional(),
-        pendingQuestions: pi.zod.array(pi.zod.string().max(400)).max(8).optional(),
-        lastVerification: pi.zod.string().max(500).nullable().optional()
+        currentState: pi.zod.string().min(1).max(1e3).describe("Summary of current state (<=1000 chars)."),
+        remainingInSlice: pi.zod.string().max(1e3).nullable().optional().describe("Remaining work in active slice (<=1000 chars)."),
+        discoveries: pi.zod.array(pi.zod.string().max(400)).max(12).optional().describe("Up to 12 concise discoveries (<=400 chars each)."),
+        pendingQuestions: pi.zod.array(pi.zod.string().max(400)).max(8).optional().describe("Up to 8 open questions (<=400 chars each)."),
+        lastVerification: pi.zod.string().max(500).nullable().optional().describe("Concise last verification result (<=500 chars; summarize if longer).")
       }).strict().optional(),
       readyForDelivery: pi.zod.union([
         pi.zod.literal(true),

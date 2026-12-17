@@ -1294,10 +1294,15 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			return { allow: true, reason: "allowed-readonly-mcp", runId: rt.live.runId, revision: null, ownerEpoch: null };
 		}
 		const mcpView = initialView;
+		if (rt.syncOrFinishHoldingLock || isActionLockHeld(mcpView)) return rt.deny("delivery-or-sync-in-flight");
 		if (mcpView.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
+		const mcpUsage = rt.host.contextUsage?.();
+		if (mcpUsage && mcpUsage.contextWindow > 0 && Number.isFinite(mcpUsage.percent) && mcpUsage.percent >= 75) {
+			return rt.deny("context-wrap-up");
+		}
+		if (mcpView.readiness !== "ready") return rt.deny(mcpView.waitingReason ?? "recovery-not-ready");
 		if (
 			mcpView.phase === "implementation"
-			&& mcpView.readiness === "ready"
 			&& !mcpView.pendingGate
 			&& effectiveLinearMode(mcpView.project?.config) !== "disabled"
 			&& mcpView.issue

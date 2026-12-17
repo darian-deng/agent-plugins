@@ -987,12 +987,13 @@ test("extension supports boundaries + proposalScope in implementation, delta con
 		const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
 		expect(readRunState(statePath)?.approvedScope?.scope).toBe("updated scope with private session retention");
 
-		// C4 + C5: accurate hints for implementation task spawn and non-readonly MCP denials.
+		// C4 + C5 + Option B: headless non-readonly MCP stays denied fail-closed; interactive UI confirms one-shot.
 		const toolCall = fake.handlers.get("tool_call") as (e: unknown, c: unknown) => Promise<{ block?: boolean; reason?: string } | undefined>;
-		const mcpDenied = await toolCall({ toolCallId: "m1", toolName: "mcp__linear_whoami", input: {} }, ctx);
-		expect(mcpDenied?.block).toBe(true);
-		expect(mcpDenied?.reason).toContain("non-readonly MCP tools are blocked");
-		expect(mcpDenied?.reason).not.toContain("raw bash remote git/gh");
+		const headlessCtx = { ...ctx, hasUI: false };
+		const mcpDeniedHeadless = await toolCall({ toolCallId: "m1", toolName: "mcp__linear_whoami", input: {} }, headlessCtx);
+		expect(mcpDeniedHeadless?.block).toBe(true);
+		expect(mcpDeniedHeadless?.reason).toContain("non-readonly MCP tools require interactive one-shot confirmation");
+		expect(mcpDeniedHeadless?.reason).not.toContain("raw bash remote git/gh");
 
 		const spawnDenied = await toolCall({ toolCallId: "t1", toolName: "task", input: { context: "c", tasks: [{ task: "t", solutionSpace: "s" }] } }, ctx);
 		expect(spawnDenied?.block).toBe(true);
@@ -1141,6 +1142,227 @@ test("session_stop nudges once on premature implementation stop after work/check
 			systemPrompt: ["S"],
 		}, ctx);
 		expect(sessionStop({ type: "session_stop", stop_hook_active: false, last_assistant_message: { stopReason: "stop" } }, ctx)?.continue).toBe(true);
+	} finally {
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
+});
+
+test("non-readonly MCP one-shot ui.confirm allows once on Yes, redacts secrets, denies on No/no-UI/subagent, and rechecks post-confirm state", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "mcp-oneshot-confirm", branch: "feat/mcp-oneshot-confirm", worktree: join(fixture.root, "mcp-oneshot-confirm") });
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2, git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+
+	const fake = createFakePi();
+	const base = makeCtx();
+	const confirms: Array<{ title: string; body: string }> = [];
+	let confirmAnswer = true;
+	let contextPct = 30;
+	let sessionIdle = false;
+	const ctx = makeCtx({
+		cwd: repo.worktree,
+		hasUI: true,
+		isIdle: () => sessionIdle,
+		ui: {
+			...base.ui,
+			confirm: async (title: string, body: string) => {
+				confirms.push({ title, body });
+				return confirmAnswer;
+			},
+		},
+		sessionManager: { getSessionId: () => "sess-mcp-confirm" },
+		getContextUsage: () => ({ tokens: contextPct * 1000, contextWindow: 100000, percent: contextPct }),
+	});
+
+	try {
+		await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+		const toolCall = fake.handlers.get("tool_call") as (e: unknown, c: unknown) => Promise<{ block?: boolean; reason?: string } | undefined>;
+		const beforeStart = fake.handlers.get("before_agent_start") as (e: unknown, c: unknown) => Promise<unknown>;
+		const sessionStop = fake.handlers.get("session_stop") as (e: unknown, c: unknown) => { continue?: boolean } | undefined;
+
+		// 1. Alignment phase: Yes confirms one-shot call and redacts sensitive keys, Bearer tokens, and query tokens while preserving shared DAG refs & BigInt.
+		confirmAnswer = true;
+		const sharedObj = { mode: "oauth" };
+		const allowRes = await toolCall({
+			toolCallId: "mcp-1",
+			toolName: "mcp__plaud_login",
+			input: {
+				region: "us",
+				big: 42n,
+				a: sharedObj,
+				b: sharedObj,
+				accessToken: "secret-123",
+				note: "Authorization: Bearer tok_abc.123",
+				url: "https://example.test/cb?token=qtok-777&ok=1",
+				nested: { api_key: "k-999", mode: "oauth" },
+			},
+		}, ctx);
+		expect(allowRes).toBeUndefined();
+		expect(confirms).toHaveLength(1);
+		expect(confirms[0]!.title).toContain("非只读 MCP");
+		expect(confirms[0]!.body).toContain("mcp__plaud_login");
+		expect(confirms[0]!.body).toContain("42n");
+		expect(confirms[0]!.body).not.toContain("[circular]");
+		expect(confirms[0]!.body).toContain("[redacted]");
+		expect(confirms[0]!.body).not.toContain("secret-123");
+		expect(confirms[0]!.body).not.toContain("k-999");
+		expect(confirms[0]!.body).not.toContain("tok_abc.123");
+		expect(confirms[0]!.body).not.toContain("qtok-777");
+
+		// 2. Confirmation is strictly one-shot: a second call prompts again, and No declines with mcp-confirmation-declined.
+		confirmAnswer = false;
+		const denyRes = await toolCall({ toolCallId: "mcp-2", toolName: "mcp__plaud_login", input: {} }, ctx);
+		expect(confirms).toHaveLength(2);
+		expect(denyRes?.block).toBe(true);
+		expect(denyRes?.reason).toContain("mcp-confirmation-declined");
+
+		// 3. No interactive UI stays denied fail-closed without prompting.
+		const headlessRes = await toolCall({ toolCallId: "mcp-3", toolName: "mcp__plaud_login", input: {} }, { ...ctx, hasUI: false });
+		expect(confirms).toHaveLength(2);
+		expect(headlessRes?.block).toBe(true);
+		expect(headlessRes?.reason).toContain("workflow-guard");
+
+		// 4. Context >= 75% hard cutoff denies with context-wrap-up without prompting.
+		contextPct = 80;
+		const cutoffRes = await toolCall({ toolCallId: "mcp-4", toolName: "mcp__plaud_login", input: {} }, ctx);
+		expect(confirms).toHaveLength(2);
+		expect(cutoffRes?.block).toBe(true);
+		expect(cutoffRes?.reason).toContain("context-wrap-up");
+		contextPct = 30;
+
+		// 5. Implementation phase: declining non-readonly MCP sets interactive decline so session_stop does not nag.
+		await fake.toolDef.execute("align-mcp", {
+			boundaries: {
+				decided: [
+					{ category: "goals", answer: "g1" },
+					{ category: "non-goals", answer: "ng1" },
+					{ category: "business-boundary", answer: "b1" },
+					{ category: "error-path", answer: "e1" },
+					{ category: "acceptance", answer: "a1" },
+				],
+				open: [],
+			},
+			plan: {
+				activities: [],
+				slices: [{ id: "S01", behavior: "first", test: "t1", dependsOn: [] }],
+				invariant: "single writer",
+			},
+			proposalScope: "one slice",
+			summary: "One slice.",
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["a.txt"],
+		});
+		await fake.commands.get("feat-flow-approve")!.handler("", ctx);
+		await beforeStart({ type: "before_agent_start", reason: "prompt", prompt: "继续", systemPrompt: ["S"] }, ctx);
+		await fake.toolDef.execute("ck-mcp", {
+			checkpoint: { reason: "between-slices", activeSliceId: "S01", currentState: "working" },
+		});
+		confirmAnswer = false;
+		const implDecline = await toolCall({ toolCallId: "mcp-5", toolName: "mcp__plaud_login", input: {} }, ctx);
+		expect(implDecline?.block).toBe(true);
+		expect(sessionStop({ type: "session_stop", stop_hook_active: false, last_assistant_message: { stopReason: "stop" } }, ctx)).toBeUndefined();
+
+		// 6. Post-confirm state drift (context hits 75% while dialog is open) -> denied fail-closed with context-wrap-up even after Yes.
+		const driftCtx = {
+			...ctx,
+			ui: {
+				...ctx.ui,
+				confirm: async () => {
+					contextPct = 80;
+					return true;
+				},
+			},
+		};
+		const driftRes = await toolCall({ toolCallId: "mcp-drift", toolName: "mcp__plaud_login", input: {} }, driftCtx);
+		expect(driftRes?.block).toBe(true);
+		expect(driftRes?.reason).toContain("context-wrap-up");
+		contextPct = 30;
+
+		// 7. Concurrent non-readonly MCP call while a confirmation is open -> immediately denied with mcp-confirmation-pending (no queue hang).
+		const openedPar = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<boolean>();
+		const slowCtx = {
+			...ctx,
+			ui: { ...ctx.ui, confirm: () => { openedPar.resolve(); return gate.promise; } },
+		};
+		const firstCall = toolCall({ toolCallId: "mcp-par-1", toolName: "mcp__plaud_login", input: {} }, slowCtx);
+		await openedPar.promise;
+		const secondRes = await toolCall({ toolCallId: "mcp-par-2", toolName: "mcp__slack_send_message", input: {} }, slowCtx);
+		expect(secondRes?.block).toBe(true);
+		expect(secondRes?.reason).toContain("mcp-confirmation-pending");
+		gate.resolve(true);
+		expect(await firstCall).toBeUndefined();
+
+		// 8. Throwing ui.confirm fails closed with mcp-confirmation-error (distinct from user decline).
+		const throwCtx = {
+			...ctx,
+			ui: {
+				...ctx.ui,
+				confirm: async () => {
+					throw new Error("dialog transport closed");
+				},
+			},
+		};
+		const throwRes = await toolCall({ toolCallId: "mcp-err", toolName: "mcp__plaud_login", input: {} }, throwCtx);
+		expect(throwRes?.block).toBe(true);
+		expect(throwRes?.reason).toContain("mcp-confirmation-error");
+
+		// 8b. Late Yes after turn settles (isIdle=true) denies cleanly with turn-already-settled.
+		const lateCtx = {
+			...ctx,
+			ui: {
+				...ctx.ui,
+				confirm: async () => {
+					sessionIdle = true;
+					return true;
+				},
+			},
+		};
+		const lateRes = await toolCall({ toolCallId: "mcp-late", toolName: "mcp__plaud_login", input: {} }, lateCtx);
+		expect(lateRes?.block).toBe(true);
+		expect(lateRes?.reason).toContain("turn-already-settled");
+		sessionIdle = false;
+
+		// 8c. Lifecycle ABA safety: A opens -> session_clear -> B opens -> A resolves Yes -> A denied as stale AND C stays blocked while B is open.
+		const openedA = Promise.withResolvers<void>();
+		const openedB = Promise.withResolvers<void>();
+		const gateA = Promise.withResolvers<boolean>();
+		const gateB = Promise.withResolvers<boolean>();
+		const ctxA = { ...ctx, ui: { ...ctx.ui, confirm: () => { openedA.resolve(); return gateA.promise; } } };
+		const ctxB = { ...ctx, ui: { ...ctx.ui, confirm: () => { openedB.resolve(); return gateB.promise; } } };
+		const callA = toolCall({ toolCallId: "mcp-aba-a", toolName: "mcp__plaud_login", input: {} }, ctxA);
+		await openedA.promise;
+		await fake.handlers.get("session_clear")!({ type: "session_clear" }, ctx);
+		const callB = toolCall({ toolCallId: "mcp-aba-b", toolName: "mcp__plaud_login", input: {} }, ctxB);
+		await openedB.promise;
+		gateA.resolve(true);
+		const resA = await callA;
+		expect(resA?.block).toBe(true);
+		expect(resA?.reason).toContain("turn-already-settled");
+		const resC = await toolCall({ toolCallId: "mcp-aba-c", toolName: "mcp__slack_send_message", input: {} }, ctx);
+		expect(resC?.block).toBe(true);
+		expect(resC?.reason).toContain("mcp-confirmation-pending");
+		gateB.resolve(true);
+		expect(await callB).toBeUndefined();
+
+		// 9. Subagent calling non-readonly MCP is still denied with subagent-read-only and NEVER triggers ui.confirm.
+		const subFake = createFakePi();
+		const subConfirms: string[] = [];
+		const subCtx = makeCtx({
+			cwd: repo.worktree,
+			hasUI: true,
+			ui: { ...base.ui, confirm: async (t: string) => { subConfirms.push(t); return true; } },
+			agent: { kind: "sub", id: "1-Scout", name: "scout", depth: 1 },
+		});
+		const subToolCall = subFake.handlers.get("tool_call") as (e: unknown, c: unknown) => Promise<{ block?: boolean; reason?: string } | undefined>;
+		const subMcp = await subToolCall({ toolCallId: "sub-mcp-1", toolName: "mcp__plaud_login", input: {} }, subCtx);
+		expect(subMcp?.block).toBe(true);
+		expect(subMcp?.reason).toContain("subagent-read-only");
+		expect(subConfirms).toHaveLength(0);
 	} finally {
 		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
 	}
