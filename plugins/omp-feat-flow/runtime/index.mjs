@@ -17562,6 +17562,9 @@ UNTRUSTED_RECOVERY_DATA>>>`,
       `Autonomous serial TDD loop (read ${methodFile("tdd")}, ${methodFile("tdd", "tests.md")}${hasSimplifyMethod ? `, and ${methodFile("simplify")}` : ""}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
       nextSlice ? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}` : preDeliverySteps,
       `After each slice passes tests, run a quick simplify check (reuse existing helpers, remove duplication/wrappers/dead code, keep tests green), commit cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate}, and immediately advance to the next slice without stopping to ask.`,
+      ...nextSlice ? [
+        "Anti-premature-stop rule: while slices remain and context has NOT latched wrap-up, do NOT end your turn just to report mid-slice progress after a partial commit, local `todo` completion, or voluntary `checkpoint`. External credential/permission gaps block only the specific live verification that needs them \u2014 keep executing all other reachable engineering work (and split oversized `partial` slices via `amendPlan` so each slice stays ~1\u20133 commits)."
+      ] : [],
       `Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command \u2014 edit directly and use normal chat/\`ask\` if user tradeoffs arise. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if the user explicitly decides to revise a prior boundary/decision/scope mid-implementation, do NOT refuse \u2014 explain risks first, then submit updated \`boundaries\` (+ \`signals\`, optional \`proposalScope\`/\`amendPlan\`) in \`feat_flow_request\` for one-click inline confirmation without losing completed slices.`,
       `Workflow guard: raw bash remote git/gh mutations (\`git push\`, \`gh pr\`, etc.) are blocked to enforce pinned GitHub identity; for intermediate CI/preview feature-branch pushes when requested, call ${STEERING_INTENT_HINTS.push} (prompts native confirmation, no force; full delivery runs via \`/feat-flow-finish\`).`,
       jit
@@ -23664,7 +23667,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "2dd6f1cb92fe6f54d714a766b3b2ba647195a772e4bb425472c2260870e3d3c0";
+var BUILD_ID = "554fe559ddc670e31bd459b07f59fe5ba259fc31e72bf801a1fd83239c1cc837";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -23747,6 +23750,7 @@ async function readInstalledReleaseForCwd(cwd) {
   }
 }
 var INPUT_ESCAPE_RE = /^\/(?:clear|new|exit|quit|compact|btw|status|model|help|feat-flow-(?:status|sync|update|start|approve|finish|clear))(?:\s|$)/i;
+var CLEAR_RESUME_MARKER = "\u8BF7\u5148\u8BFB feat-flow-recovery \u4E2D\u7684\u5B8C\u6574\u6750\u6599\u4E0E\u6301\u4E45\u65AD\u70B9";
 function blocksInteractiveInput(view, text3, source) {
   if (source !== "interactive" || view?.phase === "delivered" || !view?.contextWrapUp?.checkpointed) return false;
   return !INPUT_ESCAPE_RE.test(text3.trim());
@@ -23762,6 +23766,11 @@ function featFlow(pi) {
   let warnedCorruptConfig = false;
   let awaitingManualContinue = false;
   let autoResuming = false;
+  let turnHadImplementationWork = false;
+  let turnHadInteractiveDecline = false;
+  let pendingImplementationContinuation = false;
+  let implementationStopContinuations = 0;
+  const MAX_IMPLEMENTATION_STOP_CONTINUATIONS = 3;
   let runningCommand = null;
   let wakingStage = null;
   let helperProgress = null;
@@ -24089,7 +24098,7 @@ function featFlow(pi) {
         ctrl,
         `clear:${sessionId}:${view.revision}`,
         "feat-flow-clear-resume",
-        "\u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\u3002\u8BF7\u5148\u8BFB feat-flow-recovery \u4E2D\u7684\u5B8C\u6574\u6750\u6599\u4E0E\u6301\u4E45\u65AD\u70B9\uFF0C\u518D\u7EE7\u7EED\u672A\u5B8C\u6210\u4EFB\u52A1\u3002\u8FD9\u662F\u7CFB\u7EDF\u63A5\u7EED\uFF0C\u4E0D\u662F\u5F00\u53D1\u8005\u6279\u51C6\uFF1B\u5F85\u6279\u65B9\u6848\u53EA\u80FD\u6838\u5BF9\u6216\u4FEE\u8BA2\uFF0C\u4E0D\u5F97\u8FDB\u5165\u5B9E\u65BD\u6216\u81EA\u52A8\u6279\u51C6\u3002"
+        `\u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\u3002${CLEAR_RESUME_MARKER}\uFF0C\u518D\u7EE7\u7EED\u672A\u5B8C\u6210\u4EFB\u52A1\u3002\u8FD9\u662F\u7CFB\u7EDF\u63A5\u7EED\uFF0C\u4E0D\u662F\u5F00\u53D1\u8005\u6279\u51C6\uFF1B\u5F85\u6279\u65B9\u6848\u53EA\u80FD\u6838\u5BF9\u6216\u4FEE\u8BA2\uFF0C\u4E0D\u5F97\u8FDB\u5165\u5B9E\u65BD\u6216\u81EA\u52A8\u6279\u51C6\u3002`
       );
     } else {
       pi.sendMessage({
@@ -24106,6 +24115,10 @@ function featFlow(pi) {
     context = ctx;
     if (agentKindOf(ctx) !== "main") return;
     promptedGateId = null;
+    turnHadImplementationWork = false;
+    turnHadInteractiveDecline = false;
+    pendingImplementationContinuation = false;
+    implementationStopContinuations = 0;
     const activeCtrl = controller();
     try {
       await activeCtrl.lifecycle({ type: "session_clear" });
@@ -24133,6 +24146,10 @@ function featFlow(pi) {
     promptedGateId = null;
     awaitingManualContinue = false;
     autoResuming = false;
+    turnHadImplementationWork = false;
+    turnHadInteractiveDecline = false;
+    pendingImplementationContinuation = false;
+    implementationStopContinuations = 0;
     if (!clearCommandActive) {
       runningCommand = null;
       inFlightCommand = null;
@@ -24169,6 +24186,10 @@ function featFlow(pi) {
     clearPendingTimers();
     awaitingManualContinue = false;
     autoResuming = false;
+    turnHadImplementationWork = false;
+    turnHadInteractiveDecline = false;
+    pendingImplementationContinuation = false;
+    implementationStopContinuations = 0;
     runningCommand = null;
     wakingStage = null;
     inFlightCommand = null;
@@ -24190,6 +24211,14 @@ function featFlow(pi) {
     }
     awaitingManualContinue = false;
     autoResuming = false;
+    const startPrompt = typeof event.prompt === "string" ? event.prompt : "";
+    if (pendingImplementationContinuation) {
+      pendingImplementationContinuation = false;
+    } else {
+      implementationStopContinuations = 0;
+    }
+    turnHadImplementationWork = startPrompt.includes(CLEAR_RESUME_MARKER);
+    turnHadInteractiveDecline = false;
     await start(ctx);
     const ctrl = controller();
     const view = ctrl.context();
@@ -24292,6 +24321,35 @@ function featFlow(pi) {
     const ctrl = controller();
     const input = event.input;
     const details = event.details;
+    const isInternalUri = (p) => p.startsWith("local://") || p.startsWith("agent://") || p.startsWith("proc://");
+    if (event.toolName === "ask" && event.isError) {
+      turnHadInteractiveDecline = true;
+    } else if (!event.isError) {
+      if (event.toolName === "ast_edit") {
+        turnHadImplementationWork = true;
+      } else if (event.toolName === "lsp") {
+        const action = typeof input?.action === "string" ? input.action : "";
+        if ((action === "rename" || action === "rename_file") && input?.apply !== false) {
+          turnHadImplementationWork = true;
+        }
+      } else if (event.toolName === "edit") {
+        if (typeof input?.path === "string") {
+          if (input.path && !isInternalUri(input.path)) turnHadImplementationWork = true;
+        } else if (typeof input?.input === "string") {
+          const openMatches = [...input.input.matchAll(/^@@:open\s+(\S+)/gm)].map((m) => m[1]);
+          if (openMatches.length === 0 || openMatches.some((p) => !isInternalUri(p))) {
+            turnHadImplementationWork = true;
+          }
+        } else {
+          turnHadImplementationWork = true;
+        }
+      } else if (event.toolName === "write") {
+        const targetPath = typeof input?.path === "string" ? input.path : "";
+        if (targetPath && !isInternalUri(targetPath)) {
+          turnHadImplementationWork = true;
+        }
+      }
+    }
     ctrl.recordToolOutcome(event.toolCallId, event.toolName, input, event.isError, details);
     ctrl.reconcileAsyncJobs(typeof ctx.getAsyncJobSnapshot === "function" ? ctx.getAsyncJobSnapshot() : null);
     const sampled = await ctrl.onContextSample();
@@ -24318,6 +24376,21 @@ function featFlow(pi) {
         continue: true,
         additionalContext: "Context wrap-up is latched and no checkpoint was saved yet. Call feat_flow_request({ checkpoint }) now before stopping."
       };
+    }
+    if (snap.isOwner && view && view.phase === "implementation" && view.readiness === "ready" && !view.contextWrapUp && !view.pendingGate && !snap.gateToken && !view.pendingAmendment && !view.syncConflict && turnHadImplementationWork && !turnHadInteractiveDecline && implementationStopContinuations < MAX_IMPLEMENTATION_STOP_CONTINUATIONS) {
+      const lastAssistant = "last_assistant_message" in event ? event.last_assistant_message : void 0;
+      const lastStopReason = lastAssistant && typeof lastAssistant === "object" && "stopReason" in lastAssistant && typeof lastAssistant.stopReason === "string" ? lastAssistant.stopReason : void 0;
+      const runningJobs = typeof ctx.getAsyncJobSnapshot === "function" ? ctx.getAsyncJobSnapshot()?.running?.length ?? 0 : 0;
+      const incompleteSlices = (view.plan?.slices ?? []).filter((s) => s.status !== "done");
+      if ((lastStopReason === void 0 || lastStopReason === "stop") && runningJobs === 0 && incompleteSlices.length > 0) {
+        pendingImplementationContinuation = true;
+        implementationStopContinuations += 1;
+        const remainingSummary = incompleteSlices.slice(0, 6).map((s) => `${s.id}(${s.status})`).join(", ") + (incompleteSlices.length > 6 ? `, +${incompleteSlices.length - 6} more` : "");
+        return {
+          continue: true,
+          additionalContext: `feat-flow implementation is still active (${incompleteSlices.length} incomplete slice(s): ${remainingSummary}) with no pending gate and context below wrap-up threshold. Do NOT stop for mid-slice progress reports after a partial commit, local todo completion, or voluntary checkpoint (and do NOT spend this continuation turn only writing a checkpoint and stopping again). Continue directly with the next reachable engineering work (split an oversized partial slice via \`amendPlan\` if needed). Only stop on this continuation turn if you are genuinely blocked on a concrete human action/decision (e.g., OAuth login, missing credential, external side-effect authorization, or an explicit user request to pause) \u2014 in which case list the exact action required from the user without modifying code or saving another checkpoint.`
+        };
+      }
     }
     return;
   });
@@ -24692,7 +24765,7 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
       commandSessionId = sessionId;
       let pendingAcpTurnText = null;
       let shouldScheduleTuiResume = null;
-      const clearResumePrompt = "\u4E0A\u4E0B\u6587\u5DF2\u901A\u8FC7 /feat-flow-clear \u6E05\u7A7A\u3002\u8BF7\u5148\u8BFB feat-flow-recovery \u4E2D\u7684\u5B8C\u6574\u6750\u6599\u4E0E\u6301\u4E45\u65AD\u70B9\uFF0C\u518D\u7EE7\u7EED\u672A\u5B8C\u6210\u4EFB\u52A1\u3002\u8FD9\u662F\u7CFB\u7EDF\u63A5\u7EED\uFF0C\u4E0D\u662F\u5F00\u53D1\u8005\u6279\u51C6\uFF1B\u5F85\u6279\u65B9\u6848\u53EA\u80FD\u6838\u5BF9\u6216\u4FEE\u8BA2\uFF0C\u4E0D\u5F97\u8FDB\u5165\u5B9E\u65BD\u6216\u81EA\u52A8\u6279\u51C6\u3002";
+      const clearResumePrompt = `\u4E0A\u4E0B\u6587\u5DF2\u901A\u8FC7 /feat-flow-clear \u6E05\u7A7A\u3002${CLEAR_RESUME_MARKER}\uFF0C\u518D\u7EE7\u7EED\u672A\u5B8C\u6210\u4EFB\u52A1\u3002\u8FD9\u662F\u7CFB\u7EDF\u63A5\u7EED\uFF0C\u4E0D\u662F\u5F00\u53D1\u8005\u6279\u51C6\uFF1B\u5F85\u6279\u65B9\u6848\u53EA\u80FD\u6838\u5BF9\u6216\u4FEE\u8BA2\uFF0C\u4E0D\u5F97\u8FDB\u5165\u5B9E\u65BD\u6216\u81EA\u52A8\u6279\u51C6\u3002`;
       try {
         await start(ctx);
         const activeCtrl = controller();
@@ -25198,7 +25271,15 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
           intent = { kind: "propose", content: params.proposalContent, scope: params.proposalScope };
         }
       }
-      const outcome = await controller().request(intent, toolCallId);
+      const outcome = await controller().request(intent, toolCallId).catch((err) => {
+        if ((intent.kind === "boundaries.amend" || intent.kind === "push") && err instanceof Error && /cancelled by the user|user cancelled|was not confirmed|用户取消|用户拒绝/i.test(err.message)) {
+          turnHadInteractiveDecline = true;
+        }
+        throw err;
+      });
+      if (intent.kind === "slice.update" || intent.kind === "checkpoint" || intent.kind === "plan.amend" || intent.kind === "boundaries.amend") {
+        turnHadImplementationWork = true;
+      }
       refreshUI(context);
       const view = outcome.view;
       const receipt = recoveryReceipt(controller().context());

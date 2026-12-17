@@ -1027,3 +1027,121 @@ test("extension supports boundaries + proposalScope in implementation, delta con
 		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
 	}
 });
+
+test("session_stop nudges once on premature implementation stop after work/checkpoint, while leaving pure Q&A, aborts, async jobs, and user declines untouched", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "anti-early-stop", branch: "feat/anti-early-stop", worktree: join(fixture.root, "anti-early-stop") });
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2, git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+
+	const fake = createFakePi();
+	const base = makeCtx();
+	let confirmAnswer = true;
+	let runningJobs: Array<{ id: string; type: string; status: string }> = [];
+	const ctx = makeCtx({
+		cwd: repo.worktree,
+		hasUI: true,
+		ui: { ...base.ui, confirm: async () => confirmAnswer },
+		sessionManager: { getSessionId: () => "sess-anti-early-stop" },
+		getContextUsage: () => ({ tokens: 30000, contextWindow: 100000, percent: 30 }),
+		getAsyncJobSnapshot: () => ({ running: runningJobs, recent: [] }),
+	});
+	try {
+		await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+		await fake.toolDef.execute("align-1", {
+			boundaries: {
+				decided: [
+					{ category: "goals", answer: "g1" },
+					{ category: "non-goals", answer: "ng1" },
+					{ category: "business-boundary", answer: "b1" },
+					{ category: "error-path", answer: "e1" },
+					{ category: "acceptance", answer: "a1" },
+				],
+				open: [],
+			},
+			plan: {
+				activities: [],
+				slices: [
+					{ id: "S01", behavior: "first", test: "t1", dependsOn: [] },
+					{ id: "S02", behavior: "second", test: "t2", dependsOn: ["S01"] },
+				],
+				invariant: "single writer",
+			},
+			proposalScope: "two slices",
+			summary: "Two slices.",
+			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 2 },
+			declaredFiles: ["a.txt", "b.txt"],
+		});
+		await fake.commands.get("feat-flow-approve")!.handler("", ctx);
+
+		const beforeStart = fake.handlers.get("before_agent_start") as (e: unknown, c: unknown) => Promise<unknown>;
+		const toolResult = fake.handlers.get("tool_result") as (e: unknown, c: unknown) => Promise<unknown>;
+		const sessionStop = fake.handlers.get("session_stop") as (e: unknown, c: unknown) => { continue?: boolean; additionalContext?: string } | undefined;
+
+		// 1. Pure Q&A turn (read + scratch local:// edit + lsp rename preview apply:false) -> must NOT nudge.
+		await beforeStart({ type: "before_agent_start", reason: "prompt", prompt: "从零到一告诉我进度", systemPrompt: ["S"] }, ctx);
+		await toolResult({ type: "tool_result", toolCallId: "r1", toolName: "read", input: { path: "a.txt" }, isError: false }, ctx);
+		await toolResult({ type: "tool_result", toolCallId: "e-local", toolName: "edit", input: { input: "@@:open local://notes.md\n@@:find\na\n@@:rep\nb" }, isError: false }, ctx);
+		await toolResult({ type: "tool_result", toolCallId: "lsp-preview", toolName: "lsp", input: { action: "rename", apply: false }, isError: false }, ctx);
+		expect(sessionStop({ type: "session_stop", stop_hook_active: false, last_assistant_message: { stopReason: "stop" } }, ctx)).toBeUndefined();
+
+		// 2. Implementation turn with repo edit + voluntary checkpoint -> nudges; if continuation reports a genuine blocker with no new work, settles immediately.
+		await beforeStart({ type: "before_agent_start", reason: "prompt", prompt: "继续实现 S01", systemPrompt: ["S"] }, ctx);
+		await toolResult({ type: "tool_result", toolCallId: "e1", toolName: "edit", input: { input: "@@:open src/app.ts\n@@:find\na\n@@:rep\nb" }, isError: false }, ctx);
+		await fake.toolDef.execute("ck1", {
+			checkpoint: { reason: "between-slices", activeSliceId: "S01", currentState: "partial S01 done" },
+		});
+		const nudge = sessionStop({ type: "session_stop", stop_hook_active: false, last_assistant_message: { stopReason: "stop" } }, ctx);
+		expect(nudge?.continue).toBe(true);
+		expect(nudge?.additionalContext).toContain("S01(pending), S02(pending)");
+		await beforeStart({ type: "before_agent_start", reason: "prompt", prompt: nudge?.additionalContext ?? "", systemPrompt: ["S"] }, ctx);
+		expect(sessionStop({ type: "session_stop", stop_hook_active: true, last_assistant_message: { stopReason: "stop" } }, ctx)).toBeUndefined();
+
+		// 2b. Repeated premature stop after continuation does another checkpoint/edit (stop_hook_active=true) -> nudges again up to cap (3 total), then stops.
+		await beforeStart({ type: "before_agent_start", reason: "prompt", prompt: "继续做", systemPrompt: ["S"] }, ctx);
+		for (let i = 1; i <= 3; i += 1) {
+			await fake.toolDef.execute(`ck-repeat-${i}`, {
+				checkpoint: { reason: "between-slices", activeSliceId: "S01", currentState: `checkpoint ${i}` },
+			});
+			const repeated = sessionStop({ type: "session_stop", stop_hook_active: i > 1, last_assistant_message: { stopReason: "stop" } }, ctx);
+			expect(repeated?.continue).toBe(true);
+			await beforeStart({ type: "before_agent_start", reason: "prompt", prompt: repeated?.additionalContext ?? "", systemPrompt: ["S"] }, ctx);
+		}
+		await fake.toolDef.execute("ck-repeat-4", {
+			checkpoint: { reason: "between-slices", activeSliceId: "S01", currentState: "checkpoint 4 hits cap" },
+		});
+		expect(sessionStop({ type: "session_stop", stop_hook_active: true, last_assistant_message: { stopReason: "stop" } }, ctx)).toBeUndefined();
+
+		// 3. Aborted / errored / running async job -> must NOT nudge (fresh user turn resets cap).
+		await beforeStart({ type: "before_agent_start", reason: "prompt", prompt: "继续", systemPrompt: ["S"] }, ctx);
+		await toolResult({ type: "tool_result", toolCallId: "lsp-apply", toolName: "lsp", input: { action: "rename", apply: true }, isError: false }, ctx);
+		expect(sessionStop({ type: "session_stop", stop_hook_active: false, last_assistant_message: { stopReason: "aborted" } }, ctx)).toBeUndefined();
+		expect(sessionStop({ type: "session_stop", stop_hook_active: false, last_assistant_message: { stopReason: "error" } }, ctx)).toBeUndefined();
+		runningJobs = [{ id: "bg-1", type: "task", status: "running" }];
+		expect(sessionStop({ type: "session_stop", stop_hook_active: false, last_assistant_message: { stopReason: "stop" } }, ctx)).toBeUndefined();
+		runningJobs = [];
+
+		// 4. User cancelled an interactive confirmation (boundaries.amend declined) -> must NOT nudge.
+		confirmAnswer = false;
+		await expect(fake.toolDef.execute("amend-decline", {
+			boundaries: { decided: [{ category: "goals", answer: "changed goal" }], open: [] },
+			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 2 },
+		})).rejects.toThrow(/cancelled by the user/i);
+		expect(sessionStop({ type: "session_stop", stop_hook_active: false, last_assistant_message: { stopReason: "stop" } }, ctx)).toBeUndefined();
+
+		// 5. System /feat-flow-clear auto-resume turn -> nudges even if model stopped before editing.
+		await beforeStart({
+			type: "before_agent_start",
+			reason: "prompt",
+			prompt: "上下文已通过 /feat-flow-clear 清空。请先读 feat-flow-recovery 中的完整材料与持久断点，再继续未完成任务。",
+			systemPrompt: ["S"],
+		}, ctx);
+		expect(sessionStop({ type: "session_stop", stop_hook_active: false, last_assistant_message: { stopReason: "stop" } }, ctx)?.continue).toBe(true);
+	} finally {
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
+});

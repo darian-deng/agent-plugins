@@ -790,6 +790,9 @@ export function buildStagePrompt(
 				? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}`
 				: preDeliverySteps,
 			`After each slice passes tests, run a quick simplify check (reuse existing helpers, remove duplication/wrappers/dead code, keep tests green), commit cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate}, and immediately advance to the next slice without stopping to ask.`,
+			...(nextSlice ? [
+				"Anti-premature-stop rule: while slices remain and context has NOT latched wrap-up, do NOT end your turn just to report mid-slice progress after a partial commit, local `todo` completion, or voluntary `checkpoint`. External credential/permission gaps block only the specific live verification that needs them — keep executing all other reachable engineering work (and split oversized `partial` slices via `amendPlan` so each slice stays ~1–3 commits).",
+			] : []),
 			`Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command — edit directly and use normal chat/\`ask\` if user tradeoffs arise. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if the user explicitly decides to revise a prior boundary/decision/scope mid-implementation, do NOT refuse — explain risks first, then submit updated \`boundaries\` (+ \`signals\`, optional \`proposalScope\`/\`amendPlan\`) in \`feat_flow_request\` for one-click inline confirmation without losing completed slices.`,
 			`Workflow guard: raw bash remote git/gh mutations (\`git push\`, \`gh pr\`, etc.) are blocked to enforce pinned GitHub identity; for intermediate CI/preview feature-branch pushes when requested, call ${STEERING_INTENT_HINTS.push} (prompts native confirmation, no force; full delivery runs via \`/feat-flow-finish\`).`,
 			jit,

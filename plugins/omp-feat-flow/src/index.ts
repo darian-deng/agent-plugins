@@ -123,6 +123,8 @@ async function readInstalledReleaseForCwd(cwd: string): Promise<{ buildId: strin
 }
 
 export const INPUT_ESCAPE_RE = /^\/(?:clear|new|exit|quit|compact|btw|status|model|help|feat-flow-(?:status|sync|update|start|approve|finish|clear))(?:\s|$)/i;
+/** Shared by every `/feat-flow-clear` recovery prompt; `before_agent_start` keys off it to treat that turn as implementation work. */
+const CLEAR_RESUME_MARKER = "请先读 feat-flow-recovery 中的完整材料与持久断点";
 
 export function blocksInteractiveInput(
 	view: { phase?: string; contextWrapUp?: { checkpointed: boolean } | null } | null | undefined,
@@ -144,6 +146,11 @@ export default function featFlow(pi: ExtensionAPI): void {
 	let warnedCorruptConfig = false;
 	let awaitingManualContinue = false;
 	let autoResuming = false;
+	let turnHadImplementationWork = false;
+	let turnHadInteractiveDecline = false;
+	let pendingImplementationContinuation = false;
+	let implementationStopContinuations = 0;
+	const MAX_IMPLEMENTATION_STOP_CONTINUATIONS = 3;
 	let runningCommand: "approve" | "finish" | "finishReopen" | "sync" | "reopen" | null = null;
 	let wakingStage: string | null = null;
 	let helperProgress: string | null = null;
@@ -515,7 +522,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 		awaitingManualContinue = !autoResuming;
 		if (autoResuming) {
 			scheduleWakeTurn(ctx, ctrl, `clear:${sessionId}:${view.revision}`, "feat-flow-clear-resume",
-				"上下文已清空。请先读 feat-flow-recovery 中的完整材料与持久断点，再继续未完成任务。这是系统接续，不是开发者批准；待批方案只能核对或修订，不得进入实施或自动批准。");
+				`上下文已清空。${CLEAR_RESUME_MARKER}，再继续未完成任务。这是系统接续，不是开发者批准；待批方案只能核对或修订，不得进入实施或自动批准。`);
 		} else {
 			pi.sendMessage({
 				customType: "feat-flow-clear-ready", display: true,
@@ -534,6 +541,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 		context = ctx;
 		if (agentKindOf(ctx) !== "main") return;
 		promptedGateId = null;
+		turnHadImplementationWork = false;
+		turnHadInteractiveDecline = false;
+		pendingImplementationContinuation = false;
+		implementationStopContinuations = 0;
 		const activeCtrl = controller();
 		try {
 			await activeCtrl.lifecycle({ type: "session_clear" });
@@ -564,6 +575,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 		promptedGateId = null;
 		awaitingManualContinue = false;
 		autoResuming = false;
+		turnHadImplementationWork = false;
+		turnHadInteractiveDecline = false;
+		pendingImplementationContinuation = false;
+		implementationStopContinuations = 0;
 		if (!clearCommandActive) {
 			runningCommand = null;
 			inFlightCommand = null;
@@ -602,6 +617,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 		clearPendingTimers();
 		awaitingManualContinue = false;
 		autoResuming = false;
+		turnHadImplementationWork = false;
+		turnHadInteractiveDecline = false;
+		pendingImplementationContinuation = false;
+		implementationStopContinuations = 0;
 		runningCommand = null;
 		wakingStage = null;
 		inFlightCommand = null;
@@ -624,6 +643,14 @@ export default function featFlow(pi: ExtensionAPI): void {
 		}
 		awaitingManualContinue = false;
 		autoResuming = false;
+		const startPrompt = typeof event.prompt === "string" ? event.prompt : "";
+		if (pendingImplementationContinuation) {
+			pendingImplementationContinuation = false;
+		} else {
+			implementationStopContinuations = 0;
+		}
+		turnHadImplementationWork = startPrompt.includes(CLEAR_RESUME_MARKER);
+		turnHadInteractiveDecline = false;
 		await start(ctx);
 		const ctrl = controller();
 		const view = ctrl.context();
@@ -744,6 +771,36 @@ export default function featFlow(pi: ExtensionAPI): void {
 		const ctrl = controller();
 		const input = (event as { input?: Record<string, unknown> }).input;
 		const details = (event as { details?: unknown }).details;
+		const isInternalUri = (p: string): boolean =>
+			p.startsWith("local://") || p.startsWith("agent://") || p.startsWith("proc://");
+		if (event.toolName === "ask" && event.isError) {
+			turnHadInteractiveDecline = true;
+		} else if (!event.isError) {
+			if (event.toolName === "ast_edit") {
+				turnHadImplementationWork = true;
+			} else if (event.toolName === "lsp") {
+				const action = typeof input?.action === "string" ? input.action : "";
+				if ((action === "rename" || action === "rename_file") && input?.apply !== false) {
+					turnHadImplementationWork = true;
+				}
+			} else if (event.toolName === "edit") {
+				if (typeof input?.path === "string") {
+					if (input.path && !isInternalUri(input.path)) turnHadImplementationWork = true;
+				} else if (typeof input?.input === "string") {
+					const openMatches = [...input.input.matchAll(/^@@:open\s+(\S+)/gm)].map(m => m[1]!);
+					if (openMatches.length === 0 || openMatches.some(p => !isInternalUri(p))) {
+						turnHadImplementationWork = true;
+					}
+				} else {
+					turnHadImplementationWork = true;
+				}
+			} else if (event.toolName === "write") {
+				const targetPath = typeof input?.path === "string" ? input.path : "";
+				if (targetPath && !isInternalUri(targetPath)) {
+					turnHadImplementationWork = true;
+				}
+			}
+		}
 		ctrl.recordToolOutcome(event.toolCallId, event.toolName, input, event.isError, details);
 		ctrl.reconcileAsyncJobs(typeof ctx.getAsyncJobSnapshot === "function" ? ctx.getAsyncJobSnapshot() : null);
 		const sampled = await ctrl.onContextSample();
@@ -772,6 +829,46 @@ export default function featFlow(pi: ExtensionAPI): void {
 				continue: true,
 				additionalContext: "Context wrap-up is latched and no checkpoint was saved yet. Call feat_flow_request({ checkpoint }) now before stopping.",
 			};
+		}
+		if (
+			snap.isOwner
+			&& view
+			&& view.phase === "implementation"
+			&& view.readiness === "ready"
+			&& !view.contextWrapUp
+			&& !view.pendingGate
+			&& !snap.gateToken
+			&& !view.pendingAmendment
+			&& !view.syncConflict
+			&& turnHadImplementationWork
+			&& !turnHadInteractiveDecline
+			&& implementationStopContinuations < MAX_IMPLEMENTATION_STOP_CONTINUATIONS
+		) {
+			const lastAssistant = "last_assistant_message" in event ? event.last_assistant_message : undefined;
+			const lastStopReason = lastAssistant && typeof lastAssistant === "object" && "stopReason" in lastAssistant && typeof lastAssistant.stopReason === "string"
+				? lastAssistant.stopReason
+				: undefined;
+			const runningJobs = typeof ctx.getAsyncJobSnapshot === "function"
+				? (ctx.getAsyncJobSnapshot()?.running?.length ?? 0)
+				: 0;
+			const incompleteSlices = (view.plan?.slices ?? []).filter(s => s.status !== "done");
+			if ((lastStopReason === undefined || lastStopReason === "stop") && runningJobs === 0 && incompleteSlices.length > 0) {
+				pendingImplementationContinuation = true;
+				implementationStopContinuations += 1;
+				const remainingSummary = incompleteSlices
+					.slice(0, 6)
+					.map(s => `${s.id}(${s.status})`)
+					.join(", ")
+					+ (incompleteSlices.length > 6 ? `, +${incompleteSlices.length - 6} more` : "");
+				return {
+					continue: true,
+					additionalContext:
+						`feat-flow implementation is still active (${incompleteSlices.length} incomplete slice(s): ${remainingSummary}) with no pending gate and context below wrap-up threshold. `
+						+ "Do NOT stop for mid-slice progress reports after a partial commit, local todo completion, or voluntary checkpoint (and do NOT spend this continuation turn only writing a checkpoint and stopping again). "
+						+ "Continue directly with the next reachable engineering work (split an oversized partial slice via `amendPlan` if needed). "
+						+ "Only stop on this continuation turn if you are genuinely blocked on a concrete human action/decision (e.g., OAuth login, missing credential, external side-effect authorization, or an explicit user request to pause) — in which case list the exact action required from the user without modifying code or saving another checkpoint.",
+				};
+			}
 		}
 		return;
 	});
@@ -1232,7 +1329,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 			commandSessionId = sessionId;
 			let pendingAcpTurnText: string | null = null;
 			let shouldScheduleTuiResume: { ctrl: FlowController; revision: number } | null = null;
-			const clearResumePrompt = "上下文已通过 /feat-flow-clear 清空。请先读 feat-flow-recovery 中的完整材料与持久断点，再继续未完成任务。这是系统接续，不是开发者批准；待批方案只能核对或修订，不得进入实施或自动批准。";
+			const clearResumePrompt = `上下文已通过 /feat-flow-clear 清空。${CLEAR_RESUME_MARKER}，再继续未完成任务。这是系统接续，不是开发者批准；待批方案只能核对或修订，不得进入实施或自动批准。`;
 			try {
 				await start(ctx);
 				const activeCtrl = controller();
@@ -1763,7 +1860,24 @@ export default function featFlow(pi: ExtensionAPI): void {
 				}
 			}
 
-			const outcome = await controller().request(intent, toolCallId);
+			const outcome = await controller().request(intent, toolCallId).catch(err => {
+				if (
+					(intent.kind === "boundaries.amend" || intent.kind === "push")
+					&& err instanceof Error
+					&& /cancelled by the user|user cancelled|was not confirmed|用户取消|用户拒绝/i.test(err.message)
+				) {
+					turnHadInteractiveDecline = true;
+				}
+				throw err;
+			});
+			if (
+				intent.kind === "slice.update"
+				|| intent.kind === "checkpoint"
+				|| intent.kind === "plan.amend"
+				|| intent.kind === "boundaries.amend"
+			) {
+				turnHadImplementationWork = true;
+			}
 			refreshUI(context);
 			const view = outcome.view;
 			const receipt = recoveryReceipt(controller().context());

@@ -775,3 +775,33 @@ test("steering guards input-maturity by pack presence, shows prototype blocking,
 	expect(optionalPrompt).toContain("If Linear MCP is connected");
 	expect(optionalPrompt).toContain("instead of calling `linearAck`");
 });
+
+test("implementation stage prompt includes anti-premature-stop rule while slices remain and omits it once all slices are done", () => {
+	const activeView = baseView({
+		phase: "implementation",
+		plan: {
+			invariant: "single writer",
+			activities: [],
+			slices: [
+				{ id: "S01", behavior: "a", test: "ta", dependsOn: [], status: "partial" },
+				{ id: "S02", behavior: "b", test: "tb", dependsOn: ["S01"], status: "pending" },
+			],
+		},
+	});
+	const activePrompt = buildStagePrompt(activeView, undefined, null);
+	expect(activePrompt).toContain("Anti-premature-stop rule:");
+	expect(activePrompt).toContain("voluntary `checkpoint`");
+
+	const allDoneView = baseView({
+		phase: "implementation",
+		plan: {
+			invariant: "single writer",
+			activities: [],
+			slices: [
+				{ id: "S01", behavior: "a", test: "ta", dependsOn: [], status: "done" },
+			],
+		},
+	});
+	const allDonePrompt = buildStagePrompt(allDoneView, undefined, null);
+	expect(allDonePrompt).not.toContain("Anti-premature-stop rule:");
+});
