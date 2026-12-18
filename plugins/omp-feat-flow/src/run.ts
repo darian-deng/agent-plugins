@@ -26,6 +26,42 @@ import { markUnsavedCheckpointReferences, persistCheckpointReferences } from "./
 import type { OrcaWorkspaceState } from "./workspace-orca";
 export { readProject, saveProject, type ProjectConfigV2, type ResolvedProject };
 const OPERATION_TYPES = ["git-sync", "git-commit", "git-push", "github-pr", "linear-issue", "linear-state", "dependency-update"] as const;
+type PlanSlice = ImplementationPlan["slices"][number];
+
+function mergeAmendedSlices(doneSlices: PlanSlice[], prevSlices: PlanSlice[], nextSlices: PlanSlice[]): PlanSlice[] {
+	const prevNonDoneById = new Map(prevSlices.filter(s => s.status !== "done").map(s => [s.id, s]));
+	return nextSlices.map((s, idx) => {
+		const donePrev = idx < doneSlices.length ? doneSlices[idx]! : null;
+		if (donePrev) {
+			return {
+				...s,
+				status: "done" as const,
+				commitSha: donePrev.commitSha ?? null,
+				testProof: donePrev.testProof ?? null,
+				remaining: donePrev.remaining ?? null,
+			};
+		}
+		const prevNonDone = prevNonDoneById.get(s.id);
+		const sameCoreSpec = Boolean(
+			prevNonDone
+			&& prevNonDone.behavior === s.behavior
+			&& prevNonDone.test === s.test,
+		);
+		const sameDependsOn = Boolean(
+			prevNonDone
+			&& prevNonDone.dependsOn.length === s.dependsOn.length
+			&& prevNonDone.dependsOn.every((dep, depIdx) => dep === s.dependsOn[depIdx]),
+		);
+		return {
+			...s,
+			status: prevNonDone?.status ?? ("pending" as const),
+			commitSha: sameCoreSpec ? (prevNonDone?.commitSha ?? null) : null,
+			testProof: sameCoreSpec && sameDependsOn ? (prevNonDone?.testProof ?? null) : null,
+			remaining: sameCoreSpec ? (prevNonDone?.remaining ?? null) : null,
+		};
+	});
+}
+
 export interface OperationDefinition { id: string; type: typeof OPERATION_TYPES[number]; target: string; intentDigest: string }
 export interface OperationReceipt { target: string; intentDigest: string; reference: string }
 export interface RunOperation extends OperationDefinition {
@@ -2369,35 +2405,7 @@ export class RunKernel {
 									throw new Error(`Cannot rewrite completed slice "${prev.id}" in boundary/plan update; preserve completed slices verbatim.`);
 								}
 							}
-							const prevNonDoneById = new Map(state.plan.slices.filter(s => s.status !== "done").map(s => [s.id, s]));
-							const stagedSlices = intent.plan.slices.map((s, idx) => {
-								const donePrev = idx < doneSlices.length ? doneSlices[idx]! : null;
-								if (donePrev) {
-									return {
-										...s,
-										status: "done" as const,
-										commitSha: donePrev.commitSha ?? null,
-										testProof: donePrev.testProof ?? null,
-										remaining: donePrev.remaining ?? null,
-									};
-								}
-								const prevNonDone = prevNonDoneById.get(s.id);
-								const sameSpec = Boolean(
-									prevNonDone
-									&& prevNonDone.behavior === s.behavior
-									&& prevNonDone.test === s.test
-									&& prevNonDone.dependsOn.length === s.dependsOn.length
-									&& prevNonDone.dependsOn.every((dep, depIdx) => dep === s.dependsOn[depIdx]),
-								);
-								return {
-									...s,
-									status: prevNonDone?.status ?? ("pending" as const),
-									commitSha: sameSpec ? (prevNonDone?.commitSha ?? null) : null,
-									testProof: sameSpec ? (prevNonDone?.testProof ?? null) : null,
-									remaining: sameSpec ? (prevNonDone?.remaining ?? null) : null,
-								};
-							});
-							stagedPlan = { ...intent.plan, slices: stagedSlices };
+							stagedPlan = { ...intent.plan, slices: mergeAmendedSlices(doneSlices, state.plan.slices, intent.plan.slices) };
 						}
 						const stagedProfile = intent.profile
 							? preserveAmendedReviewOverrides(state.profile, intent.profile)
@@ -2542,35 +2550,7 @@ export class RunKernel {
 								throw new Error(`Cannot rewrite completed slice "${prev.id}" in plan.amend; preserve completed slices verbatim.`);
 							}
 						}
-						const prevNonDoneById = new Map(state.plan.slices.filter(s => s.status !== "done").map(s => [s.id, s]));
-						const stagedSlices = intent.plan.slices.map((s, idx) => {
-							const donePrev = idx < doneSlices.length ? doneSlices[idx]! : null;
-							if (donePrev) {
-								return {
-									...s,
-									status: "done" as const,
-									commitSha: donePrev.commitSha ?? null,
-									testProof: donePrev.testProof ?? null,
-									remaining: donePrev.remaining ?? null,
-								};
-							}
-							const prevNonDone = prevNonDoneById.get(s.id);
-							const sameSpec = Boolean(
-								prevNonDone
-								&& prevNonDone.behavior === s.behavior
-								&& prevNonDone.test === s.test
-								&& prevNonDone.dependsOn.length === s.dependsOn.length
-								&& prevNonDone.dependsOn.every((dep, depIdx) => dep === s.dependsOn[depIdx]),
-							);
-							return {
-								...s,
-								status: prevNonDone?.status ?? ("pending" as const),
-								commitSha: sameSpec ? (prevNonDone?.commitSha ?? null) : null,
-								testProof: sameSpec ? (prevNonDone?.testProof ?? null) : null,
-								remaining: sameSpec ? (prevNonDone?.remaining ?? null) : null,
-							};
-						});
-						const stagedPlan: ImplementationPlan = { ...intent.plan, slices: stagedSlices };
+						const stagedPlan: ImplementationPlan = { ...intent.plan, slices: mergeAmendedSlices(doneSlices, state.plan.slices, intent.plan.slices) };
 						const stagedProfile = intent.profile
 							? preserveAmendedReviewOverrides(state.profile, intent.profile)
 							: state.profile;

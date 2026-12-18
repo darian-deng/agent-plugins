@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CHECKPOINT_ARTIFACT_LIMITS, markUnsavedCheckpointReferences, persistCheckpointReferences } from "../../src/checkpoint-artifacts";
@@ -199,4 +199,92 @@ test("stops local:// and agent:// references before adjacent CJK ideographs with
  expect(result.checkpoint.currentState).not.toContain("agent://");
  expect(result.checkpoint.currentState).toContain("s10-continuation.md须随checkpoint保全并恢复全文读");
  expect(result.checkpoint.currentState).toContain("review.md结果");
+});
+
+test("accepts narrow local:// :N and :N-M line selectors transitively, deduplicates by base URI, preserves suffixes, and never writes selector paths", async () => {
+ const f = await fixture();
+ await writeFile(join(f.artifactsDir, "local", "s11-design.md"), "line1\nline2\nline3\n");
+ await writeFile(
+  join(f.artifactsDir, "ServiceControlDeltaKimi.md"),
+  "Findings cite local://s11-design.md:115-119, local://s11-design.md:12, local://s11-design.md:20-25中文 and missing local://missing.md:4-8.",
+ );
+ const result = await persistCheckpointReferences({
+  ...f,
+  checkpoint: {
+   currentState: "See agent://ServiceControlDeltaKimi and local://s11-design.md:1-3.",
+   discoveries: ["Also local://s11-design.md:9 and local://missing.md:1-2 and local://trace.jsonl:1-5"],
+  },
+ });
+
+ // Same-base missing references deduplicate to one warning; jsonl transcripts remain excluded even with selectors.
+ expect(result.warnings).toHaveLength(2);
+ expect(result.warnings.some(w => w.includes("UNSAVED local artifact missing.md: source file missing"))).toBe(true);
+ expect(result.warnings.some(w => w.includes("UNSAVED local artifact trace.jsonl: session transcripts are not checkpoint report text"))).toBe(true);
+
+ // Rewritten checkpoint preserves exact :N / :N-M selectors + punctuation for both saved and UNSAVED paths.
+ expect(result.checkpoint.currentState).toMatch(/\/materials\/checkpoints\/[a-f0-9]+\/local\/s11-design\.md:1-3\.$/);
+ expect(result.checkpoint.discoveries?.[0]).toMatch(/\/local\/s11-design\.md:9 and \[UNSAVED local artifact missing\.md: source file missing\]:1-2 and \[UNSAVED local artifact trace\.jsonl: session transcripts are not checkpoint report text\]:1-5$/);
+
+ // Transitive report snapshot rewrites every occurrence while preserving suffixes, and destination dir has only selector-free filenames.
+ const agentSnapshot = paths(result.checkpoint.currentState).find(p => p.endsWith("/agent/ServiceControlDeltaKimi.md"))!;
+ const agentText = await readFile(agentSnapshot, "utf8");
+ expect(agentText).toMatch(/\/local\/s11-design\.md:115-119, .*\/local\/s11-design\.md:12, .*\/local\/s11-design\.md:20-25中文 and missing \[UNSAVED local artifact missing\.md: source file missing\]:4-8\.$/);
+ const localSnapshot = paths(result.checkpoint.currentState).find(p => p.endsWith("/local/s11-design.md"))!;
+ expect(await readFile(localSnapshot, "utf8")).toBe("line1\nline2\nline3\n");
+ expect(await readdir(dirname(localSnapshot))).toEqual(["s11-design.md"]);
+
+ // Recovery-only fallback deduplicates same-base selectors and preserves selector suffixes outside the UNSAVED marker.
+ const recovery = markUnsavedCheckpointReferences(
+  { currentState: "local://s11-design.md:10 and local://s11-design.md:20-30." },
+  "recovery unavailable",
+ );
+ expect(recovery.warnings).toHaveLength(1);
+ expect(recovery.warnings[0]).toContain("UNSAVED local artifact s11-design.md:");
+ expect(recovery.checkpoint.currentState).toContain("]:10 and [");
+ expect(recovery.checkpoint.currentState).toContain("]:20-30.");
+});
+
+test("rejects malformed/unsupported local selectors, reversed ranges, agent selectors, and traversal before writing any snapshot", async () => {
+ const invalidUris = [
+  "local://s11-design.md:0",
+  "local://s11-design.md:0-5",
+  "local://s11-design.md:119-115",
+  "local://s11-design.md:raw:1-5",
+  "local://s11-design.md:1-5,10-12",
+  "local://s11-design.md:-5",
+  "local://s11-design.md:5-",
+  "local://s11-design.md:5+10",
+  "local://s11-design.md:1:2",
+  "local://s11-design.md:foo",
+  "local://..:1-5",
+  "local://.:1",
+  "local://../secret.md:1-5",
+  "local://sub/file.md:1-5",
+  "local://s11-design.md:99999999999999999999",
+  "agent://ServiceControlDeltaKimi:1-5",
+ ];
+ for (const uri of invalidUris) {
+  const f = await fixture();
+  await writeFile(join(f.artifactsDir, "good.md"), "safe");
+  await writeFile(join(f.artifactsDir, "local", "s11-design.md"), "safe");
+  await expect(persistCheckpointReferences({ ...f, checkpoint: { currentState: `agent://good ${uri}` } })).rejects.toThrow();
+  await expect(readdir(join(f.runDir, "materials"))).rejects.toThrow();
+ }
+});
+
+test("deduplicates >uniqueReferences selector variants of one base URI and enforces MAX_SAFE_INTEGER bounds", async () => {
+ const f = await fixture();
+ await writeFile(join(f.artifactsDir, "local", "shared.md"), "shared body");
+ const refs = Array.from({ length: CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences + 20 }, (_, i) => `local://shared.md:${i + 1}-${i + 2}`).join(" ");
+ const res = await persistCheckpointReferences({ ...f, checkpoint: { currentState: refs } });
+ expect(res.warnings).toEqual([]);
+ expect(res.checkpoint.currentState).not.toContain("local://");
+ const snap = paths(res.checkpoint.currentState)[0]!;
+ expect(await readdir(dirname(snap))).toEqual(["shared.md"]);
+
+ // MAX_SAFE_INTEGER (9007199254740991) accepted; MAX_SAFE_INTEGER + 1 (9007199254740992) rejected.
+ const maxOk = await persistCheckpointReferences({ ...f, checkpoint: { currentState: "local://shared.md:9007199254740991" } });
+ expect(maxOk.warnings).toEqual([]);
+ expect(maxOk.checkpoint.currentState).toMatch(/\/local\/shared\.md:9007199254740991$/);
+ await expect(persistCheckpointReferences({ ...f, checkpoint: { currentState: "local://shared.md:9007199254740992" } })).rejects.toThrow();
 });

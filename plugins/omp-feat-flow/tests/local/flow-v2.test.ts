@@ -1462,8 +1462,85 @@ test("v0.2.17: plan.amend/boundaries.amend preserve unchanged partial slices, cl
 	expect(afterAmend.plan?.slices[1]?.status).toBe("partial");
 	expect(afterAmend.plan?.slices[1]?.commitSha).toBe(shaS2.slice(0, 8));
 	expect(afterAmend.plan?.slices[1]?.testProof).toBe("s2 verified on its branch commit");
+	expect(afterAmend.plan?.slices[1]?.remaining).toBe("waiting on s1");
 	expect(afterAmend.plan?.slices[2]?.status).toBe("partial");
+	expect(afterAmend.plan?.slices[2]?.commitSha).toBeNull();
 	expect(afterAmend.plan?.slices[2]?.testProof).toBeNull();
+	expect(afterAmend.plan?.slices[2]?.remaining).toBeNull();
+
+	// Dependency-only change on s2 (same id/behavior/test, dependsOn updated) preserves commitSha + remaining and clears only testProof (both plan.amend & boundaries.amend).
+	await wtFlow.request({
+		kind: "plan.amend",
+		summary: "Insert s1b before s2",
+		plan: {
+			activities: [],
+			slices: [
+				{ id: "s1", behavior: "step 1", test: "bun test 1", dependsOn: [] },
+				{ id: "s1b", behavior: "step 1b", test: "bun test 1b", dependsOn: ["s1"] },
+				{ id: "s2", behavior: "step 2", test: "bun test 2", dependsOn: ["s1b"] },
+				{ id: "s3", behavior: "step 3 UPDATED", test: "bun test 3", dependsOn: ["s2"] },
+				{ id: "s4", behavior: "step 4", test: "bun test 4", dependsOn: ["s3"] },
+			],
+			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
+		},
+	}, "amend-dep-only");
+	const afterDepAmend = wtFlow.context().view!;
+	const s1bAfterDep = afterDepAmend.plan?.slices.find(s => s.id === "s1b");
+	expect(s1bAfterDep?.status).toBe("pending");
+	expect(s1bAfterDep?.commitSha).toBeNull();
+	expect(s1bAfterDep?.testProof).toBeNull();
+	expect(s1bAfterDep?.remaining).toBeNull();
+	const s4AfterDep = afterDepAmend.plan?.slices.find(s => s.id === "s4");
+	expect(s4AfterDep?.status).toBe("pending");
+	expect(s4AfterDep?.commitSha).toBeNull();
+	expect(s4AfterDep?.testProof).toBeNull();
+	expect(s4AfterDep?.remaining).toBeNull();
+	const s2AfterDep = afterDepAmend.plan?.slices.find(s => s.id === "s2");
+	expect(s2AfterDep?.status).toBe("partial");
+	expect(s2AfterDep?.commitSha).toBe(shaS2.slice(0, 8));
+	expect(s2AfterDep?.remaining).toBe("waiting on s1");
+	expect(s2AfterDep?.testProof).toBeNull();
+
+	// Re-populate s2 testProof, then verify boundaries.amend with a dependency-only change follows the exact same contract.
+	await wtFlow.request({
+		kind: "slice.update",
+		sliceId: "s2",
+		status: "partial",
+		commitSha: shaS2.slice(0, 8),
+		testProof: "s2 re-verified after s1b",
+		remaining: "waiting on s1",
+	}, "su-s2-reverify");
+	await wtFlow.request({
+		kind: "boundaries.amend",
+		decided: [
+			{ category: "goals", answer: "Keep all 3 files and remove intermediate s1b slice" },
+			{ category: "non-goals", answer: "No parallel writers" },
+			{ category: "business-boundary", answer: "Serial slice ordering only" },
+			{ category: "error-path", answer: "Clear stale testProof on dependency change" },
+			{ category: "acceptance", answer: "s2 retains commitSha/remaining after dependency-only update" },
+		],
+		open: [],
+		profile: deriveRequirementProfile({
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["a.ts"],
+		}),
+		plan: {
+			activities: [],
+			slices: [
+				{ id: "s1", behavior: "step 1", test: "bun test 1", dependsOn: [] },
+				{ id: "s2", behavior: "step 2", test: "bun test 2", dependsOn: ["s1"] },
+				{ id: "s3", behavior: "step 3 UPDATED", test: "bun test 3", dependsOn: ["s2"] },
+				{ id: "s4", behavior: "step 4", test: "bun test 4", dependsOn: ["s3"] },
+			],
+			invariant: "one failing behavioral slice, then minimal green, then review; no parallel writers",
+		},
+	}, "boundaries-dep-only");
+	const afterBoundaryDep = wtFlow.context().view!;
+	const s2AfterBoundaryDep = afterBoundaryDep.plan?.slices.find(s => s.id === "s2");
+	expect(s2AfterBoundaryDep?.status).toBe("partial");
+	expect(s2AfterBoundaryDep?.commitSha).toBe(shaS2.slice(0, 8));
+	expect(s2AfterBoundaryDep?.remaining).toBe("waiting on s1");
+	expect(s2AfterBoundaryDep?.testProof).toBeNull();
 
 	// Commit s1 on HEAD, close s1 with HEAD, then retroactively close s2 with its earlier distinct commit shaS2!
 	await writeFile(join(wt, "a.ts"), "export const a = 1;\n");

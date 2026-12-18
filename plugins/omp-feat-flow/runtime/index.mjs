@@ -8948,8 +8948,23 @@ var CHECKPOINT_ARTIFACT_LIMITS = {
   occurrencesPerText: 1024
 };
 var references = /\b(local|agent):\/\/[^\s<>"'`\[\](){}\u0080-\uffff]+/g;
+var localNumericSelector = /^(local:\/\/([A-Za-z0-9_.-]+))(:([1-9]\d*)(?:-([1-9]\d*))?)$/;
 var referenceBudgetWarning = "UNSAVED: reference budget exceeded; additional references were not preserved";
 var referenceBudgetMarker = "[UNSAVED: reference budget exceeded]";
+function parseReferenceToken(raw) {
+  const trimmed = raw.replace(/[.,;:!?]+$/, "");
+  const trailing = raw.slice(trimmed.length);
+  const m = localNumericSelector.exec(trimmed);
+  if (m) {
+    const [, baseUri, name, selector, startStr, endStr] = m;
+    const start = Number(startStr);
+    const end = endStr === void 0 ? void 0 : Number(endStr);
+    if (name !== "." && name !== ".." && Number.isSafeInteger(start) && (end === void 0 || Number.isSafeInteger(end) && end >= start)) {
+      return { baseUri, selector, trailing };
+    }
+  }
+  return { baseUri: trimmed, selector: "", trailing };
+}
 function missing3(error) {
   return error?.code === "ENOENT";
 }
@@ -9025,14 +9040,15 @@ function markUnsavedCheckpointReferences(checkpoint, reason) {
   const rewritten = transform(checkpoint, (text3) => {
     let occurrences = 0;
     return text3.replace(references, (raw) => {
-      const uri = raw.replace(/[.,;:!?]+$/, "");
-      if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !warnings.has(uri) && warnings.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences) {
+      const { baseUri, selector, trailing } = parseReferenceToken(raw);
+      const suffix = selector + trailing;
+      if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !warnings.has(baseUri) && warnings.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences) {
         exceeded = true;
-        return referenceBudgetMarker;
+        return referenceBudgetMarker + suffix;
       }
-      const warning2 = `UNSAVED ${uri.replace("://", " artifact ").slice(0, 160)}: ${reason.replace(/(local|agent):\/\//g, "$1 artifact ").slice(0, 240)}`;
-      warnings.set(uri, warning2);
-      return `[${warning2}]${raw.slice(uri.length)}`;
+      const warning2 = `UNSAVED ${baseUri.replace("://", " artifact ").slice(0, 160)}: ${reason.replace(/(local|agent):\/\//g, "$1 artifact ").slice(0, 240)}`;
+      warnings.set(baseUri, warning2);
+      return `[${warning2}]${suffix}`;
     });
   });
   return { checkpoint: rewritten, warnings: [...warnings.values(), ...exceeded ? [referenceBudgetWarning] : []] };
@@ -9047,18 +9063,18 @@ async function persistCheckpointReferences({ runDir, artifactsDir, checkpoint })
         exceeded = true;
         break;
       }
-      const uri = match[0].replace(/[.,;:!?]+$/, "");
-      if (queued.has(uri)) continue;
+      const { baseUri } = parseReferenceToken(match[0]);
+      if (queued.has(baseUri)) continue;
       if (queued.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences) {
         exceeded = true;
         break;
       }
       const kind = match[1];
-      const name = uri.slice(kind.length + 3);
+      const name = baseUri.slice(kind.length + 3);
       const segments = name.split("/");
       if (segments.some((s) => !s || s === "." || s === ".." || !/^[A-Za-z0-9_.-]+$/.test(s))) throw new Error(`Unsafe checkpoint artifact reference: ${kind} ${name}`);
       if (kind === "local" && segments.length !== 1) throw new Error(`Unsafe checkpoint local artifact path: ${name}`);
-      queued.set(uri, { uri, kind, name, dynamic: kind === "agent" && segments.length !== 1 });
+      queued.set(baseUri, { uri: baseUri, kind, name, dynamic: kind === "agent" && segments.length !== 1 });
     }
     return text3;
   };
@@ -9114,14 +9130,14 @@ async function persistCheckpointReferences({ runDir, artifactsDir, checkpoint })
   const rewrite = (text3) => {
     let occurrences = 0;
     return text3.replace(references, (raw) => {
-      const uri = raw.replace(/[.,;:!?]+$/, "");
-      const suffix = raw.slice(uri.length);
-      if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !queued.has(uri)) {
+      const { baseUri, selector, trailing } = parseReferenceToken(raw);
+      const suffix = selector + trailing;
+      if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !queued.has(baseUri)) {
         exceeded = true;
         return referenceBudgetMarker + suffix;
       }
-      const file = collected.get(uri);
-      return (file ? ownedPath(snapshotDir, file.reference) : `[${unsaved.get(uri)}]`) + suffix;
+      const file = collected.get(baseUri);
+      return (file ? ownedPath(snapshotDir, file.reference) : `[${unsaved.get(baseUri)}]`) + suffix;
     });
   };
   const outputs = [...collected.values()].map((file) => ({ path: ownedPath(snapshotDir, file.reference), text: rewrite(file.text) }));
@@ -9155,6 +9171,35 @@ async function persistCheckpointReferences({ runDir, artifactsDir, checkpoint })
 
 // src/run.ts
 var OPERATION_TYPES = ["git-sync", "git-commit", "git-push", "github-pr", "linear-issue", "linear-state", "dependency-update"];
+function mergeAmendedSlices(doneSlices, prevSlices, nextSlices) {
+  const prevNonDoneById = new Map(prevSlices.filter((s) => s.status !== "done").map((s) => [s.id, s]));
+  return nextSlices.map((s, idx) => {
+    const donePrev = idx < doneSlices.length ? doneSlices[idx] : null;
+    if (donePrev) {
+      return {
+        ...s,
+        status: "done",
+        commitSha: donePrev.commitSha ?? null,
+        testProof: donePrev.testProof ?? null,
+        remaining: donePrev.remaining ?? null
+      };
+    }
+    const prevNonDone = prevNonDoneById.get(s.id);
+    const sameCoreSpec = Boolean(
+      prevNonDone && prevNonDone.behavior === s.behavior && prevNonDone.test === s.test
+    );
+    const sameDependsOn = Boolean(
+      prevNonDone && prevNonDone.dependsOn.length === s.dependsOn.length && prevNonDone.dependsOn.every((dep, depIdx) => dep === s.dependsOn[depIdx])
+    );
+    return {
+      ...s,
+      status: prevNonDone?.status ?? "pending",
+      commitSha: sameCoreSpec ? prevNonDone?.commitSha ?? null : null,
+      testProof: sameCoreSpec && sameDependsOn ? prevNonDone?.testProof ?? null : null,
+      remaining: sameCoreSpec ? prevNonDone?.remaining ?? null : null
+    };
+  });
+}
 var runIdSchema2 = external_exports.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
 var locatorSchema = external_exports.object({ schemaVersion: external_exports.literal(1), runId: runIdSchema2, commonDir: external_exports.string() }).strict();
 var parentLinkSchema = external_exports.object({ schemaVersion: external_exports.literal(1), parentRunId: runIdSchema2, commonDir: external_exports.string() }).strict();
@@ -10890,31 +10935,7 @@ var RunKernel = class _RunKernel {
                   throw new Error(`Cannot rewrite completed slice "${prev.id}" in boundary/plan update; preserve completed slices verbatim.`);
                 }
               }
-              const prevNonDoneById = new Map(state.plan.slices.filter((s) => s.status !== "done").map((s) => [s.id, s]));
-              const stagedSlices = intent.plan.slices.map((s, idx) => {
-                const donePrev = idx < doneSlices.length ? doneSlices[idx] : null;
-                if (donePrev) {
-                  return {
-                    ...s,
-                    status: "done",
-                    commitSha: donePrev.commitSha ?? null,
-                    testProof: donePrev.testProof ?? null,
-                    remaining: donePrev.remaining ?? null
-                  };
-                }
-                const prevNonDone = prevNonDoneById.get(s.id);
-                const sameSpec = Boolean(
-                  prevNonDone && prevNonDone.behavior === s.behavior && prevNonDone.test === s.test && prevNonDone.dependsOn.length === s.dependsOn.length && prevNonDone.dependsOn.every((dep, depIdx) => dep === s.dependsOn[depIdx])
-                );
-                return {
-                  ...s,
-                  status: prevNonDone?.status ?? "pending",
-                  commitSha: sameSpec ? prevNonDone?.commitSha ?? null : null,
-                  testProof: sameSpec ? prevNonDone?.testProof ?? null : null,
-                  remaining: sameSpec ? prevNonDone?.remaining ?? null : null
-                };
-              });
-              stagedPlan = { ...intent.plan, slices: stagedSlices };
+              stagedPlan = { ...intent.plan, slices: mergeAmendedSlices(doneSlices, state.plan.slices, intent.plan.slices) };
             }
             const stagedProfile = intent.profile ? preserveAmendedReviewOverrides(state.profile, intent.profile) : state.profile;
             if (intent.alignmentDoc?.productDesign?.prototype) {
@@ -11049,31 +11070,7 @@ var RunKernel = class _RunKernel {
                 throw new Error(`Cannot rewrite completed slice "${prev.id}" in plan.amend; preserve completed slices verbatim.`);
               }
             }
-            const prevNonDoneById = new Map(state.plan.slices.filter((s) => s.status !== "done").map((s) => [s.id, s]));
-            const stagedSlices = intent.plan.slices.map((s, idx) => {
-              const donePrev = idx < doneSlices.length ? doneSlices[idx] : null;
-              if (donePrev) {
-                return {
-                  ...s,
-                  status: "done",
-                  commitSha: donePrev.commitSha ?? null,
-                  testProof: donePrev.testProof ?? null,
-                  remaining: donePrev.remaining ?? null
-                };
-              }
-              const prevNonDone = prevNonDoneById.get(s.id);
-              const sameSpec = Boolean(
-                prevNonDone && prevNonDone.behavior === s.behavior && prevNonDone.test === s.test && prevNonDone.dependsOn.length === s.dependsOn.length && prevNonDone.dependsOn.every((dep, depIdx) => dep === s.dependsOn[depIdx])
-              );
-              return {
-                ...s,
-                status: prevNonDone?.status ?? "pending",
-                commitSha: sameSpec ? prevNonDone?.commitSha ?? null : null,
-                testProof: sameSpec ? prevNonDone?.testProof ?? null : null,
-                remaining: sameSpec ? prevNonDone?.remaining ?? null : null
-              };
-            });
-            const stagedPlan = { ...intent.plan, slices: stagedSlices };
+            const stagedPlan = { ...intent.plan, slices: mergeAmendedSlices(doneSlices, state.plan.slices, intent.plan.slices) };
             const stagedProfile = intent.profile ? preserveAmendedReviewOverrides(state.profile, intent.profile) : state.profile;
             if (intent.alignmentDoc?.productDesign?.prototype) {
               await this.#verifyAmendmentPrototypeRef(state, intent.alignmentDoc.productDesign.prototype);
@@ -23673,7 +23670,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "77602bdf36b45e8b671225a46311219530c14bfe427a351e02e42fb7a6528d05";
+var BUILD_ID = "0504da25dc091b34ab2d492ea2c59075322bbb59fd35dff1d05b1ff4d9f691e3";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,

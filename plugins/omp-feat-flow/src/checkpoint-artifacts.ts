@@ -19,9 +19,31 @@ export const CHECKPOINT_ARTIFACT_LIMITS = {
 // reference because ownedPath permits only ASCII [A-Za-z0-9_.-]+ segments; trailing ASCII . , ; : ! ? may
 // belong to a file name, so they are trimmed instead.
 const references = /\b(local|agent):\/\/[^\s<>"'`\[\](){}\u0080-\uffff]+/g;
+const localNumericSelector = /^(local:\/\/([A-Za-z0-9_.-]+))(:([1-9]\d*)(?:-([1-9]\d*))?)$/;
 const referenceBudgetWarning = "UNSAVED: reference budget exceeded; additional references were not preserved";
 const referenceBudgetMarker = "[UNSAVED: reference budget exceeded]";
 interface Reference { uri: string; kind: "local" | "agent"; name: string; dynamic: boolean }
+interface ParsedReferenceToken { baseUri: string; selector: string; trailing: string }
+
+function parseReferenceToken(raw: string): ParsedReferenceToken {
+	const trimmed = raw.replace(/[.,;:!?]+$/, "");
+	const trailing = raw.slice(trimmed.length);
+	const m = localNumericSelector.exec(trimmed);
+	if (m) {
+		const [, baseUri, name, selector, startStr, endStr] = m;
+		const start = Number(startStr);
+		const end = endStr === undefined ? undefined : Number(endStr);
+		if (
+			name !== "."
+			&& name !== ".."
+			&& Number.isSafeInteger(start)
+			&& (end === undefined || (Number.isSafeInteger(end) && end >= start))
+		) {
+			return { baseUri: baseUri!, selector: selector!, trailing };
+		}
+	}
+	return { baseUri: trimmed, selector: "", trailing };
+}
 interface Collected { reference: Reference; text: string }
 function missing(error: unknown): boolean { return (error as NodeJS.ErrnoException)?.code === "ENOENT"; }
 function transform<T extends CheckpointText>(checkpoint: T, rewrite: (text: string) => string): T {
@@ -97,14 +119,15 @@ export function markUnsavedCheckpointReferences<T extends CheckpointText>(checkp
 	const rewritten = transform(checkpoint, text => {
 		let occurrences = 0;
 		return text.replace(references, raw => {
-			const uri = raw.replace(/[.,;:!?]+$/, "");
-			if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || (!warnings.has(uri) && warnings.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences)) {
+			const { baseUri, selector, trailing } = parseReferenceToken(raw);
+			const suffix = selector + trailing;
+			if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || (!warnings.has(baseUri) && warnings.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences)) {
 				exceeded = true;
-				return referenceBudgetMarker;
+				return referenceBudgetMarker + suffix;
 			}
-			const warning = `UNSAVED ${uri.replace("://", " artifact ").slice(0, 160)}: ${reason.replace(/(local|agent):\/\//g, "$1 artifact ").slice(0, 240)}`;
-			warnings.set(uri, warning);
-			return `[${warning}]${raw.slice(uri.length)}`;
+			const warning = `UNSAVED ${baseUri.replace("://", " artifact ").slice(0, 160)}: ${reason.replace(/(local|agent):\/\//g, "$1 artifact ").slice(0, 240)}`;
+			warnings.set(baseUri, warning);
+			return `[${warning}]${suffix}`;
 		});
 	});
 	return { checkpoint: rewritten, warnings: [...warnings.values(), ...(exceeded ? [referenceBudgetWarning] : [])] };
@@ -120,15 +143,15 @@ export async function persistCheckpointReferences<T extends CheckpointText>({ ru
 		let occurrences = 0;
 		for (const match of text.matchAll(references)) {
 			if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText) { exceeded = true; break; }
-			const uri = match[0].replace(/[.,;:!?]+$/, "");
-			if (queued.has(uri)) continue;
+			const { baseUri } = parseReferenceToken(match[0]);
+			if (queued.has(baseUri)) continue;
 			if (queued.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences) { exceeded = true; break; }
 			const kind = match[1] as Reference["kind"];
-			const name = uri.slice(kind.length + 3);
+			const name = baseUri.slice(kind.length + 3);
 			const segments = name.split("/");
 			if (segments.some(s => !s || s === "." || s === ".." || !/^[A-Za-z0-9_.-]+$/.test(s))) throw new Error(`Unsafe checkpoint artifact reference: ${kind} ${name}`);
 			if (kind === "local" && segments.length !== 1) throw new Error(`Unsafe checkpoint local artifact path: ${name}`);
-			queued.set(uri, { uri, kind, name, dynamic: kind === "agent" && segments.length !== 1 });
+			queued.set(baseUri, { uri: baseUri, kind, name, dynamic: kind === "agent" && segments.length !== 1 });
 		}
 		return text;
 	};
@@ -173,11 +196,11 @@ export async function persistCheckpointReferences<T extends CheckpointText>({ ru
 	const rewrite = (text: string) => {
 		let occurrences = 0;
 		return text.replace(references, raw => {
-			const uri = raw.replace(/[.,;:!?]+$/, "");
-			const suffix = raw.slice(uri.length);
-			if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !queued.has(uri)) { exceeded = true; return referenceBudgetMarker + suffix; }
-			const file = collected.get(uri);
-			return (file ? ownedPath(snapshotDir, file.reference) : `[${unsaved.get(uri)!}]`) + suffix;
+			const { baseUri, selector, trailing } = parseReferenceToken(raw);
+			const suffix = selector + trailing;
+			if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !queued.has(baseUri)) { exceeded = true; return referenceBudgetMarker + suffix; }
+			const file = collected.get(baseUri);
+			return (file ? ownedPath(snapshotDir, file.reference) : `[${unsaved.get(baseUri)!}]`) + suffix;
 		});
 	};
 	// Validate the complete graph and every existing destination before any writes.
