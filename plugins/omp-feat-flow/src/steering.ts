@@ -196,7 +196,7 @@ export function buildStageWidget(view: RunView, _usage: ContextUsage | undefined
 	return { lines: [line1, line2] };
 }
 
-function readAlignmentSummaryForBrief(view: RunView): string[] {
+function readAlignmentSummaryForBrief(view: RunView, options?: { progressive?: boolean }): string[] {
 	const materials = [
 		...(view.approvedScope ? [{ material: view.approvedScope, approved: true }] : []),
 		...(view.candidate && view.candidate.digest !== view.approvedScope?.digest ? [{ material: view.candidate, approved: false }] : []),
@@ -205,12 +205,24 @@ function readAlignmentSummaryForBrief(view: RunView): string[] {
 		`${approved ? "Approved" : "Candidate (NOT approved)"} canonical full content: ${material.contentPath} (digest ${material.digest})`,
 	]);
 	if (!materials.length) return [];
-	const instructions = [
+	const selected = materials.find(item => !item.approved) ?? materials[0]!;
+	const useProgressive = options?.progressive === true
+		&& selected.approved
+		&& view.phase === "implementation"
+		&& !view.pendingGate
+		&& !view.syncConflict
+		&& !view.lastRecoveryNotice;
+	const strictInstructions = [
 		"",
 		...navigation,
 		"Before operating or revising, MUST read the complete canonical material and all listed original sources. This bounded navigation summary is non-authoritative and cannot replace the full specification. Context recovery grants NO business approval.",
 	];
-	const selected = materials.find(item => !item.approved) ?? materials[0]!;
+	const progressiveInstructions = [
+		"",
+		...navigation,
+		"Progressive loading (approved implementation): start directly from this brief (whose digest-verified Approved Architecture Navigation below is authoritative for navigation), the active slice, and Handoff (L1). Do NOT bulk-preload the entire canonical JSON, initial onboarding docs listed in Requirement, or historical done-slice reviews upfront; read targeted canonical keys/ranges (via `read` with jq/line selectors) or specific original docs on demand (L2) ONLY when touching a contract, verifying a specific invariant, or revising boundaries/plan (if an approved contract explicitly requires full-file verification for a scoped target, follow it for that target). Context recovery grants NO new business approval.",
+	];
+	const instructions = useProgressive ? progressiveInstructions : strictInstructions;
 	try {
 		const raw = readFileSync(selected.material.contentPath, "utf8");
 		const sealed = JSON.parse(raw) as { scope?: unknown; configDigest?: unknown; inputRevision?: unknown };
@@ -218,19 +230,25 @@ function readAlignmentSummaryForBrief(view: RunView): string[] {
 			|| sealed.scope !== selected.material.scope
 			|| sealed.configDigest !== selected.material.configDigest
 			|| sealed.inputRevision !== selected.material.inputRevision) {
-			return [...instructions, "Canonical material verification failed; do not rely on a sidecar or this summary."];
+			return [...strictInstructions, "Canonical material verification failed; do not rely on a sidecar or this summary."];
 		}
 		const doc = parseSealedAlignmentDoc(raw);
-		if (!doc) return instructions;
+		if (!doc) return strictInstructions;
+		const omittedContracts = Math.max(0, doc.mechanism.contracts.length - 10);
+		const omittedFailures = Math.max(0, doc.mechanism.failureModes.length - 8);
+		const omittedSurface = Math.max(0, doc.changeSurface.length - 12);
 		const lines = [
 			...instructions,
 			`${selected.approved ? "Approved" : "Candidate (NOT approved)"} Architecture Navigation (non-authoritative):`,
 			`- TL;DR: ${doc.tldr.slice(0, 240)}`,
 			`- Mechanism: ${doc.mechanism.overview.slice(0, 320)}`,
 			...doc.mechanism.contracts.slice(0, 10).map(c => `- Contract: ${c.slice(0, 200)}`),
+			...(omittedContracts > 0 ? [`- (+${omittedContracts} more contract(s) in canonical JSON — read on demand)`] : []),
 			...doc.mechanism.failureModes.slice(0, 8).map(f => `- Failure mode: ${f.slice(0, 200)}`),
+			...(omittedFailures > 0 ? [`- (+${omittedFailures} more failure mode(s) in canonical JSON — read on demand)`] : []),
 			`- Persistence/Migration: ${doc.mechanism.persistenceOrMigration.slice(0, 200)}`,
-			`- Change Surface: ${doc.changeSurface.slice(0, 12).map(r => `[${r.action}] ${r.path}`).join(", ")}`,
+			`- Change Surface: ${doc.changeSurface.slice(0, 12).map(r => `[${r.action}] ${r.path}`).join(", ")}`
+				+ (omittedSurface > 0 ? ` (+${omittedSurface} more in canonical JSON — read on demand)` : ""),
 		];
 		if (doc.productDesign) {
 			lines.push(
@@ -245,7 +263,7 @@ function readAlignmentSummaryForBrief(view: RunView): string[] {
 		}
 		return lines;
 	} catch {
-		return [...instructions, "Canonical full content is unavailable or invalid; obtain it before proceeding."];
+		return [...strictInstructions, "Canonical full content is unavailable or invalid; obtain it before proceeding."];
 	}
 }
 
@@ -270,11 +288,25 @@ export function buildRecoveryBrief(
 	}
 	const decided = view.grilling?.decided.map(d => `- ${d.category}: ${d.answer}`).join("\n") || "- (none)";
 	const open = view.grilling?.open ?? [];
-	const slices = view.plan?.slices.map(s => {
+	const allSlices = view.plan?.slices ?? [];
+	const doneCount = allSlices.filter(s => s.status === "done").length;
+	const foldDoneSlices = doneCount >= 3;
+	const sliceLines = allSlices.map(s => {
 		const mark = s.status === "done" ? "[x]" : s.status === "in_progress" ? "[>]" : s.status === "partial" ? "[~]" : "[ ]";
-		const extra = s.commitSha ? ` (${s.commitSha.slice(0, 7)})` : s.remaining ? ` (remaining: ${s.remaining})` : "";
-		return `${mark} ${s.id}${extra} — ${s.behavior} | test: ${s.test}`;
-	}).join("\n") || "(no plan yet)";
+		const shaPart = s.commitSha ? ` (${s.commitSha.slice(0, 7)})` : "";
+		const remPart = s.remaining ? ` (remaining: ${s.remaining})` : "";
+		if (foldDoneSlices && s.status === "done") {
+			const compactBehavior = s.behavior.replace(/\s+/g, " ").trim();
+			const clipped = compactBehavior.length > 100 ? `${compactBehavior.slice(0, 99)}…` : compactBehavior;
+			return `${mark} ${s.id}${shaPart}${remPart} — ${clipped}`;
+		}
+		return `${mark} ${s.id}${shaPart}${remPart} — ${s.behavior} | test: ${s.test}`;
+	});
+	if (foldDoneSlices) {
+		const statePath = join(view.commonDir, "omp-feat-flow", "runs", view.runId, "state.json");
+		sliceLines.push(`(Done slices (${doneCount}) folded for lean recovery; READ-ONLY — never edit state.json; run \`jq '.plan.slices' ${statePath}\` only if needed for verbatim \`amendPlan\` inputs.)`);
+	}
+	const slices = sliceLines.join("\n") || "(no plan yet)";
 
 	const roleLine = options?.isObserver
 		? (view.phase === "delivered" && view.readiness === "ready"
@@ -295,7 +327,7 @@ export function buildRecoveryBrief(
 		decided,
 	];
 	if (open.length > 0) lines.push(`Open Boundaries: ${open.join(", ")}`);
-	lines.push(...readAlignmentSummaryForBrief(view));
+	lines.push(...readAlignmentSummaryForBrief(view, { progressive: true }));
 	const artifactLines: string[] = [];
 	if (view.prototype || liveProto) {
 		const status = view.prototype?.status ?? liveProto?.lifecycleState ?? "unknown";
@@ -345,9 +377,60 @@ export function buildRecoveryBrief(
 	}
 	if (packDir) {
 		const activeMethod = view.phase === "alignment" ? "grilling" : view.phase === "implementation" ? "tdd" : "code-review";
-		lines.push("", `Private MethodPack (${activeMethod}): ${join(packDir, activeMethod, "SKILL.md")}`);
+		lines.push("", `Private MethodPack (${activeMethod}, read on demand): ${join(packDir, activeMethod, "SKILL.md")}`);
 	}
 	return lines.join("\n");
+}
+
+/** Stable semantic fingerprint of operative recovery state (excludes volatile revision/contextEpoch/git HEAD/dirty files). */
+export function computeRecoveryFingerprint(view: RunView, isObserver: boolean): string {
+	let liveProto: PrototypeSummary | null = null;
+	try {
+		liveProto = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+	} catch {
+		liveProto = null;
+	}
+	const payload = {
+		runId: view.runId,
+		isObserver,
+		phase: view.phase,
+		readiness: view.readiness,
+		waitingReason: view.waitingReason,
+		issue: view.issue,
+		branch: view.branch,
+		prBase: view.git.prBase,
+		githubIdentity: view.githubIdentity,
+		initialTask: view.initialTask,
+		currentTask: view.currentTask,
+		approvedScope: view.approvedScope,
+		candidate: view.candidate,
+		pendingGate: view.pendingGate,
+		midCheckpointAfterSliceId: view.midCheckpointAfterSliceId,
+		grilling: view.grilling,
+		plan: view.plan,
+		handoff: view.handoff,
+		profile: view.profile,
+		prototype: view.prototype,
+		liveProto: liveProto
+			? {
+				lifecycleState: liveProto.lifecycleState,
+				hasLiveProcess: liveProto.hasLiveProcess,
+				prototypeWorktree: liveProto.prototypeWorktree,
+				previewUrl: liveProto.previewUrl,
+				selectedId: liveProto.selectedId,
+				snapshotDigest: liveProto.snapshotDigest,
+				selectionDigest: liveProto.selectionDigest,
+				summary: liveProto.selectedRef?.summary ?? null,
+			}
+			: null,
+		syncConflict: view.syncConflict,
+		lastRecoveryNotice: view.lastRecoveryNotice,
+		deliveryReceipt: view.deliveryReceipt,
+		pendingPush: view.pendingPush,
+		techDesignHtmlPath: view.techDesignHtmlPath,
+		alignmentDocPath: view.alignmentDocPath,
+	};
+	return sha256Hex(JSON.stringify(payload));
 }
 
 export function buildParentContextBrief(view: RunView): string {
@@ -631,14 +714,14 @@ export function buildStagePrompt(
 			return [
 				`[feat-flow · HARD CONTEXT CUTOFF · ctx ${pct}]`,
 				"Context >= 75%: repo writes, bash, and readyForDelivery are hard-stopped to prevent context rot.",
-				`Do NOT attempt tests or git commits; immediately call ${STEERING_INTENT_HINTS.checkpoint} capturing the exact current state (even if dirty),`,
+				`Do NOT attempt tests or git commits; immediately call ${STEERING_INTENT_HINTS.checkpoint} capturing the exact current state (even if dirty; link at most one latest active handoff note and do not chain historical done-slice review docs),`,
 				`then end your reply with: ${userNotice}`,
 			].join("\n");
 		}
 		return [
 			`[feat-flow · ${view.contextWrapUp!.mode === "finalizing_slice" ? "FINALIZING_SLICE" : "WRAP_UP"} · ctx ${pct}]`,
 			`Context soft-wrap threshold (>=${threshold}%) reached. Do not start new unrelated slices; complete any wrap-up, tests, or git commit needed for the active step (writes remain open below 75% until checkpoint is saved),`,
-			`then MUST call ${STEERING_INTENT_HINTS.checkpoint} with your exact current state and discoveries.`,
+			`then MUST call ${STEERING_INTENT_HINTS.checkpoint} with your exact current state and discoveries (link at most one latest active handoff note — do not chain historical done-slice review docs into the next checkpoint).`,
 			`End your reply with: ${userNotice}`,
 		].join("\n");
 	}
@@ -785,7 +868,7 @@ export function buildStagePrompt(
 		const preDeliverySteps = `All slices are done. First run a Simplify pass over your \`git diff\` (Reuse: replace reimplemented helpers with existing repo utilities; Quality: delete single-use pass-through abstractions, dead code, and speculative options; Efficiency: drop redundant work/allocations), re-run final tests on current HEAD and ensure a clean git tree, then call ${STEERING_INTENT_HINTS.readyForDelivery} — it runs independent CR (+ sec/perf if enabled) first; once CR passes, use \`ask\` to check whether the developer's self-test passed (or can be skipped) before opening the delivery gate.`;
 		return [
 			`[feat-flow · Implement Stage · ${view.runId} · ctx ${pct}]`,
-			`Autonomous serial TDD loop (read ${methodFile("tdd")}, ${methodFile("tdd", "tests.md")}${hasSimplifyMethod ? `, and ${methodFile("simplify")}` : ""}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
+			`Autonomous serial TDD loop (MethodPack on demand: ${methodFile("tdd")}, ${methodFile("tdd", "tests.md")}${hasSimplifyMethod ? `, ${methodFile("simplify")}` : ""} — read only when needed; while bound in feat-flow, do NOT reload redundant external workflow/planning/TDD skills such as \`using-superpowers\`, \`executing-plans\`, \`test-driven-development\`, or \`writing-plans\`). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
 			nextSlice
 				? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}`
 				: preDeliverySteps,

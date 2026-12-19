@@ -20,6 +20,7 @@ import {
 	type FlowCommand,
 	type FlowRuntime,
 	type FlowController,
+	type RecoveryBriefPayload,
 	type RecoveryWakeKind,
 	type ModelStatus,
 	type NativeHost,
@@ -44,7 +45,7 @@ import {
 import { alignmentDocumentSchema, deriveRequirementProfile, parseSealedAlignmentDoc, preserveAmendedReviewOverrides, type AlignmentDocument } from "./profile";
 import { openRun, RunBusyError, type HostBinding, type RequestIntent, type RunKernel, type RunOutcome } from "./run";
 import { executeStart } from "./start";
-import { buildParentContextBrief, buildParentContextPrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget, clearCommandLabel, contextClearInstruction, type GitRecoverySnapshot } from "./steering";
+import { buildParentContextBrief, buildParentContextPrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget, clearCommandLabel, computeRecoveryFingerprint, contextClearInstruction, type GitRecoverySnapshot } from "./steering";
 import { buildAlignmentReadModel, renderTechDesignHtml } from "./tech-design";
 import { inspectUpdate } from "./update";
 import { OrcaProgress } from "./orca-progress";
@@ -59,6 +60,7 @@ export {
 	type FlowCommand,
 	type RecoveryWakeKind,
 	type FlowController,
+	type RecoveryBriefPayload,
 	type ModelStatus,
 	type NativeHost,
 	type NativeLifecycleEvent,
@@ -1804,14 +1806,21 @@ export function createFlow(host: NativeHost): FlowController {
 			});
 		},
 
-		async recoveryBrief(consumeTurnFlag = false) {
+		async recoveryBriefPayload(consumeTurnFlag = false): Promise<RecoveryBriefPayload | null> {
 			if (!rt.isMainAgent()) return null;
 			const kernel = activeKernel(rt);
 			if (!kernel) {
 				if (!rt.parentContext) return null;
 				if (consumeTurnFlag && !rt.needsRecoveryBrief) return null;
 				if (consumeTurnFlag) rt.needsRecoveryBrief = false;
-				return buildParentContextBrief(rt.parentContext.kernel.inspect());
+				const parentView = rt.parentContext.kernel.inspect();
+				const text = buildParentContextBrief(parentView);
+				return {
+					text,
+					runId: parentView.runId,
+					phase: `parent:${parentView.phase}`,
+					fingerprint: sha256Hex(`parent:${computeRecoveryFingerprint(parentView, true)}`),
+				};
 			}
 			if (consumeTurnFlag && !rt.needsRecoveryBrief) return null;
 			const view = kernel.inspect();
@@ -1824,7 +1833,18 @@ export function createFlow(host: NativeHost): FlowController {
 				dirtyFiles: dirtyRaw.split(/\r?\n/).filter(Boolean),
 			};
 			if (consumeTurnFlag) rt.needsRecoveryBrief = false;
-			return buildRecoveryBrief(view, snap, rt.cachedPack?.packDir ?? null, { isObserver: !rt.live });
+			const isObserver = !rt.live;
+			return {
+				text: buildRecoveryBrief(view, snap, rt.cachedPack?.packDir ?? null, { isObserver }),
+				runId: view.runId,
+				phase: view.phase,
+				fingerprint: computeRecoveryFingerprint(view, isObserver),
+			};
+		},
+
+		async recoveryBrief(consumeTurnFlag = false) {
+			const payload = await this.recoveryBriefPayload(consumeTurnFlag);
+			return payload?.text ?? null;
 		},
 
 		stageWidget(status) {

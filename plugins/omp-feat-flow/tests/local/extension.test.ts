@@ -1138,7 +1138,7 @@ test("session_stop nudges once on premature implementation stop after work/check
 		await beforeStart({
 			type: "before_agent_start",
 			reason: "prompt",
-			prompt: "上下文已通过 /feat-flow-clear 清空。请先读 feat-flow-recovery 中的完整材料与持久断点，再继续未完成任务。",
+			prompt: "上下文已通过 /feat-flow-clear 清空。请按 feat-flow-recovery 中的当前任务与持久断点渐进式接续，直接继续未完成任务。",
 			systemPrompt: ["S"],
 		}, ctx);
 		expect(sessionStop({ type: "session_stop", stop_hook_active: false, last_assistant_message: { stopReason: "stop" } }, ctx)?.continue).toBe(true);
@@ -1365,5 +1365,151 @@ test("non-readonly MCP one-shot ui.confirm allows once on Yes, redacts secrets, 
 		expect(subConfirms).toHaveLength(0);
 	} finally {
 		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
+});
+
+test("duplicate feat-flow-recovery injection is suppressed in an uncompacted branch with matching fingerprint, re-injected after compaction or operative state change, and /feat-flow-clear uses phase-aware wording", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({ repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "progressive-dedup", branch: "feat/progressive-dedup", worktree: join(fixture.root, "progressive-dedup") });
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2, git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+
+	const branchEntries: Array<Record<string, unknown>> = [];
+	const makeSessionCtx = (sessionId: string) => makeCtx({
+		cwd: repo.worktree,
+		hasUI: true,
+		ui: { ...makeCtx().ui, confirm: async () => true },
+		sessionManager: {
+			getSessionId: () => sessionId,
+			getBranch: () => branchEntries,
+		},
+	});
+
+	// 1. First process start injects feat-flow-recovery with details.fingerprint.
+	const fake1 = createFakePi();
+	const ctx1 = makeSessionCtx("sess-restart-1");
+	const beforeStart1 = fake1.handlers.get("before_agent_start") as (e: unknown, c: unknown) => Promise<{
+		message?: { customType?: string; details?: { runId?: string; phase?: string; fingerprint?: string } };
+	} | undefined>;
+	try {
+		const res1 = await beforeStart1({ type: "before_agent_start", reason: "prompt", prompt: "start", systemPrompt: ["S"] }, ctx1);
+		expect(res1?.message?.customType).toBe("feat-flow-recovery");
+		expect(res1?.message?.details?.runId).toBe(repo.runId);
+		expect(typeof res1?.message?.details?.fingerprint).toBe("string");
+		branchEntries.push({ type: "custom_message", customType: "feat-flow-recovery", details: res1?.message?.details });
+	} finally {
+		await fake1.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx1);
+	}
+
+	// 2. Process restarts and resumes the SAME uncompacted session -> duplicate recovery brief suppressed!
+	const fake2 = createFakePi();
+	const ctx2 = makeSessionCtx("sess-restart-1");
+	const beforeStart2 = fake2.handlers.get("before_agent_start") as (e: unknown, c: unknown) => Promise<{
+		message?: { customType?: string; details?: { fingerprint?: string } };
+	} | undefined>;
+	try {
+		const res2 = await beforeStart2({ type: "before_agent_start", reason: "prompt", prompt: "resume", systemPrompt: ["S"] }, ctx2);
+		expect(res2?.message).toBeUndefined();
+	} finally {
+		await fake2.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx2);
+	}
+		// 2b. TUI /clear appends a `reset_boundary` entry in the SAME session, so the brief is no longer in the
+		// model context: it MUST be re-injected even though the fingerprint is unchanged.
+		branchEntries.push({ type: "reset_boundary" });
+		const fake2b = createFakePi();
+		const ctx2b = makeSessionCtx("sess-restart-1");
+		const beforeStart2b = fake2b.handlers.get("before_agent_start") as (e: unknown, c: unknown) => Promise<{
+			message?: { customType?: string; details?: { fingerprint?: string } };
+		} | undefined>;
+		try {
+			const res2b = await beforeStart2b({ type: "before_agent_start", reason: "prompt", prompt: "continue after /clear", systemPrompt: ["S"] }, ctx2b);
+			expect(res2b?.message?.customType).toBe("feat-flow-recovery");
+			branchEntries.push({ type: "custom_message", customType: "feat-flow-recovery", details: res2b?.message?.details });
+		} finally {
+			await fake2b.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx2b);
+		}
+
+	// 3. After compaction entry appears in branch -> recovery brief IS re-injected!
+	branchEntries.push({ type: "compaction", summary: "compacted" });
+	const fake3 = createFakePi();
+	const ctx3 = makeSessionCtx("sess-restart-1");
+	const beforeStart3 = fake3.handlers.get("before_agent_start") as (e: unknown, c: unknown) => Promise<{
+		message?: { customType?: string; details?: { fingerprint?: string } };
+	} | undefined>;
+	try {
+		const res3 = await beforeStart3({ type: "before_agent_start", reason: "prompt", prompt: "after compact", systemPrompt: ["S"] }, ctx3);
+		expect(res3?.message?.customType).toBe("feat-flow-recovery");
+		branchEntries.push({ type: "custom_message", customType: "feat-flow-recovery", details: res3?.message?.details });
+
+		// 4. Operative state changes (checkpoint saved) + restart -> new fingerprint DOES re-inject!
+		await fake3.toolDef.execute("ck-1", {
+			checkpoint: { reason: "between-slices", activeSliceId: "s1", currentState: "changed state for dedup test" },
+		});
+	} finally {
+		await fake3.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx3);
+	}
+
+	const fake4 = createFakePi();
+	const ctx4 = makeSessionCtx("sess-restart-1");
+	const beforeStart4 = fake4.handlers.get("before_agent_start") as (e: unknown, c: unknown) => Promise<{
+		message?: { customType?: string; details?: { fingerprint?: string } };
+	} | undefined>;
+	try {
+		const res4 = await beforeStart4({ type: "before_agent_start", reason: "prompt", prompt: "after handoff change", systemPrompt: ["S"] }, ctx4);
+		expect(res4?.message?.customType).toBe("feat-flow-recovery");
+
+		// 5. ACP /feat-flow-clear in alignment uses strict canonical wording, while ungated implementation uses progressive L1/L2 wording.
+		const clearCmd = fake4.commands.get("feat-flow-clear")!.handler;
+		let acpSess = "sess-restart-1";
+		const makeAcpCtx = () => makeCtx({
+			cwd: repo.worktree,
+			hasUI: true,
+			ui: { ...makeCtx().ui, supportsEditor: false, confirm: async () => true },
+			sessionManager: { getSessionId: () => acpSess, getBranch: () => [] },
+			newSession: async () => {
+				acpSess = `${acpSess}-next`;
+				await fake4.handlers.get("session_switch")!({ type: "session_switch", reason: "new" }, makeAcpCtx());
+				return { cancelled: false };
+			},
+		});
+		await clearCmd("", makeAcpCtx());
+		const sentAlign = fake4.sentUserMessages.at(-1)?.content ?? "";
+		expect(sentAlign).toContain("请按 feat-flow-recovery 中的当前任务与持久断点与完整材料核对后");
+		expect(sentAlign).not.toContain("禁止开场全量预读");
+
+		await fake4.toolDef.execute("plan-1", {
+			boundaries: {
+				decided: [
+					{ category: "goals", answer: "g" },
+					{ category: "non-goals", answer: "ng" },
+					{ category: "business-boundary", answer: "bb" },
+					{ category: "error-path", answer: "ep" },
+					{ category: "acceptance", answer: "acc" },
+				],
+				open: [],
+			},
+			plan: {
+				invariant: "single writer",
+				activities: [],
+				slices: [{ id: "s1", behavior: "step 1", test: "echo ok", dependsOn: [] }],
+			},
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			alignmentDoc: {
+				tldr: "t", problem: "p", goals: ["g"], nonGoals: ["ng"],
+				placement: { summary: "s" }, mechanism: { overview: "m" },
+				changeSurface: [{ path: "a.ts", action: "add", summary: "a" }], verification: "v",
+			},
+		});
+		await fake4.commands.get("feat-flow-approve")!.handler("", makeAcpCtx());
+		await clearCmd("", makeAcpCtx());
+		const sentImpl = fake4.sentUserMessages.at(-1)?.content ?? "";
+		expect(sentImpl).toContain("请按 feat-flow-recovery 中的当前任务与持久断点渐进式接续");
+		expect(sentImpl).toContain("禁止开场全量预读");
+	} finally {
+		await fake4.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx4);
 	}
 });

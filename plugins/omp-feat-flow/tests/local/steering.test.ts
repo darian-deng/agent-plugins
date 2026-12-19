@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
 import type { RunView } from "../../src/run";
-import { buildParentContextBrief, buildPostDeliveryWakePrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget } from "../../src/steering";
+import { buildParentContextBrief, buildPostDeliveryWakePrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget, computeRecoveryFingerprint } from "../../src/steering";
 import { displayWidth } from "../../src/tech-design";
 import { sha256Hex } from "../../src/config";
 
@@ -804,4 +804,101 @@ test("implementation stage prompt includes anti-premature-stop rule while slices
 	});
 	const allDonePrompt = buildStagePrompt(allDoneView, undefined, null);
 	expect(allDonePrompt).not.toContain("Anti-premature-stop rule:");
+});
+
+test("progressive implementation recovery folds >=3 done slices (preserving remaining + read-only state pointer), shows omission counts, keeps boundaries/requirement intact, and stays strict outside ungated implementation", () => {
+	const root = mkdtempSync(join(tmpdir(), "steering-progressive-"));
+	try {
+		const canonical = join(root, "canonical.json");
+		const contracts = Array.from({ length: 12 }, (_, i) => `C-${i + 1}: invariant ${i + 1}`);
+		const failureModes = Array.from({ length: 10 }, (_, i) => `F-${i + 1}: failure ${i + 1}`);
+		const changeSurface = Array.from({ length: 14 }, (_, i) => ({ path: `src/f${i + 1}.ts`, action: "modify", summary: `change ${i + 1}` }));
+		const body = JSON.stringify({
+			scope: "safe scope", configDigest: "d".repeat(64), inputRevision: 1,
+			content: JSON.stringify({
+				alignmentDoc: {
+					tldr: "Progressive nav", problem: "p", goals: ["g"], nonGoals: ["ng"],
+					placement: { summary: "place" },
+					mechanism: { overview: "mech", contracts, failureModes, persistenceOrMigration: "none" },
+					changeSurface, verification: "verify",
+				},
+			}),
+		}) + "\n";
+		writeFileSync(canonical, body);
+		const approved = { digest: sha256Hex(body), contentPath: canonical, scope: "safe scope", configDigest: "d".repeat(64), inputRevision: 1, revision: 1 };
+		const longBoundaryTail = "CRITICAL_TAIL_RULE_NEVER_CLIP";
+		const longReqTail = "REQ_TAIL_CONSTRAINT_NEVER_CLIP";
+		const view = baseView({
+			phase: "implementation",
+			pendingGate: null,
+			initialTask: `${"x".repeat(450)} ${longReqTail}`,
+			grilling: {
+				decided: [
+					{ category: "goals", answer: `${"g".repeat(500)} ${longBoundaryTail}` },
+				],
+				open: [],
+			},
+			approvedScope: approved,
+			candidate: approved,
+			plan: {
+				invariant: "single writer",
+				activities: [],
+				slices: [
+					{ id: "S01", behavior: `${"a".repeat(120)} tail-done`, test: "bun test s1", dependsOn: [], status: "done", commitSha: "1111111222222" },
+					{ id: "S02", behavior: "step 2 done", test: "bun test s2", dependsOn: ["S01"], status: "done", commitSha: "2222222333333", remaining: "followup note preserved" },
+					{ id: "S03", behavior: "step 3 done", test: "bun test s3", dependsOn: ["S02"], status: "done", commitSha: "3333333444444" },
+					{ id: "S04", behavior: "active step 4 full text", test: "bun test s4", dependsOn: ["S03"], status: "partial", remaining: "wire UI" },
+				],
+			},
+		});
+		const snap = { head: "a".repeat(40), logOneline: [], dirtyFiles: [] };
+		const brief = buildRecoveryBrief(view, snap, "/packs/m");
+
+		// Progressive L1/L2 instructions active for ungated approved implementation
+		expect(brief).toContain("Progressive loading (approved implementation)");
+		expect(brief).not.toContain("MUST read the complete canonical material");
+		// Boundaries and Requirement are NEVER clipped
+		expect(brief).toContain(longBoundaryTail);
+		expect(brief).toContain(longReqTail);
+		// Omission counts emitted for capped lists
+		expect(brief).toContain("(+2 more contract(s) in canonical JSON — read on demand)");
+		expect(brief).toContain("(+2 more failure mode(s) in canonical JSON — read on demand)");
+		expect(brief).toContain("(+2 more in canonical JSON — read on demand)");
+		// Done slices folded (>=3), preserving remaining on S02 and providing read-only state.json pointer; active S04 stays full
+		expect(brief).toContain("[x] S01 (1111111)");
+		expect(brief).not.toContain("bun test s1");
+		expect(brief).toContain("[x] S02 (2222222) (remaining: followup note preserved)");
+		expect(brief).toContain("READ-ONLY — never edit state.json; run `jq '.plan.slices'");
+		expect(brief).toContain("[~] S04 (remaining: wire UI) — active step 4 full text | test: bun test s4");
+		expect(brief).toContain("Private MethodPack (tdd, read on demand): /packs/m/tdd/SKILL.md");
+
+		// Strict instructions retained when gated, in syncConflict, in lastRecoveryNotice, or in parent context brief
+		const gatedBrief = buildRecoveryBrief({
+			...view,
+			pendingGate: { kind: "amendment-approval", candidateDigest: approved.digest, afterSliceId: null, summary: null },
+		}, snap, null);
+		expect(gatedBrief).toContain("MUST read the complete canonical material");
+		const parentBrief = buildParentContextBrief(view);
+		expect(parentBrief).toContain("MUST read the complete canonical material");
+
+		// Implementation stage prompt marks MethodPack on demand + anti-redundant external workflow skills; wrap-up includes checkpoint hygiene
+		const implPrompt = buildStagePrompt(view, undefined, "/packs/m");
+		expect(implPrompt).toContain("MethodPack on demand:");
+		expect(implPrompt).toContain("using-superpowers");
+		const wrapPrompt = buildStagePrompt({
+			...view,
+			contextWrapUp: { mode: "finalizing_slice", atPct: 58, thresholdPct: 55, latchedAtRevision: 4, checkpointed: false },
+		}, { tokens: 58000, contextWindow: 100000, percent: 58 }, "/packs/m");
+		expect(wrapPrompt).toContain("link at most one latest active handoff note");
+
+		// Semantic recovery fingerprint ignores volatile revision/ownerEpoch, but flips on observer/handoff/readiness changes
+		const fpBase = computeRecoveryFingerprint(view, false);
+		const fpVolatile = computeRecoveryFingerprint({ ...view, revision: view.revision + 9, ownerEpoch: view.ownerEpoch + 5 }, false);
+		expect(fpVolatile).toBe(fpBase);
+		expect(computeRecoveryFingerprint(view, true)).not.toBe(fpBase);
+		expect(computeRecoveryFingerprint({ ...view, readiness: "blocked", waitingReason: "owner-recovery" }, false)).not.toBe(fpBase);
+		expect(computeRecoveryFingerprint({ ...view, handoff: { ...view.handoff!, currentState: "updated state" } }, false)).not.toBe(fpBase);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });

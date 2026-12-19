@@ -123,8 +123,43 @@ async function readInstalledReleaseForCwd(cwd: string): Promise<{ buildId: strin
 }
 
 export const INPUT_ESCAPE_RE = /^\/(?:clear|new|exit|quit|compact|btw|status|model|help|feat-flow-(?:status|sync|update|start|approve|finish|clear))(?:\s|$)/i;
-/** Shared by every `/feat-flow-clear` recovery prompt; `before_agent_start` keys off it to treat that turn as implementation work. */
-const CLEAR_RESUME_MARKER = "请先读 feat-flow-recovery 中的完整材料与持久断点";
+/** Phase-neutral marker shared by TUI & ACP clear-resume prompts; `before_agent_start` keys off it to treat implementation resume turns as implementation work. */
+const CLEAR_RESUME_MARKER = "请按 feat-flow-recovery 中的当前任务与持久断点";
+
+function buildClearResumePrompt(view: { phase: string; pendingGate: unknown; syncConflict: unknown; lastRecoveryNotice: unknown }, clearedByCommand: boolean): string {
+	const prefix = clearedByCommand ? "上下文已通过 /feat-flow-clear 清空。" : "上下文已清空。";
+	const progressiveImpl = view.phase === "implementation" && !view.pendingGate && !view.syncConflict && !view.lastRecoveryNotice;
+	const guidance = progressiveImpl
+		? `${CLEAR_RESUME_MARKER}渐进式接续（先读最新交接断点与当前切片目标代码；canonical 全量材料、初始导读长文档与历史已完结切片审查记录仅在需核对契约或修订方案时按需局部查阅，禁止开场全量预读），直接继续未完成任务。`
+		: `${CLEAR_RESUME_MARKER}与完整材料核对后，再继续未完成任务。`;
+	return `${prefix}${guidance}这是系统接续，不是开发者批准；待批方案只能核对或修订，不得进入实施或自动批准。`;
+}
+
+function hasMatchingUncompactedRecovery(ctx: ExtensionContext, fingerprint: string): boolean {
+	const mgr = ctx.sessionManager as { getBranch?: () => unknown[] } | undefined;
+	if (typeof mgr?.getBranch !== "function") return false;
+	let branch: unknown[];
+	try {
+		branch = mgr.getBranch();
+	} catch {
+		return false;
+	}
+	if (!Array.isArray(branch)) return false;
+	for (let i = branch.length - 1; i >= 0; i -= 1) {
+		const entry = branch[i] as {
+			type?: unknown;
+			customType?: unknown;
+			details?: { fingerprint?: unknown } | null;
+		} | null;
+		if (!entry || typeof entry !== "object") continue;
+		// `reset_boundary` is appended by the host on `/clear` in the same session; like `compaction`, nothing before it is in context.
+		if (entry.type === "compaction" || entry.type === "reset_boundary") return false;
+		if (entry.type === "custom_message" && entry.customType === "feat-flow-recovery") {
+			return entry.details?.fingerprint === fingerprint;
+		}
+	}
+	return false;
+}
 const MCP_SENSITIVE_KEY_RE = /token|secret|password|passwd|api[_-]?key|auth|cookie|credential|private[_-]?key/i;
 const MCP_BEARER_VALUE_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const MCP_QUERY_SECRET_RE = /([?&](?:access_token|refresh_token|id_token|token|api[_-]?key|secret|password)=)[^&\s#]+/gi;
@@ -566,7 +601,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 		awaitingManualContinue = !autoResuming;
 		if (autoResuming) {
 			scheduleWakeTurn(ctx, ctrl, `clear:${sessionId}:${view.revision}`, "feat-flow-clear-resume",
-				`上下文已清空。${CLEAR_RESUME_MARKER}，再继续未完成任务。这是系统接续，不是开发者批准；待批方案只能核对或修订，不得进入实施或自动批准。`);
+				buildClearResumePrompt(view, false));
 		} else {
 			pi.sendMessage({
 				customType: "feat-flow-clear-ready", display: true,
@@ -718,16 +753,21 @@ export default function featFlow(pi: ExtensionAPI): void {
 		}
 
 		const promptBlock = ctrl.stagePrompt();
-		const brief = await ctrl.recoveryBrief(true);
+		const briefPayload = await ctrl.recoveryBriefPayload(true);
 		refreshUI(ctx);
 		const nextSystem = promptBlock ? [...event.systemPrompt, promptBlock] : event.systemPrompt;
-		if (brief) {
+		if (briefPayload && !hasMatchingUncompactedRecovery(ctx, briefPayload.fingerprint)) {
 			return {
 				systemPrompt: nextSystem,
 				message: {
 					customType: "feat-flow-recovery",
-					content: [{ type: "text", text: brief }],
+					content: [{ type: "text", text: briefPayload.text }],
 					display: false,
+					details: {
+						runId: briefPayload.runId,
+						phase: briefPayload.phase,
+						fingerprint: briefPayload.fingerprint,
+					},
 				},
 			};
 		}
@@ -1468,8 +1508,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 			const expectedCommandEpoch = ++commandEpoch;
 			commandSessionId = sessionId;
 			let pendingAcpTurnText: string | null = null;
-			let shouldScheduleTuiResume: { ctrl: FlowController; revision: number } | null = null;
-			const clearResumePrompt = `上下文已通过 /feat-flow-clear 清空。${CLEAR_RESUME_MARKER}，再继续未完成任务。这是系统接续，不是开发者批准；待批方案只能核对或修订，不得进入实施或自动批准。`;
+			let shouldScheduleTuiResume: { ctrl: FlowController; revision: number; prompt: string } | null = null;
 			try {
 				await start(ctx);
 				const activeCtrl = controller();
@@ -1544,11 +1583,11 @@ export default function featFlow(pi: ExtensionAPI): void {
 				} else if (canUseAcpUserTurn(ctx)) {
 					autoResuming = true;
 					awaitingManualContinue = false;
-					pendingAcpTurnText = clearResumePrompt;
+					pendingAcpTurnText = buildClearResumePrompt(resumedView, true);
 				} else {
 					autoResuming = true;
 					awaitingManualContinue = false;
-					shouldScheduleTuiResume = { ctrl: activeCtrl, revision: resumedView.revision };
+					shouldScheduleTuiResume = { ctrl: activeCtrl, revision: resumedView.revision, prompt: buildClearResumePrompt(resumedView, true) };
 				}
 				refreshUI(ctx);
 			} catch (error) {
@@ -1575,7 +1614,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 							shouldScheduleTuiResume.ctrl,
 							`clear:${sessionId}:${shouldScheduleTuiResume.revision}`,
 							"feat-flow-clear-resume",
-							clearResumePrompt,
+							shouldScheduleTuiResume.prompt,
 						);
 					}
 					if (pendingAcpTurnText && !disposed) {

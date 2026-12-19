@@ -153,6 +153,13 @@ export interface NativeHost {
 	openExternal?: (path: string) => Promise<boolean>;
 }
 
+export interface RecoveryBriefPayload {
+	text: string;
+	runId: string;
+	phase: string;
+	fingerprint: string;
+}
+
 export interface FlowController {
 	command(name: FlowCommand, args: string): Promise<void>;
 	lifecycle(event: NativeLifecycleEvent): Promise<void>;
@@ -167,6 +174,7 @@ export interface FlowController {
 	decideGate(options?: { tokenId?: string; silentAuto?: boolean }): Promise<boolean>;
 	stagePrompt(): string | null;
 	recoveryBrief(consumeTurnFlag?: boolean): Promise<string | null>;
+	recoveryBriefPayload(consumeTurnFlag?: boolean): Promise<RecoveryBriefPayload | null>;
 	stageWidget(status?: StageWidgetStatus): StageWidgetView | null;
 	inspectDeliveredPrState?: () => Promise<{ number: number | null; url: string | null; state: "OPEN" | "MERGED" | "CLOSED" | "NOT_FOUND" | "UNKNOWN" }>;
 	userConfig(): UserConfigV1 | null;

@@ -17091,7 +17091,7 @@ function buildStageWidget(view, _usage, status) {
   }
   return { lines: [line1, line2] };
 }
-function readAlignmentSummaryForBrief(view) {
+function readAlignmentSummaryForBrief(view, options) {
   const materials = [
     ...view.approvedScope ? [{ material: view.approvedScope, approved: true }] : [],
     ...view.candidate && view.candidate.digest !== view.approvedScope?.digest ? [{ material: view.candidate, approved: false }] : []
@@ -17100,29 +17100,41 @@ function readAlignmentSummaryForBrief(view) {
     `${approved ? "Approved" : "Candidate (NOT approved)"} canonical full content: ${material.contentPath} (digest ${material.digest})`
   ]);
   if (!materials.length) return [];
-  const instructions = [
+  const selected = materials.find((item) => !item.approved) ?? materials[0];
+  const useProgressive = options?.progressive === true && selected.approved && view.phase === "implementation" && !view.pendingGate && !view.syncConflict && !view.lastRecoveryNotice;
+  const strictInstructions = [
     "",
     ...navigation,
     "Before operating or revising, MUST read the complete canonical material and all listed original sources. This bounded navigation summary is non-authoritative and cannot replace the full specification. Context recovery grants NO business approval."
   ];
-  const selected = materials.find((item) => !item.approved) ?? materials[0];
+  const progressiveInstructions = [
+    "",
+    ...navigation,
+    "Progressive loading (approved implementation): start directly from this brief (whose digest-verified Approved Architecture Navigation below is authoritative for navigation), the active slice, and Handoff (L1). Do NOT bulk-preload the entire canonical JSON, initial onboarding docs listed in Requirement, or historical done-slice reviews upfront; read targeted canonical keys/ranges (via `read` with jq/line selectors) or specific original docs on demand (L2) ONLY when touching a contract, verifying a specific invariant, or revising boundaries/plan (if an approved contract explicitly requires full-file verification for a scoped target, follow it for that target). Context recovery grants NO new business approval."
+  ];
+  const instructions = useProgressive ? progressiveInstructions : strictInstructions;
   try {
     const raw = readFileSync7(selected.material.contentPath, "utf8");
     const sealed = JSON.parse(raw);
     if (sha256Hex(raw) !== selected.material.digest || sealed.scope !== selected.material.scope || sealed.configDigest !== selected.material.configDigest || sealed.inputRevision !== selected.material.inputRevision) {
-      return [...instructions, "Canonical material verification failed; do not rely on a sidecar or this summary."];
+      return [...strictInstructions, "Canonical material verification failed; do not rely on a sidecar or this summary."];
     }
     const doc = parseSealedAlignmentDoc(raw);
-    if (!doc) return instructions;
+    if (!doc) return strictInstructions;
+    const omittedContracts = Math.max(0, doc.mechanism.contracts.length - 10);
+    const omittedFailures = Math.max(0, doc.mechanism.failureModes.length - 8);
+    const omittedSurface = Math.max(0, doc.changeSurface.length - 12);
     const lines2 = [
       ...instructions,
       `${selected.approved ? "Approved" : "Candidate (NOT approved)"} Architecture Navigation (non-authoritative):`,
       `- TL;DR: ${doc.tldr.slice(0, 240)}`,
       `- Mechanism: ${doc.mechanism.overview.slice(0, 320)}`,
       ...doc.mechanism.contracts.slice(0, 10).map((c) => `- Contract: ${c.slice(0, 200)}`),
+      ...omittedContracts > 0 ? [`- (+${omittedContracts} more contract(s) in canonical JSON \u2014 read on demand)`] : [],
       ...doc.mechanism.failureModes.slice(0, 8).map((f) => `- Failure mode: ${f.slice(0, 200)}`),
+      ...omittedFailures > 0 ? [`- (+${omittedFailures} more failure mode(s) in canonical JSON \u2014 read on demand)`] : [],
       `- Persistence/Migration: ${doc.mechanism.persistenceOrMigration.slice(0, 200)}`,
-      `- Change Surface: ${doc.changeSurface.slice(0, 12).map((r) => `[${r.action}] ${r.path}`).join(", ")}`
+      `- Change Surface: ${doc.changeSurface.slice(0, 12).map((r) => `[${r.action}] ${r.path}`).join(", ")}` + (omittedSurface > 0 ? ` (+${omittedSurface} more in canonical JSON \u2014 read on demand)` : "")
     ];
     if (doc.productDesign) {
       lines2.push(
@@ -17136,7 +17148,7 @@ function readAlignmentSummaryForBrief(view) {
     }
     return lines2;
   } catch {
-    return [...instructions, "Canonical full content is unavailable or invalid; obtain it before proceeding."];
+    return [...strictInstructions, "Canonical full content is unavailable or invalid; obtain it before proceeding."];
   }
 }
 function requirementGoal(view) {
@@ -17151,11 +17163,25 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
   }
   const decided = view.grilling?.decided.map((d) => `- ${d.category}: ${d.answer}`).join("\n") || "- (none)";
   const open3 = view.grilling?.open ?? [];
-  const slices = view.plan?.slices.map((s) => {
+  const allSlices = view.plan?.slices ?? [];
+  const doneCount = allSlices.filter((s) => s.status === "done").length;
+  const foldDoneSlices = doneCount >= 3;
+  const sliceLines = allSlices.map((s) => {
     const mark = s.status === "done" ? "[x]" : s.status === "in_progress" ? "[>]" : s.status === "partial" ? "[~]" : "[ ]";
-    const extra = s.commitSha ? ` (${s.commitSha.slice(0, 7)})` : s.remaining ? ` (remaining: ${s.remaining})` : "";
-    return `${mark} ${s.id}${extra} \u2014 ${s.behavior} | test: ${s.test}`;
-  }).join("\n") || "(no plan yet)";
+    const shaPart = s.commitSha ? ` (${s.commitSha.slice(0, 7)})` : "";
+    const remPart = s.remaining ? ` (remaining: ${s.remaining})` : "";
+    if (foldDoneSlices && s.status === "done") {
+      const compactBehavior = s.behavior.replace(/\s+/g, " ").trim();
+      const clipped = compactBehavior.length > 100 ? `${compactBehavior.slice(0, 99)}\u2026` : compactBehavior;
+      return `${mark} ${s.id}${shaPart}${remPart} \u2014 ${clipped}`;
+    }
+    return `${mark} ${s.id}${shaPart}${remPart} \u2014 ${s.behavior} | test: ${s.test}`;
+  });
+  if (foldDoneSlices) {
+    const statePath = join11(view.commonDir, "omp-feat-flow", "runs", view.runId, "state.json");
+    sliceLines.push(`(Done slices (${doneCount}) folded for lean recovery; READ-ONLY \u2014 never edit state.json; run \`jq '.plan.slices' ${statePath}\` only if needed for verbatim \`amendPlan\` inputs.)`);
+  }
+  const slices = sliceLines.join("\n") || "(no plan yet)";
   const roleLine = options?.isObserver ? view.phase === "delivered" && view.readiness === "ready" ? "Session Role: Post-Delivery Collaborator (feat-flow finished; worktree unlocked for bug fixes; /feat-flow-sync & /feat-flow-finish available)" : `Session Role: Read-Only Observer (another active session owns this run; writes & mutating bash are locked until finished)` : null;
   const lines2 = [
     `=== feat-flow Recovery Brief (${view.runId} r${view.revision}) ===`,
@@ -17171,7 +17197,7 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
     decided
   ];
   if (open3.length > 0) lines2.push(`Open Boundaries: ${open3.join(", ")}`);
-  lines2.push(...readAlignmentSummaryForBrief(view));
+  lines2.push(...readAlignmentSummaryForBrief(view, { progressive: true }));
   const artifactLines = [];
   if (view.prototype || liveProto) {
     const status = view.prototype?.status ?? liveProto?.lifecycleState ?? "unknown";
@@ -17221,9 +17247,56 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
   }
   if (packDir) {
     const activeMethod = view.phase === "alignment" ? "grilling" : view.phase === "implementation" ? "tdd" : "code-review";
-    lines2.push("", `Private MethodPack (${activeMethod}): ${join11(packDir, activeMethod, "SKILL.md")}`);
+    lines2.push("", `Private MethodPack (${activeMethod}, read on demand): ${join11(packDir, activeMethod, "SKILL.md")}`);
   }
   return lines2.join("\n");
+}
+function computeRecoveryFingerprint(view, isObserver) {
+  let liveProto = null;
+  try {
+    liveProto = inspectPrototype({ commonDir: view.commonDir, runId: view.runId });
+  } catch {
+    liveProto = null;
+  }
+  const payload = {
+    runId: view.runId,
+    isObserver,
+    phase: view.phase,
+    readiness: view.readiness,
+    waitingReason: view.waitingReason,
+    issue: view.issue,
+    branch: view.branch,
+    prBase: view.git.prBase,
+    githubIdentity: view.githubIdentity,
+    initialTask: view.initialTask,
+    currentTask: view.currentTask,
+    approvedScope: view.approvedScope,
+    candidate: view.candidate,
+    pendingGate: view.pendingGate,
+    midCheckpointAfterSliceId: view.midCheckpointAfterSliceId,
+    grilling: view.grilling,
+    plan: view.plan,
+    handoff: view.handoff,
+    profile: view.profile,
+    prototype: view.prototype,
+    liveProto: liveProto ? {
+      lifecycleState: liveProto.lifecycleState,
+      hasLiveProcess: liveProto.hasLiveProcess,
+      prototypeWorktree: liveProto.prototypeWorktree,
+      previewUrl: liveProto.previewUrl,
+      selectedId: liveProto.selectedId,
+      snapshotDigest: liveProto.snapshotDigest,
+      selectionDigest: liveProto.selectionDigest,
+      summary: liveProto.selectedRef?.summary ?? null
+    } : null,
+    syncConflict: view.syncConflict,
+    lastRecoveryNotice: view.lastRecoveryNotice,
+    deliveryReceipt: view.deliveryReceipt,
+    pendingPush: view.pendingPush,
+    techDesignHtmlPath: view.techDesignHtmlPath,
+    alignmentDocPath: view.alignmentDocPath
+  };
+  return sha256Hex(JSON.stringify(payload));
 }
 function buildParentContextBrief(view) {
   const decided = view.grilling?.decided.map((d) => `- ${d.category}: ${d.answer}`).join("\n") || "- (none)";
@@ -17432,14 +17505,14 @@ function buildStagePrompt(view, usage, packDir, options) {
       return [
         `[feat-flow \xB7 HARD CONTEXT CUTOFF \xB7 ctx ${pct}]`,
         "Context >= 75%: repo writes, bash, and readyForDelivery are hard-stopped to prevent context rot.",
-        `Do NOT attempt tests or git commits; immediately call ${STEERING_INTENT_HINTS.checkpoint} capturing the exact current state (even if dirty),`,
+        `Do NOT attempt tests or git commits; immediately call ${STEERING_INTENT_HINTS.checkpoint} capturing the exact current state (even if dirty; link at most one latest active handoff note and do not chain historical done-slice review docs),`,
         `then end your reply with: ${userNotice}`
       ].join("\n");
     }
     return [
       `[feat-flow \xB7 ${view.contextWrapUp.mode === "finalizing_slice" ? "FINALIZING_SLICE" : "WRAP_UP"} \xB7 ctx ${pct}]`,
       `Context soft-wrap threshold (>=${threshold}%) reached. Do not start new unrelated slices; complete any wrap-up, tests, or git commit needed for the active step (writes remain open below 75% until checkpoint is saved),`,
-      `then MUST call ${STEERING_INTENT_HINTS.checkpoint} with your exact current state and discoveries.`,
+      `then MUST call ${STEERING_INTENT_HINTS.checkpoint} with your exact current state and discoveries (link at most one latest active handoff note \u2014 do not chain historical done-slice review docs into the next checkpoint).`,
       `End your reply with: ${userNotice}`
     ].join("\n");
   }
@@ -17562,7 +17635,7 @@ UNTRUSTED_RECOVERY_DATA>>>`,
     const preDeliverySteps = `All slices are done. First run a Simplify pass over your \`git diff\` (Reuse: replace reimplemented helpers with existing repo utilities; Quality: delete single-use pass-through abstractions, dead code, and speculative options; Efficiency: drop redundant work/allocations), re-run final tests on current HEAD and ensure a clean git tree, then call ${STEERING_INTENT_HINTS.readyForDelivery} \u2014 it runs independent CR (+ sec/perf if enabled) first; once CR passes, use \`ask\` to check whether the developer's self-test passed (or can be skipped) before opening the delivery gate.`;
     return [
       `[feat-flow \xB7 Implement Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
-      `Autonomous serial TDD loop (read ${methodFile("tdd")}, ${methodFile("tdd", "tests.md")}${hasSimplifyMethod ? `, and ${methodFile("simplify")}` : ""}). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
+      `Autonomous serial TDD loop (MethodPack on demand: ${methodFile("tdd")}, ${methodFile("tdd", "tests.md")}${hasSimplifyMethod ? `, ${methodFile("simplify")}` : ""} \u2014 read only when needed; while bound in feat-flow, do NOT reload redundant external workflow/planning/TDD skills such as \`using-superpowers\`, \`executing-plans\`, \`test-driven-development\`, or \`writing-plans\`). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
       nextSlice ? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}` : preDeliverySteps,
       `After each slice passes tests, run a quick simplify check (reuse existing helpers, remove duplication/wrappers/dead code, keep tests green), commit cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate}, and immediately advance to the next slice without stopping to ask.`,
       ...nextSlice ? [
@@ -23520,14 +23593,21 @@ ${warnings.join("\n")}`;
         autoResumeSupported: host.autoResumeSupported?.() === true
       });
     },
-    async recoveryBrief(consumeTurnFlag = false) {
+    async recoveryBriefPayload(consumeTurnFlag = false) {
       if (!rt.isMainAgent()) return null;
       const kernel = activeKernel(rt);
       if (!kernel) {
         if (!rt.parentContext) return null;
         if (consumeTurnFlag && !rt.needsRecoveryBrief) return null;
         if (consumeTurnFlag) rt.needsRecoveryBrief = false;
-        return buildParentContextBrief(rt.parentContext.kernel.inspect());
+        const parentView = rt.parentContext.kernel.inspect();
+        const text3 = buildParentContextBrief(parentView);
+        return {
+          text: text3,
+          runId: parentView.runId,
+          phase: `parent:${parentView.phase}`,
+          fingerprint: sha256Hex(`parent:${computeRecoveryFingerprint(parentView, true)}`)
+        };
       }
       if (consumeTurnFlag && !rt.needsRecoveryBrief) return null;
       const view = kernel.inspect();
@@ -23546,7 +23626,17 @@ ${warnings.join("\n")}`;
         dirtyFiles: dirtyRaw.split(/\r?\n/).filter(Boolean)
       };
       if (consumeTurnFlag) rt.needsRecoveryBrief = false;
-      return buildRecoveryBrief(view, snap, rt.cachedPack?.packDir ?? null, { isObserver: !rt.live });
+      const isObserver = !rt.live;
+      return {
+        text: buildRecoveryBrief(view, snap, rt.cachedPack?.packDir ?? null, { isObserver }),
+        runId: view.runId,
+        phase: view.phase,
+        fingerprint: computeRecoveryFingerprint(view, isObserver)
+      };
+    },
+    async recoveryBrief(consumeTurnFlag = false) {
+      const payload = await this.recoveryBriefPayload(consumeTurnFlag);
+      return payload?.text ?? null;
     },
     stageWidget(status) {
       if (!rt.isMainAgent()) return null;
@@ -23670,7 +23760,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "0504da25dc091b34ab2d492ea2c59075322bbb59fd35dff1d05b1ff4d9f691e3";
+var BUILD_ID = "42ca3e526d596239049626f0b56672f0b388953bded3057a961b01494f3df1f3";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -23753,7 +23843,33 @@ async function readInstalledReleaseForCwd(cwd) {
   }
 }
 var INPUT_ESCAPE_RE = /^\/(?:clear|new|exit|quit|compact|btw|status|model|help|feat-flow-(?:status|sync|update|start|approve|finish|clear))(?:\s|$)/i;
-var CLEAR_RESUME_MARKER = "\u8BF7\u5148\u8BFB feat-flow-recovery \u4E2D\u7684\u5B8C\u6574\u6750\u6599\u4E0E\u6301\u4E45\u65AD\u70B9";
+var CLEAR_RESUME_MARKER = "\u8BF7\u6309 feat-flow-recovery \u4E2D\u7684\u5F53\u524D\u4EFB\u52A1\u4E0E\u6301\u4E45\u65AD\u70B9";
+function buildClearResumePrompt(view, clearedByCommand) {
+  const prefix = clearedByCommand ? "\u4E0A\u4E0B\u6587\u5DF2\u901A\u8FC7 /feat-flow-clear \u6E05\u7A7A\u3002" : "\u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\u3002";
+  const progressiveImpl = view.phase === "implementation" && !view.pendingGate && !view.syncConflict && !view.lastRecoveryNotice;
+  const guidance = progressiveImpl ? `${CLEAR_RESUME_MARKER}\u6E10\u8FDB\u5F0F\u63A5\u7EED\uFF08\u5148\u8BFB\u6700\u65B0\u4EA4\u63A5\u65AD\u70B9\u4E0E\u5F53\u524D\u5207\u7247\u76EE\u6807\u4EE3\u7801\uFF1Bcanonical \u5168\u91CF\u6750\u6599\u3001\u521D\u59CB\u5BFC\u8BFB\u957F\u6587\u6863\u4E0E\u5386\u53F2\u5DF2\u5B8C\u7ED3\u5207\u7247\u5BA1\u67E5\u8BB0\u5F55\u4EC5\u5728\u9700\u6838\u5BF9\u5951\u7EA6\u6216\u4FEE\u8BA2\u65B9\u6848\u65F6\u6309\u9700\u5C40\u90E8\u67E5\u9605\uFF0C\u7981\u6B62\u5F00\u573A\u5168\u91CF\u9884\u8BFB\uFF09\uFF0C\u76F4\u63A5\u7EE7\u7EED\u672A\u5B8C\u6210\u4EFB\u52A1\u3002` : `${CLEAR_RESUME_MARKER}\u4E0E\u5B8C\u6574\u6750\u6599\u6838\u5BF9\u540E\uFF0C\u518D\u7EE7\u7EED\u672A\u5B8C\u6210\u4EFB\u52A1\u3002`;
+  return `${prefix}${guidance}\u8FD9\u662F\u7CFB\u7EDF\u63A5\u7EED\uFF0C\u4E0D\u662F\u5F00\u53D1\u8005\u6279\u51C6\uFF1B\u5F85\u6279\u65B9\u6848\u53EA\u80FD\u6838\u5BF9\u6216\u4FEE\u8BA2\uFF0C\u4E0D\u5F97\u8FDB\u5165\u5B9E\u65BD\u6216\u81EA\u52A8\u6279\u51C6\u3002`;
+}
+function hasMatchingUncompactedRecovery(ctx, fingerprint) {
+  const mgr = ctx.sessionManager;
+  if (typeof mgr?.getBranch !== "function") return false;
+  let branch;
+  try {
+    branch = mgr.getBranch();
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(branch)) return false;
+  for (let i = branch.length - 1; i >= 0; i -= 1) {
+    const entry = branch[i];
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.type === "compaction" || entry.type === "reset_boundary") return false;
+    if (entry.type === "custom_message" && entry.customType === "feat-flow-recovery") {
+      return entry.details?.fingerprint === fingerprint;
+    }
+  }
+  return false;
+}
 var MCP_SENSITIVE_KEY_RE = /token|secret|password|passwd|api[_-]?key|auth|cookie|credential|private[_-]?key/i;
 var MCP_BEARER_VALUE_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 var MCP_QUERY_SECRET_RE = /([?&](?:access_token|refresh_token|id_token|token|api[_-]?key|secret|password)=)[^&\s#]+/gi;
@@ -24141,7 +24257,7 @@ function featFlow(pi) {
         ctrl,
         `clear:${sessionId}:${view.revision}`,
         "feat-flow-clear-resume",
-        `\u4E0A\u4E0B\u6587\u5DF2\u6E05\u7A7A\u3002${CLEAR_RESUME_MARKER}\uFF0C\u518D\u7EE7\u7EED\u672A\u5B8C\u6210\u4EFB\u52A1\u3002\u8FD9\u662F\u7CFB\u7EDF\u63A5\u7EED\uFF0C\u4E0D\u662F\u5F00\u53D1\u8005\u6279\u51C6\uFF1B\u5F85\u6279\u65B9\u6848\u53EA\u80FD\u6838\u5BF9\u6216\u4FEE\u8BA2\uFF0C\u4E0D\u5F97\u8FDB\u5165\u5B9E\u65BD\u6216\u81EA\u52A8\u6279\u51C6\u3002`
+        buildClearResumePrompt(view, false)
       );
     } else {
       pi.sendMessage({
@@ -24285,16 +24401,21 @@ function featFlow(pi) {
       }
     }
     const promptBlock = ctrl.stagePrompt();
-    const brief = await ctrl.recoveryBrief(true);
+    const briefPayload = await ctrl.recoveryBriefPayload(true);
     refreshUI(ctx);
     const nextSystem = promptBlock ? [...event.systemPrompt, promptBlock] : event.systemPrompt;
-    if (brief) {
+    if (briefPayload && !hasMatchingUncompactedRecovery(ctx, briefPayload.fingerprint)) {
       return {
         systemPrompt: nextSystem,
         message: {
           customType: "feat-flow-recovery",
-          content: [{ type: "text", text: brief }],
-          display: false
+          content: [{ type: "text", text: briefPayload.text }],
+          display: false,
+          details: {
+            runId: briefPayload.runId,
+            phase: briefPayload.phase,
+            fingerprint: briefPayload.fingerprint
+          }
         }
       };
     }
@@ -24898,7 +25019,6 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
       commandSessionId = sessionId;
       let pendingAcpTurnText = null;
       let shouldScheduleTuiResume = null;
-      const clearResumePrompt = `\u4E0A\u4E0B\u6587\u5DF2\u901A\u8FC7 /feat-flow-clear \u6E05\u7A7A\u3002${CLEAR_RESUME_MARKER}\uFF0C\u518D\u7EE7\u7EED\u672A\u5B8C\u6210\u4EFB\u52A1\u3002\u8FD9\u662F\u7CFB\u7EDF\u63A5\u7EED\uFF0C\u4E0D\u662F\u5F00\u53D1\u8005\u6279\u51C6\uFF1B\u5F85\u6279\u65B9\u6848\u53EA\u80FD\u6838\u5BF9\u6216\u4FEE\u8BA2\uFF0C\u4E0D\u5F97\u8FDB\u5165\u5B9E\u65BD\u6216\u81EA\u52A8\u6279\u51C6\u3002`;
       try {
         await start(ctx);
         const activeCtrl = controller();
@@ -24968,11 +25088,11 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
         } else if (canUseAcpUserTurn(ctx)) {
           autoResuming = true;
           awaitingManualContinue = false;
-          pendingAcpTurnText = clearResumePrompt;
+          pendingAcpTurnText = buildClearResumePrompt(resumedView, true);
         } else {
           autoResuming = true;
           awaitingManualContinue = false;
-          shouldScheduleTuiResume = { ctrl: activeCtrl, revision: resumedView.revision };
+          shouldScheduleTuiResume = { ctrl: activeCtrl, revision: resumedView.revision, prompt: buildClearResumePrompt(resumedView, true) };
         }
         refreshUI(ctx);
       } catch (error) {
@@ -24999,7 +25119,7 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
               shouldScheduleTuiResume.ctrl,
               `clear:${sessionId}:${shouldScheduleTuiResume.revision}`,
               "feat-flow-clear-resume",
-              clearResumePrompt
+              shouldScheduleTuiResume.prompt
             );
           }
           if (pendingAcpTurnText && !disposed) {
