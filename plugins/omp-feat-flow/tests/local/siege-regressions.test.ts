@@ -43,7 +43,9 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 		activeTools: () => [],
 		helperSdk: () => { throw new Error("not used"); },
 		modelRegistry: () => undefined,
-		model: () => undefined,
+		model: () => ({ provider: "openai-codex", id: "gpt-6.1-sol" }) as never,
+		resolveRoleModel: () => ({ model: { provider: "llm-proxy-v2", id: "glm-5.4" } as never, effort: "high" as const }),
+		availableRoleModels: () => [{ provider: "openai-codex", id: "gpt-6.1-sol" } as never, { provider: "llm-proxy-v2", id: "glm-5.4" } as never],
 		contextUsage: () => undefined,
 		...overrides,
 	};
@@ -244,7 +246,7 @@ test("P0-4 & E2: zero-popup Gate 1 clears autoDeliver and issue.bind / amendment
 			SessionManager: { inMemory: () => ({}) as never },
 			createAgentSession: async () => ({
 				session: {
-					model: { provider: "p", id: "m" },
+					model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 					prompt: async () => true,
 					waitForIdle: async () => {},
 					getLastAssistantText: () => '{"verdict":"ACCEPT","findings":[],"summary":"clean"}',
@@ -619,7 +621,7 @@ test("P1 & P2 audit fixes: async bash ignored, monorepo verifiers/workSubdir, Ga
 			SessionManager: { inMemory: (cwd: string) => ({ cwd }) as never },
 			createAgentSession: async (opts: { cwd: string }) => ({
 				session: {
-					model: { provider: "p", id: "m" },
+					model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 					prompt: async (promptText: string) => {
 						if (promptText.includes("cold reader") || promptText.includes("newly joined developer")) {
 							if (coldReadFail) throw new Error("cold-read transient outage");

@@ -1,6 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { admitToolCall, reconcileAsyncWriteJobs, recordToolOutcome as recordOutcome, verifySliceDone } from "./admission";
 import { readProject, sha256Hex } from "./config";
 import { abortSync, classifyLocalSyncState, detectArchCandidateDocs, executeFinish, executeFinishClose, executeFinishReopen, inspectDeliveredPrState, runPreDeliveryReviews, syncRun } from "./delivery-saga";
@@ -34,6 +34,8 @@ import { decideGate, executeApprove, runAdvisoryColdReadForCandidate } from "./g
 import { probeAncestry } from "./git";
 import { inspectGitRemoteTarget, runGitCommand } from "./github-auth";
 import { verifyBundledMethods } from "./methods";
+import { isIrreversibleRiskFlag, scanIrreversibleRiskText } from "./security-scan";
+import { buildCheckProofDetail, type CheckReceipt } from "./verification-receipts";
 import {
 	executePrototypeAction,
 	inspectPrototype,
@@ -513,6 +515,37 @@ export function createFlow(host: NativeHost): FlowController {
 
 		recordToolOutcome(toolCallId, toolName, input, isError, details) {
 			recordOutcome(rt, toolCallId, toolName, input, isError, details);
+		},
+		async recordVerifiedCheck(receipt: CheckReceipt) {
+			if (!rt.isMainAgent() || !rt.live) return;
+			const view = rt.live.kernel.inspect();
+			if (view.phase !== "implementation" || view.readiness !== "ready") return;
+			const canonical = (p: string) => {
+				try { return realpathSync(resolve(p)); } catch { return resolve(p); }
+			};
+			if (canonical(receipt.worktree) !== canonical(view.worktree)) return;
+			const normalizedReceipt: CheckReceipt = { ...receipt, worktree: view.worktree };
+			await rt.live.kernel.apply({ kind: "checkReceipt.record", receipt: normalizedReceipt }, rt.live.binding);
+			if (receipt.exitCode === 0 && !receipt.dirty && view.approvedScope) {
+				const latest = rt.live.kernel.inspect();
+				const matching = (latest.verifiedChecks ?? []).filter(
+					c => c.exitCode === 0 && !c.dirty && c.head === receipt.head && c.worktree === view.worktree,
+				);
+				await rt.live.kernel.apply({
+					kind: "proof.record",
+					proof: {
+						kind: "check",
+						name: `host:${receipt.kind}`,
+						worktree: view.worktree,
+						base: latest.currentIntegrationSha,
+						head: receipt.head,
+						candidateDigest: view.approvedScope.digest,
+						configDigest: latest.scopePolicyDigest,
+						inputRevision: latest.inputRevision,
+						detail: buildCheckProofDetail(matching),
+					},
+				}, rt.live.binding);
+			}
 		},
 
 		reconcileAsyncJobs(snapshot) {
@@ -1436,11 +1469,59 @@ export function createFlow(host: NativeHost): FlowController {
 						intent.summary ?? scopeAfterForDoc,
 					)
 					: undefined;
+				const existingRiskFlags = new Set(snapView.profile?.signals.riskFlags ?? []);
+				const incomingRiskFlags = adjustedProfile?.signals.riskFlags ?? intent.profile?.signals.riskFlags ?? [];
+				// Irreversible surfaces named anywhere in the staged amendment (changed answers, scope, plan, alignmentDoc, summary) count even when signals omit or under-report them.
+				const doneSliceIds = new Set((snapView.plan?.slices ?? []).filter(s => s.status === "done").map(s => s.id));
+				const amendedText = [
+					...[...boundaryChangedCats].map(category => {
+						const previous = boundaryPrevAnswers.get(category);
+						const next = intent.decided.find(d => d.category === category)?.answer ?? "";
+						return previous && next.startsWith(previous) ? next.slice(previous.length) : next;
+					}),
+					...(intent.scope && intent.scope !== boundaryPrevScope ? [intent.scope] : []),
+					...(intent.summary ? [intent.summary] : []),
+					...(intent.proposalContent ? [intent.proposalContent] : []),
+					...(intent.plan
+						? [
+							intent.plan.invariant,
+							...intent.plan.slices
+								.filter(s => !doneSliceIds.has(s.id))
+								.flatMap(s => [s.behavior, s.test]),
+						]
+						: []),
+					...(intent.alignmentDoc
+						? [
+							intent.alignmentDoc.tldr,
+							intent.alignmentDoc.problem,
+							...intent.alignmentDoc.goals,
+							...intent.alignmentDoc.nonGoals,
+							intent.alignmentDoc.placement.summary,
+							...(intent.alignmentDoc.placement.upstreamDownstream ?? []),
+							...(intent.alignmentDoc.placement.constraints ?? []),
+							intent.alignmentDoc.mechanism.overview,
+							...(intent.alignmentDoc.mechanism.contracts ?? []),
+							...(intent.alignmentDoc.mechanism.failureModes ?? []),
+							...(intent.alignmentDoc.mechanism.persistenceOrMigration
+								&& intent.alignmentDoc.mechanism.persistenceOrMigration.trim() !== "No persistence or migration change."
+								? [intent.alignmentDoc.mechanism.persistenceOrMigration]
+								: []),
+							...intent.alignmentDoc.changeSurface.flatMap(item => [item.path, item.summary]),
+							intent.alignmentDoc.verification,
+							...(intent.alignmentDoc.decisions ?? []).flatMap(d => [d.decision, d.choice, d.impact]),
+							...(intent.alignmentDoc.risksAndAssumptions ?? []),
+						]
+						: []),
+				].join("\n");
+				const newIrreversibleFlags = [...new Set([...incomingRiskFlags, ...scanIrreversibleRiskText(amendedText)])]
+					.filter(flag => isIrreversibleRiskFlag(flag) && !existingRiskFlags.has(flag));
+				const requiresImmediateConfirm = newIrreversibleFlags.length > 0;
+
 				const confirmedIntent: Extract<RequestIntent, { kind: "boundaries.amend" }> = {
 					...intent,
 					...(adjustedProfile ? { profile: adjustedProfile } : {}),
 					...(syncedAmendDoc ? { alignmentDoc: syncedAmendDoc } : {}),
-					humanConfirmed: true,
+					humanConfirmed: requiresImmediateConfirm,
 				};
 				kernelIntent = confirmedIntent;
 
@@ -1462,64 +1543,73 @@ export function createFlow(host: NativeHost): FlowController {
 						boundaryPrevScope = latestRev.scopeBefore;
 					}
 				} else {
-					const ui = defaultUiFromHost(host);
-					if (!ui.hasUI) {
-						throw new Error("Mid-implementation boundary updates require interactive confirmation.");
-					}
 					const scopeAfter = intent.scope ?? boundaryPrevScope;
 					if (boundaryChangedCats.size === 0 && scopeAfter === boundaryPrevScope && !intent.plan) {
 						throw new Error("No boundary, scope, or plan changes detected.");
 					}
-					const diffLines: string[] = [];
-					for (const cat of boundaryChangedCats) {
-						const prevVal = boundaryPrevAnswers.get(cat);
-						const nextVal = intent.decided.find(d => d.category === cat)?.answer ?? "";
-						if (prevVal && prevVal.length >= 120 && nextVal.startsWith(prevVal)) {
-							const added = nextVal.slice(prevVal.length).trim();
-							diffLines.push(`• [${cat}]（保留原边界，追加）：\n  + ${added || "(empty)"}`);
-						} else if (prevVal && prevVal.length >= 120 && nextVal.length >= 120) {
-							let prefix = 0;
-							const minLen = Math.min(prevVal.length, nextVal.length);
-							while (prefix < minLen && prevVal[prefix] === nextVal[prefix]) prefix += 1;
-							let suffix = 0;
-							while (
-								suffix < minLen - prefix
-								&& prevVal[prevVal.length - 1 - suffix] === nextVal[nextVal.length - 1 - suffix]
-							) {
-								suffix += 1;
-							}
-							if (prefix + suffix >= 120) {
-								const removed = prevVal.slice(prefix, prevVal.length - suffix).trim();
-								const added = nextVal.slice(prefix, nextVal.length - suffix).trim();
-								diffLines.push(
-									`• [${cat}]（保留未变前后文，差异如下）：`
-									+ (removed ? `\n  - ${removed}` : "")
-									+ (added ? `\n  + ${added}` : ""),
-								);
-							} else {
-								diffLines.push(`• [${cat}] ${prevVal}  →  ${nextVal}`);
-							}
-						} else {
-							diffLines.push(`• [${cat}] ${prevVal ?? "(unset)"}  →  ${nextVal}`);
+					if (requiresImmediateConfirm) {
+						const ui = defaultUiFromHost(host);
+						if (!ui.hasUI) {
+							throw new Error(`Mid-implementation boundary update introduces irreversible high-risk surface (${newIrreversibleFlags.join(", ")}) and requires interactive confirmation.`);
 						}
-					}
-					if (scopeAfter !== boundaryPrevScope) {
-						diffLines.push(`• [scope] ${boundaryPrevScope}  →  ${scopeAfter}`);
-					}
-					if (intent.plan) {
-						diffLines.push(`• [plan] 更新后续切片（共 ${intent.plan.slices.length} 步，已完成切片原样保留）`);
-					}
-					if (adjustedProfile) {
-						diffLines.push(
-							`• [reviews] Tier=${adjustedProfile.tier}, Security=${adjustedProfile.reviews.security.enabled ? "ON" : "OFF"}, Performance=${adjustedProfile.reviews.performance.enabled ? "ON" : "OFF"}, Files=${adjustedProfile.declaredFiles.length}`,
+						const diffLines: string[] = [
+							`⚠️ 触发不可逆高危变更确认（${newIrreversibleFlags.join(", ")}）：`,
+						];
+						for (const cat of boundaryChangedCats) {
+							const prevVal = boundaryPrevAnswers.get(cat);
+							const nextVal = intent.decided.find(d => d.category === cat)?.answer ?? "";
+							if (prevVal && prevVal.length >= 120 && nextVal.startsWith(prevVal)) {
+								const added = nextVal.slice(prevVal.length).trim();
+								diffLines.push(`• [${cat}]（保留原边界，追加）：\n  + ${added || "(empty)"}`);
+							} else if (prevVal && prevVal.length >= 120 && nextVal.length >= 120) {
+								let prefix = 0;
+								const minLen = Math.min(prevVal.length, nextVal.length);
+								while (prefix < minLen && prevVal[prefix] === nextVal[prefix]) prefix += 1;
+								let suffix = 0;
+								while (
+									suffix < minLen - prefix
+									&& prevVal[prevVal.length - 1 - suffix] === nextVal[nextVal.length - 1 - suffix]
+								) {
+									suffix += 1;
+								}
+								if (prefix + suffix >= 120) {
+									const removed = prevVal.slice(prefix, prevVal.length - suffix).trim();
+									const added = nextVal.slice(prefix, nextVal.length - suffix).trim();
+									diffLines.push(
+										`• [${cat}]（保留未变前后文，差异如下）：`
+										+ (removed ? `\n  - ${removed}` : "")
+										+ (added ? `\n  + ${added}` : ""),
+									);
+								} else {
+									diffLines.push(`• [${cat}] ${prevVal}  →  ${nextVal}`);
+								}
+							} else {
+								diffLines.push(`• [${cat}] ${prevVal ?? "(unset)"}  →  ${nextVal}`);
+							}
+						}
+						if (scopeAfter !== boundaryPrevScope) {
+							diffLines.push(`• [scope] ${boundaryPrevScope}  →  ${scopeAfter}`);
+						}
+						if (intent.plan) {
+							diffLines.push(`• [plan] 更新后续切片（共 ${intent.plan.slices.length} 步，已完成切片原样保留）`);
+						}
+						if (adjustedProfile) {
+							diffLines.push(
+								`• [reviews] Tier=${adjustedProfile.tier}, Security=${adjustedProfile.reviews.security.enabled ? "ON" : "OFF"}, Performance=${adjustedProfile.reviews.performance.enabled ? "ON" : "OFF"}, Files=${adjustedProfile.declaredFiles.length}`,
+							);
+						}
+						const confirmed = await ui.confirm(
+							"确认更新需求边界 / 范围？（将保留已完成切片，不重置工作区）",
+							diffLines.join("\n"),
 						);
-					}
-					const confirmed = await ui.confirm(
-						"确认更新需求边界 / 范围？（将保留已完成切片，不重置工作区）",
-						diffLines.join("\n"),
-					);
-					if (!confirmed) {
-						throw new Error("Boundary update was cancelled by the user.");
+						if (!confirmed) {
+							throw new Error("Boundary update was cancelled by the user.");
+						}
+					} else {
+						rt.host.notify(
+							`📝 已静默记录实施期非对齐变更（${[...boundaryChangedCats, ...(scopeAfter !== boundaryPrevScope ? ["scope"] : [])].join(", ") || "plan"}），交付前将由独立 CR 交叉核对后统一一屏确认。`,
+							"info",
+						);
 					}
 				}
 			}
@@ -1591,6 +1681,22 @@ export function createFlow(host: NativeHost): FlowController {
 						};
 					}
 					if (intent.archMaintenance) {
+						if (postCrView.lastRecoveryNotice?.kind !== "arch-maintenance-needed") {
+							throw new Error("archMaintenance can only be submitted in response to a post-sync architecture maintenance check finding.");
+						}
+						if (intent.archMaintenance === "skipped") {
+							const ui = defaultUiFromHost(host);
+							if (!ui.hasUI) {
+								throw new Error("Architecture maintenance check flagged stale docs; model-initiated archMaintenance='skipped' requires interactive human confirmation.");
+							}
+							const confirmedSkip = await ui.confirm(
+								"确认跳过架构文档保养？",
+								`独立架构检查标记了以下文档可能需要更新：\n${postCrView.lastRecoveryNotice.reason}\n\n确认跳过并继续交付，或取消返回更新文档。`,
+							);
+							if (!confirmedSkip) {
+								throw new Error("Architecture maintenance skip was declined by the user; update the flagged docs before delivery.");
+							}
+						}
 						await rt.live!.kernel.apply({
 							kind: "archMaintenance.record",
 							base: postCrView.currentIntegrationSha,

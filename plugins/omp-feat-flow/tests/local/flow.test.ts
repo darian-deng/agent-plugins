@@ -39,7 +39,9 @@ function host(cwd: string) {
 		activeTools: () => [],
 		helperSdk: () => { throw new Error("no helper sdk in this fixture"); },
 		modelRegistry: () => undefined,
-		model: () => undefined };
+		model: () => ({ provider: "openai-codex", id: "gpt-6.1-sol" }) as never,
+		resolveRoleModel: () => ({ model: { provider: "llm-proxy-v2", id: "glm-5.4" } as never, effort: "high" as const }),
+		availableRoleModels: () => [{ provider: "openai-codex", id: "gpt-6.1-sol" } as never, { provider: "llm-proxy-v2", id: "glm-5.4" } as never] };
 }
 
 test("non-feat-flow repositories and non-git directories allow normal tools while located runs fail closed", async () => {

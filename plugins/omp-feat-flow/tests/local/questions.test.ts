@@ -8,6 +8,7 @@ import {
 	parseAlignmentColdReadVerdict,
 	parseKnowledgeColdReadVerdict,
 	parseReviewVerdict,
+	parseTestSufficiencyVerdict,
 	renderPacket,
 	validateApprovalPacket,
 	type QuestionOption,
@@ -221,4 +222,46 @@ test("parseReviewVerdict accepts strict JSON, structured finding objects, extra 
 	expect(structuredReject.summary).toBe("[high] src/a.ts: missing check");
 	expect(parseReviewVerdict("ACCEPT\n## Standards\nok\n## Spec\nok").verdict).toBe("ACCEPT");
 	expect(() => parseReviewVerdict("Looks fine to me!")).toThrow();
+});
+
+test("parseReviewVerdict defaults deviations to empty and preserves reviewer-reported deviations", () => {
+	expect(parseReviewVerdict('{"verdict":"ACCEPT","findings":[],"summary":"Clean"}').deviations).toEqual([]);
+	expect(parseReviewVerdict("ACCEPT\n## Standards\nok\n## Spec\nok").deviations).toEqual([]);
+
+	const parsed = parseReviewVerdict(JSON.stringify({
+		verdict: "REJECT",
+		findings: ["Unreported behavior change"],
+		summary: "Deviation requires confirmation",
+		deviations: [{
+			summary: "Changed the return contract",
+			before: "Returned a value",
+			after: "Returned a promise",
+			rationale: "Callers were updated",
+			file: "src/a.ts",
+		}],
+	}));
+	expect(parsed.deviations).toEqual([{
+		category: "scope",
+		summary: "Changed the return contract",
+		before: "Returned a value",
+		after: "Returned a promise",
+		rationale: "Callers were updated",
+		file: "src/a.ts",
+	}]);
+});
+
+test("parseTestSufficiencyVerdict accepts only the strict test-oracle JSON contract", () => {
+	expect(parseTestSufficiencyVerdict(JSON.stringify({
+		verdict: "REJECT",
+		findings: ["tests/a.test.ts:12: assertion cannot fail"],
+		summary: "The changed behavior lacks a real oracle.",
+	}))).toEqual({
+		verdict: "REJECT",
+		findings: ["tests/a.test.ts:12: assertion cannot fail"],
+		summary: "The changed behavior lacks a real oracle.",
+		deviations: [],
+	});
+	expect(() => parseTestSufficiencyVerdict("ACCEPT\nTests look sufficient")).toThrow(/invalid JSON verdict/);
+	expect(() => parseTestSufficiencyVerdict('{"verdict":"ACCEPT","findings":[]}')).toThrow(/invalid JSON verdict/);
+	expect(() => parseTestSufficiencyVerdict('{"verdict":"ACCEPT","findings":[],"summary":"ok","deviations":[]}')).toThrow(/invalid JSON verdict/);
 });

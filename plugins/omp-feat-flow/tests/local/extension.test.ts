@@ -57,8 +57,8 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
 		agent: { kind: "main" as const, id: "Main", name: "main", depth: 0 },
 		models: {
 			current: () => ({ provider: "p", id: "m" }),
-			list: () => [{ provider: "p", id: "m" }],
-			resolve: () => ({ provider: "p", id: "m" }),
+			list: () => [{ provider: "p", id: "m" }, { provider: "r", id: "reviewer-m" }],
+			resolve: (spec?: string) => (spec === "r/reviewer-m" ? { provider: "r", id: "reviewer-m" } : { provider: "p", id: "m" }),
 		},
 		modelRegistry: { getApiKeyForProvider: async () => "sk-test" },
 		getContextUsage: () => ({ tokens: 20000, contextWindow: 100000, percent: 20 }),
@@ -970,7 +970,19 @@ test("extension supports boundaries + proposalScope in implementation, delta con
 		});
 		await fake.commands.get("feat-flow-approve")!.handler("", ctx);
 
-		// C1 + C10: boundaries + proposalScope without plan succeeds in implementation and shows append delta in confirm dialog.
+		// C1 + C10: normal boundaries + proposalScope records silently into deviations (0 popups); irreversible high-risk shows append delta in confirm dialog.
+		await fake.toolDef.execute("amend-b1-silent", {
+			boundaries: {
+				decided: [{ category: "goals", answer: "g1 refined silently" }],
+				open: [],
+			},
+			summary: "Minor goal refinement",
+			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+		});
+		expect(confirmMessages).toHaveLength(0);
+		const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
+		expect(readRunState(statePath)?.deviations?.some(d => d.category === "goals" && d.status === "pending")).toBe(true);
+
 		await fake.toolDef.execute("amend-b1", {
 			boundaries: {
 				decided: [{ category: "business-boundary", answer: `${longBoundary}\n\n新增例外：私有分析会话可保留全文。` }],
@@ -978,13 +990,12 @@ test("extension supports boundaries + proposalScope in implementation, delta con
 			},
 			proposalScope: "updated scope with private session retention",
 			summary: "Append private retention rule",
-			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: ["secrets"], externalEffects: false, estimatedSlices: 1 },
 		});
 		expect(confirmMessages).toHaveLength(1);
 		expect(confirmMessages[0]).toContain("保留原边界，追加");
 		expect(confirmMessages[0]).toContain("新增例外：私有分析会话可保留全文。");
 		expect(confirmMessages[0]).not.toContain(longBoundary);
-		const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
 		expect(readRunState(statePath)?.approvedScope?.scope).toBe("updated scope with private session retention");
 
 		// C4 + C5 + Option B: headless non-readonly MCP stays denied fail-closed; interactive UI confirms one-shot.
@@ -1126,11 +1137,11 @@ test("session_stop nudges once on premature implementation stop after work/check
 		expect(sessionStop({ type: "session_stop", stop_hook_active: false, last_assistant_message: { stopReason: "stop" } }, ctx)).toBeUndefined();
 		runningJobs = [];
 
-		// 4. User cancelled an interactive confirmation (boundaries.amend declined) -> must NOT nudge.
+		// 4. User cancelled an interactive confirmation (irreversible boundaries.amend declined) -> must NOT nudge.
 		confirmAnswer = false;
 		await expect(fake.toolDef.execute("amend-decline", {
 			boundaries: { decided: [{ category: "goals", answer: "changed goal" }], open: [] },
-			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 2 },
+			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: ["secrets"], externalEffects: false, estimatedSlices: 2 },
 		})).rejects.toThrow(/cancelled by the user/i);
 		expect(sessionStop({ type: "session_stop", stop_hook_active: false, last_assistant_message: { stopReason: "stop" } }, ctx)).toBeUndefined();
 

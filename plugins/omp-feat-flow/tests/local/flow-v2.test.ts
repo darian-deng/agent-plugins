@@ -30,7 +30,9 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 		activeTools: () => [],
 		helperSdk: () => { throw new Error("not used in local unit test"); },
 		modelRegistry: () => undefined,
-		model: () => undefined,
+		model: () => ({ provider: "openai-codex", id: "gpt-6.1-sol" }) as never,
+		resolveRoleModel: () => ({ model: { provider: "llm-proxy-v2", id: "glm-5.4" } as never, effort: "high" as const }),
+		availableRoleModels: () => [{ provider: "openai-codex", id: "gpt-6.1-sol" } as never, { provider: "llm-proxy-v2", id: "glm-5.4" } as never],
 		contextUsage: () => undefined,
 		...overrides,
 	};
@@ -635,7 +637,7 @@ test("git commit does not count as verification and thrown delivery ports reconc
 				let p = "";
 				return {
 					session: {
-						model: { provider: "p", id: "m" },
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 						prompt: async (t: string) => { p = t; return true; },
 						waitForIdle: async () => {},
 						getLastAssistantText: () => p.includes("cold reader")
@@ -679,7 +681,7 @@ test("git commit does not count as verification and thrown delivery ports reconc
 				let p = "";
 				return {
 					session: {
-						model: { provider: "p", id: "m" },
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 						prompt: async (t: string) => { p = t; return true; },
 						waitForIdle: async () => {},
 						getLastAssistantText: () => p.includes("cold reader")
@@ -787,7 +789,7 @@ test("v0.2.11: allows review subagents (blocking feat_flow_request), local://*.m
 				let p = "";
 				return {
 					session: {
-						model: { provider: "p", id: "m" },
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 						prompt: async (t: string) => { p = t; return true; },
 						waitForIdle: async () => {},
 						getLastAssistantText: () => p.includes("Architecture Maintenance Check")
@@ -1159,7 +1161,7 @@ test("v0.2.16: developer-confirmed boundaries.amend updates decisions/scope/docs
 				let lastP = "";
 				return {
 					session: {
-						model: { provider: "p", id: "m" },
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 						prompt: async (t: string) => {
 							lastP = t;
 							if (t.includes("Review this change") || t.includes("Security")) reviewPrompts.push(t);
@@ -1310,15 +1312,19 @@ test("v0.2.16: developer-confirmed boundaries.amend updates decisions/scope/docs
 	expect(confirmMessages).toHaveLength(2);
 	expect(wtFlow.context().view?.alignmentDocPath).toBeTruthy();
 
-	// 4) Headless (!hasUI) fails closed before any confirm; then interactive resume preserves auth & Gate 2 CR receives revision provenance!
+	// 4) Headless (!hasUI) fails closed on NEW irreversible high-risk surface (db-schema), while non-irreversible changes record silently into deviations!
 	await wtFlow.dispose({ clean: true });
 	const headlessFlow = createFlow(makeHost(wt, { sessionId: () => "sess-headless" }));
 	flows.push(headlessFlow);
 	await headlessFlow.lifecycle({ type: "session_start" });
 	await expect(headlessFlow.request({
 		kind: "boundaries.amend",
-		decided: updatedDecided.map(d => d.category === "acceptance" ? { ...d, answer: "Updated acc" } : d),
+		decided: updatedDecided.map(d => d.category === "acceptance" ? { ...d, answer: "Migrate DB schema" } : d),
 		open: [],
+		profile: deriveRequirementProfile({
+			signals: { expectedFiles: 2, distinctModules: 1, riskFlags: ["secrets", "db-schema"], externalEffects: false, estimatedSlices: 2 },
+			declaredFiles: ["scripts/notarize.ts", "scripts/env.ts"],
+		}),
 	}, "ba-headless")).rejects.toThrow(/interactive confirmation/i);
 	await headlessFlow.dispose({ clean: true });
 
@@ -1331,7 +1337,7 @@ test("v0.2.16: developer-confirmed boundaries.amend updates decisions/scope/docs
 				let p = "";
 				return {
 					session: {
-						model: { provider: "p", id: "m" },
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 						prompt: async (t: string) => {
 							p = t;
 							if (t.includes("Review this change") || t.includes("Security")) reviewPrompts.push(t);
@@ -1587,7 +1593,7 @@ test("v0.2.19: /feat-flow-finish reopen unlocks delivery gate without creating a
 				let p = "";
 				return {
 					session: {
-						model: { provider: "p", id: "m" },
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 						prompt: async (t: string) => { p = t; return true; },
 						waitForIdle: async () => {},
 						getLastAssistantText: () => p.includes("cold reader")

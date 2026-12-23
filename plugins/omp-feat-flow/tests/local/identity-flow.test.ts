@@ -375,7 +375,7 @@ function makeHost(cwd: string, overrides: Partial<NativeHost> = {}): NativeHost 
 				let lastPrompt = "";
 				return {
 					session: {
-						model: { provider: "p", id: "m" },
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 						prompt: async (text: string) => { lastPrompt = text; return true; },
 						waitForIdle: async () => {},
 						getLastAssistantText: () => lastPrompt.includes("Architecture Maintenance Check")
@@ -387,7 +387,9 @@ function makeHost(cwd: string, overrides: Partial<NativeHost> = {}): NativeHost 
 			},
 		}) as never,
 		modelRegistry: () => undefined,
-		model: () => undefined,
+		model: () => ({ provider: "openai-codex", id: "gpt-6.1-sol" }) as never,
+		resolveRoleModel: () => ({ model: { provider: "llm-proxy-v2", id: "glm-5.4" } as never, effort: "high" }),
+		availableRoleModels: () => [{ provider: "openai-codex", id: "gpt-6.1-sol" } as never, { provider: "llm-proxy-v2", id: "glm-5.4" } as never],
 		...overrides,
 	};
 }
@@ -1416,7 +1418,7 @@ test("extension tool registration validates push: true without arbitrary params 
 			cwd: fixture.source,
 			agent: { kind: "main" as const, id: "Main", name: "main", depth: 0 },
 			sessionManager: { getSessionId: () => "ext-push-sess" },
-			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }], resolve: () => ({ provider: "p", id: "m" }) },
+			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }, { provider: "r", id: "reviewer-m" }], resolve: () => ({ provider: "p", id: "m" }) },
 			modelRegistry: { getApiKeyForProvider: async () => "sk-test" },
 			getContextUsage: () => ({ tokens: 1000, contextWindow: 100000, percent: 1 }),
 			isIdle: () => true,

@@ -64,7 +64,9 @@ function makeFlowHost(cwd: string, extra: Record<string, unknown> = {}) {
 			? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean" })
 			: JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean" })),
 		modelRegistry: () => undefined,
-		model: () => undefined,
+		model: () => ({ provider: "openai-codex", id: "gpt-6.1-sol" }) as never,
+		resolveRoleModel: () => ({ model: { provider: "llm-proxy-v2", id: "glm-5.4" } as never, effort: "high" as const }),
+		availableRoleModels: () => [{ provider: "openai-codex", id: "gpt-6.1-sol" } as never, { provider: "llm-proxy-v2", id: "glm-5.4" } as never],
 		...extra,
 	};
 }
@@ -1457,7 +1459,7 @@ process.exit(1);
 		if (prevSkipKc !== undefined) process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN = prevSkipKc;
 		else delete process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN;
 	}
-});
+}, 20_000);
 
 test("executeStart skips global Linear credential drift on disabled and unconfigured repos without wiping global opt-in, while preserving role drift and required-project Linear drift", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "omp-ff-port-xproj-"));

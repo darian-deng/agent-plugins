@@ -52,6 +52,8 @@ import {
 } from "./run";
 import type { StageWidgetStatus, StageWidgetView } from "./steering";
 import { buildAlignmentReadModel, type AlignmentReadModel } from "./tech-design";
+import { ensureCrossFamilyModel } from "./model-family";
+import type { CheckReceipt } from "./verification-receipts";
 import type { Run } from "./workspace";
 
 export type FlowCommand = "status" | "start" | "update" | "approve" | "finish" | "sync";
@@ -150,6 +152,7 @@ export interface NativeHost {
 	asyncJobSnapshot?: () => AsyncJobSnapshotLike | null;
 	onboarding?: OnboardingHostPort;
 	resolveRoleModel?: (role: "scout" | "coldReader" | "reviewer", userConfig: UserConfigV1 | null) => { model?: Model; effort?: RoleEffort };
+	availableRoleModels?: () => readonly Model[];
 	openExternal?: (path: string) => Promise<boolean>;
 }
 
@@ -168,6 +171,7 @@ export interface FlowController {
 	noteWriteToolStart(toolCallId: string, toolName: string, input: Record<string, unknown> | undefined, admission: Admission): void;
 	clearForegroundWriteTools(): void;
 	recordToolOutcome(toolCallId: string, toolName: string, input: Record<string, unknown> | undefined, isError: boolean, details?: unknown): void;
+	recordVerifiedCheck(receipt: CheckReceipt): Promise<void>;
 	reconcileAsyncJobs(snapshot?: AsyncJobSnapshotLike | null): void;
 	onContextSample(): Promise<{ latched: boolean; mode?: "finalizing_slice" | "wrap_up"; advisory?: string }>;
 	request(intent: FlowRequestIntent, requestId: string): Promise<RunOutcome & { advisory?: string | null; prototypeReference?: PrototypeReference | null }>;
@@ -327,7 +331,7 @@ export interface FlowRuntime {
 	prototypeInFlight: Promise<unknown> | null;
 	isMainAgent(): boolean;
 	deny(reason: string): Admission;
-	roleModelAndEffort(role: "scout" | "coldReader" | "reviewer"): { model?: Model; thinkingLevel?: RoleEffort; modelRegistry?: ModelRegistry };
+	roleModelAndEffort(role: "scout" | "coldReader" | "reviewer", options?: { enforceCrossFamily?: boolean }): { model?: Model; thinkingLevel?: RoleEffort; modelRegistry?: ModelRegistry };
 	gitHead(worktree: string): string;
 	gitText(
 		worktree: string,
@@ -385,13 +389,34 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 			ownerEpoch: null,
 		}),
 
-		roleModelAndEffort: (role: "scout" | "coldReader" | "reviewer") => {
+		roleModelAndEffort: (role: "scout" | "coldReader" | "reviewer", options?: { enforceCrossFamily?: boolean }) => {
 			const spec = rt.cachedUserConfig?.roles[role];
 			const resolved = host.resolveRoleModel?.(role, rt.cachedUserConfig);
 			if (spec && host.resolveRoleModel && !resolved?.model) {
 				throw new Error(`配置的 ${role} 模型 (${spec.model}) 当前不可用或未认证；请运行 /feat-flow-start config user 修复。`);
 			}
-			const model = resolved?.model ?? host.model();
+			let model: Model | undefined;
+			if (options?.enforceCrossFamily) {
+				if (!host.resolveRoleModel) {
+					throw new Error(`Independent ${role} review requires a cross-family model resolver; cannot fall back to the author model.`);
+				}
+				const candidates = host.availableRoleModels?.();
+				const selected = ensureCrossFamilyModel({
+					role,
+					author: host.model(),
+					preferred: resolved?.model,
+					...(candidates ? { candidates } : {}),
+				});
+				if (selected.switchedFrom && selected.model) {
+					host.notify(
+						`⚠️ ${role} 模型与作者同家族（${selected.switchedFrom}），已自动切换为跨家族模型 ${selected.model.provider}/${selected.model.id}。`,
+						"info",
+					);
+				}
+				model = selected.model;
+			} else {
+				model = resolved?.model ?? host.model();
+			}
 			const effort = resolved?.effort ?? spec?.effort;
 			const registry = host.modelRegistry();
 			return {

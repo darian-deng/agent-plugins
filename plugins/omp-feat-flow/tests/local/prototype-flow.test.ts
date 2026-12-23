@@ -56,7 +56,7 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 				let lastPrompt = "";
 				return {
 					session: {
-						model: { provider: "p", id: "m" },
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 						prompt: async (text: string) => { lastPrompt = text; return true; },
 						waitForIdle: async () => {},
 						getLastAssistantText: () => lastPrompt.includes("questionResults")
@@ -85,7 +85,9 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 			},
 		}) as never,
 		modelRegistry: () => undefined,
-		model: () => undefined,
+		model: () => ({ provider: "openai-codex", id: "gpt-6.1-sol" }) as never,
+		resolveRoleModel: () => ({ model: { provider: "llm-proxy-v2", id: "glm-5.4" } as never, effort: "high" as const }),
+		availableRoleModels: () => [{ provider: "openai-codex", id: "gpt-6.1-sol" } as never, { provider: "llm-proxy-v2", id: "glm-5.4" } as never],
 		contextUsage: () => ({ tokens: 10000, contextWindow: 100000, percent: 10 }),
 		...overrides,
 	};
@@ -223,7 +225,7 @@ test("partial boundaries preserve user answers and small plans reject unresolved
 			cwd: wt,
 			agent: { kind: "main" as const, id: "Main", depth: 0 },
 			sessionManager: { getSessionId: () => "sess-partial" },
-			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }], resolve: () => ({ provider: "p", id: "m" }) },
+			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }, { provider: "r", id: "reviewer-m" }], resolve: () => ({ provider: "p", id: "m" }) },
 			modelRegistry: { getApiKeyForProvider: async () => "sk" },
 			getContextUsage: () => ({ tokens: 1000, contextWindow: 100000, percent: 1 }),
 			isIdle: () => true,
@@ -1117,7 +1119,7 @@ if (args[0] === "pr" && args[1] === "list") {
 			cwd: wt,
 			agent: { kind: "main" as const, id: "Main", depth: 0 },
 			sessionManager: { getSessionId: () => "wake-sess" },
-			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }], resolve: () => ({ provider: "p", id: "m" }) },
+			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }, { provider: "r", id: "reviewer-m" }], resolve: () => ({ provider: "p", id: "m" }) },
 			modelRegistry: { getApiKeyForProvider: async () => "sk" },
 			getContextUsage: () => ({ tokens: 1000, contextWindow: 100000, percent: 1 }),
 			isIdle: () => true,
@@ -1242,7 +1244,7 @@ if (args[0] === "pr" && args[1] === "list") {
 				cwd: wt,
 				agent: { kind: "main" as const, id: "Main", depth: 0 },
 				sessionManager: { getSessionId: () => "sess-approve-wake" },
-				models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }], resolve: () => ({ provider: "p", id: "m" }) },
+				models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }, { provider: "r", id: "reviewer-m" }], resolve: () => ({ provider: "p", id: "m" }) },
 				modelRegistry: { getApiKeyForProvider: async () => "sk" },
 				getContextUsage: () => ({ tokens: 1000, contextWindow: 100000, percent: 1 }),
 				isIdle: () => true,
@@ -1295,11 +1297,11 @@ if (args[0] === "pr" && args[1] === "list") {
 			let crAttempt = 0;
 			const autoResumeSdk = {
 				SessionManager: { inMemory: () => ({}) },
-				createAgentSession: async () => {
+				createAgentSession: async (opts?: { model?: { provider: string; id: string } }) => {
 					let lastPrompt = "";
 					return {
 						session: {
-							model: { provider: "p", id: "m" },
+							model: opts?.model ?? { provider: "r", id: "reviewer-m" },
 							prompt: async (text: string) => { lastPrompt = text; return true; },
 							waitForIdle: async () => {},
 							getLastAssistantText: () => {
@@ -1322,7 +1324,7 @@ if (args[0] === "pr" && args[1] === "list") {
 				cwd: wt,
 				agent: { kind: "main" as const, id: "Main", depth: 0 },
 				sessionManager: { getSessionId: () => "sess-autoresume-wake" },
-				models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }], resolve: () => ({ provider: "p", id: "m" }) },
+				models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }, { provider: "r", id: "reviewer-m" }], resolve: () => ({ provider: "p", id: "m" }) },
 				modelRegistry: { getApiKeyForProvider: async () => "sk" },
 				getContextUsage: () => ({ tokens: 1000, contextWindow: 100000, percent: 1 }),
 				isIdle: () => true,
@@ -1382,7 +1384,7 @@ if (args[0] === "pr" && args[1] === "list") {
 		else process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE = origOffline;
 		process.chdir(origCwd);
 	}
-});
+}, 20_000);
 
 test("B1: failed start (git worktree add error) with no record settles abandoned + stop safe repair allows approve", async () => {
 	const { wt } = await setupProjectAndRun("proto-fail-start");

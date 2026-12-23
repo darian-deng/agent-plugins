@@ -24,6 +24,8 @@ import { buildPostDeliveryWakePrompt, contextClearInstruction } from "./steering
 import { resolveSessionArtifacts } from "./session-artifacts";
 import { stripStrictNulls } from "./strict-params";
 import { workspaceHostKind } from "./workspace";
+import { classifyVerificationCommand } from "./verification-receipts";
+import { buildGitLocalEnv } from "./github-auth";
 
 const BUILD_ID = process.env.OMP_FEAT_FLOW_BUILD_ID ?? "unknown";
 
@@ -556,6 +558,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 					effort: spec.effort,
 				};
 			},
+			availableRoleModels: () => context?.models.list() ?? [],
 			openExternal: openFileInBrowser,
 			installedRelease: () => readInstalledReleaseForCwd(process.cwd()),
 			confirm: (title: string, message: string) => {
@@ -982,6 +985,39 @@ export default function featFlow(pi: ExtensionAPI): void {
 			}
 		}
 		ctrl.recordToolOutcome(event.toolCallId, event.toolName, input, event.isError, details);
+		// D3: Host-observed real verification command receipts bound to current worktree HEAD.
+		if (!event.isError && event.toolName === "bash" && typeof input?.command === "string") {
+			const checkKind = classifyVerificationCommand(input.command);
+			const snap = ctrl.context();
+			if (checkKind && snap.isOwner && snap.view && snap.view.phase === "implementation" && snap.view.readiness === "ready") {
+				const wt = snap.view.worktree;
+				const headRes = Bun.spawnSync(["git", "-C", wt, "--no-optional-locks", "-c", "core.fsmonitor=false", "rev-parse", "HEAD"], {
+					env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" },
+				});
+				const statusRes = Bun.spawnSync(["git", "-C", wt, "--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-uall"], {
+					env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" },
+				});
+				const headSha = headRes.exitCode === 0 ? headRes.stdout.toString().trim().toLowerCase() : "";
+				if (/^[a-f0-9]{40,64}$/.test(headSha)) {
+					const eventContent = "content" in event ? event.content : undefined;
+					const rawContent = Array.isArray(eventContent)
+						? eventContent
+							.map(item => (item && typeof item === "object" && "text" in item && typeof item.text === "string" ? item.text : ""))
+							.join("\n")
+						: "";
+					await ctrl.recordVerifiedCheck({
+						command: input.command.trim().slice(0, 500),
+						worktree: wt,
+						head: headSha,
+						dirty: statusRes.exitCode !== 0 || statusRes.stdout.toString().trim().length > 0,
+						exitCode: 0,
+						ranAt: new Date().toISOString(),
+						outputTail: rawContent.slice(-900),
+						kind: checkKind,
+					}).catch(() => {});
+				}
+			}
+		}
 		ctrl.reconcileAsyncJobs(typeof ctx.getAsyncJobSnapshot === "function" ? ctx.getAsyncJobSnapshot() : null);
 		const sampled = await ctrl.onContextSample();
 		refreshUI(ctx);

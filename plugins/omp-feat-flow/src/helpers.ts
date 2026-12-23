@@ -29,7 +29,7 @@ export interface HelperSession {
 	abort?: () => Promise<void> | void;
 }
 
-export type HelperKind = "cold-read" | "review" | "sec-perf-review" | "arch-check";
+export type HelperKind = "cold-read" | "review" | "sec-perf-review" | "test-verify" | "arch-check";
 
 export interface HelperBinding {
 	taskId: string;
@@ -72,6 +72,7 @@ export const HELPER_TOOLS: Record<HelperKind, string[]> = {
 	"cold-read": [],
 	review: ["read", "grep", "glob"],
 	"sec-perf-review": ["read", "grep", "glob"],
+	"test-verify": ["read", "grep", "glob"],
 	"arch-check": ["read", "grep", "glob"],
 };
 

@@ -37,7 +37,9 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 		activeTools: () => [],
 		helperSdk: () => { throw new Error("not used unless overridden"); },
 		modelRegistry: () => undefined,
-		model: () => undefined,
+		model: () => ({ provider: "openai-codex", id: "gpt-6.1-sol" }) as never,
+		resolveRoleModel: () => ({ model: { provider: "llm-proxy-v2", id: "glm-5.4" } as never, effort: "high" as const }),
+		availableRoleModels: () => [{ provider: "openai-codex", id: "gpt-6.1-sol" } as never, { provider: "llm-proxy-v2", id: "glm-5.4" } as never],
 		contextUsage: () => undefined,
 		...overrides,
 	};
@@ -50,7 +52,7 @@ function makeHelperSdk(onPrompt?: (opts: { prompt: string }) => Promise<string>)
 			let lastText = '{"verdict":"ACCEPT","findings":[],"summary":"Clean."}';
 			return {
 				session: {
-					model: { provider: "p", id: "m" },
+					model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 					prompt: async (text: string) => {
 						if (onPrompt) lastText = await onPrompt({ prompt: text });
 						else if (text.includes("Architecture Maintenance Check")) {
@@ -520,7 +522,7 @@ test("extension hooks: cancelled job without endTime blocks finish until endTime
 			cwd: wt,
 			sessionManager: { getSessionId: () => "sess-ext" },
 			modelRegistry: { getApiKeyForProvider: async () => "sk-test" },
-			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }], resolve: () => ({ provider: "p", id: "m" }) },
+			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }, { provider: "r", id: "reviewer-m" }], resolve: () => ({ provider: "p", id: "m" }) },
 			getContextUsage: () => ({ tokens: 1000, contextWindow: 100_000, percent: 1 }),
 			getAsyncJobSnapshot: () => snapshotState,
 			isIdle: () => true,
@@ -954,11 +956,11 @@ test("v0.3.2: finishContinuation auto-resumes finish after sync-conflict AND rev
 			zod: (await import("zod")).z,
 			pi: {
 				SessionManager: { inMemory: () => ({}) },
-				createAgentSession: async () => {
+				createAgentSession: async (opts?: { model?: { provider: string; id: string } }) => {
 					let lastPrompt = "";
 					return {
 						session: {
-							model: { provider: "p", id: "m" },
+							model: opts?.model ?? { provider: "r", id: "reviewer-m" },
 							prompt: async (p: string) => { lastPrompt = p; return true; },
 							waitForIdle: async () => {},
 							getLastAssistantText: () => {
@@ -983,7 +985,7 @@ test("v0.3.2: finishContinuation auto-resumes finish after sync-conflict AND rev
 			agent: { kind: "main" as const, id: "Main", name: "main", depth: 0 },
 			sessionManager: { getSessionId: () => "sess-fc", getCwd: () => wt },
 			modelRegistry: { getApiKeyForProvider: async () => "sk-test" },
-			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }], resolve: () => ({ provider: "p", id: "m" }) },
+			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }, { provider: "r", id: "reviewer-m" }], resolve: () => ({ provider: "p", id: "m" }) },
 			getContextUsage: () => ({ tokens: 1000, contextWindow: 100_000, percent: 1 }),
 			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
 			isIdle: () => true,
@@ -1136,7 +1138,7 @@ test("v0.3.2: finishContinuation auto-resumes finish after sync-conflict AND rev
 		else process.env.OMP_FEAT_FLOW_SKIP_OPEN = prevSkipOpen;
 		await rm(join(fixture.source, "..", "wts"), { recursive: true, force: true }).catch(() => {});
 	}
-});
+}, 20_000);
 
 test("v0.4.0: pre-delivery CR carries forward across clean rebase, Scheme A arch-check runs post-sync, and delivered follow-ups handle OPEN update vs MERGED new PR", async () => {
 	const fixture = await gitFixture();
@@ -1226,15 +1228,15 @@ test("v0.4.0: pre-delivery CR carries forward across clean rebase, Scheme A arch
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: v1"]);
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-1");
 
-	// 1) readyForDelivery runs CR once, then asks for selfTest before opening delivery gate.
+	// 1) readyForDelivery runs independent CR + universal security/compliance CR + D2 test-verify (3 passes), then asks for selfTest before opening delivery gate.
 	const askSelfTest = await wtFlow.request({ kind: "ready_for_delivery" }, "rfd-ask");
-	expect(crRuns).toBe(1);
+	expect(crRuns).toBe(3);
 	expect(askSelfTest.advisory).toContain("ask");
 	expect(wtFlow.context().view?.pendingGate).toBeNull();
 
-	// 2) Confirming selfTest opens delivery gate immediately WITHOUT re-running CR.
+	// 2) Confirming selfTest opens delivery gate immediately WITHOUT re-running reviews.
 	await wtFlow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-pass");
-	expect(crRuns).toBe(1);
+	expect(crRuns).toBe(3);
 	expect(wtFlow.context().view?.pendingGate?.kind).toBe("delivery");
 
 	// 2b) Must-fix 5: archMaintenance does NOT bypass self-test freshness when HEAD changes!
@@ -1246,10 +1248,10 @@ test("v0.4.0: pre-delivery CR carries forward across clean rebase, Scheme A arch
 	expect(staleBypassAttempt.advisory).toContain("ask");
 	expect(wtFlow.context().view?.pendingGate).toBeNull();
 	await wtFlow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-pass-v11");
-	expect(crRuns).toBe(2);
+	expect(crRuns).toBe(6);
 	expect(wtFlow.context().view?.pendingGate?.kind).toBe("delivery");
 
-	// 3) Advance origin/staging cleanly (unrelated file): finish rebases, carries forward CR proof (crRuns stays 1!),
+	// 3) Advance origin/staging cleanly (unrelated file): finish rebases, carries forward all 3 review proofs (crRuns stays 6!),
 	//    and Scheme A arch-check flags README.md -> reopens cleanly!
 	await writeFile(join(fixture.seed, "unrelated.txt"), "upstream unrelated\n");
 	await git(fixture.seed, ["add", "unrelated.txt"]);
@@ -1257,7 +1259,7 @@ test("v0.4.0: pre-delivery CR carries forward across clean rebase, Scheme A arch
 	await git(fixture.seed, ["push", "origin", "HEAD:staging"]);
 
 	await expect(wtFlow.command("finish", "")).rejects.toBeInstanceOf(FeatFlowRecoveryError);
-	expect(crRuns).toBe(2);
+	expect(crRuns).toBe(6);
 	expect(archRuns).toBe(1);
 	expect(wtFlow.context().view?.lastRecoveryNotice?.kind).toBe("arch-maintenance-needed");
 
@@ -1394,7 +1396,7 @@ test("v0.4.0: pre-delivery CR carries forward across clean rebase, Scheme A arch
 	await git(wt, ["checkout", "feat/v040-followup-followup-2"]);
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "merge", "--no-ff", "side-tmp", "-m", "merge side"]);
 	await expect(wtFlow.command("finish", "")).rejects.toThrow(/merge commit/);
-});
+}, 20_000);
 
 test("v0.4.0: tool_call hook blocks raw git push/gh pr in delivered phase without confirm bypass and allows gh workflow run", async () => {
 	const fixture = await gitFixture();
@@ -1490,7 +1492,7 @@ test("v0.4.0: tool_call hook blocks raw git push/gh pr in delivered phase withou
 			agent: { kind: "main" as const, id: "Main", name: "main", depth: 0 },
 			sessionManager: { getSessionId: () => "sess-hook", getCwd: () => wt },
 			modelRegistry: { getApiKeyForProvider: async () => "sk-test" },
-			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }], resolve: () => ({ provider: "p", id: "m" }) },
+			models: { current: () => ({ provider: "p", id: "m" }), list: () => [{ provider: "p", id: "m" }, { provider: "r", id: "reviewer-m" }], resolve: () => ({ provider: "p", id: "m" }) },
 			getContextUsage: () => ({ tokens: 1000, contextWindow: 100_000, percent: 1 }),
 			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
 			isIdle: () => true,

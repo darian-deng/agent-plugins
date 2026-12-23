@@ -12,6 +12,7 @@ import {
 } from "./flow-context";
 import type { Admission, RequestIntent } from "./run";
 import { buildGitLocalEnv } from "./github-auth";
+import { buildCheckProofDetail } from "./verification-receipts";
 
 const FORBIDDEN_LINEAR_COMMENT_KEYS = new Set([
 	"id",
@@ -1521,6 +1522,37 @@ export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIn
 			{ stdout: "ignore", stderr: "ignore", env: buildGitLocalEnv() }).exited) === 0;
 	if (!ancestorOfHead) {
 		throw new Error(`Slice commitSha ${targetSha.slice(0, 12)} is not an ancestor of worktree HEAD ${head.slice(0, 12)}.`);
+	}
+	// D7: Record host-observed check proof for this slice's HEAD when verified checks ran on it.
+	const headChecks = (currentView.verifiedChecks ?? []).filter(
+		c => c.exitCode === 0 && c.head.toLowerCase() === targetSha && c.worktree === currentView.worktree,
+	);
+	if (headChecks.length > 0 && currentView.approvedScope) {
+		const alreadyHasCheck = currentView.proofs.some(
+			p => p.kind === "check" && p.name === `slice:${intent.sliceId}` && p.head.toLowerCase() === targetSha
+				&& p.base === currentView.currentIntegrationSha && p.candidateDigest === currentView.approvedScope!.digest,
+		);
+		if (!alreadyHasCheck) {
+			await rt.live.kernel.apply({
+				kind: "proof.record",
+				proof: {
+					kind: "check",
+					name: `slice:${intent.sliceId}`,
+					worktree: currentView.worktree,
+					base: currentView.currentIntegrationSha,
+					head: targetSha,
+					candidateDigest: currentView.approvedScope.digest,
+					configDigest: currentView.scopePolicyDigest,
+					inputRevision: currentView.inputRevision,
+					detail: buildCheckProofDetail(headChecks),
+				},
+			}, rt.live.binding);
+		}
+	} else if (intent.testProof && (currentView.verifiedChecks?.length ?? 0) > 0) {
+		rt.host.notify(
+			`⚠️ 切片 ${intent.sliceId} 声明了 testProof，但宿主未在当前提交 ${targetSha.slice(0, 8)} 上观察到验证命令回执；交付前独立测试审查将核验测试充分性。`,
+			"warning",
+		);
 	}
 	if (currentView.autoDeliverGrant && !currentView.autoDeliverGrant.revoked) {
 		const scopeCheck = await rt.checkChangedFilesWithinDeclared(currentView, head, currentView.autoDeliverGrant.declaredFiles);

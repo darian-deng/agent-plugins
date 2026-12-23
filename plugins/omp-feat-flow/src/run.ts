@@ -23,6 +23,7 @@ import { alignmentDocumentSchema, parseSealedAlignmentDoc, preserveAmendedReview
 import { inspectPrototype, verifyPrototypeReference, type PrototypeAction, type PrototypeReference } from "./prototype";
 import { reconcileInterruptedSync } from "./reconcile";
 import { markUnsavedCheckpointReferences, persistCheckpointReferences } from "./checkpoint-artifacts";
+import { checkReceiptSchema, deviationRecordSchema, mergeDeviations, reviewerDeviationSchema, type CheckReceipt, type DeviationRecord, type ReviewerDeviation } from "./verification-receipts";
 import type { OrcaWorkspaceState } from "./workspace-orca";
 export { readProject, saveProject, type ProjectConfigV2, type ResolvedProject };
 const OPERATION_TYPES = ["git-sync", "git-commit", "git-push", "github-pr", "linear-issue", "linear-state", "dependency-update"] as const;
@@ -251,7 +252,7 @@ export type RequestIntent =
 		profile?: RequirementProfile;
 		alignmentDoc?: AlignmentDocument;
 		proposalContent?: string;
-		humanConfirmed: true;
+		humanConfirmed: boolean;
 	}
 	| {
 		kind: "slice.update";
@@ -409,6 +410,8 @@ export interface RunView {
 	autoDeliverGrant: AutoDeliverGrant | null;
 	deliveryReceipt: DeliveryReceiptState | null;
 	lastVerifiedCheckHead?: string | null;
+	verifiedChecks?: CheckReceipt[];
+	deviations?: DeviationRecord[];
 	syncContext: SyncContextState | null;
 	syncConflict: SyncConflictState | null;
 	lastRecoveryNotice: LastRecoveryNotice | null;
@@ -451,6 +454,7 @@ export type RunInput =
 	| { kind: "bindIssue"; issue: string; issueId?: string | null }
 	| { kind: "workspace.record"; workspace: WorkspaceState | null }
 	| { kind: "proof.record"; proof: ProofRecord }
+	| { kind: "proofs.recordBatch"; proofs: ProofRecord[]; reviewerDeviations?: ReviewerDeviation[] }
 	| { kind: "coldRead.record"; proof: ColdReadProof }
 	| { kind: "techDesign.record"; alignmentDocPath: string; techDesignHtmlPath: string; candidateDigest?: string; readModelDigest?: string }
 	| { kind: "amendment.record"; candidateDigest: string; alignmentDocPath: string; techDesignHtmlPath: string; readModelDigest: string }
@@ -495,6 +499,8 @@ export type RunInput =
 	| { kind: "finishContinuation.clear" }
 	| { kind: "selfTest.record"; status: "passed" | "skipped"; head: string; confirmedAt?: string }
 	| { kind: "archMaintenance.record"; base: string; head: string; status: "none-needed" | "updated" | "skipped"; summary?: string | null }
+	| { kind: "checkReceipt.record"; receipt: CheckReceipt }
+	| { kind: "deviations.resolve"; status: "accepted" | "rework" }
 	| { kind: "delivery.followUpPrepare"; pendingFollowUp: PendingFollowUpState }
 	| { kind: "delivery.followUpHead"; targetHead: string }
 	| { kind: "delivery.followUpClear" }
@@ -624,7 +630,7 @@ const requestIntentSchema = z.discriminatedUnion("kind", [
 		profile: requirementProfileSchema.optional(),
 		alignmentDoc: alignmentDocumentSchema.optional(),
 		proposalContent: z.string().min(1).optional(),
-		humanConfirmed: z.literal(true),
+		humanConfirmed: z.boolean(),
 	}).strict(),
 	z.object({
 		kind: z.literal("slice.update"),
@@ -926,6 +932,8 @@ const stateSchemaV2: z.ZodType<RunState, z.ZodTypeDef, unknown> = z.object({
 	autoDeliverGrant: autoDeliverGrantSchema.nullable().default(null),
 	deliveryReceipt: deliveryReceiptStateSchema.nullable().default(null),
 	lastVerifiedCheckHead: z.string().regex(/^[a-f0-9]{40,64}$/).nullable().optional().default(null),
+	verifiedChecks: z.array(checkReceiptSchema).max(32).optional().default([]),
+	deviations: z.array(deviationRecordSchema).max(64).optional().default([]),
 	syncContext: syncContextSchema.nullable().default(null),
 	syncConflict: syncConflictSchema.nullable().optional().default(null),
 	lastRecoveryNotice: lastRecoveryNoticeSchema.nullable().optional().default(null),
@@ -966,6 +974,11 @@ const inputSchema = z.discriminatedUnion("kind", [
 		boundIssue: z.object({ identifier: z.string().regex(/^[A-Z][A-Z0-9]+-\d+$/), id: z.string().nullable() }).strict().optional(),
 	}).strict(),
 	z.object({ kind: z.literal("proof.record"), proof: proofSchema }).strict(),
+	z.object({
+		kind: z.literal("proofs.recordBatch"),
+		proofs: z.array(proofSchema).min(1).max(16),
+		reviewerDeviations: z.array(reviewerDeviationSchema).max(32).optional(),
+	}).strict(),
 	z.object({ kind: z.literal("coldRead.record"), proof: coldReadProofSchema }).strict(),
 	z.object({ kind: z.literal("techDesign.record"), alignmentDocPath: z.string().min(1), techDesignHtmlPath: z.string().min(1), candidateDigest: z.string().optional(), readModelDigest: z.string().optional() }).strict(),
 	z.object({ kind: z.literal("amendment.record"), candidateDigest: z.string().regex(/^[a-f0-9]{64}$/), alignmentDocPath: z.string().min(1), techDesignHtmlPath: z.string().min(1), readModelDigest: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
@@ -1034,6 +1047,14 @@ const inputSchema = z.discriminatedUnion("kind", [
 		head: z.string().regex(/^[a-f0-9]{40,64}$/),
 		status: z.enum(["none-needed", "updated", "skipped"]),
 		summary: z.string().max(4000).nullable().optional(),
+	}).strict(),
+	z.object({
+		kind: z.literal("checkReceipt.record"),
+		receipt: checkReceiptSchema,
+	}).strict(),
+	z.object({
+		kind: z.literal("deviations.resolve"),
+		status: z.enum(["accepted", "rework"]),
 	}).strict(),
 	z.object({ kind: z.literal("delivery.followUpPrepare"), pendingFollowUp: pendingFollowUpSchema }).strict(),
 	z.object({ kind: z.literal("delivery.followUpHead"), targetHead: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
@@ -1245,6 +1266,8 @@ function migrateV1ToV2(raw: Record<string, unknown>): RunState {
 		autoDeliverGrant: null,
 		deliveryReceipt: null,
 		lastVerifiedCheckHead: null,
+		verifiedChecks: [],
+		deviations: [],
 		syncContext: null,
 		syncConflict: null,
 		lastRecoveryNotice: null,
@@ -1430,6 +1453,8 @@ export async function provisionRun(input: ProvisionInput): Promise<RunState> {
 			autoDeliverGrant: null,
 			deliveryReceipt: null,
 			lastVerifiedCheckHead: null,
+			verifiedChecks: [],
+			deviations: [],
 			syncContext: null,
 			syncConflict: null,
 			lastRecoveryNotice: null,
@@ -1855,6 +1880,8 @@ export class RunKernel {
 			autoDeliverGrant: null,
 			deliveryReceipt: null,
 			lastVerifiedCheckHead: null,
+			verifiedChecks: [],
+			deviations: [],
 			syncContext: null,
 			syncConflict: null,
 			lastRecoveryNotice: null,
@@ -2437,6 +2464,7 @@ export class RunKernel {
 							configDigest: state.scopePolicyDigest,
 							inputRevision: state.inputRevision,
 						};
+						const previousPlan = state.plan;
 						state.grilling = { decided: intent.decided, open: [] };
 						state.plan = stagedPlan;
 						if (stagedProfile) state.profile = stagedProfile;
@@ -2461,6 +2489,47 @@ export class RunKernel {
 								scopeAfter,
 							},
 						].slice(-32);
+						const deviationStatus: "pending" | "accepted" = intent.humanConfirmed ? "accepted" : "pending";
+						const newDeviations: DeviationRecord[] = changes.map((c, idx) => ({
+							id: `dev-r${state.revision + 1}-${idx}`,
+							source: "author" as const,
+							category: c.category,
+							summary: boundSchemaText(intent.summary ?? `Updated ${c.category} boundary`, 500),
+							before: boundSchemaText(c.before, 1500),
+							after: boundSchemaText(c.after, 1500),
+							rationale: boundSchemaText(intent.summary ?? "Mid-implementation boundary adjustment", 1000),
+							recordedAtRevision: state.revision + 1,
+							status: deviationStatus,
+						}));
+						if (scopeBefore !== scopeAfter) {
+							newDeviations.push({
+								id: `dev-r${state.revision + 1}-scope`,
+								source: "author" as const,
+								category: "scope",
+								summary: boundSchemaText(intent.summary ?? "Updated approved scope", 500),
+								before: boundSchemaText(scopeBefore, 1500),
+								after: boundSchemaText(scopeAfter, 1500),
+								rationale: boundSchemaText(intent.summary ?? "Mid-implementation scope adjustment", 1000),
+								recordedAtRevision: state.revision + 1,
+								status: deviationStatus,
+							});
+						}
+						if (newDeviations.length === 0 && intent.plan) {
+							newDeviations.push({
+								id: `dev-r${state.revision + 1}-plan`,
+								source: "author" as const,
+								category: "plan",
+								summary: boundSchemaText(intent.summary ?? `Updated remaining plan (${stagedPlan.slices.length} slices)`, 500),
+								before: boundSchemaText((previousPlan?.slices ?? []).map(s => `${s.id}: ${s.behavior}`).join("; "), 1500),
+								after: boundSchemaText(stagedPlan.slices.map(s => `${s.id}: ${s.behavior}`).join("; "), 1500),
+								rationale: boundSchemaText(intent.summary ?? "Mid-implementation plan amendment", 1000),
+								recordedAtRevision: state.revision + 1,
+								status: deviationStatus,
+							});
+						}
+						if (newDeviations.length > 0) {
+							state.deviations = [...(state.deviations ?? []), ...newDeviations].slice(-64);
+						}
 						state.finishContinuation = null;
 					} else if (intent.kind === "plan") {
 						if (state.phase !== "alignment" || state.approvedScope) throw new Error("Plan can only change while the design is unapproved.");
@@ -3216,6 +3285,22 @@ export class RunKernel {
 						request.proof].slice(-64);
 					break;
 				}
+				case "proofs.recordBatch": {
+					if (state.readiness !== "ready") throw new Error("Recovery is blocked; proofs cannot be recorded.");
+					let nextProofs = state.proofs;
+					let nextHistory = state.historyProofs;
+					for (const proof of request.proofs) {
+						nextHistory = [...nextHistory, proof].slice(-256);
+						nextProofs = [...nextProofs.filter(existing => !(existing.kind === proof.kind && existing.name === proof.name)),
+							proof].slice(-64);
+					}
+					state.proofs = nextProofs;
+					state.historyProofs = nextHistory;
+					if (request.reviewerDeviations && request.reviewerDeviations.length > 0) {
+						state.deviations = mergeDeviations(state.deviations ?? [], request.reviewerDeviations, state.revision + 1);
+					}
+					break;
+				}
 				case "coldRead.record": {
 					const candidate = state.pendingAmendment?.candidate ?? state.candidate;
 					if (!candidate || candidate.digest !== request.proof.candidateDigest) {
@@ -3448,6 +3533,20 @@ export class RunKernel {
 						status: request.status,
 						...(request.summary !== undefined ? { summary: request.summary } : {}),
 					};
+					break;
+				}
+				case "checkReceipt.record": {
+					const existing = state.verifiedChecks ?? [];
+					state.verifiedChecks = [...existing, request.receipt].slice(-32);
+					if (request.receipt.exitCode === 0 && !request.receipt.dirty) {
+						state.lastVerifiedCheckHead = request.receipt.head;
+					}
+					break;
+				}
+				case "deviations.resolve": {
+					state.deviations = (state.deviations ?? []).map(item =>
+						item.status === "pending" ? { ...item, status: request.status } : item,
+					);
 					break;
 				}
 				case "delivery.followUpPrepare": {

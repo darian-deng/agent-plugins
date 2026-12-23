@@ -38,7 +38,7 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 				let p = "";
 				return {
 					session: {
-						model: { provider: "p", id: "m" },
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 						prompt: async (t: string) => { p = t; return true; },
 						waitForIdle: async () => {},
 						getLastAssistantText: () => p.includes("questionResults")
@@ -66,7 +66,9 @@ function makeHost(cwd: string, overrides: Record<string, unknown> = {}) {
 				};
 			},
 		})) as never,
-		model: () => undefined,
+		model: () => ({ provider: "openai-codex", id: "gpt-6.1-sol" }) as never,
+		resolveRoleModel: () => ({ model: { provider: "llm-proxy-v2", id: "glm-5.4" } as never, effort: "high" as const }),
+		availableRoleModels: () => [{ provider: "openai-codex", id: "gpt-6.1-sol" } as never, { provider: "llm-proxy-v2", id: "glm-5.4" } as never],
 		contextUsage: () => undefined,
 		...overrides,
 	};
@@ -410,7 +412,7 @@ test("plan.amend preserves approvedScope on rejection/restart, enforces immutabl
 				let p = "";
 				return {
 					session: {
-						model: { provider: "p", id: "m" },
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 						prompt: async (t: string) => { p = t; if (t.includes("Review this change") || t.includes("Security/Performance")) reviewPrompts.push(t); return true; },
 						waitForIdle: async () => {},
 						getLastAssistantText: () => p.includes("questionResults")
@@ -595,7 +597,7 @@ test("legacy autoDeliver grant revokes on post-sync rebase and reviewer/sec-perf
 				let p = "";
 				return {
 					session: {
-						model: { provider: "p", id: "m" },
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 						prompt: async (t: string) => { p = t; if (t.includes("Review this change") || t.includes("Perform an independent")) reviewPrompts.push(t); return true; },
 						waitForIdle: async () => {},
 						getLastAssistantText: () => p.includes("questionResults")
@@ -843,7 +845,7 @@ test("large diffs (>60KB) emit truncated/omitted file pointers to reviewer & sec
 				let p = "";
 				return {
 					session: {
-						model: { provider: "p", id: "m" },
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" },
 						prompt: async (t: string) => { p = t; if (t.includes("Review this change") || t.includes("Perform an independent")) reviewPrompts.push(t); return true; },
 						waitForIdle: async () => {},
 						getLastAssistantText: () => p.includes("questionResults")
@@ -975,5 +977,5 @@ test("large diffs (>60KB) emit truncated/omitted file pointers to reviewer & sec
 	}
 	// Verify both independent & sec-perf prompts highlight files truncated/omitted past 60KB
 	expect(reviewPrompts.some(p => p.includes("Truncated/omitted") && p.includes("big-a.ts") && p.includes("big-b.ts"))).toBe(true);
-	expect(reviewPrompts.some(p => p.includes("Perform an independent Security audit") && p.includes("big-b.ts"))).toBe(true);
+	expect(reviewPrompts.some(p => p.includes("Perform an independent Security and Compliance") && p.includes("big-b.ts"))).toBe(true);
 });

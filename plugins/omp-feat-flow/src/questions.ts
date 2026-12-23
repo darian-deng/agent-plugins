@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { AlignmentReadModel } from "./tech-design";
+import { reviewerDeviationSchema, type ReviewerDeviation } from "./verification-receipts";
 
 export interface QuestionOption {
 	id: string;
@@ -147,11 +148,13 @@ const reviewVerdictSchema = z.object({
 	verdict: z.enum(["ACCEPT", "REJECT"]),
 	findings: z.array(z.union([z.string(), z.record(z.unknown())])).default([]),
 	summary: z.string().optional(),
+	deviations: z.array(reviewerDeviationSchema).max(32).default([]),
 });
 export interface ReviewVerdict {
 	verdict: "ACCEPT" | "REJECT";
 	findings: string[];
 	summary: string;
+	deviations: ReviewerDeviation[];
 }
 
 export function parseReviewVerdict(rawText: string): ReviewVerdict {
@@ -160,15 +163,35 @@ export function parseReviewVerdict(rawText: string): ReviewVerdict {
 		const parsed = reviewVerdictSchema.parse(extractJsonObject(trimmed));
 		const findings = parsed.findings.map(formatReviewFinding).filter(Boolean);
 		const summary = parsed.summary?.trim() || findings[0] || (parsed.verdict === "ACCEPT" ? "Accepted" : "Rejected");
-		return { verdict: parsed.verdict, findings, summary };
+		return { verdict: parsed.verdict, findings, summary, deviations: parsed.deviations };
 	} catch {
 		// Graceful compatibility fallback only when plain-text ACCEPT/REJECT contains required headings and valid framing.
 		if (trimmed.startsWith("ACCEPT\n") && trimmed.includes("## Standards") && trimmed.includes("## Spec")) {
-			return { verdict: "ACCEPT", findings: [], summary: trimmed.split("\n")[1]?.trim() || "Accepted" };
+			return { verdict: "ACCEPT", findings: [], summary: trimmed.split("\n")[1]?.trim() || "Accepted", deviations: [] };
 		}
 		throw new Error(`Reviewer returned invalid JSON verdict: ${trimmed.slice(0, 160)}`);
 	}
 }
+
+const testSufficiencyVerdictSchema = z.object({
+	verdict: z.enum(["ACCEPT", "REJECT"]),
+	findings: z.array(z.string().trim().min(1)),
+	summary: z.string().trim().min(1),
+}).strict();
+
+export function parseTestSufficiencyVerdict(rawText: string): ReviewVerdict {
+	const trimmed = rawText.trim();
+	try {
+		const parsed = testSufficiencyVerdictSchema.parse(extractJsonObject(trimmed));
+		return { verdict: parsed.verdict, findings: parsed.findings, summary: parsed.summary, deviations: [] };
+	} catch {
+		if (trimmed.startsWith("ACCEPT\n") && trimmed.includes("## Standards") && trimmed.includes("## Spec")) {
+			return { verdict: "ACCEPT", findings: [], summary: trimmed.split("\n")[1]?.trim() || "Accepted", deviations: [] };
+		}
+		throw new Error(`Test sufficiency reviewer returned invalid JSON verdict: ${trimmed.slice(0, 160)}`);
+	}
+}
+
 const archCheckVerdictSchema = z.object({
 	needsUpdate: z.boolean(),
 	targets: z.array(z.string().max(512)).max(64).default([]),
