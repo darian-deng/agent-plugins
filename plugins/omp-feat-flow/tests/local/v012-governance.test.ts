@@ -5,6 +5,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { createFlow, FeatFlowRecoveryError, type NativeHost } from "../../src/flow";
+import { classifyVerificationCommand, isEmptyVerificationOutput, mergeDeviations, type DeviationRecord } from "../../src/verification-receipts";
 import { deriveRequirementProfile } from "../../src/profile";
 import { prepare } from "../../src/git";
 import { provisionRun, readRunState, saveProject } from "../../src/run";
@@ -253,25 +254,165 @@ test("v0.12.0: non-irreversible boundaries.amend is zero-popup, CR surfaces unre
 	expect(prs).toHaveLength(0);
 	expect(flow.context().phase).toBe("implementation");
 
-	// 3) Re-submit and accept on Delivery Gate -> resolves accepted and opens PR!
-	await flow.request({
-		kind: "boundaries.amend",
-		decided: [
-			{ category: "goals", answer: "Deliver feature with 5m cache TTL and header" },
-			{ category: "non-goals", answer: "Do not change unrelated subsystems" },
-			{ category: "business-boundary", answer: "Standard local config" },
-			{ category: "error-path", answer: "Return structured errors" },
-			{ category: "acceptance", answer: "Unit tests pass" },
-		],
-		open: [],
-		summary: "Confirmed header addition",
-	}, "ba-silent-2");
+	// 3) Re-submit WITHOUT any new boundary amendment (reusing rework items) -> MUST STILL pop Delivery Gate confirmation!
 	await flow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd2");
 	confirmAnswer = true;
 	await flow.command("finish", "");
+	expect(confirmDialogs).toHaveLength(2);
+	expect(confirmDialogs[1]?.message).toContain("上轮退回返工");
+	expect(confirmDialogs[1]?.message).toContain("Adjusted cache TTL behavior");
 	expect(flow.context().phase).toBe("delivered");
 	expect(prs).toHaveLength(1);
-	expect(flow.context().view?.deviations?.every(d => d.status !== "pending")).toBe(true);
+	expect(flow.context().view?.deviations?.every(d => d.status === "accepted")).toBe(true);
+});
+
+test("v0.12.1: D3 unwraps version-manager/exec wrappers & node/playwright/check; D7/D2 filter dirty & stale HEAD receipts; done clears stale remaining", async () => {
+	// 1) Runtime wrapper & runner classification
+	expect(classifyVerificationCommand("fnm exec --using 24.23.0 pnpm check")).toBe("other");
+	expect(classifyVerificationCommand("fnm exec --using 24.23.0 node --import tsx --test tests/a.test.ts")).toBe("test");
+	expect(classifyVerificationCommand("fnm exec --using 24.23.0 pnpm exec playwright test tests/ui.spec.ts")).toBe("test");
+	expect(classifyVerificationCommand("fnm exec --using 24.23.0 pnpm check && fnm exec --using 24.23.0 pnpm build && fnm exec --using 24.23.0 node --import tsx --test tests/a.test.ts")).toBe("test");
+	expect(classifyVerificationCommand("mise exec node@22 -- pnpm --filter web run type-check")).toBe("typecheck");
+	expect(classifyVerificationCommand("volta run npx playwright test")).toBe("test");
+	expect(classifyVerificationCommand("uv run pytest -q")).toBe("test");
+	expect(classifyVerificationCommand("deno test")).toBe("test");
+	expect(classifyVerificationCommand("pnpm run test:unit")).toBe("test");
+	expect(classifyVerificationCommand("npm run --silent test:integration")).toBe("test");
+	expect(classifyVerificationCommand("npm run --workspace foo test")).toBe("test");
+	expect(classifyVerificationCommand("yarn workspace web test")).toBe("test");
+	expect(classifyVerificationCommand("bun x vitest run")).toBe("test");
+	// Metadata / pipe / list / no-run / watch / option-smuggling / post-entry --test / non-check scripts fail-closed!
+	expect(classifyVerificationCommand("pnpm exec --filter vitest echo")).toBeNull();
+	expect(classifyVerificationCommand("npm run --workspace test echo")).toBeNull();
+	expect(classifyVerificationCommand("node script.js --test")).toBeNull();
+	expect(classifyVerificationCommand("pnpm run test:gen")).toBeNull();
+	expect(classifyVerificationCommand("pnpm run build:docs")).toBeNull();
+	expect(classifyVerificationCommand("pnpm run check:version")).toBeNull();
+	expect(classifyVerificationCommand("deno test --no-run")).toBeNull();
+	expect(classifyVerificationCommand("cargo test --no-run")).toBeNull();
+	expect(classifyVerificationCommand("vitest list")).toBeNull();
+	expect(classifyVerificationCommand("npx vitest list")).toBeNull();
+	expect(classifyVerificationCommand("pnpm run test:watch")).toBeNull();
+	expect(classifyVerificationCommand("npm run --if-present test")).toBeNull();
+	expect(classifyVerificationCommand("pnpm run --if-present test:unit")).toBeNull();
+	// 1a) Zero-target / zero-test runner output is never recorded as a verification receipt.
+	for (const empty of [
+		' No projects matched the filters in "/repo/packages/web"',
+		"\x1b[31m\x1b[1mNo workspaces found\x1b[0m",
+		"No test files found, exiting with code 0",
+		"Ran 0 tests across 0 files. [0.05s]",
+		"0 tests ran",
+		"collected 0 items",
+	]) {
+		expect(isEmptyVerificationOutput(empty)).toBe(true);
+	}
+	for (const nonEmpty of [
+		"",
+		"   ",
+		" 481 pass\n 1 fail\nRan 482 tests across 43 files. [325.94s]",
+		"16 pass, 0 fail",
+		"(pass) handles No tests found message\n 5 pass",
+		"✓ collected 0 items is rejected",
+		"Tests: 0 failed, 16 passed, 16 total",
+	]) {
+		expect(isEmptyVerificationOutput(nonEmpty)).toBe(false);
+	}
+	expect(classifyVerificationCommand("fnm exec --using 24.23.0 pnpm exec playwright test --list")).toBeNull();
+	expect(classifyVerificationCommand("fnm exec --using 24.23.0 node --version")).toBeNull();
+	expect(classifyVerificationCommand("fnm exec --using 24.23.0 pnpm test | tee out.log")).toBeNull();
+
+	// 1b) Deviation ledger capacity: evicts oldest accepted, fails closed when all 64 entries are unresolved!
+	const sixtyFourUnresolved: DeviationRecord[] = Array.from({ length: 64 }, (_, i) => ({
+		id: `dev-u-${i}`,
+		source: "author",
+		category: "scope",
+		summary: `Unresolved deviation number ${i}`,
+		before: "a",
+		after: `b${i}`,
+		rationale: "r",
+		recordedAtRevision: i + 1,
+		status: i % 2 === 0 ? "pending" : "rework",
+	}));
+	expect(() => mergeDeviations(sixtyFourUnresolved, [{ category: "scope", summary: "Brand new reviewer deviation" }], 65))
+		.toThrow(/64 unresolved-entry limit/);
+	const withOneAccepted = sixtyFourUnresolved.map((d, i) => i === 0 ? { ...d, status: "accepted" as const } : d);
+	const evicted = mergeDeviations(withOneAccepted, [{ category: "scope", summary: "Brand new reviewer deviation" }], 65);
+	expect(evicted).toHaveLength(64);
+	expect(evicted.some(d => d.id === "dev-u-0")).toBe(false);
+	expect(evicted.some(d => d.summary === "Brand new reviewer deviation")).toBe(true);
+
+	// 2) D7 warns when testProof is declared with ZERO or dirty/stale receipts, and D2 receives ONLY clean current-HEAD receipts!
+	const notices: string[] = [];
+	const d2Prompts: string[] = [];
+	const { wt, flow } = await setupApprovedSmallRun("gov-v0121-d2d7", {
+		notify: (msg: string) => { notices.push(msg); },
+		helperSdk: () => ({
+			SessionManager: { inMemory: () => ({}) as never },
+			createAgentSession: async () => {
+				let lastPrompt = "";
+				return {
+					session: {
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" } as never,
+						prompt: async (text: string) => {
+							lastPrompt = text;
+							if (text.includes("D2 independent test-sufficiency")) d2Prompts.push(text);
+							return true;
+						},
+						waitForIdle: async () => {},
+						getLastAssistantText: () => lastPrompt.includes("Architecture Maintenance Check")
+							? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean" })
+							: JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean" }),
+						dispose: () => {},
+					},
+				};
+			},
+		}),
+	});
+
+	// Mark s1 partial with remaining, then record dirty + stale-HEAD check receipts.
+	await flow.request({ kind: "slice.update", sliceId: "s1", status: "partial", remaining: "still wiring tests" }, "su-partial");
+	expect(flow.context().view?.plan?.slices[0]?.remaining).toBe("still wiring tests");
+
+	const oldHead = await git(wt, ["rev-parse", "HEAD"]);
+	await writeFile(join(wt, "feature.ts"), "export const x = 1;\n");
+	const nowIso = new Date().toISOString();
+	await flow.recordVerifiedCheck({ command: "fnm exec --using 24.23.0 node --import tsx --test", worktree: wt, head: oldHead, dirty: true, exitCode: 0, ranAt: nowIso, outputTail: "ok", kind: "test" });
+	await git(wt, ["add", "feature.ts"]);
+	await git(wt, ["commit", "-m", "feat: add x"]);
+	const newHead = await git(wt, ["rev-parse", "HEAD"]);
+	// Also record a dirty receipt on newHead -> MUST NOT count for D7 or D2!
+	await flow.recordVerifiedCheck({ command: "fnm exec --using 24.23.0 pnpm check", worktree: wt, head: newHead, dirty: true, exitCode: 0, ranAt: nowIso, outputTail: "ok", kind: "other" });
+
+	// Completing s1 without a clean receipt on newHead emits warning AND auto-clears stale remaining!
+	await flow.request({ kind: "slice.update", sliceId: "s1", status: "done", commitSha: newHead, testProof: "node --test passed" }, "su-done-dirty");
+	expect(notices.some(n => n.includes("未在干净提交") && n.includes(newHead.slice(0, 8)))).toBe(true);
+	expect(flow.context().view?.plan?.slices[0]?.remaining).toBeNull();
+	expect(flow.context().view?.proofs.some(p => p.kind === "check" && p.head === newHead)).toBe(false);
+
+	// Ready for delivery -> D2 receives ZERO receipts (dirty & stale-HEAD filtered out!).
+	await flow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-d2-empty");
+	expect(d2Prompts).toHaveLength(1);
+	expect(d2Prompts[0]).toContain("Host-observed check receipts:\n[]");
+
+	// Cancel, make a new commit head2, record a CLEAN receipt on head2, re-run delivery -> D2 runs on head2 and receives ONLY head2's clean receipt!
+	await flow.request({ kind: "delivery.cancel" }, "dc-d2");
+	await writeFile(join(wt, "feature.ts"), "export const x = 2;\n");
+	await git(wt, ["add", "feature.ts"]);
+	await git(wt, ["commit", "-m", "feat: bump x"]);
+	const head2 = await git(wt, ["rev-parse", "HEAD"]);
+	await flow.recordVerifiedCheck({ command: "fnm exec --using 24.23.0 node --import tsx --test", worktree: wt, head: head2, dirty: false, exitCode: 0, ranAt: nowIso, outputTail: "ok", kind: "test" });
+	await flow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-d2-clean");
+	expect(d2Prompts).toHaveLength(2);
+	expect(d2Prompts.at(-1)).toContain(head2);
+	expect(d2Prompts.at(-1)).toContain('"dirty":false');
+	expect(d2Prompts.at(-1)).not.toContain(newHead);
+
+	// 3) D7 attributes a descendant HEAD receipt to proofHead = head2 (NOT older targetSha = newHead)!
+	await flow.request({ kind: "delivery.cancel" }, "dc-d7-head");
+	await flow.request({ kind: "slice.update", sliceId: "s1", status: "done", commitSha: newHead, testProof: "verified at head2" }, "su-d7-head2");
+	const d7Proof = flow.context().view?.proofs.find(p => p.kind === "check" && p.name === "slice:s1");
+	expect(d7Proof?.head).toBe(head2);
+	expect(d7Proof?.head).not.toBe(newHead);
 });
 
 test("v0.12.0: universal Layer 1 blocks leaked secrets fail-closed and B6 diff risk scanner upgrades small-tier security review to deep", async () => {

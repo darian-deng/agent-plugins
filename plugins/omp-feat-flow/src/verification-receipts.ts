@@ -50,25 +50,77 @@ export interface ReviewerDeviation {
 
 const scriptCheckKinds: Record<string, CheckKind> = {
 	test: "test",
+	spec: "test",
+	"test:unit": "test",
+	"test:e2e": "test",
+	"test:integration": "test",
+	"test:int": "test",
+	"test:ci": "test",
+	"test:all": "test",
+	"test:node": "test",
+	"test:web": "test",
+	"test:server": "test",
+	"test:client": "test",
+	"test:api": "test",
+	"test:smoke": "test",
+	"test:local": "test",
+	"test:full": "test",
+	unit: "test",
+	e2e: "test",
 	typecheck: "typecheck",
+	"type-check": "typecheck",
+	"typecheck:node": "typecheck",
+	"typecheck:web": "typecheck",
+	"typecheck:all": "typecheck",
+	tsc: "typecheck",
 	lint: "lint",
+	"lint:ci": "lint",
+	"lint:check": "lint",
+	eslint: "lint",
+	oxlint: "lint",
 	build: "build",
+	"build:ci": "build",
+	"build:prod": "build",
+	"build:local": "build",
+	"build:all": "build",
+	"build:web": "build",
+	"build:server": "build",
+	"build:app": "build",
+	"build:runtime": "build",
+	check: "other",
+	"check:ci": "other",
+	"check:all": "other",
 };
 
-function packageManagerCheck(tokens: readonly string[]): CheckKind | null {
-	const manager = tokens[0];
-	if (manager !== "npm" && manager !== "pnpm" && manager !== "yarn" && manager !== "bun") return null;
-	if (manager === "bun" && tokens[1] === "scripts/unit.ts") return "test";
-	const scriptIndex = tokens[1] === "run" ? 2 : 1;
-	const script = tokens[scriptIndex];
-	if (!script) return null;
-	if (tokens[1] !== "run" && manager === "npm" && script !== "test") return null;
-	if (tokens[1] !== "run" && manager === "bun" && script !== "test") return null;
-	return scriptCheckKinds[script] ?? null;
-}
+const pmOptionWithValue: Record<string, true> = {
+	"-C": true, "--dir": true, "--filter": true, "-F": true, "--prefix": true, "--cwd": true,
+	"--workspace": true, "-w": true, "--resume-from": true, "--workspace-concurrency": true,
+};
+const pmBooleanOption: Record<string, true> = {
+	"--silent": true, "-s": true, "--workspaces": true, "--ws": true,
+	"--recursive": true, "-r": true, "--parallel": true, "--stream": true, "--aggregate-output": true,
+	"--no-bail": true, "--bail": true, "--quiet": true, "-q": true,
+};
+const wrapperOptionWithValue: Record<string, true> = {
+	"--using": true, "--version-file-strategy": true, "--node": true, "--npm": true, "--yarn": true, "--pnpm": true, "--env": true,
+	"--with": true, "--python": true, "--project": true, "--directory": true, "-C": true, "--package": true, "-p": true, "--cwd": true,
+	"--filter": true, "-F": true, "--dir": true, "--prefix": true, "--workspace": true, "-w": true,
+	"--resume-from": true, "--workspace-concurrency": true, "--config": true,
+};
+const wrapperBooleanOption: Record<string, true> = {
+	"--no": true, "--no-install": true, "-y": true, "--yes": true, "--quiet": true, "-q": true, "--silent": true, "-s": true,
+	"--recursive": true, "-r": true, "--parallel": true, "--stream": true, "--frozen-lockfile": true,
+	"--offline": true, "--prefer-offline": true, "--no-project": true, "--isolated": true, "--all-packages": true,
+};
+const nodeOptionWithValue: Record<string, true> = {
+	"--import": true, "-r": true, "--require": true, "--loader": true, "--experimental-loader": true,
+	"--conditions": true, "-C": true, "--env-file": true, "--env-file-if-exists": true,
+	"--max-old-space-size": true, "--test-name-pattern": true, "--test-skip-pattern": true,
+	"--test-reporter": true, "--test-reporter-destination": true, "--test-concurrency": true,
+	"--test-shard": true, "--test-timeout": true, "--input-type": true, "--title": true,
+};
 
-function classifySegment(segment: string): CheckKind | null {
-	const tokens = segment.trim().split(/\s+/).filter(Boolean);
+function skipLeadingEnv(tokens: readonly string[]): readonly string[] {
 	let start = 0;
 	while (tokens[start] && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[start]!)) start += 1;
 	if (tokens[start] === "env") {
@@ -76,17 +128,142 @@ function classifySegment(segment: string): CheckKind | null {
 		while (tokens[start] && (/^-/.test(tokens[start]!) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[start]!))) start += 1;
 	}
 	while (tokens[start] && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[start]!)) start += 1;
-	const command = tokens.slice(start);
+	return tokens.slice(start);
+}
+
+// Returns the index of the first token that is neither a known option nor its value, or -1 (fail closed).
+function skipKnownOptions(
+	tokens: readonly string[], startIndex: number, withValue: Record<string, true>, boolean: Record<string, true>,
+): number {
+	let index = startIndex;
+	while (index < tokens.length) {
+		const token = tokens[index]!;
+		if (token === "--") return index;
+		if (withValue[token]) {
+			if (index + 1 >= tokens.length) return -1;
+			index += 2;
+			continue;
+		}
+		if (token.startsWith("-")) {
+			const eqIdx = token.indexOf("=");
+			const flagName = eqIdx > 0 ? token.slice(0, eqIdx) : token;
+			if ((eqIdx > 0 && withValue[flagName]) || boolean[flagName]) {
+				index += 1;
+				continue;
+			}
+			// Fail closed on unrecognized options (they could consume the next token as a value).
+			return -1;
+		}
+		return index;
+	}
+	return -1;
+}
+
+function skipWrapperFlags(tokens: readonly string[], fromIndex: number): readonly string[] {
+	const index = skipKnownOptions(tokens, fromIndex, wrapperOptionWithValue, wrapperBooleanOption);
+	if (index < 0) return [];
+	return tokens[index] === "--" ? tokens.slice(index + 1) : tokens.slice(index);
+}
+
+function hasNodeTestOption(command: readonly string[]): boolean {
+	for (let index = 1; index < command.length; index += 1) {
+		const token = command[index]!;
+		if (token === "--") return false;
+		if (token === "--test") return true;
+		if (nodeOptionWithValue[token]) {
+			index += 1;
+			continue;
+		}
+		if (token.startsWith("-")) continue;
+		// First positional argument is the program entry point; later flags belong to the script, not Node.
+		return false;
+	}
+	return false;
+}
+
+function unwrapCommandWrappers(tokens: readonly string[]): readonly string[] {
+	let current = skipLeadingEnv(tokens);
+	for (let depth = 0; depth < 4 && current.length > 0; depth += 1) {
+		const [head, sub] = current;
+		let next: readonly string[] | null = null;
+		if (head === "fnm" && sub === "exec") {
+			next = skipWrapperFlags(current, 2);
+		} else if (head === "mise" && (sub === "exec" || sub === "x")) {
+			const dashDash = current.indexOf("--", 2);
+			next = dashDash >= 0 ? current.slice(dashDash + 1) : [];
+		} else if (head === "nvm" && sub === "exec") {
+			let idx = 2;
+			if (current[idx] && current[idx] !== "--" && /^v?\d|^lts\/|^node$|^stable$/i.test(current[idx]!)) idx += 1;
+			next = skipWrapperFlags(current, idx);
+		} else if (head === "volta" && sub === "run") {
+			next = skipWrapperFlags(current, 2);
+		} else if (head === "asdf" && sub === "exec") {
+			next = skipWrapperFlags(current, 2);
+		} else if (head === "corepack" && (sub === "pnpm" || sub === "yarn" || sub === "npm")) {
+			next = current.slice(1);
+		} else if ((head === "uv" || head === "poetry") && sub === "run") {
+			next = skipWrapperFlags(current, 2);
+		} else if ((head === "pnpm" || head === "yarn" || head === "npm") && sub === "exec") {
+			next = skipWrapperFlags(current, 2);
+		} else if (head === "bun" && sub === "x") {
+			next = skipWrapperFlags(current, 2);
+		} else if (head === "npx" || head === "bunx") {
+			next = skipWrapperFlags(current, 1);
+		} else {
+			break;
+		}
+		current = skipLeadingEnv(next);
+	}
+	return current;
+}
+
+function skipPmOptions(tokens: readonly string[], startIndex: number): number {
+	const index = skipKnownOptions(tokens, startIndex, pmOptionWithValue, pmBooleanOption);
+	return tokens[index] === "--" ? -1 : index;
+}
+
+function packageManagerCheck(tokens: readonly string[]): CheckKind | null {
+	const manager = tokens[0];
+	if (manager !== "npm" && manager !== "pnpm" && manager !== "yarn" && manager !== "bun") return null;
+	let start = 1;
+	if (manager === "yarn" && tokens[start] === "workspace") start += 2;
+	const index = skipPmOptions(tokens, start);
+	if (index < 0) return null;
+	const first = tokens[index];
+	if (!first) return null;
+	if (manager === "bun" && first === "scripts/unit.ts") return "test";
+	const hasRun = first === "run";
+	const scriptIndex = hasRun ? skipPmOptions(tokens, index + 1) : index;
+	if (scriptIndex < 0) return null;
+	const script = tokens[scriptIndex];
+	if (!script) return null;
+	if (!hasRun && manager === "npm" && script !== "test") return null;
+	if (!hasRun && manager === "bun" && script !== "test") return null;
+	return scriptCheckKinds[script.toLowerCase()] ?? null;
+}
+
+function classifySegment(segment: string): CheckKind | null {
+	const rawTokens = segment.trim().split(/\s+/).filter(Boolean);
+	const command = unwrapCommandWrappers(rawTokens);
 	const executable = command[0];
 	if (!executable || executable === "cd") return null;
 
-	// Reject metadata/help/list/dry-run invocations that exit 0 without executing checks.
-	if (command.some(token => /^(?:--version|-v|-V|--help|-h|--list|--list-tests|--listTests|--list-files|--listFiles|--listFilesOnly|--collect-only|--co|--show-config|--showConfig|--print-config|--dry-run|--init)$/.test(token))) {
+	// Reject metadata/help/list/dry-run/no-run invocations that exit 0 without executing checks.
+	if (command.some(token => /^(?:--version|-v|-V|--help|-h|--list|--list-tests|--listTests|--list-files|--listFiles|--listFilesOnly|--collect-only|--co|--show-config|--showConfig|--print-config|--dry-run|--no-run|--init)$/.test(token))) {
 		return null;
 	}
 	const packageKind = packageManagerCheck(command);
 	if (packageKind) return packageKind;
+	if (executable === "vitest" && command[1] === "list") return null;
 	if (["vitest", "jest", "mocha", "ava", "pytest", "ctest", "rspec", "phpunit"].includes(executable)) return "test";
+	if ((executable === "node" || executable === "nodejs" || executable === "tsx") && hasNodeTestOption(command)) return "test";
+	if (executable === "playwright" && command[1] === "test") return "test";
+	if (executable === "deno") {
+		if (command[1] === "test") return "test";
+		if (command[1] === "check") return "typecheck";
+		if (command[1] === "lint") return "lint";
+		return null;
+	}
 	if (["mypy", "pyright", "flake8", "oxlint", "eslint", "golangci-lint"].includes(executable)) {
 		return executable === "mypy" || executable === "pyright" ? "typecheck" : "lint";
 	}
@@ -123,6 +300,21 @@ export function classifyVerificationCommand(command: string): CheckKind | null {
 		if (kind && (!result || checkPriority[kind] > checkPriority[result])) result = kind;
 	}
 	return result;
+}
+
+const emptyVerificationOutputPatterns: RegExp[] = [
+	/^\s*No projects matched the filters\b/im,
+	/^\s*No (?:packages|workspaces) found\b/im,
+	/^\s*No (?:tests?|test files) found\b/im,
+	/^\s*Ran 0 tests?\b/im,
+	/^\s*0 tests? ran\b/im,
+	/^\s*collected 0 items\b/im,
+];
+
+// True only for line-anchored runner summaries that mean nothing executed; test titles and "0 fail" counts never match.
+export function isEmptyVerificationOutput(output: string): boolean {
+	const plain = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+	return plain.trim().length > 0 && emptyVerificationOutputPatterns.some(pattern => pattern.test(plain));
 }
 
 export function buildCheckProofDetail(receipts: readonly CheckReceipt[]): string {
@@ -183,7 +375,6 @@ export function mergeDeviations(
 ): DeviationRecord[] {
 	const merged = existing.slice(0, 64);
 	for (const [index, reviewer] of reviewerDeviations.entries()) {
-		if (merged.length >= 64) break;
 		const summary = bounded(reviewer.summary, 500);
 		if (!summary) continue;
 		const record: DeviationRecord = {
@@ -199,7 +390,25 @@ export function mergeDeviations(
 		};
 		const file = reviewer.file === undefined ? undefined : bounded(reviewer.file, 512) || undefined;
 		if (file !== undefined) record.file = file;
-		if (!merged.some(item => sameDeviation(item, record))) merged.push(record);
+		const existingIndex = merged.findIndex(item => sameDeviation(item, record));
+		if (existingIndex < 0) {
+			if (merged.length >= 64) {
+				const oldestAccepted = merged.findIndex(item => item.status === "accepted");
+				if (oldestAccepted < 0) {
+					throw new Error("Deviation ledger reached the 64 unresolved-entry limit; resolve or consolidate existing deviations before delivery.");
+				}
+				merged.splice(oldestAccepted, 1);
+			}
+			merged.push(record);
+		} else if (merged[existingIndex]!.status === "rework") {
+			merged[existingIndex] = {
+				...merged[existingIndex]!,
+				after: record.after || merged[existingIndex]!.after,
+				rationale: record.rationale || merged[existingIndex]!.rationale,
+				recordedAtRevision: revision,
+				status: "pending",
+			};
+		}
 	}
 	return merged;
 }
@@ -217,7 +426,8 @@ export function formatDeviationsForConfirmation(deviations: readonly DeviationRe
 		if (lines.length > 0) lines.push("");
 		lines.push(section.heading);
 		for (const record of records) {
-			lines.push(`- [${record.category}] ${record.summary}${record.file ? `（${record.file}）` : ""}`);
+			const reworkTag = record.status === "rework" ? "（上轮退回返工）" : "";
+			lines.push(`- [${record.category}]${reworkTag} ${record.summary}${record.file ? `（${record.file}）` : ""}`);
 			if (record.before || record.after) {
 				lines.push(`  ${record.before || "（未提供）"} → ${record.after || "（未提供）"}`);
 			}

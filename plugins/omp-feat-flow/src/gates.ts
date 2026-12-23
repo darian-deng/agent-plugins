@@ -684,9 +684,10 @@ export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; 
 					const slicesDone = !view.plan || view.plan.slices.every(s => s.status === "done");
 					const checkOk = Boolean(view.plan?.slices.some(s => s.status === "done" && s.commitSha === head));
 					approval();
+					const noUnresolvedDeviations = !(view.deviations ?? []).some(d => d.status === "pending" || d.status === "rework");
 					const scopeCheck = await rt.checkChangedFilesWithinDeclared(view, head, grant.declaredFiles);
 					approval();
-					if (!dirty && slicesDone && checkOk && scopeCheck.ok) {
+					if (!dirty && slicesDone && checkOk && scopeCheck.ok && noUnresolvedDeviations) {
 						await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => {
 							approval();
 							return executeFinish(rt, { skipAutoDeliverConfirm: true });
@@ -695,7 +696,7 @@ export async function decideGate(rt: FlowRuntime, options?: { tokenId?: string; 
 					}
 					await approval().kernel.apply({ kind: "autoDeliver.revoke" }, approval().binding);
 					rt.host.notify(
-						`Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "uncommitted or post-slice HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); run /feat-flow-finish to deliver.`,
+						`Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "uncommitted or post-slice HEAD" : !noUnresolvedDeviations ? "unresolved deviations" : `extra files: ${scopeCheck.extra.join(", ")}`}); run /feat-flow-finish to deliver.`,
 						"warning",
 					);
 					return false;

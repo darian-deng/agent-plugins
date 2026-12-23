@@ -9204,23 +9204,142 @@ var reviewerDeviationSchema = external_exports.object({
 }).strict();
 var scriptCheckKinds = {
   test: "test",
+  spec: "test",
+  "test:unit": "test",
+  "test:e2e": "test",
+  "test:integration": "test",
+  "test:int": "test",
+  "test:ci": "test",
+  "test:all": "test",
+  "test:node": "test",
+  "test:web": "test",
+  "test:server": "test",
+  "test:client": "test",
+  "test:api": "test",
+  "test:smoke": "test",
+  "test:local": "test",
+  "test:full": "test",
+  unit: "test",
+  e2e: "test",
   typecheck: "typecheck",
+  "type-check": "typecheck",
+  "typecheck:node": "typecheck",
+  "typecheck:web": "typecheck",
+  "typecheck:all": "typecheck",
+  tsc: "typecheck",
   lint: "lint",
-  build: "build"
+  "lint:ci": "lint",
+  "lint:check": "lint",
+  eslint: "lint",
+  oxlint: "lint",
+  build: "build",
+  "build:ci": "build",
+  "build:prod": "build",
+  "build:local": "build",
+  "build:all": "build",
+  "build:web": "build",
+  "build:server": "build",
+  "build:app": "build",
+  "build:runtime": "build",
+  check: "other",
+  "check:ci": "other",
+  "check:all": "other"
 };
-function packageManagerCheck(tokens) {
-  const manager = tokens[0];
-  if (manager !== "npm" && manager !== "pnpm" && manager !== "yarn" && manager !== "bun") return null;
-  if (manager === "bun" && tokens[1] === "scripts/unit.ts") return "test";
-  const scriptIndex = tokens[1] === "run" ? 2 : 1;
-  const script = tokens[scriptIndex];
-  if (!script) return null;
-  if (tokens[1] !== "run" && manager === "npm" && script !== "test") return null;
-  if (tokens[1] !== "run" && manager === "bun" && script !== "test") return null;
-  return scriptCheckKinds[script] ?? null;
-}
-function classifySegment(segment) {
-  const tokens = segment.trim().split(/\s+/).filter(Boolean);
+var pmOptionWithValue = {
+  "-C": true,
+  "--dir": true,
+  "--filter": true,
+  "-F": true,
+  "--prefix": true,
+  "--cwd": true,
+  "--workspace": true,
+  "-w": true,
+  "--resume-from": true,
+  "--workspace-concurrency": true
+};
+var pmBooleanOption = {
+  "--silent": true,
+  "-s": true,
+  "--workspaces": true,
+  "--ws": true,
+  "--recursive": true,
+  "-r": true,
+  "--parallel": true,
+  "--stream": true,
+  "--aggregate-output": true,
+  "--no-bail": true,
+  "--bail": true,
+  "--quiet": true,
+  "-q": true
+};
+var wrapperOptionWithValue = {
+  "--using": true,
+  "--version-file-strategy": true,
+  "--node": true,
+  "--npm": true,
+  "--yarn": true,
+  "--pnpm": true,
+  "--env": true,
+  "--with": true,
+  "--python": true,
+  "--project": true,
+  "--directory": true,
+  "-C": true,
+  "--package": true,
+  "-p": true,
+  "--cwd": true,
+  "--filter": true,
+  "-F": true,
+  "--dir": true,
+  "--prefix": true,
+  "--workspace": true,
+  "-w": true,
+  "--resume-from": true,
+  "--workspace-concurrency": true,
+  "--config": true
+};
+var wrapperBooleanOption = {
+  "--no": true,
+  "--no-install": true,
+  "-y": true,
+  "--yes": true,
+  "--quiet": true,
+  "-q": true,
+  "--silent": true,
+  "-s": true,
+  "--recursive": true,
+  "-r": true,
+  "--parallel": true,
+  "--stream": true,
+  "--frozen-lockfile": true,
+  "--offline": true,
+  "--prefer-offline": true,
+  "--no-project": true,
+  "--isolated": true,
+  "--all-packages": true
+};
+var nodeOptionWithValue = {
+  "--import": true,
+  "-r": true,
+  "--require": true,
+  "--loader": true,
+  "--experimental-loader": true,
+  "--conditions": true,
+  "-C": true,
+  "--env-file": true,
+  "--env-file-if-exists": true,
+  "--max-old-space-size": true,
+  "--test-name-pattern": true,
+  "--test-skip-pattern": true,
+  "--test-reporter": true,
+  "--test-reporter-destination": true,
+  "--test-concurrency": true,
+  "--test-shard": true,
+  "--test-timeout": true,
+  "--input-type": true,
+  "--title": true
+};
+function skipLeadingEnv(tokens) {
   let start = 0;
   while (tokens[start] && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[start])) start += 1;
   if (tokens[start] === "env") {
@@ -9228,15 +9347,128 @@ function classifySegment(segment) {
     while (tokens[start] && (/^-/.test(tokens[start]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[start]))) start += 1;
   }
   while (tokens[start] && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[start])) start += 1;
-  const command = tokens.slice(start);
+  return tokens.slice(start);
+}
+function skipKnownOptions(tokens, startIndex, withValue, boolean) {
+  let index = startIndex;
+  while (index < tokens.length) {
+    const token = tokens[index];
+    if (token === "--") return index;
+    if (withValue[token]) {
+      if (index + 1 >= tokens.length) return -1;
+      index += 2;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      const eqIdx = token.indexOf("=");
+      const flagName = eqIdx > 0 ? token.slice(0, eqIdx) : token;
+      if (eqIdx > 0 && withValue[flagName] || boolean[flagName]) {
+        index += 1;
+        continue;
+      }
+      return -1;
+    }
+    return index;
+  }
+  return -1;
+}
+function skipWrapperFlags(tokens, fromIndex) {
+  const index = skipKnownOptions(tokens, fromIndex, wrapperOptionWithValue, wrapperBooleanOption);
+  if (index < 0) return [];
+  return tokens[index] === "--" ? tokens.slice(index + 1) : tokens.slice(index);
+}
+function hasNodeTestOption(command) {
+  for (let index = 1; index < command.length; index += 1) {
+    const token = command[index];
+    if (token === "--") return false;
+    if (token === "--test") return true;
+    if (nodeOptionWithValue[token]) {
+      index += 1;
+      continue;
+    }
+    if (token.startsWith("-")) continue;
+    return false;
+  }
+  return false;
+}
+function unwrapCommandWrappers(tokens) {
+  let current = skipLeadingEnv(tokens);
+  for (let depth = 0; depth < 4 && current.length > 0; depth += 1) {
+    const [head, sub] = current;
+    let next = null;
+    if (head === "fnm" && sub === "exec") {
+      next = skipWrapperFlags(current, 2);
+    } else if (head === "mise" && (sub === "exec" || sub === "x")) {
+      const dashDash = current.indexOf("--", 2);
+      next = dashDash >= 0 ? current.slice(dashDash + 1) : [];
+    } else if (head === "nvm" && sub === "exec") {
+      let idx = 2;
+      if (current[idx] && current[idx] !== "--" && /^v?\d|^lts\/|^node$|^stable$/i.test(current[idx])) idx += 1;
+      next = skipWrapperFlags(current, idx);
+    } else if (head === "volta" && sub === "run") {
+      next = skipWrapperFlags(current, 2);
+    } else if (head === "asdf" && sub === "exec") {
+      next = skipWrapperFlags(current, 2);
+    } else if (head === "corepack" && (sub === "pnpm" || sub === "yarn" || sub === "npm")) {
+      next = current.slice(1);
+    } else if ((head === "uv" || head === "poetry") && sub === "run") {
+      next = skipWrapperFlags(current, 2);
+    } else if ((head === "pnpm" || head === "yarn" || head === "npm") && sub === "exec") {
+      next = skipWrapperFlags(current, 2);
+    } else if (head === "bun" && sub === "x") {
+      next = skipWrapperFlags(current, 2);
+    } else if (head === "npx" || head === "bunx") {
+      next = skipWrapperFlags(current, 1);
+    } else {
+      break;
+    }
+    current = skipLeadingEnv(next);
+  }
+  return current;
+}
+function skipPmOptions(tokens, startIndex) {
+  const index = skipKnownOptions(tokens, startIndex, pmOptionWithValue, pmBooleanOption);
+  return tokens[index] === "--" ? -1 : index;
+}
+function packageManagerCheck(tokens) {
+  const manager = tokens[0];
+  if (manager !== "npm" && manager !== "pnpm" && manager !== "yarn" && manager !== "bun") return null;
+  let start = 1;
+  if (manager === "yarn" && tokens[start] === "workspace") start += 2;
+  const index = skipPmOptions(tokens, start);
+  if (index < 0) return null;
+  const first = tokens[index];
+  if (!first) return null;
+  if (manager === "bun" && first === "scripts/unit.ts") return "test";
+  const hasRun = first === "run";
+  const scriptIndex = hasRun ? skipPmOptions(tokens, index + 1) : index;
+  if (scriptIndex < 0) return null;
+  const script = tokens[scriptIndex];
+  if (!script) return null;
+  if (!hasRun && manager === "npm" && script !== "test") return null;
+  if (!hasRun && manager === "bun" && script !== "test") return null;
+  return scriptCheckKinds[script.toLowerCase()] ?? null;
+}
+function classifySegment(segment) {
+  const rawTokens = segment.trim().split(/\s+/).filter(Boolean);
+  const command = unwrapCommandWrappers(rawTokens);
   const executable = command[0];
   if (!executable || executable === "cd") return null;
-  if (command.some((token) => /^(?:--version|-v|-V|--help|-h|--list|--list-tests|--listTests|--list-files|--listFiles|--listFilesOnly|--collect-only|--co|--show-config|--showConfig|--print-config|--dry-run|--init)$/.test(token))) {
+  if (command.some((token) => /^(?:--version|-v|-V|--help|-h|--list|--list-tests|--listTests|--list-files|--listFiles|--listFilesOnly|--collect-only|--co|--show-config|--showConfig|--print-config|--dry-run|--no-run|--init)$/.test(token))) {
     return null;
   }
   const packageKind = packageManagerCheck(command);
   if (packageKind) return packageKind;
+  if (executable === "vitest" && command[1] === "list") return null;
   if (["vitest", "jest", "mocha", "ava", "pytest", "ctest", "rspec", "phpunit"].includes(executable)) return "test";
+  if ((executable === "node" || executable === "nodejs" || executable === "tsx") && hasNodeTestOption(command)) return "test";
+  if (executable === "playwright" && command[1] === "test") return "test";
+  if (executable === "deno") {
+    if (command[1] === "test") return "test";
+    if (command[1] === "check") return "typecheck";
+    if (command[1] === "lint") return "lint";
+    return null;
+  }
   if (["mypy", "pyright", "flake8", "oxlint", "eslint", "golangci-lint"].includes(executable)) {
     return executable === "mypy" || executable === "pyright" ? "typecheck" : "lint";
   }
@@ -9270,6 +9502,18 @@ function classifyVerificationCommand(command) {
     if (kind && (!result || checkPriority[kind] > checkPriority[result])) result = kind;
   }
   return result;
+}
+var emptyVerificationOutputPatterns = [
+  /^\s*No projects matched the filters\b/im,
+  /^\s*No (?:packages|workspaces) found\b/im,
+  /^\s*No (?:tests?|test files) found\b/im,
+  /^\s*Ran 0 tests?\b/im,
+  /^\s*0 tests? ran\b/im,
+  /^\s*collected 0 items\b/im
+];
+function isEmptyVerificationOutput(output) {
+  const plain = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+  return plain.trim().length > 0 && emptyVerificationOutputPatterns.some((pattern) => pattern.test(plain));
 }
 function buildCheckProofDetail(receipts) {
   const lines2 = receipts.slice(-8).reverse().map(
@@ -9319,7 +9563,6 @@ function sameDeviation(existing, incoming) {
 function mergeDeviations(existing, reviewerDeviations, revision) {
   const merged = existing.slice(0, 64);
   for (const [index, reviewer] of reviewerDeviations.entries()) {
-    if (merged.length >= 64) break;
     const summary2 = bounded(reviewer.summary, 500);
     if (!summary2) continue;
     const record5 = {
@@ -9335,7 +9578,25 @@ function mergeDeviations(existing, reviewerDeviations, revision) {
     };
     const file = reviewer.file === void 0 ? void 0 : bounded(reviewer.file, 512) || void 0;
     if (file !== void 0) record5.file = file;
-    if (!merged.some((item) => sameDeviation(item, record5))) merged.push(record5);
+    const existingIndex = merged.findIndex((item) => sameDeviation(item, record5));
+    if (existingIndex < 0) {
+      if (merged.length >= 64) {
+        const oldestAccepted = merged.findIndex((item) => item.status === "accepted");
+        if (oldestAccepted < 0) {
+          throw new Error("Deviation ledger reached the 64 unresolved-entry limit; resolve or consolidate existing deviations before delivery.");
+        }
+        merged.splice(oldestAccepted, 1);
+      }
+      merged.push(record5);
+    } else if (merged[existingIndex].status === "rework") {
+      merged[existingIndex] = {
+        ...merged[existingIndex],
+        after: record5.after || merged[existingIndex].after,
+        rationale: record5.rationale || merged[existingIndex].rationale,
+        recordedAtRevision: revision,
+        status: "pending"
+      };
+    }
   }
   return merged;
 }
@@ -9352,7 +9613,8 @@ function formatDeviationsForConfirmation(deviations) {
     if (lines2.length > 0) lines2.push("");
     lines2.push(section.heading);
     for (const record5 of records) {
-      lines2.push(`- [${record5.category}] ${record5.summary}${record5.file ? `\uFF08${record5.file}\uFF09` : ""}`);
+      const reworkTag = record5.status === "rework" ? "\uFF08\u4E0A\u8F6E\u9000\u56DE\u8FD4\u5DE5\uFF09" : "";
+      lines2.push(`- [${record5.category}]${reworkTag} ${record5.summary}${record5.file ? `\uFF08${record5.file}\uFF09` : ""}`);
       if (record5.before || record5.after) {
         lines2.push(`  ${record5.before || "\uFF08\u672A\u63D0\u4F9B\uFF09"} \u2192 ${record5.after || "\uFF08\u672A\u63D0\u4F9B\uFF09"}`);
       }
@@ -11421,6 +11683,7 @@ var RunKernel = class _RunKernel {
             if (intent.commitSha !== void 0) slice.commitSha = intent.commitSha;
             if (intent.testProof !== void 0) slice.testProof = intent.testProof;
             if (intent.remaining !== void 0) slice.remaining = intent.remaining;
+            else if (intent.status === "done") slice.remaining = null;
             if (intent.status === "done") {
               if (state.currentTask === intent.sliceId) state.currentTask = null;
             } else {
@@ -12264,7 +12527,7 @@ var RunKernel = class _RunKernel {
         }
         case "deviations.resolve": {
           state.deviations = (state.deviations ?? []).map(
-            (item) => item.status === "pending" ? { ...item, status: request.status } : item
+            (item) => item.status === "pending" || item.status === "rework" ? { ...item, status: request.status } : item
           );
           break;
         }
@@ -16201,12 +16464,16 @@ async function verifySliceDone(rt, intent) {
   if (!ancestorOfHead) {
     throw new Error(`Slice commitSha ${targetSha.slice(0, 12)} is not an ancestor of worktree HEAD ${head.slice(0, 12)}.`);
   }
-  const headChecks = (currentView.verifiedChecks ?? []).filter(
-    (c) => c.exitCode === 0 && c.head.toLowerCase() === targetSha && c.worktree === currentView.worktree
+  const cleanWorktreeChecks = (currentView.verifiedChecks ?? []).filter(
+    (c) => c.exitCode === 0 && !c.dirty && c.worktree === currentView.worktree
   );
-  if (headChecks.length > 0 && currentView.approvedScope) {
+  const exactTargetChecks = cleanWorktreeChecks.filter((c) => c.head.toLowerCase() === targetSha);
+  const currentHeadChecks = targetSha === head ? [] : cleanWorktreeChecks.filter((c) => c.head.toLowerCase() === head);
+  const proofHead = exactTargetChecks.length > 0 ? targetSha : currentHeadChecks.length > 0 ? head : null;
+  const headChecks = exactTargetChecks.length > 0 ? exactTargetChecks : currentHeadChecks;
+  if (proofHead && headChecks.length > 0 && currentView.approvedScope) {
     const alreadyHasCheck = currentView.proofs.some(
-      (p) => p.kind === "check" && p.name === `slice:${intent.sliceId}` && p.head.toLowerCase() === targetSha && p.base === currentView.currentIntegrationSha && p.candidateDigest === currentView.approvedScope.digest
+      (p) => p.kind === "check" && p.name === `slice:${intent.sliceId}` && p.head.toLowerCase() === proofHead && p.base === currentView.currentIntegrationSha && p.candidateDigest === currentView.approvedScope.digest
     );
     if (!alreadyHasCheck) {
       await rt.live.kernel.apply({
@@ -16216,7 +16483,7 @@ async function verifySliceDone(rt, intent) {
           name: `slice:${intent.sliceId}`,
           worktree: currentView.worktree,
           base: currentView.currentIntegrationSha,
-          head: targetSha,
+          head: proofHead,
           candidateDigest: currentView.approvedScope.digest,
           configDigest: currentView.scopePolicyDigest,
           inputRevision: currentView.inputRevision,
@@ -16224,9 +16491,9 @@ async function verifySliceDone(rt, intent) {
         }
       }, rt.live.binding);
     }
-  } else if (intent.testProof && (currentView.verifiedChecks?.length ?? 0) > 0) {
+  } else if (intent.testProof) {
     rt.host.notify(
-      `\u26A0\uFE0F \u5207\u7247 ${intent.sliceId} \u58F0\u660E\u4E86 testProof\uFF0C\u4F46\u5BBF\u4E3B\u672A\u5728\u5F53\u524D\u63D0\u4EA4 ${targetSha.slice(0, 8)} \u4E0A\u89C2\u5BDF\u5230\u9A8C\u8BC1\u547D\u4EE4\u56DE\u6267\uFF1B\u4EA4\u4ED8\u524D\u72EC\u7ACB\u6D4B\u8BD5\u5BA1\u67E5\u5C06\u6838\u9A8C\u6D4B\u8BD5\u5145\u5206\u6027\u3002`,
+      `\u26A0\uFE0F \u5207\u7247 ${intent.sliceId} \u58F0\u660E\u4E86 testProof\uFF0C\u4F46\u5BBF\u4E3B\u672A\u5728\u5E72\u51C0\u63D0\u4EA4 ${targetSha.slice(0, 8)} \u4E0A\u89C2\u5BDF\u5230\u9000\u51FA\u7801\u4E3A 0 \u7684\u9A8C\u8BC1\u547D\u4EE4\u56DE\u6267\uFF1B\u5EFA\u8BAE\u63D0\u4EA4\u540E\u8865\u8DD1\u4E00\u6B21\u9A8C\u8BC1\uFF0C\u4EA4\u4ED8\u524D\u72EC\u7ACB\u6D4B\u8BD5\u5BA1\u67E5\u4E5F\u4F1A\u6838\u9A8C\u6D4B\u8BD5\u5145\u5206\u6027\u3002`,
       "warning"
     );
   }
@@ -17589,12 +17856,15 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
   const sliceLines = allSlices.map((s) => {
     const mark = s.status === "done" ? "[x]" : s.status === "in_progress" ? "[>]" : s.status === "partial" ? "[~]" : "[ ]";
     const shaPart = s.commitSha ? ` (${s.commitSha.slice(0, 7)})` : "";
-    const remPart = s.remaining ? ` (remaining: ${s.remaining})` : "";
     if (foldDoneSlices && s.status === "done") {
       const compactBehavior = s.behavior.replace(/\s+/g, " ").trim();
       const clipped = compactBehavior.length > 100 ? `${compactBehavior.slice(0, 99)}\u2026` : compactBehavior;
-      return `${mark} ${s.id}${shaPart}${remPart} \u2014 ${clipped}`;
+      const compactRem = s.remaining ? s.remaining.replace(/\s+/g, " ").trim() : "";
+      const clippedRem = compactRem.length > 120 ? `${compactRem.slice(0, 119)}\u2026` : compactRem;
+      const remPart2 = clippedRem ? ` (remaining: ${clippedRem})` : "";
+      return `${mark} ${s.id}${shaPart}${remPart2} \u2014 ${clipped}`;
     }
+    const remPart = s.remaining ? ` (remaining: ${s.remaining})` : "";
     return `${mark} ${s.id}${shaPart}${remPart} \u2014 ${s.behavior} | test: ${s.test}`;
   });
   if (foldDoneSlices) {
@@ -17651,6 +17921,18 @@ function buildRecoveryBrief(view, gitSnap, packDir, options) {
   lines2.push("", "Slices:", slices);
   if (gitSnap.logOneline.length > 0) lines2.push("", "Commits on branch:", ...gitSnap.logOneline.slice(0, 15));
   if (gitSnap.dirtyFiles.length > 0) lines2.push("", "Uncommitted changes:", ...gitSnap.dirtyFiles.slice(0, 20));
+  const unresolvedDeviations = (view.deviations ?? []).filter((d) => d.status !== "accepted");
+  if (unresolvedDeviations.length > 0) {
+    lines2.push("", `Unresolved Deviations (${unresolvedDeviations.length} \u2014 will confirm in one screen before PR creation):`);
+    for (const item of unresolvedDeviations.slice(-10)) {
+      const compactSummary = item.summary.replace(/\s+/g, " ").trim();
+      const clippedSummary = compactSummary.length > 180 ? `${compactSummary.slice(0, 179)}\u2026` : compactSummary;
+      lines2.push(`- [${item.status}][${item.source}][${item.category}] ${clippedSummary}${item.file ? ` (${item.file})` : ""}`);
+    }
+    if (unresolvedDeviations.length > 10) {
+      lines2.push(`- (+${unresolvedDeviations.length - 10} earlier unresolved deviations in state.json)`);
+    }
+  }
   if (view.handoff) {
     lines2.push(
       "",
@@ -17696,6 +17978,7 @@ function computeRecoveryFingerprint(view, isObserver) {
     midCheckpointAfterSliceId: view.midCheckpointAfterSliceId,
     grilling: view.grilling,
     plan: view.plan,
+    deviations: view.deviations,
     handoff: view.handoff,
     profile: view.profile,
     prototype: view.prototype,
@@ -17765,7 +18048,7 @@ function jitCommandGuidance(view) {
   return [
     "Just-in-time user guidance (no modal hijacking \u2014 explain impact/answers first, then give the exact command):",
     `- ${syncHint}`,
-    "- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` directly (never inside `eval`, which auto-backgrounds after 60s and detaches confirmations) with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`), which asks the user once via inline confirmation; (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` (+ `plan` & `signals`) or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
+    "- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` directly (never inside `eval`, which auto-backgrounds after 60s and detaches confirmations) with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`) \u2014 normal adjustments record silently into the deviation ledger and confirm in one screen at delivery (only newly introduced irreversible high-risk surfaces trigger immediate inline confirmation); (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` (+ `plan` & `signals`) or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
     `- Intermediate feature-branch push: call ${STEERING_INTENT_HINTS.push} (owner only, requests native confirmation, uses pinned GitHub identity; no force).`,
     "- Deliver PR: `/feat-flow-finish` (syncs latest base -> architecture maintenance if needed -> pushes & opens/updates PR; quality review + self-test confirmation run before handoff).",
     tailCmds
@@ -18057,7 +18340,7 @@ UNTRUSTED_RECOVERY_DATA>>>`,
       `[feat-flow \xB7 Implement Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
       `Autonomous serial TDD loop (MethodPack on demand: ${methodFile("tdd")}, ${methodFile("tdd", "tests.md")}${hasSimplifyMethod ? `, ${methodFile("simplify")}` : ""} \u2014 read only when needed; while bound in feat-flow, do NOT reload redundant external workflow/planning/TDD skills such as \`using-superpowers\`, \`executing-plans\`, \`test-driven-development\`, or \`writing-plans\`). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
       nextSlice ? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}` : preDeliverySteps,
-      `After each slice passes tests, run a quick simplify check (reuse existing helpers, remove duplication/wrappers/dead code, keep tests green), commit cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate}, and immediately advance to the next slice without stopping to ask.`,
+      `After each slice passes tests, run a quick simplify check (reuse existing helpers, remove duplication/wrappers/dead code, keep tests green), commit cleanly (\`git commit\`), run a clean-tree verification command on the committed HEAD (so host D7/D2 check receipts bind cleanly with \`dirty: false\` to \`commitSha\`), call ${STEERING_INTENT_HINTS.sliceUpdate}, and immediately advance to the next slice without stopping to ask.`,
       ...nextSlice ? [
         "Anti-premature-stop rule: while slices remain and context has NOT latched wrap-up, do NOT end your turn just to report mid-slice progress after a partial commit, local `todo` completion, or voluntary `checkpoint`. External credential/permission gaps block only the specific live verification that needs them \u2014 keep executing all other reachable engineering work (and split oversized `partial` slices via `amendPlan` so each slice stays ~1\u20133 commits)."
       ] : [],
@@ -18640,9 +18923,10 @@ async function decideGate(rt, options) {
           const slicesDone = !view.plan || view.plan.slices.every((s) => s.status === "done");
           const checkOk = Boolean(view.plan?.slices.some((s) => s.status === "done" && s.commitSha === head));
           approval();
+          const noUnresolvedDeviations = !(view.deviations ?? []).some((d) => d.status === "pending" || d.status === "rework");
           const scopeCheck = await rt.checkChangedFilesWithinDeclared(view, head, grant.declaredFiles);
           approval();
-          if (!dirty && slicesDone && checkOk && scopeCheck.ok) {
+          if (!dirty && slicesDone && checkOk && scopeCheck.ok && noUnresolvedDeviations) {
             await withDeliveryOrSyncLock(rt, { holdWriteLock: true }, () => {
               approval();
               return executeFinish(rt, { skipAutoDeliverConfirm: true });
@@ -18651,7 +18935,7 @@ async function decideGate(rt, options) {
           }
           await approval().kernel.apply({ kind: "autoDeliver.revoke" }, approval().binding);
           rt.host.notify(
-            `Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "uncommitted or post-slice HEAD" : `extra files: ${scopeCheck.extra.join(", ")}`}); run /feat-flow-finish to deliver.`,
+            `Auto-deliver revoked before delivery (${dirty ? "dirty tree" : !slicesDone ? "pending slices" : !checkOk ? "uncommitted or post-slice HEAD" : !noUnresolvedDeviations ? "unresolved deviations" : `extra files: ${scopeCheck.extra.join(", ")}`}); run /feat-flow-finish to deliver.`,
             "warning"
           );
           return false;
@@ -19609,7 +19893,9 @@ Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":["string"],"summary":"
           test: s.test,
           ...s.testProof !== void 0 ? { testProof: s.testProof } : {}
         })),
-        hostCheckReceipts: (view.verifiedChecks ?? []).filter((c) => c.worktree === view.worktree),
+        hostCheckReceipts: (view.verifiedChecks ?? []).filter(
+          (c) => c.exitCode === 0 && !c.dirty && c.worktree === view.worktree && c.head.toLowerCase() === head.toLowerCase()
+        ),
         patchPath,
         changedFilesText: `${safeChangedFiles}${truncatedNote}`
       })
@@ -20679,8 +20965,8 @@ Return ONLY strict JSON: {"needsUpdate":false,"targets":[],"reason":"..."} or {"
     }
   }
   const preConfirmView = rt.live.kernel.inspect();
-  const pendingDeviations = (preConfirmView.deviations ?? []).filter((d) => d.status === "pending");
-  if (!pendingDeliveryOp && pendingDeviations.length > 0 && !options?.skipAutoDeliverConfirm) {
+  const pendingDeviations = (preConfirmView.deviations ?? []).filter((d) => d.status === "pending" || d.status === "rework");
+  if (!pendingDeliveryOp && pendingDeviations.length > 0) {
     const ui = defaultUiFromHost(rt.host);
     if (!ui.hasUI) {
       throw new Error("Pending mid-implementation/CR deviations require interactive confirmation before delivery.");
@@ -24699,7 +24985,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "fb7569c34d4839276d465ffb545dc82bf55da43a85362e77e4e7f7f621b3f408";
+var BUILD_ID = "98d702b9d934f41f254e5d2f0e0f46dfb485a5f2938cc3c7ae701df03a112463";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -25495,7 +25781,7 @@ function featFlow(pi) {
     }
     if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
     pi.logger.info(`denied ${event.toolName} (${effectOf(event.toolName, input)}): ${admission.reason}`);
-    const hintSuffix = admission.reason === "delivered-remote-mutation-blocked" ? " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)" : admission.reason === "workflow-guard" ? event.toolName.startsWith("mcp__") ? " (non-readonly MCP tools require interactive one-shot confirmation while bound, and no interactive UI is available; only MCP tools declaring mcpReadOnlyHint: true are auto-permitted, plus Linear issue comments during implementation)" : " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)" : admission.reason === "subagent-not-readonly" ? " (feat-flow permits only read-only/review subagents: scout, adversarial-review-*, reviewer, security-reviewer, vision-describer; specify `agent` explicitly)" : admission.reason === "subagent-read-only" ? " (all bash, write, edit, and feat_flow_request calls are disabled in feat-flow read-only subagents; use read, grep, glob, lsp, web_search, or git:// URIs instead)" : "";
+    const hintSuffix = admission.reason === "delivered-remote-mutation-blocked" ? " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)" : admission.reason === "workflow-guard" ? event.toolName.startsWith("mcp__") ? " (non-readonly MCP tools require interactive one-shot confirmation while bound, and no interactive UI is available; only MCP tools declaring mcpReadOnlyHint: true are auto-permitted, plus Linear issue comments during implementation)" : " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)" : admission.reason === "subagent-not-readonly" ? " (feat-flow permits only read-only/review subagents: scout, adversarial-review-*, reviewer, security-reviewer, vision-describer; specify `agent` explicitly)" : admission.reason === "subagent-read-only" ? " (all bash, write, edit, and feat_flow_request calls are disabled in feat-flow read-only subagents; use read, grep, glob, lsp, web_search, or git:// URIs instead)" : admission.reason === "invalid-local-doc-path" ? " (direct write/edit under local:// only permits markdown scratch docs matching local://<name>.md)" : "";
     return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}${hintSuffix}` };
   });
   pi.on("tool_execution_end", (event, ctx) => {
@@ -25560,17 +25846,19 @@ function featFlow(pi) {
         if (/^[a-f0-9]{40,64}$/.test(headSha)) {
           const eventContent = "content" in event ? event.content : void 0;
           const rawContent = Array.isArray(eventContent) ? eventContent.map((item) => item && typeof item === "object" && "text" in item && typeof item.text === "string" ? item.text : "").join("\n") : "";
-          await ctrl.recordVerifiedCheck({
-            command: input.command.trim().slice(0, 500),
-            worktree: wt,
-            head: headSha,
-            dirty: statusRes.exitCode !== 0 || statusRes.stdout.toString().trim().length > 0,
-            exitCode: 0,
-            ranAt: (/* @__PURE__ */ new Date()).toISOString(),
-            outputTail: rawContent.slice(-900),
-            kind: checkKind
-          }).catch(() => {
-          });
+          if (!isEmptyVerificationOutput(rawContent)) {
+            await ctrl.recordVerifiedCheck({
+              command: input.command.trim().slice(0, 500),
+              worktree: wt,
+              head: headSha,
+              dirty: statusRes.exitCode !== 0 || statusRes.stdout.toString().trim().length > 0,
+              exitCode: 0,
+              ranAt: (/* @__PURE__ */ new Date()).toISOString(),
+              outputTail: rawContent.slice(-900),
+              kind: checkKind
+            }).catch(() => {
+            });
+          }
         }
       }
     }

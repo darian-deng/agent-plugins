@@ -2693,6 +2693,7 @@ export class RunKernel {
 						if (intent.commitSha !== undefined) slice.commitSha = intent.commitSha;
 						if (intent.testProof !== undefined) slice.testProof = intent.testProof;
 						if (intent.remaining !== undefined) slice.remaining = intent.remaining;
+						else if (intent.status === "done") slice.remaining = null;
 						if (intent.status === "done") {
 							if (state.currentTask === intent.sliceId) state.currentTask = null;
 						} else {
@@ -3545,7 +3546,7 @@ export class RunKernel {
 				}
 				case "deviations.resolve": {
 					state.deviations = (state.deviations ?? []).map(item =>
-						item.status === "pending" ? { ...item, status: request.status } : item,
+						item.status === "pending" || item.status === "rework" ? { ...item, status: request.status } : item,
 					);
 					break;
 				}

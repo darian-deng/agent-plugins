@@ -294,12 +294,15 @@ export function buildRecoveryBrief(
 	const sliceLines = allSlices.map(s => {
 		const mark = s.status === "done" ? "[x]" : s.status === "in_progress" ? "[>]" : s.status === "partial" ? "[~]" : "[ ]";
 		const shaPart = s.commitSha ? ` (${s.commitSha.slice(0, 7)})` : "";
-		const remPart = s.remaining ? ` (remaining: ${s.remaining})` : "";
 		if (foldDoneSlices && s.status === "done") {
 			const compactBehavior = s.behavior.replace(/\s+/g, " ").trim();
 			const clipped = compactBehavior.length > 100 ? `${compactBehavior.slice(0, 99)}…` : compactBehavior;
+			const compactRem = s.remaining ? s.remaining.replace(/\s+/g, " ").trim() : "";
+			const clippedRem = compactRem.length > 120 ? `${compactRem.slice(0, 119)}…` : compactRem;
+			const remPart = clippedRem ? ` (remaining: ${clippedRem})` : "";
 			return `${mark} ${s.id}${shaPart}${remPart} — ${clipped}`;
 		}
+		const remPart = s.remaining ? ` (remaining: ${s.remaining})` : "";
 		return `${mark} ${s.id}${shaPart}${remPart} — ${s.behavior} | test: ${s.test}`;
 	});
 	if (foldDoneSlices) {
@@ -361,6 +364,18 @@ export function buildRecoveryBrief(
 	lines.push("", "Slices:", slices);
 	if (gitSnap.logOneline.length > 0) lines.push("", "Commits on branch:", ...gitSnap.logOneline.slice(0, 15));
 	if (gitSnap.dirtyFiles.length > 0) lines.push("", "Uncommitted changes:", ...gitSnap.dirtyFiles.slice(0, 20));
+	const unresolvedDeviations = (view.deviations ?? []).filter(d => d.status !== "accepted");
+	if (unresolvedDeviations.length > 0) {
+		lines.push("", `Unresolved Deviations (${unresolvedDeviations.length} — will confirm in one screen before PR creation):`);
+		for (const item of unresolvedDeviations.slice(-10)) {
+			const compactSummary = item.summary.replace(/\s+/g, " ").trim();
+			const clippedSummary = compactSummary.length > 180 ? `${compactSummary.slice(0, 179)}…` : compactSummary;
+			lines.push(`- [${item.status}][${item.source}][${item.category}] ${clippedSummary}${item.file ? ` (${item.file})` : ""}`);
+		}
+		if (unresolvedDeviations.length > 10) {
+			lines.push(`- (+${unresolvedDeviations.length - 10} earlier unresolved deviations in state.json)`);
+		}
+	}
 	if (view.handoff) {
 		lines.push(
 			"",
@@ -408,6 +423,7 @@ export function computeRecoveryFingerprint(view: RunView, isObserver: boolean): 
 		midCheckpointAfterSliceId: view.midCheckpointAfterSliceId,
 		grilling: view.grilling,
 		plan: view.plan,
+		deviations: view.deviations,
 		handoff: view.handoff,
 		profile: view.profile,
 		prototype: view.prototype,
@@ -486,7 +502,7 @@ function jitCommandGuidance(view: RunView): string {
 	return [
 		"Just-in-time user guidance (no modal hijacking — explain impact/answers first, then give the exact command):",
 		`- ${syncHint}`,
-		"- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` directly (never inside `eval`, which auto-backgrounds after 60s and detaches confirmations) with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`), which asks the user once via inline confirmation; (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` (+ `plan` & `signals`) or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
+		"- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` directly (never inside `eval`, which auto-backgrounds after 60s and detaches confirmations) with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`) — normal adjustments record silently into the deviation ledger and confirm in one screen at delivery (only newly introduced irreversible high-risk surfaces trigger immediate inline confirmation); (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` (+ `plan` & `signals`) or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
 		`- Intermediate feature-branch push: call ${STEERING_INTENT_HINTS.push} (owner only, requests native confirmation, uses pinned GitHub identity; no force).`,
 		"- Deliver PR: `/feat-flow-finish` (syncs latest base -> architecture maintenance if needed -> pushes & opens/updates PR; quality review + self-test confirmation run before handoff).",
 		tailCmds,
@@ -872,7 +888,7 @@ export function buildStagePrompt(
 			nextSlice
 				? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}`
 				: preDeliverySteps,
-			`After each slice passes tests, run a quick simplify check (reuse existing helpers, remove duplication/wrappers/dead code, keep tests green), commit cleanly (\`git commit\`), call ${STEERING_INTENT_HINTS.sliceUpdate}, and immediately advance to the next slice without stopping to ask.`,
+			`After each slice passes tests, run a quick simplify check (reuse existing helpers, remove duplication/wrappers/dead code, keep tests green), commit cleanly (\`git commit\`), run a clean-tree verification command on the committed HEAD (so host D7/D2 check receipts bind cleanly with \`dirty: false\` to \`commitSha\`), call ${STEERING_INTENT_HINTS.sliceUpdate}, and immediately advance to the next slice without stopping to ask.`,
 			...(nextSlice ? [
 				"Anti-premature-stop rule: while slices remain and context has NOT latched wrap-up, do NOT end your turn just to report mid-slice progress after a partial commit, local `todo` completion, or voluntary `checkpoint`. External credential/permission gaps block only the specific live verification that needs them — keep executing all other reachable engineering work (and split oversized `partial` slices via `amendPlan` so each slice stays ~1–3 commits).",
 			] : []),

@@ -1523,13 +1523,17 @@ export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIn
 	if (!ancestorOfHead) {
 		throw new Error(`Slice commitSha ${targetSha.slice(0, 12)} is not an ancestor of worktree HEAD ${head.slice(0, 12)}.`);
 	}
-	// D7: Record host-observed check proof for this slice's HEAD when verified checks ran on it.
-	const headChecks = (currentView.verifiedChecks ?? []).filter(
-		c => c.exitCode === 0 && c.head.toLowerCase() === targetSha && c.worktree === currentView.worktree,
+	// D7: Record host-observed check proof bound accurately to the commit where the clean check actually ran (prefer exact slice commitSha, else current clean HEAD).
+	const cleanWorktreeChecks = (currentView.verifiedChecks ?? []).filter(
+		c => c.exitCode === 0 && !c.dirty && c.worktree === currentView.worktree,
 	);
-	if (headChecks.length > 0 && currentView.approvedScope) {
+	const exactTargetChecks = cleanWorktreeChecks.filter(c => c.head.toLowerCase() === targetSha);
+	const currentHeadChecks = targetSha === head ? [] : cleanWorktreeChecks.filter(c => c.head.toLowerCase() === head);
+	const proofHead = exactTargetChecks.length > 0 ? targetSha : (currentHeadChecks.length > 0 ? head : null);
+	const headChecks = exactTargetChecks.length > 0 ? exactTargetChecks : currentHeadChecks;
+	if (proofHead && headChecks.length > 0 && currentView.approvedScope) {
 		const alreadyHasCheck = currentView.proofs.some(
-			p => p.kind === "check" && p.name === `slice:${intent.sliceId}` && p.head.toLowerCase() === targetSha
+			p => p.kind === "check" && p.name === `slice:${intent.sliceId}` && p.head.toLowerCase() === proofHead
 				&& p.base === currentView.currentIntegrationSha && p.candidateDigest === currentView.approvedScope!.digest,
 		);
 		if (!alreadyHasCheck) {
@@ -1540,7 +1544,7 @@ export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIn
 					name: `slice:${intent.sliceId}`,
 					worktree: currentView.worktree,
 					base: currentView.currentIntegrationSha,
-					head: targetSha,
+					head: proofHead,
 					candidateDigest: currentView.approvedScope.digest,
 					configDigest: currentView.scopePolicyDigest,
 					inputRevision: currentView.inputRevision,
@@ -1548,9 +1552,9 @@ export async function verifySliceDone(rt: FlowRuntime, intent: Extract<RequestIn
 				},
 			}, rt.live.binding);
 		}
-	} else if (intent.testProof && (currentView.verifiedChecks?.length ?? 0) > 0) {
+	} else if (intent.testProof) {
 		rt.host.notify(
-			`⚠️ 切片 ${intent.sliceId} 声明了 testProof，但宿主未在当前提交 ${targetSha.slice(0, 8)} 上观察到验证命令回执；交付前独立测试审查将核验测试充分性。`,
+			`⚠️ 切片 ${intent.sliceId} 声明了 testProof，但宿主未在干净提交 ${targetSha.slice(0, 8)} 上观察到退出码为 0 的验证命令回执；建议提交后补跑一次验证，交付前独立测试审查也会核验测试充分性。`,
 			"warning",
 		);
 	}

@@ -593,7 +593,9 @@ export async function runPreDeliveryReviews(
 						test: s.test,
 						...(s.testProof !== undefined ? { testProof: s.testProof } : {}),
 					})),
-					hostCheckReceipts: (view.verifiedChecks ?? []).filter(c => c.worktree === view.worktree),
+					hostCheckReceipts: (view.verifiedChecks ?? []).filter(
+						c => c.exitCode === 0 && !c.dirty && c.worktree === view.worktree && c.head.toLowerCase() === head.toLowerCase(),
+					),
 					patchPath,
 					changedFilesText: `${safeChangedFiles}${truncatedNote}`,
 				}),
@@ -1776,10 +1778,10 @@ async function executeFinishCore(rt: FlowRuntime, options?: { skipAutoDeliverCon
 		}
 	}
 
-	// One-screen developer confirmation for any pending mid-implementation / CR-detected deviations before PR creation.
+	// One-screen developer confirmation for any pending or prior-rework mid-implementation / CR-detected deviations before PR creation.
 	const preConfirmView = rt.live.kernel.inspect();
-	const pendingDeviations = (preConfirmView.deviations ?? []).filter(d => d.status === "pending");
-	if (!pendingDeliveryOp && pendingDeviations.length > 0 && !options?.skipAutoDeliverConfirm) {
+	const pendingDeviations = (preConfirmView.deviations ?? []).filter(d => d.status === "pending" || d.status === "rework");
+	if (!pendingDeliveryOp && pendingDeviations.length > 0) {
 		const ui = defaultUiFromHost(rt.host);
 		if (!ui.hasUI) {
 			throw new Error("Pending mid-implementation/CR deviations require interactive confirmation before delivery.");

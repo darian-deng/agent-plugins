@@ -24,7 +24,7 @@ import { buildPostDeliveryWakePrompt, contextClearInstruction } from "./steering
 import { resolveSessionArtifacts } from "./session-artifacts";
 import { stripStrictNulls } from "./strict-params";
 import { workspaceHostKind } from "./workspace";
-import { classifyVerificationCommand } from "./verification-receipts";
+import { classifyVerificationCommand, isEmptyVerificationOutput } from "./verification-receipts";
 import { buildGitLocalEnv } from "./github-auth";
 
 const BUILD_ID = process.env.OMP_FEAT_FLOW_BUILD_ID ?? "unknown";
@@ -932,7 +932,9 @@ export default function featFlow(pi: ExtensionAPI): void {
 					? " (feat-flow permits only read-only/review subagents: scout, adversarial-review-*, reviewer, security-reviewer, vision-describer; specify `agent` explicitly)"
 					: admission.reason === "subagent-read-only"
 						? " (all bash, write, edit, and feat_flow_request calls are disabled in feat-flow read-only subagents; use read, grep, glob, lsp, web_search, or git:// URIs instead)"
-						: "";
+						: admission.reason === "invalid-local-doc-path"
+							? " (direct write/edit under local:// only permits markdown scratch docs matching local://<name>.md)"
+							: "";
 		return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}${hintSuffix}` };
 	});
 
@@ -1005,16 +1007,18 @@ export default function featFlow(pi: ExtensionAPI): void {
 							.map(item => (item && typeof item === "object" && "text" in item && typeof item.text === "string" ? item.text : ""))
 							.join("\n")
 						: "";
-					await ctrl.recordVerifiedCheck({
-						command: input.command.trim().slice(0, 500),
-						worktree: wt,
-						head: headSha,
-						dirty: statusRes.exitCode !== 0 || statusRes.stdout.toString().trim().length > 0,
-						exitCode: 0,
-						ranAt: new Date().toISOString(),
-						outputTail: rawContent.slice(-900),
-						kind: checkKind,
-					}).catch(() => {});
+					if (!isEmptyVerificationOutput(rawContent)) {
+						await ctrl.recordVerifiedCheck({
+							command: input.command.trim().slice(0, 500),
+							worktree: wt,
+							head: headSha,
+							dirty: statusRes.exitCode !== 0 || statusRes.stdout.toString().trim().length > 0,
+							exitCode: 0,
+							ranAt: new Date().toISOString(),
+							outputTail: rawContent.slice(-900),
+							kind: checkKind,
+						}).catch(() => {});
+					}
 				}
 			}
 		}

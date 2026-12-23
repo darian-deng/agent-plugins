@@ -891,13 +891,44 @@ test("progressive implementation recovery folds >=3 done slices (preserving rema
 		}, { tokens: 58000, contextWindow: 100000, percent: 58 }, "/packs/m");
 		expect(wrapPrompt).toContain("link at most one latest active handoff note");
 
-		// Semantic recovery fingerprint ignores volatile revision/ownerEpoch, but flips on observer/handoff/readiness changes
+		// JIT guidance aligns with v0.12 deferred deviation ledger (no stale inline confirmation claim)
+		expect(implPrompt).not.toContain("asks the user once via inline confirmation");
+		expect(implPrompt).toContain("confirm in one screen at delivery");
+		expect(implPrompt).toContain("clean-tree verification command on the committed HEAD");
+
+		// Unresolved deviations appear in recovery brief and flip recovery fingerprint; done-slice remaining is bounded
+		const withDeviation: RunView = {
+			...view,
+			plan: {
+				...view.plan!,
+				slices: view.plan!.slices.map(s => s.id === "S01" ? { ...s, remaining: "q".repeat(260) } : s),
+			},
+			deviations: [{
+				id: "dev-r5-0",
+				source: "author",
+				category: "goals",
+				summary: "Added retry backoff fallback",
+				before: "no retry",
+				after: "3x retry",
+				rationale: "flaky upstream",
+				recordedAtRevision: 5,
+				status: "rework",
+			}],
+		};
+		const devBrief = buildRecoveryBrief(withDeviation, snap, null);
+		expect(devBrief).toContain("Unresolved Deviations (1");
+		expect(devBrief).toContain("[rework][author][goals] Added retry backoff fallback");
+		expect(devBrief).toContain(`(remaining: ${"q".repeat(119)}…)`);
+		expect(devBrief).not.toContain("q".repeat(130));
+
+		// Semantic recovery fingerprint ignores volatile revision/ownerEpoch, but flips on observer/handoff/readiness/deviations changes
 		const fpBase = computeRecoveryFingerprint(view, false);
 		const fpVolatile = computeRecoveryFingerprint({ ...view, revision: view.revision + 9, ownerEpoch: view.ownerEpoch + 5 }, false);
 		expect(fpVolatile).toBe(fpBase);
 		expect(computeRecoveryFingerprint(view, true)).not.toBe(fpBase);
 		expect(computeRecoveryFingerprint({ ...view, readiness: "blocked", waitingReason: "owner-recovery" }, false)).not.toBe(fpBase);
 		expect(computeRecoveryFingerprint({ ...view, handoff: { ...view.handoff!, currentState: "updated state" } }, false)).not.toBe(fpBase);
+		expect(computeRecoveryFingerprint(withDeviation, false)).not.toBe(fpBase);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
