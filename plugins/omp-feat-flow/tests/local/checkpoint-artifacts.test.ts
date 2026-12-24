@@ -57,6 +57,29 @@ test("adjacent agent reports separated only by CJK prose punctuation are each re
  expect(fallback.checkpoint.currentState).toContain("、[UNSAVED agent artifact RecoveryRetentionAudit");
 });
 
+test.each([",", ";"])("recovers mixed references joined by %s at checkpoint and transitive report boundaries", async (separator) => {
+ const f = await fixture();
+ await writeFile(join(f.artifactsDir, "local", "a.md"), `FULL A\nlocal://b.md:1-2${separator}agent://second`);
+ await writeFile(join(f.artifactsDir, "local", "b.md"), "FULL B\nline two");
+ await writeFile(join(f.artifactsDir, "review.md"), `FULL REVIEW\nagent://second${separator}local://b.md:2`);
+ await writeFile(join(f.artifactsDir, "second.md"), "FULL SECOND");
+ const currentState = `local://a.md:1${separator}agent://review.`;
+ const result = await persistCheckpointReferences({ ...f, checkpoint: { currentState } });
+ expect(result.warnings).toEqual([]);
+ const [a, review] = paths(result.checkpoint.currentState);
+ expect(result.checkpoint.currentState).toBe(`${a}:1${separator}${review}.`);
+ await rm(f.artifactsDir, { recursive: true });
+ const aText = await readFile(a!, "utf8");
+ const [b, second] = paths(aText);
+ expect(aText).toBe(`FULL A\n${b}:1-2${separator}${second}`);
+ expect(await readFile(review!, "utf8")).toBe(`FULL REVIEW\n${second}${separator}${b}:2`);
+ expect(await readFile(b!, "utf8")).toBe("FULL B\nline two");
+ expect(await readFile(second!, "utf8")).toBe("FULL SECOND");
+ const fallback = markUnsavedCheckpointReferences({ currentState }, "source unavailable");
+ expect(fallback.warnings).toHaveLength(2);
+ expect(fallback.checkpoint.currentState).toBe(`[UNSAVED local artifact a.md: source unavailable]:1${separator}[UNSAVED agent artifact review: source unavailable].`);
+});
+
 test("same content retries are immutable and tampered destinations cannot be overwritten", async () => {
  const f = await fixture(); await writeFile(join(f.artifactsDir, "a.md"), "report");
  const args = { ...f, checkpoint: { currentState: "agent://a" } };
@@ -262,6 +285,15 @@ test("rejects malformed/unsupported local selectors, reversed ranges, agent sele
   "local://sub/file.md:1-5",
   "local://s11-design.md:99999999999999999999",
   "agent://ServiceControlDeltaKimi:1-5",
+  "local://s11-design.md:local://good.md",
+  "agent://good:agent://good",
+  "local://local://good.md",
+  "local://weird-agent://good",
+  "local://s11-design.md:5local://good.md",
+  "local://s11-design.md,local://../secret.md",
+  "local://s11-design.md;local://sub/file.md",
+  "local://s11-design.md,agent://good:3",
+  "local://s11-design.md;local://s11-design.md:1-5,10-12",
  ];
  for (const uri of invalidUris) {
   const f = await fixture();

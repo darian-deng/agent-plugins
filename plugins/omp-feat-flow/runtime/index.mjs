@@ -8947,7 +8947,7 @@ var CHECKPOINT_ARTIFACT_LIMITS = {
   uniqueReferences: 128,
   occurrencesPerText: 1024
 };
-var references = /\b(local|agent):\/\/[^\s<>"'`\[\](){}\u0080-\uffff]+/g;
+var references = /\b(local|agent):\/\/(?:(?![,;](?:local|agent):\/\/)[^\s<>"'`\[\](){}\u0080-\uffff])+/g;
 var localNumericSelector = /^(local:\/\/([A-Za-z0-9_.-]+))(:([1-9]\d*)(?:-([1-9]\d*))?)$/;
 var referenceBudgetWarning = "UNSAVED: reference budget exceeded; additional references were not preserved";
 var referenceBudgetMarker = "[UNSAVED: reference budget exceeded]";
@@ -24985,7 +24985,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "98d702b9d934f41f254e5d2f0e0f46dfb485a5f2938cc3c7ae701df03a112463";
+var BUILD_ID = "269c291f34a2e3086791814a7d82a56d40871ff6a54445bbcfd7bfb7ed03856c";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,

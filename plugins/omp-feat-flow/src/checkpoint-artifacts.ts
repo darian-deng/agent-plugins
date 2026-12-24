@@ -18,7 +18,7 @@ export const CHECKPOINT_ARTIFACT_LIMITS = {
 // Non-ASCII characters (including CJK punctuation \u3000-\u303f/\uff00-\uffef and CJK ideographs) end a
 // reference because ownedPath permits only ASCII [A-Za-z0-9_.-]+ segments; trailing ASCII . , ; : ! ? may
 // belong to a file name, so they are trimmed instead.
-const references = /\b(local|agent):\/\/[^\s<>"'`\[\](){}\u0080-\uffff]+/g;
+const references = /\b(local|agent):\/\/(?:(?![,;](?:local|agent):\/\/)[^\s<>"'`\[\](){}\u0080-\uffff])+/g;
 const localNumericSelector = /^(local:\/\/([A-Za-z0-9_.-]+))(:([1-9]\d*)(?:-([1-9]\d*))?)$/;
 const referenceBudgetWarning = "UNSAVED: reference budget exceeded; additional references were not preserved";
 const referenceBudgetMarker = "[UNSAVED: reference budget exceeded]";
