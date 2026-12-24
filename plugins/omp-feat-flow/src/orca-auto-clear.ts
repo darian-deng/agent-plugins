@@ -1,0 +1,521 @@
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, readFileSync, realpathSync } from "node:fs";
+import { lstat } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { z } from "zod";
+import { readProject, writeAtomic } from "./config";
+import { resolveOrcaCommand } from "./orca-client";
+import type { RecoveryProjection } from "./flow-context";
+import type { RunView } from "./run";
+
+const execFileAsync = promisify(execFile);
+
+export const MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS = 2;
+const ORCA_SHOW_TIMEOUT_MS = 10_000;
+const ORCA_SEND_TIMEOUT_MS = 15_000;
+const GIT_FINGERPRINT_TIMEOUT_MS = 5_000;
+
+export interface AutoClearCommandExecResult {
+	code: number;
+	stdout: string;
+	stderr: string;
+}
+
+export type AutoClearExec = (
+	command: string,
+	args: readonly string[],
+	options: { timeoutMs: number; env: NodeJS.ProcessEnv; cwd?: string },
+) => Promise<AutoClearCommandExecResult>;
+
+export const autoClearStateSchema = z.object({
+	consecutiveWithoutProgress: z.number().int().nonnegative().default(0),
+	lastProgressKey: z.string().nullable().default(null),
+	pendingToken: z.string().nullable().default(null),
+	pendingRequestId: z.string().nullable().default(null),
+	pendingSentAt: z.string().nullable().default(null),
+	lastDispatchedToken: z.string().nullable().default(null),
+});
+
+export type OrcaAutoClearState = z.infer<typeof autoClearStateSchema>;
+
+export type ParsedClearArgs =
+	| { mode: "manual" }
+	| { mode: "auto"; sessionId: string; revision: number; token: string }
+	| { mode: "invalid" };
+
+export type AutoClearDispatchResult =
+	| { ok: true; token: string; requestId: string }
+	| { ok: false; reason: "already-dispatched" | "cancelled" | "fingerprint-unavailable" | "loop-cap" | "target-unverified" | "send-failed"; detail: string };
+
+const EMPTY_STATE: OrcaAutoClearState = {
+	consecutiveWithoutProgress: 0,
+	lastProgressKey: null,
+	pendingToken: null,
+	pendingRequestId: null,
+	pendingSentAt: null,
+	lastDispatchedToken: null,
+};
+
+function canonicalPath(path: string): string {
+	try {
+		return realpathSync(path);
+	} catch {
+		return resolve(path);
+	}
+}
+
+export function defaultAutoClearExec(): AutoClearExec {
+	return async (command, args, options) => {
+		try {
+			const res = await execFileAsync(command, [...args], {
+				cwd: options.cwd,
+				env: options.env,
+				timeout: options.timeoutMs,
+				maxBuffer: 2 * 1024 * 1024,
+			});
+			return { code: 0, stdout: res.stdout, stderr: res.stderr };
+		} catch (error) {
+			const err = error as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+			return {
+				code: typeof err.code === "number" ? err.code : 1,
+				stdout: typeof err.stdout === "string" ? err.stdout : "",
+				stderr: typeof err.stderr === "string" ? err.stderr : (err.message ?? String(error)),
+			};
+		}
+	};
+}
+
+export function sanitizeLocalOrcaEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	const cleaned: NodeJS.ProcessEnv = { ...env };
+	delete cleaned.ORCA_ENVIRONMENT;
+	delete cleaned.ORCA_PAIRING_CODE;
+	delete cleaned.ORCA_REMOTE_PAIRING;
+	return cleaned;
+}
+
+const runStateQueues = new Map<string, Promise<void>>();
+
+async function withAutoClearStateLock<T>(commonDir: string, runId: string, fn: () => Promise<T>): Promise<T> {
+	const key = autoClearStatePath(commonDir, runId);
+	const prev = runStateQueues.get(key) ?? Promise.resolve();
+	let release!: () => void;
+	const next = new Promise<void>(resolveLock => { release = resolveLock; });
+	const chained = prev.catch(() => {}).then(() => next);
+	runStateQueues.set(key, chained);
+	await prev.catch(() => {});
+	try {
+		return await fn();
+	} finally {
+		release();
+		if (runStateQueues.get(key) === chained) runStateQueues.delete(key);
+	}
+}
+
+export function autoClearStatePath(commonDir: string, runId: string): string {
+	return join(commonDir, "omp-feat-flow", "runs", runId, "auto-clear.json");
+}
+
+export function readAutoClearState(commonDir: string, runId: string): OrcaAutoClearState {
+	try {
+		const raw = JSON.parse(readFileSync(autoClearStatePath(commonDir, runId), "utf8"));
+		const parsed = autoClearStateSchema.safeParse(raw);
+		return parsed.success ? parsed.data : { ...EMPTY_STATE };
+	} catch {
+		return { ...EMPTY_STATE };
+	}
+}
+
+export async function writeAutoClearState(commonDir: string, runId: string, state: OrcaAutoClearState): Promise<void> {
+	await writeAtomic(autoClearStatePath(commonDir, runId), `${JSON.stringify(state, null, 2)}\n`);
+}
+
+export async function resetAutoClearOnManualClear(commonDir: string, runId: string): Promise<void> {
+	await withAutoClearStateLock(commonDir, runId, async () => {
+		await writeAutoClearState(commonDir, runId, { ...EMPTY_STATE });
+	});
+}
+
+export async function markAutoClearCompleted(commonDir: string, runId: string, token?: string | null): Promise<void> {
+	await withAutoClearStateLock(commonDir, runId, async () => {
+		const state = readAutoClearState(commonDir, runId);
+		if (!state.pendingToken) return;
+		if (token && state.pendingToken !== token) return;
+		await writeAutoClearState(commonDir, runId, {
+			...state,
+			pendingToken: null,
+			pendingRequestId: null,
+			pendingSentAt: null,
+		});
+	});
+}
+
+export function buildAutoClearToken(sessionId: string, revision: number): string {
+	return `${sessionId}:${revision}`;
+}
+
+export function parseAutoClearCommandArgs(args: string): ParsedClearArgs {
+	const trimmed = args.trim();
+	if (trimmed.length === 0) return { mode: "manual" };
+	const match = /^--auto\s+(\S+)$/.exec(trimmed);
+	if (!match) return { mode: "invalid" };
+	const token = match[1]!;
+	const sep = token.lastIndexOf(":");
+	if (sep <= 0 || sep === token.length - 1) return { mode: "invalid" };
+	const sessionId = token.slice(0, sep);
+	const revText = token.slice(sep + 1);
+	if (!/^(?:0|[1-9]\d*)$/.test(revText)) return { mode: "invalid" };
+	const revision = Number(revText);
+	if (!Number.isSafeInteger(revision)) return { mode: "invalid" };
+	return { mode: "auto", sessionId, revision, token };
+}
+
+export function isAutoClearViewEligible(view: Readonly<RunView>): boolean {
+	if (view.phase !== "implementation") return false;
+	if (!view.contextWrapUp?.checkpointed) return false;
+	if (!view.contextWrapUp.sourceSessionId) return false;
+	if (view.pendingGate || view.pendingAmendment || view.syncConflict) return false;
+	if ((view.handoff?.artifactWarnings?.length ?? 0) > 0) return false;
+	if (view.operations.some(op => op.status === "dispatched" || op.status === "unknown")) return false;
+	return true;
+}
+
+export function isAutoClearEligibleState(snap: RecoveryProjection): boolean {
+	const view = snap.view;
+	if (!snap.located || !snap.isOwner || snap.readiness !== "ready" || !view) return false;
+	if (snap.gateToken) return false;
+	return isAutoClearViewEligible(view);
+}
+
+export function validateAutoClearToken(
+	snap: RecoveryProjection,
+	currentSessionId: string,
+	expectedSessionId: string,
+	expectedRevision: number,
+): boolean {
+	if (!isAutoClearEligibleState(snap)) return false;
+	const view = snap.view!;
+	if (currentSessionId !== expectedSessionId) return false;
+	if (view.contextWrapUp?.sourceSessionId !== expectedSessionId) return false;
+	if (view.revision !== expectedRevision) return false;
+	return true;
+}
+
+export function isOrcaAutoClearEnabled(
+	view: Pick<RunView, "commonDir">,
+	isAcp: boolean,
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	if (!isAcp) return false;
+	if (env.ORCA_STRUCTURED_SESSION !== "1") return false;
+	if (!env.ORCA_AGENT_SESSION_ID?.trim()) return false;
+	if (env.OMP_FEAT_FLOW_AUTO_CLEAR === "0") return false;
+	try {
+		const resolved = readProject(view.commonDir);
+		if (resolved?.config.context?.autoClearInOrca === false) return false;
+	} catch {
+		// Corrupt/missing project config falls back to default enabled when Orca ACP is active.
+	}
+	return true;
+}
+
+export function lastAssistantStopReason(messages: readonly unknown[] | undefined): string | undefined {
+	if (!Array.isArray(messages)) return undefined;
+	for (let i = messages.length - 1; i >= 0; i -= 1) {
+		const entry = messages[i];
+		if (!entry || typeof entry !== "object") continue;
+		const rec = entry as { role?: unknown; stopReason?: unknown };
+		if (rec.role !== "assistant") continue;
+		return typeof rec.stopReason === "string" ? rec.stopReason : undefined;
+	}
+	return undefined;
+}
+
+const UNTRACKED_HASH_MAX_FILES = 256;
+const UNTRACKED_HASH_MAX_BYTES_PER_FILE = 1024 * 1024;
+
+function streamGitDiffHash(worktree: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+	return new Promise(resolveHash => {
+		const child = spawn("git", ["-C", worktree, "diff", "HEAD"], {
+			env,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+		const hash = createHash("sha256");
+		let settled = false;
+		const finish = (value: string | null) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			resolveHash(value);
+		};
+		const timer = setTimeout(() => {
+			child.kill("SIGKILL");
+			finish(null);
+		}, GIT_FINGERPRINT_TIMEOUT_MS);
+		child.stdout.on("data", (chunk: Buffer) => {
+			hash.update(chunk);
+		});
+		child.on("error", () => finish(null));
+		child.on("close", code => {
+			finish(code === 0 ? hash.digest("hex") : null);
+		});
+	});
+}
+
+async function hashUntrackedFile(worktree: string, relPath: string): Promise<string> {
+	const fullPath = join(worktree, relPath);
+	const st = await lstat(fullPath);
+	if (st.isSymbolicLink() || !st.isFile()) {
+		return `meta:${st.mode}:${st.size}:${Math.floor(st.mtimeMs)}`;
+	}
+	if (st.size > UNTRACKED_HASH_MAX_BYTES_PER_FILE) {
+		return `large:${st.size}:${Math.floor(st.mtimeMs)}`;
+	}
+	return await new Promise<string>((resolveHash, rejectHash) => {
+		const hash = createHash("sha256");
+		const stream = createReadStream(fullPath);
+		stream.on("data", chunk => hash.update(chunk));
+		stream.on("error", rejectHash);
+		stream.on("end", () => resolveHash(hash.digest("hex")));
+	});
+}
+
+export async function computeAutoClearProgressKey(
+	view: Readonly<RunView>,
+	exec?: AutoClearExec | undefined,
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<string | null> {
+	const runner = exec ?? defaultAutoClearExec();
+	const [statusRes, untrackedRes, diffHash] = await Promise.all([
+		runner("git", ["-C", view.worktree, "status", "--porcelain", "--untracked-files=all", "-z"], {
+			timeoutMs: GIT_FINGERPRINT_TIMEOUT_MS,
+			env,
+		}),
+		runner("git", ["-C", view.worktree, "ls-files", "--others", "--exclude-standard", "-z"], {
+			timeoutMs: GIT_FINGERPRINT_TIMEOUT_MS,
+			env,
+		}),
+		exec
+			? runner("git", ["-C", view.worktree, "diff", "HEAD"], {
+				timeoutMs: GIT_FINGERPRINT_TIMEOUT_MS,
+				env,
+			}).then(r => (r.code === 0 ? createHash("sha256").update(r.stdout).digest("hex") : null))
+			: streamGitDiffHash(view.worktree, env),
+	]);
+	if (statusRes.code !== 0 || untrackedRes.code !== 0 || diffHash === null) {
+		return null;
+	}
+	const untrackedPaths = untrackedRes.stdout.split("\0").filter(Boolean).sort();
+	const untrackedHashes: Array<[string, string]> = [];
+	try {
+		for (const relPath of untrackedPaths.slice(0, UNTRACKED_HASH_MAX_FILES)) {
+			untrackedHashes.push([relPath, await hashUntrackedFile(view.worktree, relPath)]);
+		}
+	} catch {
+		return null;
+	}
+	const payload = {
+		gitHead: view.handoff?.gitHead ?? null,
+		slices: (view.plan?.slices ?? []).map(s => [s.id, s.status, s.commitSha ?? null, s.testProof ?? null]),
+		proofsCount: view.proofs.length,
+		verifiedChecksCount: (view.verifiedChecks ?? []).length,
+		deviationsCount: (view.deviations ?? []).length,
+		worktreeStatusHash: createHash("sha256").update(statusRes.stdout).digest("hex"),
+		worktreeDiffHash: diffHash,
+		untrackedTotal: untrackedPaths.length,
+		untrackedHashes,
+	};
+	return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+}
+
+const orcaPlaceSchema = z.object({
+	kind: z.string().optional(),
+	hostId: z.string().optional(),
+	agent: z.string().optional(),
+	worktreeId: z.string().optional(),
+}).passthrough();
+
+const orcaShowEnvelopeSchema = z.object({
+	ok: z.boolean(),
+	result: z.object({
+		kind: z.string().optional(),
+		places: z.array(orcaPlaceSchema).optional(),
+	}).optional(),
+}).passthrough();
+
+const orcaSendEnvelopeSchema = z.object({
+	ok: z.boolean().optional(),
+}).passthrough();
+
+function worktreePathFromId(worktreeId: string): string | null {
+	const idx = worktreeId.indexOf("::");
+	if (idx <= 0 || idx + 2 >= worktreeId.length) return null;
+	return worktreeId.slice(idx + 2);
+}
+
+export async function verifyLocalOrcaChatTarget(
+	orcaSessionId: string,
+	expectedWorktree: string,
+	exec: AutoClearExec = defaultAutoClearExec(),
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<{ ok: true } | { ok: false; detail: string }> {
+	const orcaBin = resolveOrcaCommand(env);
+	const cleanEnv = sanitizeLocalOrcaEnv(env);
+	const res = await exec(
+		orcaBin,
+		["agent", "show", "--id", `orca_session_id:${orcaSessionId}`, "--environment", "local", "--json"],
+		{ timeoutMs: ORCA_SHOW_TIMEOUT_MS, env: cleanEnv },
+	);
+	if (res.code !== 0) {
+		return { ok: false, detail: `orca agent show failed (exit ${res.code}): ${res.stderr.trim() || res.stdout.trim()}` };
+	}
+	let rawJson: unknown;
+	try {
+		rawJson = JSON.parse(res.stdout);
+	} catch {
+		return { ok: false, detail: "orca agent show returned non-JSON output" };
+	}
+	const parsed = orcaShowEnvelopeSchema.safeParse(rawJson);
+	if (!parsed.success || !parsed.data.ok || parsed.data.result?.kind !== "chat" || !parsed.data.result.places) {
+		return { ok: false, detail: "orca agent show did not confirm a local chat session" };
+	}
+	const places = parsed.data.result.places;
+	if (places.length !== 1) {
+		return { ok: false, detail: `orca agent show returned ${places.length} places (expected exactly 1)` };
+	}
+	const place = places[0]!;
+	if (place.kind !== "chat" || place.hostId !== "local" || place.agent !== "omp") {
+		return { ok: false, detail: `unexpected place metadata (kind=${String(place.kind)}, hostId=${String(place.hostId)}, agent=${String(place.agent)})` };
+	}
+	const wtPath = typeof place.worktreeId === "string" ? worktreePathFromId(place.worktreeId) : null;
+	if (!wtPath || canonicalPath(wtPath) !== canonicalPath(expectedWorktree)) {
+		return { ok: false, detail: "orca chat worktree does not match the bound feat-flow worktree" };
+	}
+	return { ok: true };
+}
+
+export async function dispatchOrcaAutoClear(options: {
+	view: Readonly<RunView>;
+	sessionId: string;
+	orcaSessionId: string;
+	exec?: AutoClearExec | undefined;
+	env?: NodeJS.ProcessEnv | undefined;
+	now?: (() => string) | undefined;
+	uuid?: (() => string) | undefined;
+	isStillCurrent?: (() => boolean) | undefined;
+}): Promise<AutoClearDispatchResult> {
+	const exec = options.exec ?? defaultAutoClearExec();
+	const env = options.env ?? process.env;
+	const now = options.now ?? (() => new Date().toISOString());
+	const uuid = options.uuid ?? randomUUID;
+	const isStillCurrent = options.isStillCurrent ?? (() => true);
+	const { view, sessionId, orcaSessionId } = options;
+	const token = buildAutoClearToken(sessionId, view.revision);
+
+	const initialState = readAutoClearState(view.commonDir, view.runId);
+	if (initialState.lastDispatchedToken === token) {
+		return { ok: false, reason: "already-dispatched", detail: `token ${token} already dispatched` };
+	}
+
+	const progressKey = await computeAutoClearProgressKey(view, options.exec, env);
+	if (!isStillCurrent()) {
+		return { ok: false, reason: "cancelled", detail: "session or clear generation changed during fingerprinting" };
+	}
+	if (progressKey === null) {
+		return { ok: false, reason: "fingerprint-unavailable", detail: "git worktree progress fingerprint unavailable" };
+	}
+
+	const verified = await verifyLocalOrcaChatTarget(orcaSessionId, view.worktree, exec, env);
+	if (!isStillCurrent()) {
+		return { ok: false, reason: "cancelled", detail: "session or clear generation changed during target verification" };
+	}
+	if (!verified.ok) {
+		return { ok: false, reason: "target-unverified", detail: verified.detail };
+	}
+
+	const requestId = uuid();
+	const commitAttempt = await withAutoClearStateLock(view.commonDir, view.runId, async (): Promise<
+		{ proceed: true; state: OrcaAutoClearState }
+		| { proceed: false; result: AutoClearDispatchResult }
+	> => {
+		if (!isStillCurrent()) {
+			return { proceed: false, result: { ok: false, reason: "cancelled", detail: "session or clear generation changed before state write" } };
+		}
+		const liveState = readAutoClearState(view.commonDir, view.runId);
+		if (liveState.lastDispatchedToken === token) {
+			return { proceed: false, result: { ok: false, reason: "already-dispatched", detail: `token ${token} already dispatched` } };
+		}
+		const nextConsecutive = liveState.lastProgressKey !== null && liveState.lastProgressKey === progressKey
+			? liveState.consecutiveWithoutProgress + 1
+			: 0;
+		if (nextConsecutive >= MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS) {
+			return {
+				proceed: false,
+				result: {
+					ok: false,
+					reason: "loop-cap",
+					detail: `stopped after ${MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS} consecutive auto-clears without repository/plan progress`,
+				},
+			};
+		}
+		const nextState: OrcaAutoClearState = {
+			consecutiveWithoutProgress: nextConsecutive,
+			lastProgressKey: progressKey,
+			pendingToken: token,
+			pendingRequestId: requestId,
+			pendingSentAt: now(),
+			lastDispatchedToken: token,
+		};
+		await writeAutoClearState(view.commonDir, view.runId, nextState);
+		return { proceed: true, state: nextState };
+	});
+	if (!commitAttempt.proceed) return commitAttempt.result;
+
+	if (!isStillCurrent()) {
+		await markAutoClearCompleted(view.commonDir, view.runId, token).catch(() => {});
+		return { ok: false, reason: "cancelled", detail: "session or clear generation changed before agent send" };
+	}
+
+	const orcaBin = resolveOrcaCommand(env);
+	const cleanEnv = sanitizeLocalOrcaEnv(env);
+	const sendRes = await exec(
+		orcaBin,
+		[
+			"agent",
+			"send",
+			"--id",
+			`orca_session_id:${orcaSessionId}`,
+			"--environment",
+			"local",
+			"--retry-request",
+			requestId,
+			"--text",
+			`/feat-flow-clear --auto ${token}`,
+			"--json",
+		],
+		{ timeoutMs: ORCA_SEND_TIMEOUT_MS, env: cleanEnv },
+	);
+	let sendOk = sendRes.code === 0;
+	if (sendOk) {
+		try {
+			const body = orcaSendEnvelopeSchema.safeParse(JSON.parse(sendRes.stdout));
+			if (!body.success || body.data.ok !== true) sendOk = false;
+		} catch {
+			sendOk = false;
+		}
+	}
+	if (!sendOk) {
+		await markAutoClearCompleted(view.commonDir, view.runId, token).catch(() => {});
+		return {
+			ok: false,
+			reason: "send-failed",
+			detail: `orca agent send failed (exit ${sendRes.code}): ${sendRes.stderr.trim() || sendRes.stdout.trim()}`,
+		};
+	}
+	if (!isStillCurrent()) {
+		await markAutoClearCompleted(view.commonDir, view.runId, token).catch(() => {});
+		return { ok: false, reason: "cancelled", detail: "session or clear generation changed while agent send was in flight" };
+	}
+	return { ok: true, token, requestId };
+}

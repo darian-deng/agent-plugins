@@ -140,6 +140,7 @@ export interface NativeHost {
 	workspace: { kind: "orca" | "none"; run?: Run };
 	artifactsDir?: (sourceSessionId: string, ownerSessionId: string) => string | null;
 	autoResumeSupported?: () => boolean;
+	autoClearSupported?: () => boolean;
 	installedRelease(): Promise<{ buildId: string; version: string } | null>;
 	helperSdk(): HelperSdk;
 	deliveryPorts?(input: { worktree: string; repository: string; linearKey: string | null }): DeliveryPorts | null;

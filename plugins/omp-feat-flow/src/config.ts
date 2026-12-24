@@ -94,6 +94,7 @@ export const projectConfigSchemaV2 = z.object({
 		stageClearPct: z.number().int().min(10).max(50).default(25),
 		betweenSlicePct: z.number().int().min(25).max(70).optional(),
 		wrapUpPct: z.number().int().min(40).max(85).default(55),
+		autoClearInOrca: z.boolean().optional(),
 	}).strict().optional(),
 }).strict();
 export type ProjectConfigV2 = z.infer<typeof projectConfigSchemaV2>;
@@ -267,14 +268,24 @@ export function projectConfigPath(commonDir: string): string {
 }
 
 function policyDigestFor(config: ProjectConfigV2): string {
-	const { revision: _rev, github, ...rest } = config;
+	const { revision: _rev, github, context, ...rest } = config;
 	const sanitizedGithub = github
 		? (() => {
 			const { account: _account, ...githubRest } = github;
 			return githubRest;
 		})()
 		: undefined;
-	const policy = sanitizedGithub !== undefined ? { ...rest, github: sanitizedGithub } : rest;
+	const sanitizedContext = context
+		? (() => {
+			const { autoClearInOrca: _autoClearInOrca, ...contextRest } = context;
+			return contextRest;
+		})()
+		: undefined;
+	const policy = {
+		...rest,
+		...(sanitizedGithub !== undefined ? { github: sanitizedGithub } : {}),
+		...(sanitizedContext !== undefined ? { context: sanitizedContext } : {}),
+	};
 	return sha256Hex(canonicalJson(policy));
 }
 

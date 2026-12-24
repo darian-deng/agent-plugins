@@ -20,6 +20,19 @@ import type { ImplementationPlan } from "./plan";
 import { alignmentDocumentSchema, deriveRequirementProfile, PRODUCT_DESIGN_EVIDENCE_BASES, PRODUCT_DESIGN_ROUTES, type RiskFlag } from "./profile";
 import { prototypeActionSchema } from "./prototype";
 import type { FlowRequestIntent, GateKind } from "./run";
+import {
+	buildAutoClearToken,
+	dispatchOrcaAutoClear,
+	isAutoClearEligibleState,
+	isOrcaAutoClearEnabled,
+	lastAssistantStopReason,
+	markAutoClearCompleted,
+	parseAutoClearCommandArgs,
+	readAutoClearState,
+	resetAutoClearOnManualClear,
+	validateAutoClearToken,
+	type AutoClearExec,
+} from "./orca-auto-clear";
 import { buildPostDeliveryWakePrompt, contextClearInstruction } from "./steering";
 import { resolveSessionArtifacts } from "./session-artifacts";
 import { stripStrictNulls } from "./strict-params";
@@ -204,6 +217,11 @@ function summarizeMcpInputForConfirm(input?: Record<string, unknown>): string {
 	}
 }
 
+let orcaAutoClearExecOverride: AutoClearExec | null = null;
+export function setOrcaAutoClearExecForTests(exec: AutoClearExec | null): void {
+	orcaAutoClearExecOverride = exec;
+}
+
 export function blocksInteractiveInput(
 	view: { phase?: string; contextWrapUp?: { checkpointed: boolean } | null } | null | undefined,
 	text: string,
@@ -240,6 +258,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 	let commandEpoch = 0;
 	let clearCommandActive = false;
 	let deferredDeliveryAutoResume = false;
+	let autoClearDispatchingToken: string | null = null;
+	let autoClearGeneration = 0;
 	let lastApprovedAt = 0;
 	let wakeScheduledKey: string | null = null;
 	let disposed = false;
@@ -467,6 +487,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 				});
 			},
 			autoResumeSupported: () => supportsAutoResume(context),
+			autoClearSupported: () => {
+				const currentView = flow?.context().view;
+				return Boolean(context && currentView && isOrcaAutoClearEnabled(currentView, isAcpUi(context)));
+			},
 			processInstanceId,
 			buildId: BUILD_ID,
 			agentKind: () => agentKindOf(context),
@@ -615,8 +639,40 @@ export default function featFlow(pi: ExtensionAPI): void {
 		}
 	};
 
+	const postAcpNotice = (ctx: ExtensionContext, content: string, level: "info" | "warning" | "error" = "warning"): void => {
+		ctx.ui.notify(content, level);
+		if (isAcpUi(ctx)) {
+			pi.sendMessage({ customType: "feat-flow-command-result", content, display: true }, { triggerTurn: false });
+		}
+	};
+
+	const reconcilePendingAutoClear = async (ctx: ExtensionContext, activeCtrl: FlowController): Promise<void> => {
+		if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
+		const snap = activeCtrl.context();
+		const view = snap.view;
+		if (!snap.located || !snap.isOwner || !view) return;
+		const acState = readAutoClearState(view.commonDir, view.runId);
+		if (!acState.pendingToken) return;
+		if (!view.contextWrapUp?.checkpointed) {
+			await markAutoClearCompleted(view.commonDir, view.runId, acState.pendingToken).catch(() => {});
+			return;
+		}
+		const currentToken = view.contextWrapUp.sourceSessionId
+			? buildAutoClearToken(view.contextWrapUp.sourceSessionId, view.revision)
+			: null;
+		await markAutoClearCompleted(view.commonDir, view.runId, acState.pendingToken).catch(() => {});
+		if (currentToken && acState.pendingToken === currentToken) {
+			postAcpNotice(
+				ctx,
+				`断点已保存，上一轮自动 /feat-flow-clear 未生效；${contextClearInstruction(supportsAutoResume(ctx))}`,
+				"warning",
+			);
+		}
+	};
+
 	pi.on("session_start", async (_event, ctx) => {
 		await start(ctx);
+		if (flow) await reconcilePendingAutoClear(ctx, flow);
 	});
 
 	pi.on("session_clear", async (_event, ctx) => {
@@ -677,9 +733,17 @@ export default function featFlow(pi: ExtensionAPI): void {
 		helperProgress = null;
 		lastApprovedAt = 0;
 		wakeScheduledKey = null;
+		autoClearDispatchingToken = null;
+		autoClearGeneration += 1;
 		await flow?.lifecycle({ type: "session_switch", reason: event.reason }).catch(err => {
 			pi.logger.info(`session_switch error: ${err instanceof Error ? err.message : String(err)}`);
 		});
+		if (flow) {
+			const switchedView = flow.context().view;
+			if (switchedView && !switchedView.contextWrapUp?.checkpointed) {
+				await markAutoClearCompleted(switchedView.commonDir, switchedView.runId).catch(() => {});
+			}
+		}
 		refreshUI(ctx);
 	});
 
@@ -715,6 +779,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 		commandSessionId = null;
 		helperProgress = null;
 		commandEpoch += 1;
+		autoClearDispatchingToken = null;
+		autoClearGeneration += 1;
 		lastApprovedAt = 0;
 		wakeScheduledKey = null;
 		await flow?.dispose({ clean: true });
@@ -1201,6 +1267,92 @@ export default function featFlow(pi: ExtensionAPI): void {
 		});
 	};
 
+	const scheduleOrcaAutoClear = (ctx: ExtensionContext, messages: readonly unknown[] | undefined): void => {
+		if (agentKindOf(ctx) !== "main" || !isAcpUi(ctx)) return;
+		const activeCtrl = controller();
+		const snap = activeCtrl.context();
+		const view = snap.view;
+		if (!view || !isAutoClearEligibleState(snap)) return;
+		if (!isOrcaAutoClearEnabled(view, isAcpUi(ctx))) return;
+		const orcaSessionId = process.env.ORCA_AGENT_SESSION_ID?.trim();
+		if (!orcaSessionId) return;
+		const scheduledSessionId = sessionId;
+		if (!scheduledSessionId || view.contextWrapUp?.sourceSessionId !== scheduledSessionId) return;
+		const stopReason = lastAssistantStopReason(messages);
+		if (stopReason === "aborted" || stopReason === "error") {
+			postAcpNotice(
+				ctx,
+				`断点已保存，因本轮结束状态为 ${stopReason} 未自动清空上下文；${contextClearInstruction(supportsAutoResume(ctx))}`,
+				"warning",
+			);
+			return;
+		}
+		const token = buildAutoClearToken(scheduledSessionId, view.revision);
+		if (autoClearDispatchingToken === token) return;
+		scheduleManagedTimer(ctx, 150, () => {
+			if (disposed || !ctx.isIdle() || ctx.hasPendingMessages() || inFlightCommand || sessionId !== scheduledSessionId || flow !== activeCtrl) {
+				return;
+			}
+			const liveSnap = activeCtrl.context();
+			if (!validateAutoClearToken(liveSnap, sessionId, scheduledSessionId, view.revision)) return;
+			const liveView = liveSnap.view!;
+			if (!isOrcaAutoClearEnabled(liveView, isAcpUi(ctx))) return;
+			if (autoClearDispatchingToken === token) return;
+			autoClearDispatchingToken = token;
+			const expectedAutoClearGen = autoClearGeneration;
+			const isDispatchCurrent = (): boolean =>
+				!disposed
+				&& autoClearGeneration === expectedAutoClearGen
+				&& sessionId === scheduledSessionId
+				&& flow === activeCtrl;
+			void dispatchOrcaAutoClear({
+				view: liveView,
+				sessionId: scheduledSessionId,
+				orcaSessionId,
+				exec: orcaAutoClearExecOverride ?? undefined,
+				isStillCurrent: isDispatchCurrent,
+			})
+				.then(result => {
+					if (autoClearDispatchingToken === token) autoClearDispatchingToken = null;
+					if (!isDispatchCurrent()) return;
+					if (!result.ok) {
+						if (result.reason === "already-dispatched" || result.reason === "cancelled") return;
+						pi.logger.info(`orca auto-clear skipped/failed (${result.reason}): ${result.detail}`);
+						const reasonMsg = result.reason === "loop-cap"
+							? "断点已保存，但连续多次自动清空未产生仓库/切片进展，已停止自动清空"
+							: result.reason === "fingerprint-unavailable"
+								? "断点已保存，未能核对仓库进展指纹，已跳过自动清空"
+								: "断点已保存，自动清空上下文失败";
+						postAcpNotice(ctx, `${reasonMsg}；${contextClearInstruction(supportsAutoResume(ctx))}`, "warning");
+						return;
+					}
+					pi.logger.info(`orca auto-clear dispatched token=${result.token} requestId=${result.requestId}`);
+					postAcpNotice(ctx, "断点已保存，正在自动执行 /feat-flow-clear 重建干净上下文并续跑…", "info");
+					scheduleManagedTimer(ctx, 20_000, () => {
+						if (!isDispatchCurrent()) return;
+						const checkSnap = activeCtrl.context();
+						const checkView = checkSnap.view;
+						if (!checkView || !checkView.contextWrapUp?.checkpointed) return;
+						const acState = readAutoClearState(checkView.commonDir, checkView.runId);
+						if (acState.pendingToken !== token) return;
+						void markAutoClearCompleted(checkView.commonDir, checkView.runId, token).catch(() => {});
+						postAcpNotice(
+							ctx,
+							`断点已保存，自动 /feat-flow-clear 尚未确认生效（若稍后未自动切换，${contextClearInstruction(supportsAutoResume(ctx))}）`,
+							"warning",
+						);
+					});
+				})
+				.catch(err => {
+					if (autoClearDispatchingToken === token) autoClearDispatchingToken = null;
+					if (!isDispatchCurrent()) return;
+					const msg = err instanceof Error ? err.message : String(err);
+					pi.logger.info(`orca auto-clear unexpected error: ${msg}`);
+					postAcpNotice(ctx, `断点已保存，自动清空上下文异常；${contextClearInstruction(supportsAutoResume(ctx))}`, "warning");
+				});
+		});
+	};
+
 	pi.on("agent_end", (event, ctx) => {
 		if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
 		if (flow) {
@@ -1211,6 +1363,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 		}
 		if (event.willContinue || event.awaitingAsyncWork) return;
 		scheduleDeliveryAutoResume(ctx);
+		const endMessages = "messages" in event && Array.isArray(event.messages) ? event.messages : undefined;
+		scheduleOrcaAutoClear(ctx, endMessages);
 	});
 
 	const formatAcpCommandFailurePrompt = (commandName: string, errorMessage: string): string => {
@@ -1531,9 +1685,12 @@ export default function featFlow(pi: ExtensionAPI): void {
 
 	pi.registerCommand("feat-flow-clear", {
 		description: "Reset model context in place via a fresh session and immediately resume from the saved feat-flow checkpoint",
-		handler: async (_args, ctx) => {
+		handler: async (args, ctx) => {
 			if (agentKindOf(ctx) !== "main") return;
 			context = ctx;
+			const parsedArgs = parseAutoClearCommandArgs(args ?? "");
+			if (parsedArgs.mode === "invalid") return;
+			const isAuto = parsedArgs.mode === "auto";
 			const commandNotice = (content: string, level: "info" | "warning" | "error" = "info"): void => {
 				ctx.ui.notify(content, level);
 				if (isAcpUi(ctx)) {
@@ -1541,12 +1698,13 @@ export default function featFlow(pi: ExtensionAPI): void {
 				}
 			};
 			if (inFlightCommand) {
-				commandNotice(`⏳ 上一条 /${inFlightCommand} 正在执行中，请稍候（无需重复提交）。`, "info");
+				if (!isAuto) commandNotice(`⏳ 上一条 /${inFlightCommand} 正在执行中，请稍候（无需重复提交）。`, "info");
 				return;
 			}
 			inFlightCommand = "feat-flow-clear";
 			const expectedCommandEpoch = ++commandEpoch;
 			commandSessionId = sessionId;
+			if (!isAuto) autoClearGeneration += 1;
 			let pendingAcpTurnText: string | null = null;
 			let shouldScheduleTuiResume: { ctrl: FlowController; revision: number; prompt: string } | null = null;
 			try {
@@ -1554,24 +1712,31 @@ export default function featFlow(pi: ExtensionAPI): void {
 				const activeCtrl = controller();
 				const before = activeCtrl.context();
 				const ownedView = before.view;
-				if (!before.isOwner || !ownedView) {
-					const reason = before.located ? (before.waitingReason ?? "owner-not-held") : before.reason;
-					throw new Error(`No run is available: ${reason}.`);
-				}
-				if (before.readiness !== "ready") {
-					throw new Error(`当前 run 未就绪（${before.waitingReason ?? before.readiness}），不能清空上下文；请先解决当前阻塞。`);
-				}
-				if (ownedView.operations.some(op => op.status === "dispatched" || op.status === "unknown")) {
-					throw new Error("存在未结算的远端操作，暂不能清空上下文；请先等待或对账完成。");
-				}
-				if (ownedView.contextWrapUp && !ownedView.contextWrapUp.checkpointed) {
-					throw new Error("上下文已触发接续阈值但尚未保存 checkpoint，请先让模型保存 checkpoint 后再执行 /feat-flow-clear。");
-				}
-				if (!supportsAutoResume(ctx) && ownedView.contextWrapUp?.checkpointed && !ownedView.contextWrapUp.sourceSessionId) {
-					throw new Error(`无法核实旧断点所属上下文。不要在 Chat 反复 /clear 或 /feat-flow-clear；先退出持有 owner 的 Chat，再在 ${ownedView.worktree} 的终端运行 omp，执行 /clear 后继续。不会批准或改动当前方案。`);
-				}
-				if (ownedView.phase === "delivered") {
-					throw new Error("当前需求已交付（delivered），无需通过 /feat-flow-clear 接续。");
+				if (isAuto) {
+					if (!validateAutoClearToken(before, sessionId, parsedArgs.sessionId, parsedArgs.revision)) {
+						if (ownedView) await markAutoClearCompleted(ownedView.commonDir, ownedView.runId, parsedArgs.token).catch(() => {});
+						return;
+					}
+				} else {
+					if (!before.isOwner || !ownedView) {
+						const reason = before.located ? (before.waitingReason ?? "owner-not-held") : before.reason;
+						throw new Error(`No run is available: ${reason}.`);
+					}
+					if (before.readiness !== "ready") {
+						throw new Error(`当前 run 未就绪（${before.waitingReason ?? before.readiness}），不能清空上下文；请先解决当前阻塞。`);
+					}
+					if (ownedView.operations.some(op => op.status === "dispatched" || op.status === "unknown")) {
+						throw new Error("存在未结算的远端操作，暂不能清空上下文；请先等待或对账完成。");
+					}
+					if (ownedView.contextWrapUp && !ownedView.contextWrapUp.checkpointed) {
+						throw new Error("上下文已触发接续阈值但尚未保存 checkpoint，请先让模型保存 checkpoint 后再执行 /feat-flow-clear。");
+					}
+					if (!supportsAutoResume(ctx) && ownedView.contextWrapUp?.checkpointed && !ownedView.contextWrapUp.sourceSessionId) {
+						throw new Error(`无法核实旧断点所属上下文。不要在 Chat 反复 /clear 或 /feat-flow-clear；先退出持有 owner 的 Chat，再在 ${ownedView.worktree} 的终端运行 omp，执行 /clear 后继续。不会批准或改动当前方案。`);
+					}
+					if (ownedView.phase === "delivered") {
+						throw new Error("当前需求已交付（delivered），无需通过 /feat-flow-clear 接续。");
+					}
 				}
 				const cmdCtx = ctx as ExtensionContext & {
 					newSession?: () => Promise<{ cancelled?: boolean } | undefined>;
@@ -1579,6 +1744,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 				};
 				const newSessionFn = cmdCtx.newSession;
 				if (typeof newSessionFn !== "function") {
+					if (isAuto) {
+						if (ownedView) await markAutoClearCompleted(ownedView.commonDir, ownedView.runId, parsedArgs.token).catch(() => {});
+						return;
+					}
 					throw new Error("当前宿主不支持会话内重建上下文，请执行 /clear 后发送“继续”。");
 				}
 				if (typeof cmdCtx.waitForIdle === "function") {
@@ -1586,9 +1755,19 @@ export default function featFlow(pi: ExtensionAPI): void {
 				}
 				// A session switch or shutdown during the wait bumps the epoch: never rebuild a session this command no longer belongs to.
 				if (commandEpoch !== expectedCommandEpoch) return;
+				if (isAuto) {
+					const postWaitSnap = activeCtrl.context();
+					if (!validateAutoClearToken(postWaitSnap, sessionId, parsedArgs.sessionId, parsedArgs.revision)) {
+						if (postWaitSnap.view) await markAutoClearCompleted(postWaitSnap.view.commonDir, postWaitSnap.view.runId, parsedArgs.token).catch(() => {});
+						return;
+					}
+				}
 				clearCommandActive = true;
 				const switched = await newSessionFn();
 				if (switched?.cancelled) {
+					if (isAuto && ownedView) {
+						await markAutoClearCompleted(ownedView.commonDir, ownedView.runId, parsedArgs.token).catch(() => {});
+					}
 					commandNotice("已取消 /feat-flow-clear，原上下文保持不变。", "info");
 					return;
 				}
@@ -1596,6 +1775,11 @@ export default function featFlow(pi: ExtensionAPI): void {
 				const resumedView = after.view;
 				if (!after.isOwner || after.readiness !== "ready" || !resumedView || resumedView.contextWrapUp) {
 					throw new Error("会话重建后未能确认 run 接管或清除上下文锁，请检查 /feat-flow-status 后再继续。");
+				}
+				if (isAuto) {
+					await markAutoClearCompleted(resumedView.commonDir, resumedView.runId, parsedArgs.token).catch(() => {});
+				} else {
+					await resetAutoClearOnManualClear(resumedView.commonDir, resumedView.runId).catch(() => {});
 				}
 				activeCtrl.consumeContextResume();
 				const warnings = resumedView.handoff?.artifactWarnings ?? [];

@@ -1,0 +1,692 @@
+import { afterEach, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import { readProject, saveProject } from "../../src/config";
+import { prepare } from "../../src/git";
+import featFlow, { setOrcaAutoClearExecForTests } from "../../src/index";
+import {
+	buildAutoClearToken,
+	computeAutoClearProgressKey,
+	dispatchOrcaAutoClear,
+	isOrcaAutoClearEnabled,
+	lastAssistantStopReason,
+	markAutoClearCompleted,
+	parseAutoClearCommandArgs,
+	readAutoClearState,
+	resetAutoClearOnManualClear,
+	validateAutoClearToken,
+	verifyLocalOrcaChatTarget,
+	writeAutoClearState,
+	type AutoClearExec,
+} from "../../src/orca-auto-clear";
+import type { RecoveryProjection } from "../../src/flow-context";
+import { provisionRun, type RunView } from "../../src/run";
+import { gitFixture, type GitFixture } from "../support/git-fixture";
+
+const temps: string[] = [];
+const fixtures: GitFixture[] = [];
+
+afterEach(async () => {
+	setOrcaAutoClearExecForTests(null);
+	for (const f of fixtures.splice(0)) await f.cleanup();
+	for (const dir of temps.splice(0)) {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+async function makeTempGitWorktree(): Promise<{ root: string; commonDir: string; runId: string }> {
+	const root = await mkdtemp(join(tmpdir(), "ff-auto-clear-"));
+	temps.push(root);
+	execFileSync("git", ["init", "-q"], { cwd: root });
+	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: root });
+	execFileSync("git", ["config", "user.name", "Test"], { cwd: root });
+	await writeFile(join(root, "a.txt"), "v1\n");
+	execFileSync("git", ["add", "a.txt"], { cwd: root });
+	execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: root });
+	const commonDir = join(root, ".git");
+	const runId = "run-auto-clear-1";
+	await mkdir(join(commonDir, "omp-feat-flow", "runs", runId), { recursive: true });
+	return { root, commonDir, runId };
+}
+
+function makeView(commonDir: string, worktree: string, runId: string, overrides: Partial<RunView> = {}): RunView {
+	return {
+		schemaVersion: 2,
+		runId,
+		revision: 42,
+		phase: "implementation",
+		readiness: "ready",
+		waitingReason: null,
+		initialTask: "ship feature",
+		currentTask: "S01",
+		branch: "feat/test",
+		worktree,
+		commonDir,
+		baseRef: "main",
+		startCommit: "0000000",
+		issue: null,
+		githubIdentity: null,
+		owner: { sessionId: "sess-1", processInstanceId: "proc-1", epoch: 1, acquiredAt: "2026-12-24T00:00:00Z" },
+		grilling: { decided: [], open: [] },
+		plan: {
+			activities: [],
+			invariant: "keep it green",
+			slices: [{ id: "S01", behavior: "do work", test: "bun test", dependsOn: [], status: "in_progress", commitSha: null, testProof: null, remaining: null }],
+		},
+		approvedScope: {
+			digest: "d1",
+			approvedAt: "2026-12-24T00:00:00Z",
+			revision: 1,
+			reviewTier: "standard",
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+		},
+		candidate: null,
+		pendingGate: null,
+		pendingAmendment: null,
+		syncConflict: null,
+		lastRecoveryNotice: null,
+		handoff: {
+			savedAt: "2026-12-24T00:00:00Z",
+			revision: 42,
+			reason: "context-wrap-up",
+			activeSliceId: "S01",
+			currentState: "working",
+			remainingInSlice: "finish",
+			discoveries: [],
+			pendingQuestions: [],
+			lastVerification: null,
+			gitHead: "abc1234",
+			gitDirty: false,
+			artifactWarnings: [],
+		},
+		contextWrapUp: {
+			atPct: 56,
+			thresholdPct: 55,
+			checkpointed: true,
+			sourceSessionId: "sess-1",
+			latchedAt: "2026-12-24T00:00:00Z",
+		},
+		proofs: [],
+		verifiedChecks: [],
+		deviations: [],
+		operations: [],
+		...overrides,
+	} as unknown as RunView;
+}
+
+function makeSnap(view: RunView | null, overrides: Partial<RecoveryProjection> = {}): RecoveryProjection {
+	return {
+		located: Boolean(view),
+		isOwner: Boolean(view),
+		reason: null,
+		runId: view?.runId ?? null,
+		revision: view?.revision ?? null,
+		phase: view?.phase ?? null,
+		readiness: view?.readiness ?? null,
+		waitingReason: null,
+		ownerStatus: "self",
+		initialTask: view?.initialTask ?? null,
+		currentTask: view?.currentTask ?? null,
+		approvedScopeDigest: "d1",
+		issue: null,
+		worktree: view?.worktree ?? null,
+		unresolvedOperations: 0,
+		unknownOperations: 0,
+		openBoundaries: [],
+		planSlices: view?.plan?.slices.length ?? 0,
+		gateToken: null,
+		techDesignHtmlPath: null,
+		view,
+		...overrides,
+	};
+}
+
+function createFakePi() {
+	const handlers = new Map<string, (...args: unknown[]) => unknown>();
+	const commands = new Map<string, { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }>();
+	const sentMessages: Array<{ msg: Record<string, unknown>; options?: Record<string, unknown> | undefined }> = [];
+	const sentUserMessages: Array<{ content: string; options?: Record<string, unknown> | undefined }> = [];
+	let toolDef: { name: string; parameters: z.ZodTypeAny; execute: (id: string, params: unknown) => Promise<unknown> } | null = null;
+	const pi = {
+		on: (name: string, fn: (...args: unknown[]) => unknown) => { handlers.set(name, fn); },
+		registerCommand: (name: string, def: { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }) => {
+			commands.set(name, def);
+		},
+		registerTool: (def: { name: string; parameters: z.ZodTypeAny; execute: (id: string, params: unknown) => Promise<unknown> }) => {
+			toolDef = def;
+		},
+		getActiveTools: () => [],
+		setModel: async () => true,
+		setThinkingLevel: () => {},
+		sendMessage: (msg: Record<string, unknown>, options?: Record<string, unknown>) => {
+			sentMessages.push({ msg, options });
+		},
+		sendUserMessage: async (content: string, options?: Record<string, unknown>) => {
+			sentUserMessages.push({ content, options });
+		},
+		logger: { info: () => {} },
+		zod: z,
+		pi: {},
+	};
+	featFlow(pi as never);
+	return { handlers, commands, sentMessages, sentUserMessages, toolDef: toolDef! };
+}
+
+test("policyDigestFor preserves pre-change digests across context undefined, {}, true, and false", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "ff-cfg-digest-"));
+	temps.push(dir);
+	const commonDir = join(dir, ".git");
+	await mkdir(commonDir, { recursive: true });
+
+	await saveProject(commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "main" },
+	}, 0);
+	const digestUndefined = readProject(commonDir)!.policyDigest;
+
+	await saveProject(commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "main" },
+		context: { stageClearPct: 25, wrapUpPct: 55 },
+	}, 1);
+	const digestEmptyContext = readProject(commonDir)!.policyDigest;
+
+	await saveProject(commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "main" },
+		context: { stageClearPct: 25, wrapUpPct: 55, autoClearInOrca: true },
+	}, 2);
+	const digestTrue = readProject(commonDir)!.policyDigest;
+
+	await saveProject(commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "main" },
+		context: { stageClearPct: 25, wrapUpPct: 55, autoClearInOrca: false },
+	}, 3);
+	const digestFalse = readProject(commonDir)!.policyDigest;
+
+	expect(digestTrue).toBe(digestEmptyContext);
+	expect(digestFalse).toBe(digestEmptyContext);
+	expect(digestUndefined).not.toBe(digestEmptyContext);
+	expect(isOrcaAutoClearEnabled({ commonDir }, true, { ORCA_STRUCTURED_SESSION: "1", ORCA_AGENT_SESSION_ID: "sid-1" })).toBe(false);
+});
+
+test("parseAutoClearCommandArgs and validateAutoClearToken enforce canonical tokens and preconditions", async () => {
+	expect(parseAutoClearCommandArgs("")).toEqual({ mode: "manual" });
+	expect(parseAutoClearCommandArgs("  ")).toEqual({ mode: "manual" });
+	expect(parseAutoClearCommandArgs("--auto sess-1:42")).toEqual({
+		mode: "auto",
+		sessionId: "sess-1",
+		revision: 42,
+		token: "sess-1:42",
+	});
+	for (const bad of ["--auto", "--auto sess-1", "--auto sess-1:01", "--auto sess-1:-1", "--auto sess-1:99999999999999999999", "--foo bar", "--auto a:1 extra"]) {
+		expect(parseAutoClearCommandArgs(bad)).toEqual({ mode: "invalid" });
+	}
+
+	const { root, commonDir, runId } = await makeTempGitWorktree();
+	const view = makeView(commonDir, root, runId);
+	expect(validateAutoClearToken(makeSnap(view), "sess-1", "sess-1", 42)).toBe(true);
+	expect(validateAutoClearToken(makeSnap(view), "sess-2", "sess-1", 42)).toBe(false);
+	expect(validateAutoClearToken(makeSnap(view), "sess-1", "sess-1", 43)).toBe(false);
+	expect(validateAutoClearToken(makeSnap(makeView(commonDir, root, runId, { phase: "alignment" })), "sess-1", "sess-1", 42)).toBe(false);
+	expect(validateAutoClearToken(makeSnap(makeView(commonDir, root, runId, { pendingGate: { kind: "delivery" } as RunView["pendingGate"] })), "sess-1", "sess-1", 42)).toBe(false);
+	expect(validateAutoClearToken(makeSnap(makeView(commonDir, root, runId, { handoff: { ...view.handoff!, artifactWarnings: ["missing"] } })), "sess-1", "sess-1", 42)).toBe(false);
+});
+
+test("verifyLocalOrcaChatTarget validates places[] strictly and strips remote pairing env", async () => {
+	const { root } = await makeTempGitWorktree();
+	let capturedArgs: readonly string[] = [];
+	let capturedEnv: NodeJS.ProcessEnv = {};
+	const okExec: AutoClearExec = async (_cmd, args, opts) => {
+		capturedArgs = args;
+		capturedEnv = opts.env;
+		return {
+			code: 0,
+			stdout: JSON.stringify({
+				ok: true,
+				result: {
+					orcaSessionId: "orca-1",
+					kind: "chat",
+					places: [{ kind: "chat", hostId: "local", agent: "omp", worktreeId: `repo-id::${root}` }],
+				},
+			}),
+			stderr: "",
+		};
+	};
+	const ok = await verifyLocalOrcaChatTarget("orca-1", root, okExec, {
+		ORCA_CLI_COMMAND: "/mock/orca",
+		ORCA_ENVIRONMENT: "remote-box",
+		ORCA_PAIRING_CODE: "orca://pair?x",
+		ORCA_REMOTE_PAIRING: "1",
+	});
+	expect(ok).toEqual({ ok: true });
+	expect(capturedArgs).toEqual(["agent", "show", "--id", "orca_session_id:orca-1", "--environment", "local", "--json"]);
+	expect(capturedEnv.ORCA_ENVIRONMENT).toBeUndefined();
+	expect(capturedEnv.ORCA_PAIRING_CODE).toBeUndefined();
+	expect(capturedEnv.ORCA_REMOTE_PAIRING).toBeUndefined();
+
+	const multiPlace: AutoClearExec = async () => ({
+		code: 0,
+		stdout: JSON.stringify({
+			ok: true,
+			result: {
+				kind: "chat",
+				places: [
+					{ kind: "chat", hostId: "local", agent: "omp", worktreeId: `r::${root}` },
+					{ kind: "chat", hostId: "local", agent: "omp", worktreeId: `r::${root}` },
+				],
+			},
+		}),
+		stderr: "",
+	});
+	expect((await verifyLocalOrcaChatTarget("orca-1", root, multiPlace)).ok).toBe(false);
+
+	const wrongHost: AutoClearExec = async () => ({
+		code: 0,
+		stdout: JSON.stringify({
+			ok: true,
+			result: { kind: "chat", places: [{ kind: "chat", hostId: "remote", agent: "omp", worktreeId: `r::${root}` }] },
+		}),
+		stderr: "",
+	});
+	expect((await verifyLocalOrcaChatTarget("orca-1", root, wrongHost)).ok).toBe(false);
+
+	const wrongWt: AutoClearExec = async () => ({
+		code: 0,
+		stdout: JSON.stringify({
+			ok: true,
+			result: { kind: "chat", places: [{ kind: "chat", hostId: "local", agent: "omp", worktreeId: "r::/tmp/other-wt" }] },
+		}),
+		stderr: "",
+	});
+	expect((await verifyLocalOrcaChatTarget("orca-1", root, wrongWt)).ok).toBe(false);
+});
+
+test("dispatchOrcaAutoClear enforces single-shot dedup, real-progress loop cap, and uncommitted edit progress", async () => {
+	const { root, commonDir, runId } = await makeTempGitWorktree();
+	const calls: Array<{ cmd: string; args: readonly string[] }> = [];
+	const mockExec: AutoClearExec = async (cmd, args, opts) => {
+		calls.push({ cmd, args });
+		if (cmd === "git") {
+			const out = execFileSync("git", [...args], { encoding: "utf8", env: opts.env });
+			return { code: 0, stdout: out, stderr: "" };
+		}
+		if (args[0] === "agent" && args[1] === "show") {
+			return {
+				code: 0,
+				stdout: JSON.stringify({
+					ok: true,
+					result: { kind: "chat", places: [{ kind: "chat", hostId: "local", agent: "omp", worktreeId: `r::${root}` }] },
+				}),
+				stderr: "",
+			};
+		}
+		return { code: 0, stdout: JSON.stringify({ ok: true, result: { accepted: true } }), stderr: "" };
+	};
+
+	const env = { ORCA_CLI_COMMAND: "/mock/orca", ORCA_STRUCTURED_SESSION: "1", ORCA_AGENT_SESSION_ID: "orca-1" };
+	const view1 = makeView(commonDir, root, runId, { revision: 10 });
+
+	// 1st clear (baseline progressKey): succeeds
+	const r1 = await dispatchOrcaAutoClear({ view: view1, sessionId: "sess-1", orcaSessionId: "orca-1", exec: mockExec, env, uuid: () => "req-1" });
+	expect(r1).toEqual({ ok: true, token: "sess-1:10", requestId: "req-1" });
+	expect(calls.some(c => c.args.includes("--retry-request") && c.args.includes("req-1") && c.args.includes("/feat-flow-clear --auto sess-1:10"))).toBe(true);
+
+	// Same token replay: deduped without calling Orca again
+	const callCountAfterR1 = calls.length;
+	const r1Dup = await dispatchOrcaAutoClear({ view: view1, sessionId: "sess-1", orcaSessionId: "orca-1", exec: mockExec, env, uuid: () => "req-1b" });
+	expect(r1Dup.ok).toBe(false);
+	if (!r1Dup.ok) expect(r1Dup.reason).toBe("already-dispatched");
+	expect(calls.length).toBe(callCountAfterR1);
+
+	// 2nd clear with zero repo/slice/proof progress (only checkpoint revision changed): 1st repeat allowed
+	const view2 = makeView(commonDir, root, runId, { revision: 11, contextWrapUp: { ...view1.contextWrapUp!, sourceSessionId: "sess-2" } });
+	const r2 = await dispatchOrcaAutoClear({ view: view2, sessionId: "sess-2", orcaSessionId: "orca-1", exec: mockExec, env, uuid: () => "req-2" });
+	expect(r2.ok).toBe(true);
+	expect(readAutoClearState(commonDir, runId).consecutiveWithoutProgress).toBe(1);
+
+	// 3rd clear with still zero progress: hits MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS (2) -> blocked!
+	const view3 = makeView(commonDir, root, runId, { revision: 12, contextWrapUp: { ...view1.contextWrapUp!, sourceSessionId: "sess-3" } });
+	const r3 = await dispatchOrcaAutoClear({ view: view3, sessionId: "sess-3", orcaSessionId: "orca-1", exec: mockExec, env, uuid: () => "req-3" });
+	expect(r3.ok).toBe(false);
+	if (!r3.ok) expect(r3.reason).toBe("loop-cap");
+
+	// Uncommitted edit in worktree changes progressKey -> resets consecutive counter and allows auto-clear!
+	await writeFile(join(root, "a.txt"), "v2 uncommitted work\n");
+	const kBefore = await computeAutoClearProgressKey(view2, mockExec, env);
+	expect(kBefore).not.toBe(readAutoClearState(commonDir, runId).lastProgressKey);
+	const r4 = await dispatchOrcaAutoClear({ view: view3, sessionId: "sess-3", orcaSessionId: "orca-1", exec: mockExec, env, uuid: () => "req-4" });
+	expect(r4.ok).toBe(true);
+	expect(readAutoClearState(commonDir, runId).consecutiveWithoutProgress).toBe(0);
+
+	// Untracked file inside an untracked directory: editing its contents changes progressKey!
+	await mkdir(join(root, "newdir"), { recursive: true });
+	await writeFile(join(root, "newdir", "draft.ts"), "export const v = 1;\n");
+	const kUntracked1 = await computeAutoClearProgressKey(view3, mockExec, env);
+	await writeFile(join(root, "newdir", "draft.ts"), "export const v = 2;\n");
+	const kUntracked2 = await computeAutoClearProgressKey(view3, mockExec, env);
+	expect(kUntracked1).not.toBeNull();
+	expect(kUntracked2).not.toBeNull();
+	expect(kUntracked2).not.toBe(kUntracked1);
+
+	// Git failure returns fingerprint-unavailable and NEVER advances consecutiveWithoutProgress
+	const stateBeforeGitFail = readAutoClearState(commonDir, runId);
+	const failingGitExec: AutoClearExec = async cmd =>
+		cmd === "git" ? { code: 128, stdout: "", stderr: "fatal: timeout" } : { code: 0, stdout: "{}", stderr: "" };
+	const rGitFail = await dispatchOrcaAutoClear({
+		view: makeView(commonDir, root, runId, { revision: 99, contextWrapUp: { ...view1.contextWrapUp!, sourceSessionId: "sess-99" } }),
+		sessionId: "sess-99",
+		orcaSessionId: "orca-1",
+		exec: failingGitExec,
+		env,
+	});
+	expect(rGitFail.ok).toBe(false);
+	if (!rGitFail.ok) expect(rGitFail.reason).toBe("fingerprint-unavailable");
+	expect(readAutoClearState(commonDir, runId)).toEqual(stateBeforeGitFail);
+
+	// In-flight cancellation during deferred `agent show` prevents stale send & state resurrection
+	const deferredShow = Promise.withResolvers<void>();
+	let stillCurrent = true;
+	let sendCallsAfterCancel = 0;
+	const deferredExec: AutoClearExec = async (cmd, args, opts) => {
+		if (cmd === "git") {
+			const out = execFileSync("git", [...args], { encoding: "utf8", env: opts.env });
+			return { code: 0, stdout: out, stderr: "" };
+		}
+		if (args[0] === "agent" && args[1] === "show") {
+			await deferredShow.promise;
+			return {
+				code: 0,
+				stdout: JSON.stringify({
+					ok: true,
+					result: { kind: "chat", places: [{ kind: "chat", hostId: "local", agent: "omp", worktreeId: `r::${root}` }] },
+				}),
+				stderr: "",
+			};
+		}
+		sendCallsAfterCancel += 1;
+		return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+	};
+	const viewCancel = makeView(commonDir, root, runId, { revision: 100, contextWrapUp: { ...view1.contextWrapUp!, sourceSessionId: "sess-100" } });
+	const pendingDispatch = dispatchOrcaAutoClear({
+		view: viewCancel,
+		sessionId: "sess-100",
+		orcaSessionId: "orca-1",
+		exec: deferredExec,
+		env,
+		isStillCurrent: () => stillCurrent,
+	});
+	stillCurrent = false;
+	await resetAutoClearOnManualClear(commonDir, runId);
+	deferredShow.resolve();
+	const cancelRes = await pendingDispatch;
+	expect(cancelRes.ok).toBe(false);
+	if (!cancelRes.ok) expect(cancelRes.reason).toBe("cancelled");
+	expect(sendCallsAfterCancel).toBe(0);
+	expect(readAutoClearState(commonDir, runId).pendingToken).toBeNull();
+	expect(readAutoClearState(commonDir, runId).lastDispatchedToken).toBeNull();
+});
+
+test("lastAssistantStopReason reads the final assistant message in event.messages", () => {
+	expect(lastAssistantStopReason([{ role: "user" }, { role: "assistant", stopReason: "stop" }, { role: "assistant", stopReason: "aborted" }])).toBe("aborted");
+	expect(lastAssistantStopReason([{ role: "user" }])).toBeUndefined();
+	expect(lastAssistantStopReason(undefined)).toBeUndefined();
+});
+
+test("extension end-to-end: Orca ACP auto-dispatches /feat-flow-clear --auto, prevents TOCTOU double-clear, skips aborted/subagent, and reconciles timeouts", async () => {
+	const fixture = await gitFixture();
+	fixtures.push(fixture);
+	const repo = await prepare({
+		repo: fixture.source,
+		remote: "origin",
+		startRef: "main",
+		prBase: "main",
+		runId: "auto-clear-e2e",
+		branch: "feat/auto-clear-e2e",
+		worktree: join(fixture.root, "auto-clear-e2e"),
+	});
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2,
+		git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" },
+		linear: { mode: "disabled" },
+	}, 0);
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+
+	const prevStruct = process.env.ORCA_STRUCTURED_SESSION;
+	const prevOrcaSid = process.env.ORCA_AGENT_SESSION_ID;
+	const prevOrcaBin = process.env.ORCA_CLI_COMMAND;
+	const prevAutoClear = process.env.OMP_FEAT_FLOW_AUTO_CLEAR;
+	delete process.env.ORCA_STRUCTURED_SESSION;
+	delete process.env.ORCA_AGENT_SESSION_ID;
+	delete process.env.ORCA_CLI_COMMAND;
+	delete process.env.OMP_FEAT_FLOW_AUTO_CLEAR;
+
+	const sentTexts: string[] = [];
+	let onSendResolved: (() => void) | null = null;
+	const scheduledTimers: Array<{ id: number; ms: number; fn: () => void }> = [];
+	let nextTimerId = 1;
+	const flushTimers = async (maxMs?: number) => {
+		const due = scheduledTimers.filter(t => maxMs === undefined || t.ms <= maxMs);
+		for (const item of due) {
+			const idx = scheduledTimers.indexOf(item);
+			if (idx >= 0) scheduledTimers.splice(idx, 1);
+			item.fn();
+		}
+		await new Promise<void>(resolve => setImmediate(resolve));
+	};
+
+	setOrcaAutoClearExecForTests(async (cmd, args, opts) => {
+		if (cmd === "git") {
+			const out = execFileSync("git", [...args], { encoding: "utf8", env: opts.env });
+			return { code: 0, stdout: out, stderr: "" };
+		}
+		if (args[0] === "agent" && args[1] === "show") {
+			return {
+				code: 0,
+				stdout: JSON.stringify({
+					ok: true,
+					result: { kind: "chat", places: [{ kind: "chat", hostId: "local", agent: "omp", worktreeId: `r::${repo.worktree}` }] },
+				}),
+				stderr: "",
+			};
+		}
+		if (args[0] === "agent" && args[1] === "send") {
+			const textIdx = args.indexOf("--text");
+			if (textIdx >= 0 && args[textIdx + 1]) sentTexts.push(args[textIdx + 1]!);
+			const notify = onSendResolved;
+			onSendResolved = null;
+			if (notify) queueMicrotask(notify);
+			return { code: 0, stdout: JSON.stringify({ ok: true, result: { accepted: true } }), stderr: "" };
+		}
+		return { code: 1, stdout: "", stderr: "unexpected" };
+	});
+
+	try {
+		const fake = createFakePi();
+		let activeSid = "acp-sess-1";
+		let newSessionCalls = 0;
+		const makeAcpCtx = (opts: { agentKind?: "main" | "sub"; onWaitForIdle?: () => Promise<void> } = {}) => ({
+			cwd: repo.worktree,
+			hasUI: true,
+			agent: { kind: opts.agentKind ?? ("main" as const), id: "Main", name: "main", depth: 0 },
+			models: {
+				current: () => ({ provider: "p", id: "m" }),
+				list: () => [{ provider: "p", id: "m" }, { provider: "r", id: "reviewer-m" }],
+				resolve: (spec?: string) => (spec === "r/reviewer-m" ? { provider: "r", id: "reviewer-m" } : { provider: "p", id: "m" }),
+			},
+			modelRegistry: { getApiKeyForProvider: async () => "sk-test" },
+			getContextUsage: () => ({ tokens: 600_000, contextWindow: 1_000_000, percent: 60 }),
+			isIdle: () => true,
+			hasPendingMessages: () => false,
+			setTimeout: (fn: () => void, ms: number) => {
+				const id = nextTimerId++;
+				scheduledTimers.push({ id, ms, fn });
+				return id as unknown as NodeJS.Timeout;
+			},
+			ui: {
+				supportsEditor: false,
+				notify: () => {},
+				confirm: async () => true,
+				select: async () => undefined,
+				input: async () => undefined,
+				setStatus: () => {},
+				setWidget: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => activeSid,
+				getArtifactsDir: () => null,
+				getSessionFile: () => undefined,
+				getBranch: () => [],
+			},
+			waitForIdle: opts.onWaitForIdle ?? (async () => {}),
+			newSession: async () => {
+				newSessionCalls += 1;
+				activeSid = `acp-sess-${newSessionCalls + 1}`;
+				await fake.handlers.get("session_switch")!({ reason: "new" }, makeAcpCtx());
+				return { cancelled: false };
+			},
+		});
+
+		const ctx1 = makeAcpCtx();
+		await fake.handlers.get("session_start")!({ type: "session_start" }, ctx1);
+		await fake.toolDef.execute("plan-1", {
+			boundaries: {
+				decided: ["goals", "non-goals", "business-boundary", "error-path", "acceptance"].map(category => ({ category, answer: category })),
+				open: [],
+			},
+			plan: {
+				activities: [],
+				invariant: "all tests green",
+				slices: [{ id: "S01", behavior: "do s1", test: "bun test", dependsOn: [] }],
+			},
+			proposalScope: "one local file",
+			summary: "plan summary",
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["a.txt"],
+			alignmentDoc: {
+				tldr: "t", problem: "p", goals: ["g"], nonGoals: ["ng"],
+				placement: { summary: "s" }, mechanism: { overview: "m" },
+				changeSurface: [{ path: "a.txt", action: "modify", summary: "x" }],
+				verification: "bun test",
+			},
+		});
+		await fake.commands.get("feat-flow-approve")!.handler("", ctx1);
+		process.env.ORCA_STRUCTURED_SESSION = "1";
+		process.env.ORCA_AGENT_SESSION_ID = "orca-e2e-sid";
+		process.env.ORCA_CLI_COMMAND = "/mock/orca";
+
+		// Latch contextWrapUp at 60% via tool_result then save checkpoint
+		await fake.handlers.get("tool_result")!({ toolCallId: "t1", toolName: "read", isError: false, content: [] }, ctx1);
+		await fake.toolDef.execute("cp-1", {
+			checkpoint: { reason: "context-wrap-up", activeSliceId: "S01", currentState: "ready to clear" },
+		});
+
+		// 1) Subagent must NEVER dispatch even with inherited ORCA_AGENT_SESSION_ID
+		await fake.handlers.get("agent_end")!({ willContinue: false, awaitingAsyncWork: false, messages: [{ role: "assistant", stopReason: "stop" }] }, makeAcpCtx({ agentKind: "sub" }));
+		await flushTimers();
+		expect(sentTexts).toHaveLength(0);
+
+		// 2) Aborted turn must NOT auto-dispatch, and emits ACP-visible manual notice
+		const beforeAbortMsgs = fake.sentMessages.length;
+		await fake.handlers.get("agent_end")!({ willContinue: false, awaitingAsyncWork: false, messages: [{ role: "assistant", stopReason: "aborted" }] }, ctx1);
+		await flushTimers();
+		expect(sentTexts).toHaveLength(0);
+		expect(fake.sentMessages.slice(beforeAbortMsgs).some(e => String(e.msg.content).includes("aborted"))).toBe(true);
+
+		// 3) Normal stop turn auto-dispatches `/feat-flow-clear --auto acp-sess-1:<rev>`
+		const sentPromise = new Promise<void>(resolve => { onSendResolved = resolve; });
+		await fake.handlers.get("agent_end")!({ willContinue: false, awaitingAsyncWork: false, messages: [{ role: "assistant", stopReason: "stop" }] }, ctx1);
+		await flushTimers(200);
+		await sentPromise;
+		await new Promise<void>(resolve => setImmediate(resolve));
+		expect(sentTexts).toHaveLength(1);
+		const dispatched = sentTexts[0]!;
+		expect(dispatched).toMatch(/^\/feat-flow-clear --auto acp-sess-1:\d+$/);
+		const autoArgs = dispatched.slice("/feat-flow-clear ".length);
+
+		// 4) 20s reconciliation timer fires if queued auto-clear never executed -> clears pendingToken & posts cautious fallback notice
+		const beforeTimeoutMsgs = fake.sentMessages.length;
+		await flushTimers(20_000);
+		for (let i = 0; i < 200 && readAutoClearState(repo.commonDir, repo.runId).pendingToken !== null; i += 1) {
+			await new Promise<void>(resolve => setImmediate(resolve));
+		}
+		expect(readAutoClearState(repo.commonDir, repo.runId).pendingToken).toBeNull();
+		expect(fake.sentMessages.slice(beforeTimeoutMsgs).some(e => String(e.msg.content).includes("尚未确认生效"))).toBe(true);
+
+		// 5) Happy-path `/feat-flow-clear --auto <sid>:<rev>`: executes newSession(), clears pending state, dispatches ACP resume, and replay no-ops!
+		const clearCmd = fake.commands.get("feat-flow-clear")!;
+		const beforeResumeUserMsgs = fake.sentUserMessages.length;
+		await clearCmd.handler(autoArgs, ctx1);
+		expect(newSessionCalls).toBe(1);
+		expect(readAutoClearState(repo.commonDir, repo.runId).pendingToken).toBeNull();
+		expect(fake.sentUserMessages.length).toBeGreaterThan(beforeResumeUserMsgs);
+		// Replaying the same auto command on the new session MUST silently no-op
+		await clearCmd.handler(autoArgs, makeAcpCtx());
+		expect(newSessionCalls).toBe(1);
+
+		// 5b) newSession() rejection cleans up inFlightCommand/clearCommandActive cleanly so subsequent clear still works
+		const ctxErr = makeAcpCtx();
+		await fake.handlers.get("tool_result")!({ toolCallId: "t-err", toolName: "read", isError: false, content: [] }, ctxErr);
+		const cpErrRes = await fake.toolDef.execute("cp-err", {
+			checkpoint: { reason: "context-wrap-up", activeSliceId: "S01", currentState: "ready before failing newSession" },
+		});
+		const errRev = Number(/r(\d+)/.exec(JSON.stringify(cpErrRes))![1]);
+		const failingCtx = {
+			...makeAcpCtx(),
+			newSession: async () => { throw new Error("host newSession boom"); },
+		};
+		await clearCmd.handler(`--auto ${buildAutoClearToken(activeSid, errRev)}`, failingCtx);
+		expect(newSessionCalls).toBe(1);
+		// Subsequent manual clear succeeds cleanly (inFlightCommand was released)
+		await clearCmd.handler("", makeAcpCtx());
+		expect(newSessionCalls).toBe(2);
+		// Stale auto command from before the manual clear MUST no-op!
+		await clearCmd.handler(`--auto ${buildAutoClearToken("acp-sess-2", errRev)}`, makeAcpCtx());
+		expect(newSessionCalls).toBe(2);
+
+		// 6) TOCTOU drift during waitForIdle(): revision advances before newSession() -> MUST no-op!
+		const ctx2 = makeAcpCtx();
+		await fake.handlers.get("tool_result")!({ toolCallId: "t2", toolName: "read", isError: false, content: [] }, ctx2);
+		const cpRes = await fake.toolDef.execute("cp-2", {
+			checkpoint: { reason: "context-wrap-up", activeSliceId: "S01", currentState: "ready to clear 2" },
+		});
+		const revMatch = /r(\d+)/.exec(JSON.stringify(cpRes));
+		const currentRev = Number(revMatch![1]);
+		const toctouCtx = makeAcpCtx({
+			onWaitForIdle: async () => {
+				await fake.toolDef.execute("cp-drift", {
+					checkpoint: { reason: "manual", activeSliceId: "S01", currentState: "drifted during waitForIdle" },
+				});
+			},
+		});
+		await clearCmd.handler(`--auto ${buildAutoClearToken(activeSid, currentRev)}`, toctouCtx);
+		expect(newSessionCalls).toBe(2);
+
+		// 7) Restart reconciliation: stale pendingToken matching active checkpoint clears pendingToken & posts manual notice
+		const staleRev = currentRev + 1;
+		await writeAutoClearState(repo.commonDir, repo.runId, {
+			consecutiveWithoutProgress: 1,
+			lastProgressKey: "k",
+			pendingToken: buildAutoClearToken(activeSid, staleRev),
+			pendingRequestId: "req-stale",
+			pendingSentAt: "2026-12-24T00:00:00Z",
+			lastDispatchedToken: buildAutoClearToken(activeSid, staleRev),
+		});
+		const beforeRestartMsgs = fake.sentMessages.length;
+		await fake.handlers.get("session_start")!({ type: "session_start" }, makeAcpCtx());
+		expect(readAutoClearState(repo.commonDir, repo.runId).pendingToken).toBeNull();
+		expect(fake.sentMessages.slice(beforeRestartMsgs).some(e => String(e.msg.content).includes("未生效"))).toBe(true);
+		await markAutoClearCompleted(repo.commonDir, repo.runId);
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, makeAcpCtx());
+	} finally {
+		if (prevStruct === undefined) delete process.env.ORCA_STRUCTURED_SESSION; else process.env.ORCA_STRUCTURED_SESSION = prevStruct;
+		if (prevOrcaSid === undefined) delete process.env.ORCA_AGENT_SESSION_ID; else process.env.ORCA_AGENT_SESSION_ID = prevOrcaSid;
+		if (prevOrcaBin === undefined) delete process.env.ORCA_CLI_COMMAND; else process.env.ORCA_CLI_COMMAND = prevOrcaBin;
+		if (prevAutoClear === undefined) delete process.env.OMP_FEAT_FLOW_AUTO_CLEAR; else process.env.OMP_FEAT_FLOW_AUTO_CLEAR = prevAutoClear;
+	}
+});

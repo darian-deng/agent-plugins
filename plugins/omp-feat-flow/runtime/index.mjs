@@ -5,9 +5,9 @@ var __export = (target, all) => {
 };
 
 // src/index.ts
-import { randomUUID as randomUUID5 } from "node:crypto";
+import { randomUUID as randomUUID6 } from "node:crypto";
 import { readFile as readFile4 } from "node:fs/promises";
-import { join as join19 } from "node:path";
+import { join as join20 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ThinkingLevel as ThinkingLevel2 } from "@oh-my-pi/pi-agent-core";
 import { resolveActiveProjectRegistryPath } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
@@ -5537,7 +5537,8 @@ var projectConfigSchemaV2 = external_exports.object({
   context: external_exports.object({
     stageClearPct: external_exports.number().int().min(10).max(50).default(25),
     betweenSlicePct: external_exports.number().int().min(25).max(70).optional(),
-    wrapUpPct: external_exports.number().int().min(40).max(85).default(55)
+    wrapUpPct: external_exports.number().int().min(40).max(85).default(55),
+    autoClearInOrca: external_exports.boolean().optional()
   }).strict().optional()
 }).strict();
 var legacyProjectSnapshotSchemaV1 = external_exports.object({
@@ -5664,12 +5665,20 @@ function projectConfigPath(commonDir2) {
   return join(commonDir2, "omp-feat-flow", "project.json");
 }
 function policyDigestFor(config) {
-  const { revision: _rev, github, ...rest } = config;
+  const { revision: _rev, github, context, ...rest } = config;
   const sanitizedGithub = github ? (() => {
     const { account: _account, ...githubRest } = github;
     return githubRest;
   })() : void 0;
-  const policy = sanitizedGithub !== void 0 ? { ...rest, github: sanitizedGithub } : rest;
+  const sanitizedContext = context ? (() => {
+    const { autoClearInOrca: _autoClearInOrca, ...contextRest } = context;
+    return contextRest;
+  })() : void 0;
+  const policy = {
+    ...rest,
+    ...sanitizedGithub !== void 0 ? { github: sanitizedGithub } : {},
+    ...sanitizedContext !== void 0 ? { context: sanitizedContext } : {}
+  };
   return sha256Hex(canonicalJson(policy));
 }
 function readProject(commonDir2) {
@@ -12782,9 +12791,9 @@ ${summary2}`)) {
 }
 
 // src/flow.ts
-import { existsSync as existsSync14, readFileSync as readFileSync11, realpathSync as realpathSync10 } from "node:fs";
+import { existsSync as existsSync14, readFileSync as readFileSync12, realpathSync as realpathSync11 } from "node:fs";
 import { mkdir as mkdir10 } from "node:fs/promises";
-import { join as join17, resolve as resolve14 } from "node:path";
+import { join as join18, resolve as resolve15 } from "node:path";
 
 // src/admission.ts
 import { join as join9 } from "node:path";
@@ -14769,8 +14778,8 @@ async function withDeliveryOrSyncLock(rt, options, fn) {
     }
   }
   let releaseLock;
-  const lockPromise = options.skipInFlightGuard ? null : new Promise((resolve15) => {
-    releaseLock = resolve15;
+  const lockPromise = options.skipInFlightGuard ? null : new Promise((resolve16) => {
+    releaseLock = resolve16;
   });
   if (lockPromise) rt.deliveryOrSyncInFlight = lockPromise;
   const prevWriteLock = rt.syncOrFinishHoldingLock;
@@ -16847,7 +16856,7 @@ async function runHelper(sdk, job) {
       heartbeatTimer = setInterval(() => emitProgress(true), job.heartbeatMs ?? 15e3);
       heartbeatTimer.unref?.();
     }
-    await new Promise((resolve15, reject) => {
+    await new Promise((resolve16, reject) => {
       let settled = false;
       const hasSubscribe = typeof session.subscribe === "function";
       const checkIntervalMs = Math.min(5e3, Math.max(20, Math.floor(Math.min(idleTimeoutMs, maxTimeoutMs) / 4)));
@@ -16879,7 +16888,7 @@ async function runHelper(sdk, job) {
           () => {
             if (!settled) {
               settled = true;
-              resolve15();
+              resolve16();
             }
           },
           (err) => {
@@ -22811,6 +22820,437 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
   rt.host.notify(`run ${target.runId} available at ${target.worktree}; continue with: ${continuationCommand(launchDir, target.runId)}`);
 }
 
+// src/orca-auto-clear.ts
+import { execFile as execFile4, spawn as spawn2 } from "node:child_process";
+import { createHash as createHash7, randomUUID as randomUUID5 } from "node:crypto";
+import { createReadStream, readFileSync as readFileSync11, realpathSync as realpathSync9 } from "node:fs";
+import { lstat as lstat5 } from "node:fs/promises";
+import { join as join17, resolve as resolve13 } from "node:path";
+import { promisify as promisify4 } from "node:util";
+var execFileAsync2 = promisify4(execFile4);
+var MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS = 2;
+var ORCA_SHOW_TIMEOUT_MS = 1e4;
+var ORCA_SEND_TIMEOUT_MS = 15e3;
+var GIT_FINGERPRINT_TIMEOUT_MS = 5e3;
+var autoClearStateSchema = external_exports.object({
+  consecutiveWithoutProgress: external_exports.number().int().nonnegative().default(0),
+  lastProgressKey: external_exports.string().nullable().default(null),
+  pendingToken: external_exports.string().nullable().default(null),
+  pendingRequestId: external_exports.string().nullable().default(null),
+  pendingSentAt: external_exports.string().nullable().default(null),
+  lastDispatchedToken: external_exports.string().nullable().default(null)
+});
+var EMPTY_STATE = {
+  consecutiveWithoutProgress: 0,
+  lastProgressKey: null,
+  pendingToken: null,
+  pendingRequestId: null,
+  pendingSentAt: null,
+  lastDispatchedToken: null
+};
+function canonicalPath(path) {
+  try {
+    return realpathSync9(path);
+  } catch {
+    return resolve13(path);
+  }
+}
+function defaultAutoClearExec() {
+  return async (command, args, options) => {
+    try {
+      const res = await execFileAsync2(command, [...args], {
+        cwd: options.cwd,
+        env: options.env,
+        timeout: options.timeoutMs,
+        maxBuffer: 2 * 1024 * 1024
+      });
+      return { code: 0, stdout: res.stdout, stderr: res.stderr };
+    } catch (error) {
+      const err = error;
+      return {
+        code: typeof err.code === "number" ? err.code : 1,
+        stdout: typeof err.stdout === "string" ? err.stdout : "",
+        stderr: typeof err.stderr === "string" ? err.stderr : err.message ?? String(error)
+      };
+    }
+  };
+}
+function sanitizeLocalOrcaEnv(env = process.env) {
+  const cleaned = { ...env };
+  delete cleaned.ORCA_ENVIRONMENT;
+  delete cleaned.ORCA_PAIRING_CODE;
+  delete cleaned.ORCA_REMOTE_PAIRING;
+  return cleaned;
+}
+var runStateQueues = /* @__PURE__ */ new Map();
+async function withAutoClearStateLock(commonDir2, runId, fn) {
+  const key = autoClearStatePath(commonDir2, runId);
+  const prev = runStateQueues.get(key) ?? Promise.resolve();
+  let release;
+  const next = new Promise((resolveLock) => {
+    release = resolveLock;
+  });
+  const chained = prev.catch(() => {
+  }).then(() => next);
+  runStateQueues.set(key, chained);
+  await prev.catch(() => {
+  });
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (runStateQueues.get(key) === chained) runStateQueues.delete(key);
+  }
+}
+function autoClearStatePath(commonDir2, runId) {
+  return join17(commonDir2, "omp-feat-flow", "runs", runId, "auto-clear.json");
+}
+function readAutoClearState(commonDir2, runId) {
+  try {
+    const raw = JSON.parse(readFileSync11(autoClearStatePath(commonDir2, runId), "utf8"));
+    const parsed = autoClearStateSchema.safeParse(raw);
+    return parsed.success ? parsed.data : { ...EMPTY_STATE };
+  } catch {
+    return { ...EMPTY_STATE };
+  }
+}
+async function writeAutoClearState(commonDir2, runId, state) {
+  await writeAtomic(autoClearStatePath(commonDir2, runId), `${JSON.stringify(state, null, 2)}
+`);
+}
+async function resetAutoClearOnManualClear(commonDir2, runId) {
+  await withAutoClearStateLock(commonDir2, runId, async () => {
+    await writeAutoClearState(commonDir2, runId, { ...EMPTY_STATE });
+  });
+}
+async function markAutoClearCompleted(commonDir2, runId, token) {
+  await withAutoClearStateLock(commonDir2, runId, async () => {
+    const state = readAutoClearState(commonDir2, runId);
+    if (!state.pendingToken) return;
+    if (token && state.pendingToken !== token) return;
+    await writeAutoClearState(commonDir2, runId, {
+      ...state,
+      pendingToken: null,
+      pendingRequestId: null,
+      pendingSentAt: null
+    });
+  });
+}
+function buildAutoClearToken(sessionId, revision) {
+  return `${sessionId}:${revision}`;
+}
+function parseAutoClearCommandArgs(args) {
+  const trimmed = args.trim();
+  if (trimmed.length === 0) return { mode: "manual" };
+  const match = /^--auto\s+(\S+)$/.exec(trimmed);
+  if (!match) return { mode: "invalid" };
+  const token = match[1];
+  const sep8 = token.lastIndexOf(":");
+  if (sep8 <= 0 || sep8 === token.length - 1) return { mode: "invalid" };
+  const sessionId = token.slice(0, sep8);
+  const revText = token.slice(sep8 + 1);
+  if (!/^(?:0|[1-9]\d*)$/.test(revText)) return { mode: "invalid" };
+  const revision = Number(revText);
+  if (!Number.isSafeInteger(revision)) return { mode: "invalid" };
+  return { mode: "auto", sessionId, revision, token };
+}
+function isAutoClearViewEligible(view) {
+  if (view.phase !== "implementation") return false;
+  if (!view.contextWrapUp?.checkpointed) return false;
+  if (!view.contextWrapUp.sourceSessionId) return false;
+  if (view.pendingGate || view.pendingAmendment || view.syncConflict) return false;
+  if ((view.handoff?.artifactWarnings?.length ?? 0) > 0) return false;
+  if (view.operations.some((op) => op.status === "dispatched" || op.status === "unknown")) return false;
+  return true;
+}
+function isAutoClearEligibleState(snap) {
+  const view = snap.view;
+  if (!snap.located || !snap.isOwner || snap.readiness !== "ready" || !view) return false;
+  if (snap.gateToken) return false;
+  return isAutoClearViewEligible(view);
+}
+function validateAutoClearToken(snap, currentSessionId, expectedSessionId, expectedRevision) {
+  if (!isAutoClearEligibleState(snap)) return false;
+  const view = snap.view;
+  if (currentSessionId !== expectedSessionId) return false;
+  if (view.contextWrapUp?.sourceSessionId !== expectedSessionId) return false;
+  if (view.revision !== expectedRevision) return false;
+  return true;
+}
+function isOrcaAutoClearEnabled(view, isAcp, env = process.env) {
+  if (!isAcp) return false;
+  if (env.ORCA_STRUCTURED_SESSION !== "1") return false;
+  if (!env.ORCA_AGENT_SESSION_ID?.trim()) return false;
+  if (env.OMP_FEAT_FLOW_AUTO_CLEAR === "0") return false;
+  try {
+    const resolved = readProject(view.commonDir);
+    if (resolved?.config.context?.autoClearInOrca === false) return false;
+  } catch {
+  }
+  return true;
+}
+function lastAssistantStopReason(messages) {
+  if (!Array.isArray(messages)) return void 0;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const entry = messages[i];
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry;
+    if (rec.role !== "assistant") continue;
+    return typeof rec.stopReason === "string" ? rec.stopReason : void 0;
+  }
+  return void 0;
+}
+var UNTRACKED_HASH_MAX_FILES = 256;
+var UNTRACKED_HASH_MAX_BYTES_PER_FILE = 1024 * 1024;
+function streamGitDiffHash(worktree, env) {
+  return new Promise((resolveHash) => {
+    const child = spawn2("git", ["-C", worktree, "diff", "HEAD"], {
+      env,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    const hash = createHash7("sha256");
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveHash(value);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(null);
+    }, GIT_FINGERPRINT_TIMEOUT_MS);
+    child.stdout.on("data", (chunk) => {
+      hash.update(chunk);
+    });
+    child.on("error", () => finish(null));
+    child.on("close", (code) => {
+      finish(code === 0 ? hash.digest("hex") : null);
+    });
+  });
+}
+async function hashUntrackedFile(worktree, relPath) {
+  const fullPath = join17(worktree, relPath);
+  const st = await lstat5(fullPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return `meta:${st.mode}:${st.size}:${Math.floor(st.mtimeMs)}`;
+  }
+  if (st.size > UNTRACKED_HASH_MAX_BYTES_PER_FILE) {
+    return `large:${st.size}:${Math.floor(st.mtimeMs)}`;
+  }
+  return await new Promise((resolveHash, rejectHash) => {
+    const hash = createHash7("sha256");
+    const stream = createReadStream(fullPath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", rejectHash);
+    stream.on("end", () => resolveHash(hash.digest("hex")));
+  });
+}
+async function computeAutoClearProgressKey(view, exec, env = process.env) {
+  const runner = exec ?? defaultAutoClearExec();
+  const [statusRes, untrackedRes, diffHash] = await Promise.all([
+    runner("git", ["-C", view.worktree, "status", "--porcelain", "--untracked-files=all", "-z"], {
+      timeoutMs: GIT_FINGERPRINT_TIMEOUT_MS,
+      env
+    }),
+    runner("git", ["-C", view.worktree, "ls-files", "--others", "--exclude-standard", "-z"], {
+      timeoutMs: GIT_FINGERPRINT_TIMEOUT_MS,
+      env
+    }),
+    exec ? runner("git", ["-C", view.worktree, "diff", "HEAD"], {
+      timeoutMs: GIT_FINGERPRINT_TIMEOUT_MS,
+      env
+    }).then((r) => r.code === 0 ? createHash7("sha256").update(r.stdout).digest("hex") : null) : streamGitDiffHash(view.worktree, env)
+  ]);
+  if (statusRes.code !== 0 || untrackedRes.code !== 0 || diffHash === null) {
+    return null;
+  }
+  const untrackedPaths = untrackedRes.stdout.split("\0").filter(Boolean).sort();
+  const untrackedHashes = [];
+  try {
+    for (const relPath of untrackedPaths.slice(0, UNTRACKED_HASH_MAX_FILES)) {
+      untrackedHashes.push([relPath, await hashUntrackedFile(view.worktree, relPath)]);
+    }
+  } catch {
+    return null;
+  }
+  const payload = {
+    gitHead: view.handoff?.gitHead ?? null,
+    slices: (view.plan?.slices ?? []).map((s) => [s.id, s.status, s.commitSha ?? null, s.testProof ?? null]),
+    proofsCount: view.proofs.length,
+    verifiedChecksCount: (view.verifiedChecks ?? []).length,
+    deviationsCount: (view.deviations ?? []).length,
+    worktreeStatusHash: createHash7("sha256").update(statusRes.stdout).digest("hex"),
+    worktreeDiffHash: diffHash,
+    untrackedTotal: untrackedPaths.length,
+    untrackedHashes
+  };
+  return createHash7("sha256").update(JSON.stringify(payload)).digest("hex");
+}
+var orcaPlaceSchema = external_exports.object({
+  kind: external_exports.string().optional(),
+  hostId: external_exports.string().optional(),
+  agent: external_exports.string().optional(),
+  worktreeId: external_exports.string().optional()
+}).passthrough();
+var orcaShowEnvelopeSchema = external_exports.object({
+  ok: external_exports.boolean(),
+  result: external_exports.object({
+    kind: external_exports.string().optional(),
+    places: external_exports.array(orcaPlaceSchema).optional()
+  }).optional()
+}).passthrough();
+var orcaSendEnvelopeSchema = external_exports.object({
+  ok: external_exports.boolean().optional()
+}).passthrough();
+function worktreePathFromId(worktreeId) {
+  const idx = worktreeId.indexOf("::");
+  if (idx <= 0 || idx + 2 >= worktreeId.length) return null;
+  return worktreeId.slice(idx + 2);
+}
+async function verifyLocalOrcaChatTarget(orcaSessionId, expectedWorktree, exec = defaultAutoClearExec(), env = process.env) {
+  const orcaBin = resolveOrcaCommand(env);
+  const cleanEnv = sanitizeLocalOrcaEnv(env);
+  const res = await exec(
+    orcaBin,
+    ["agent", "show", "--id", `orca_session_id:${orcaSessionId}`, "--environment", "local", "--json"],
+    { timeoutMs: ORCA_SHOW_TIMEOUT_MS, env: cleanEnv }
+  );
+  if (res.code !== 0) {
+    return { ok: false, detail: `orca agent show failed (exit ${res.code}): ${res.stderr.trim() || res.stdout.trim()}` };
+  }
+  let rawJson;
+  try {
+    rawJson = JSON.parse(res.stdout);
+  } catch {
+    return { ok: false, detail: "orca agent show returned non-JSON output" };
+  }
+  const parsed = orcaShowEnvelopeSchema.safeParse(rawJson);
+  if (!parsed.success || !parsed.data.ok || parsed.data.result?.kind !== "chat" || !parsed.data.result.places) {
+    return { ok: false, detail: "orca agent show did not confirm a local chat session" };
+  }
+  const places = parsed.data.result.places;
+  if (places.length !== 1) {
+    return { ok: false, detail: `orca agent show returned ${places.length} places (expected exactly 1)` };
+  }
+  const place = places[0];
+  if (place.kind !== "chat" || place.hostId !== "local" || place.agent !== "omp") {
+    return { ok: false, detail: `unexpected place metadata (kind=${String(place.kind)}, hostId=${String(place.hostId)}, agent=${String(place.agent)})` };
+  }
+  const wtPath = typeof place.worktreeId === "string" ? worktreePathFromId(place.worktreeId) : null;
+  if (!wtPath || canonicalPath(wtPath) !== canonicalPath(expectedWorktree)) {
+    return { ok: false, detail: "orca chat worktree does not match the bound feat-flow worktree" };
+  }
+  return { ok: true };
+}
+async function dispatchOrcaAutoClear(options) {
+  const exec = options.exec ?? defaultAutoClearExec();
+  const env = options.env ?? process.env;
+  const now = options.now ?? (() => (/* @__PURE__ */ new Date()).toISOString());
+  const uuid = options.uuid ?? randomUUID5;
+  const isStillCurrent = options.isStillCurrent ?? (() => true);
+  const { view, sessionId, orcaSessionId } = options;
+  const token = buildAutoClearToken(sessionId, view.revision);
+  const initialState = readAutoClearState(view.commonDir, view.runId);
+  if (initialState.lastDispatchedToken === token) {
+    return { ok: false, reason: "already-dispatched", detail: `token ${token} already dispatched` };
+  }
+  const progressKey = await computeAutoClearProgressKey(view, options.exec, env);
+  if (!isStillCurrent()) {
+    return { ok: false, reason: "cancelled", detail: "session or clear generation changed during fingerprinting" };
+  }
+  if (progressKey === null) {
+    return { ok: false, reason: "fingerprint-unavailable", detail: "git worktree progress fingerprint unavailable" };
+  }
+  const verified = await verifyLocalOrcaChatTarget(orcaSessionId, view.worktree, exec, env);
+  if (!isStillCurrent()) {
+    return { ok: false, reason: "cancelled", detail: "session or clear generation changed during target verification" };
+  }
+  if (!verified.ok) {
+    return { ok: false, reason: "target-unverified", detail: verified.detail };
+  }
+  const requestId = uuid();
+  const commitAttempt = await withAutoClearStateLock(view.commonDir, view.runId, async () => {
+    if (!isStillCurrent()) {
+      return { proceed: false, result: { ok: false, reason: "cancelled", detail: "session or clear generation changed before state write" } };
+    }
+    const liveState = readAutoClearState(view.commonDir, view.runId);
+    if (liveState.lastDispatchedToken === token) {
+      return { proceed: false, result: { ok: false, reason: "already-dispatched", detail: `token ${token} already dispatched` } };
+    }
+    const nextConsecutive = liveState.lastProgressKey !== null && liveState.lastProgressKey === progressKey ? liveState.consecutiveWithoutProgress + 1 : 0;
+    if (nextConsecutive >= MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS) {
+      return {
+        proceed: false,
+        result: {
+          ok: false,
+          reason: "loop-cap",
+          detail: `stopped after ${MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS} consecutive auto-clears without repository/plan progress`
+        }
+      };
+    }
+    const nextState = {
+      consecutiveWithoutProgress: nextConsecutive,
+      lastProgressKey: progressKey,
+      pendingToken: token,
+      pendingRequestId: requestId,
+      pendingSentAt: now(),
+      lastDispatchedToken: token
+    };
+    await writeAutoClearState(view.commonDir, view.runId, nextState);
+    return { proceed: true, state: nextState };
+  });
+  if (!commitAttempt.proceed) return commitAttempt.result;
+  if (!isStillCurrent()) {
+    await markAutoClearCompleted(view.commonDir, view.runId, token).catch(() => {
+    });
+    return { ok: false, reason: "cancelled", detail: "session or clear generation changed before agent send" };
+  }
+  const orcaBin = resolveOrcaCommand(env);
+  const cleanEnv = sanitizeLocalOrcaEnv(env);
+  const sendRes = await exec(
+    orcaBin,
+    [
+      "agent",
+      "send",
+      "--id",
+      `orca_session_id:${orcaSessionId}`,
+      "--environment",
+      "local",
+      "--retry-request",
+      requestId,
+      "--text",
+      `/feat-flow-clear --auto ${token}`,
+      "--json"
+    ],
+    { timeoutMs: ORCA_SEND_TIMEOUT_MS, env: cleanEnv }
+  );
+  let sendOk = sendRes.code === 0;
+  if (sendOk) {
+    try {
+      const body = orcaSendEnvelopeSchema.safeParse(JSON.parse(sendRes.stdout));
+      if (!body.success || body.data.ok !== true) sendOk = false;
+    } catch {
+      sendOk = false;
+    }
+  }
+  if (!sendOk) {
+    await markAutoClearCompleted(view.commonDir, view.runId, token).catch(() => {
+    });
+    return {
+      ok: false,
+      reason: "send-failed",
+      detail: `orca agent send failed (exit ${sendRes.code}): ${sendRes.stderr.trim() || sendRes.stdout.trim()}`
+    };
+  }
+  if (!isStillCurrent()) {
+    await markAutoClearCompleted(view.commonDir, view.runId, token).catch(() => {
+    });
+    return { ok: false, reason: "cancelled", detail: "session or clear generation changed while agent send was in flight" };
+  }
+  return { ok: true, token, requestId };
+}
+
 // src/update.ts
 function inspectUpdate(request) {
   const installedBuildId = request.installed?.buildId ?? "";
@@ -22860,15 +23300,15 @@ function inspectUpdate(request) {
 }
 
 // src/orca-progress.ts
-import { realpathSync as realpathSync9 } from "node:fs";
-import { isAbsolute as isAbsolute7, resolve as resolve13 } from "node:path";
+import { realpathSync as realpathSync10 } from "node:fs";
+import { isAbsolute as isAbsolute7, resolve as resolve14 } from "node:path";
 var nativeStatuses = { todo: true, "in-progress": true, "in-review": true, completed: true };
 function canonical4(path) {
   if (!isAbsolute7(path)) throw new Error("Expected an absolute Git/workspace path.");
   try {
-    return realpathSync9(path);
+    return realpathSync10(path);
   } catch {
-    return resolve13(path);
+    return resolve14(path);
   }
 }
 function httpsUrl(value) {
@@ -23141,7 +23581,7 @@ function syncAlignmentDocWithDecisions(rawDoc, decided, changedCategories, previ
 }
 function readApprovedSealedDoc(view) {
   if (view.approvedScope?.contentPath && existsSync14(view.approvedScope.contentPath)) {
-    const raw = readFileSync11(view.approvedScope.contentPath, "utf8");
+    const raw = readFileSync12(view.approvedScope.contentPath, "utf8");
     if (sha256Hex(raw) !== view.approvedScope.digest) {
       throw new Error("Approved scope material digest mismatch; refusing unverified sealed alignmentDoc.");
     }
@@ -23150,7 +23590,7 @@ function readApprovedSealedDoc(view) {
   }
   if (view.alignmentDocPath && existsSync14(view.alignmentDocPath)) {
     try {
-      const parsed = JSON.parse(readFileSync11(view.alignmentDocPath, "utf8"));
+      const parsed = JSON.parse(readFileSync12(view.alignmentDocPath, "utf8"));
       const checked = alignmentDocumentSchema.safeParse(parsed.doc);
       if (checked.success) return checked.data;
     } catch {
@@ -23520,9 +23960,9 @@ function createFlow(host) {
       if (view.phase !== "implementation" || view.readiness !== "ready") return;
       const canonical5 = (p) => {
         try {
-          return realpathSync10(resolve14(p));
+          return realpathSync11(resolve15(p));
         } catch {
-          return resolve14(p);
+          return resolve15(p);
         }
       };
       if (canonical5(receipt.worktree) !== canonical5(view.worktree)) return;
@@ -24723,10 +25163,10 @@ ${postCrView.lastRecoveryNotice.reason}
         };
         const readModel = buildAlignmentReadModel(doc, profile, meta);
         rt.cachedReadModels.set(cand.digest, readModel);
-        const materials = join17(v.commonDir, "omp-feat-flow", "runs", v.runId, "materials");
+        const materials = join18(v.commonDir, "omp-feat-flow", "runs", v.runId, "materials");
         await mkdir10(materials, { recursive: true, mode: 448 });
-        const docPath = join17(materials, `alignment-${cand.digest.slice(0, 12)}.json`);
-        const htmlPath = join17(materials, `tech-design-${cand.digest.slice(0, 12)}.html`);
+        const docPath = join18(materials, `alignment-${cand.digest.slice(0, 12)}.json`);
+        const htmlPath = join18(materials, `tech-design-${cand.digest.slice(0, 12)}.html`);
         await Bun.write(docPath, JSON.stringify({ doc, profile, meta, readModelDigest: readModel.digest }, null, 2) + "\n");
         await Bun.write(htmlPath, renderTechDesignHtml(doc, profile, meta));
         const updated = await rt.live.kernel.apply({
@@ -24793,8 +25233,9 @@ ${warnings.join("\n")}`;
       }
       if (intent.kind === "checkpoint" && outcome.view.contextWrapUp?.checkpointed) {
         const threshold = Math.round(outcome.view.contextWrapUp.thresholdPct);
-        const notice = `Context usage \u8D85\u8FC7 ${threshold}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C${contextClearInstruction(host.autoResumeSupported?.() === true)}`;
-        host.notify(notice, "warning");
+        const willAutoClear = host.autoClearSupported?.() === true && isAutoClearViewEligible(outcome.view);
+        const notice = willAutoClear ? `Context usage \u8D85\u8FC7 ${threshold}% \u4E86\uFF0Cfeat-flow \u5DF2\u4FDD\u5B58\u63A5\u7EED\u65AD\u70B9\uFF0C\u672C\u8F6E\u7ED3\u675F\u540E\u5C06\u81EA\u52A8\u6267\u884C /feat-flow-clear \u5E76\u7EED\u8DD1\u3002` : `Context usage \u8D85\u8FC7 ${threshold}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C${contextClearInstruction(host.autoResumeSupported?.() === true)}`;
+        host.notify(notice, willAutoClear ? "info" : "warning");
         return { ...outcome, advisory: notice };
       }
       return outcome;
@@ -24934,10 +25375,10 @@ ${warnings.join("\n")}`;
 }
 
 // src/session-artifacts.ts
-import { readdirSync as readdirSync2, realpathSync as realpathSync11, statSync } from "node:fs";
-import { dirname as dirname13, join as join18 } from "node:path";
+import { readdirSync as readdirSync2, realpathSync as realpathSync12, statSync } from "node:fs";
+import { dirname as dirname13, join as join19 } from "node:path";
 function projectArtifactRoot(path, project) {
-  const root = realpathSync11(path);
+  const root = realpathSync12(path);
   return dirname13(root) === project && statSync(root).isDirectory() ? root : null;
 }
 function resolveSessionArtifacts(input) {
@@ -24945,13 +25386,13 @@ function resolveSessionArtifacts(input) {
   const current = input.sourceSessionId === input.currentSessionId;
   if (current ? !input.artifactsDir : !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.sourceSessionId)) return null;
   try {
-    const currentFile = realpathSync11(input.sessionFile);
+    const currentFile = realpathSync12(input.sessionFile);
     if (!statSync(currentFile).isFile()) return null;
     const project = dirname13(currentFile);
     if (current) {
       if (!currentFile.endsWith(".jsonl")) return null;
       const root = projectArtifactRoot(input.artifactsDir, project);
-      return root !== null && root === realpathSync11(currentFile.slice(0, -".jsonl".length)) ? root : null;
+      return root !== null && root === realpathSync12(currentFile.slice(0, -".jsonl".length)) ? root : null;
     }
     const suffix = `_${input.sourceSessionId}.jsonl`;
     let match;
@@ -24961,7 +25402,7 @@ function resolveSessionArtifacts(input) {
       match = name;
     }
     if (match === void 0) return null;
-    const sourceFile = realpathSync11(join18(project, match));
+    const sourceFile = realpathSync12(join19(project, match));
     if (dirname13(sourceFile) !== project || !sourceFile.endsWith(".jsonl") || !statSync(sourceFile).isFile()) return null;
     return projectArtifactRoot(sourceFile.slice(0, -".jsonl".length), project);
   } catch (error) {
@@ -24985,7 +25426,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "269c291f34a2e3086791814a7d82a56d40871ff6a54445bbcfd7bfb7ed03856c";
+var BUILD_ID = "f098dbb741960b0450d92ed995fa44e25ef9782db9cbc9b1910003f45a590e1c";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -25030,7 +25471,7 @@ async function openFileInBrowser(path) {
 }
 async function readReleaseJsonFromDir(pluginInstallPath) {
   try {
-    const release = JSON.parse(await readFile4(join19(pluginInstallPath, "runtime", "release.json"), "utf8"));
+    const release = JSON.parse(await readFile4(join20(pluginInstallPath, "runtime", "release.json"), "utf8"));
     return typeof release.buildId === "string" && typeof release.version === "string" ? { buildId: release.buildId, version: release.version } : null;
   } catch {
     return null;
@@ -25132,12 +25573,16 @@ function summarizeMcpInputForConfirm(input) {
     return "[unserializable input]";
   }
 }
+var orcaAutoClearExecOverride = null;
+function setOrcaAutoClearExecForTests(exec) {
+  orcaAutoClearExecOverride = exec;
+}
 function blocksInteractiveInput(view, text4, source) {
   if (source !== "interactive" || view?.phase === "delivered" || !view?.contextWrapUp?.checkpointed) return false;
   return !INPUT_ESCAPE_RE.test(text4.trim());
 }
 function featFlow(pi) {
-  const processInstanceId = randomUUID5();
+  const processInstanceId = randomUUID6();
   let sessionId = "";
   let context = null;
   let flow = null;
@@ -25163,6 +25608,8 @@ function featFlow(pi) {
   let commandEpoch = 0;
   let clearCommandActive = false;
   let deferredDeliveryAutoResume = false;
+  let autoClearDispatchingToken = null;
+  let autoClearGeneration = 0;
   let lastApprovedAt = 0;
   let wakeScheduledKey = null;
   let disposed = false;
@@ -25345,6 +25792,10 @@ function featFlow(pi) {
         });
       },
       autoResumeSupported: () => supportsAutoResume(context),
+      autoClearSupported: () => {
+        const currentView = flow?.context().view;
+        return Boolean(context && currentView && isOrcaAutoClearEnabled(currentView, isAcpUi(context)));
+      },
       processInstanceId,
       buildId: BUILD_ID,
       agentKind: () => agentKindOf(context),
@@ -25493,8 +25944,38 @@ function featFlow(pi) {
       }, { triggerTurn: false });
     }
   };
+  const postAcpNotice = (ctx, content, level = "warning") => {
+    ctx.ui.notify(content, level);
+    if (isAcpUi(ctx)) {
+      pi.sendMessage({ customType: "feat-flow-command-result", content, display: true }, { triggerTurn: false });
+    }
+  };
+  const reconcilePendingAutoClear = async (ctx, activeCtrl) => {
+    if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
+    const snap = activeCtrl.context();
+    const view = snap.view;
+    if (!snap.located || !snap.isOwner || !view) return;
+    const acState = readAutoClearState(view.commonDir, view.runId);
+    if (!acState.pendingToken) return;
+    if (!view.contextWrapUp?.checkpointed) {
+      await markAutoClearCompleted(view.commonDir, view.runId, acState.pendingToken).catch(() => {
+      });
+      return;
+    }
+    const currentToken = view.contextWrapUp.sourceSessionId ? buildAutoClearToken(view.contextWrapUp.sourceSessionId, view.revision) : null;
+    await markAutoClearCompleted(view.commonDir, view.runId, acState.pendingToken).catch(() => {
+    });
+    if (currentToken && acState.pendingToken === currentToken) {
+      postAcpNotice(
+        ctx,
+        `\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u4E0A\u4E00\u8F6E\u81EA\u52A8 /feat-flow-clear \u672A\u751F\u6548\uFF1B${contextClearInstruction(supportsAutoResume(ctx))}`,
+        "warning"
+      );
+    }
+  };
   pi.on("session_start", async (_event, ctx) => {
     await start(ctx);
+    if (flow) await reconcilePendingAutoClear(ctx, flow);
   });
   pi.on("session_clear", async (_event, ctx) => {
     context = ctx;
@@ -25551,9 +26032,18 @@ function featFlow(pi) {
     helperProgress = null;
     lastApprovedAt = 0;
     wakeScheduledKey = null;
+    autoClearDispatchingToken = null;
+    autoClearGeneration += 1;
     await flow?.lifecycle({ type: "session_switch", reason: event.reason }).catch((err) => {
       pi.logger.info(`session_switch error: ${err instanceof Error ? err.message : String(err)}`);
     });
+    if (flow) {
+      const switchedView = flow.context().view;
+      if (switchedView && !switchedView.contextWrapUp?.checkpointed) {
+        await markAutoClearCompleted(switchedView.commonDir, switchedView.runId).catch(() => {
+        });
+      }
+    }
     refreshUI(ctx);
   });
   pi.on("session_compact", async (_event, ctx) => {
@@ -25587,6 +26077,8 @@ function featFlow(pi) {
     commandSessionId = null;
     helperProgress = null;
     commandEpoch += 1;
+    autoClearDispatchingToken = null;
+    autoClearGeneration += 1;
     lastApprovedAt = 0;
     wakeScheduledKey = null;
     await flow?.dispose({ clean: true });
@@ -26003,6 +26495,82 @@ function featFlow(pi) {
       });
     });
   };
+  const scheduleOrcaAutoClear = (ctx, messages) => {
+    if (agentKindOf(ctx) !== "main" || !isAcpUi(ctx)) return;
+    const activeCtrl = controller();
+    const snap = activeCtrl.context();
+    const view = snap.view;
+    if (!view || !isAutoClearEligibleState(snap)) return;
+    if (!isOrcaAutoClearEnabled(view, isAcpUi(ctx))) return;
+    const orcaSessionId = process.env.ORCA_AGENT_SESSION_ID?.trim();
+    if (!orcaSessionId) return;
+    const scheduledSessionId = sessionId;
+    if (!scheduledSessionId || view.contextWrapUp?.sourceSessionId !== scheduledSessionId) return;
+    const stopReason = lastAssistantStopReason(messages);
+    if (stopReason === "aborted" || stopReason === "error") {
+      postAcpNotice(
+        ctx,
+        `\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u56E0\u672C\u8F6E\u7ED3\u675F\u72B6\u6001\u4E3A ${stopReason} \u672A\u81EA\u52A8\u6E05\u7A7A\u4E0A\u4E0B\u6587\uFF1B${contextClearInstruction(supportsAutoResume(ctx))}`,
+        "warning"
+      );
+      return;
+    }
+    const token = buildAutoClearToken(scheduledSessionId, view.revision);
+    if (autoClearDispatchingToken === token) return;
+    scheduleManagedTimer(ctx, 150, () => {
+      if (disposed || !ctx.isIdle() || ctx.hasPendingMessages() || inFlightCommand || sessionId !== scheduledSessionId || flow !== activeCtrl) {
+        return;
+      }
+      const liveSnap = activeCtrl.context();
+      if (!validateAutoClearToken(liveSnap, sessionId, scheduledSessionId, view.revision)) return;
+      const liveView = liveSnap.view;
+      if (!isOrcaAutoClearEnabled(liveView, isAcpUi(ctx))) return;
+      if (autoClearDispatchingToken === token) return;
+      autoClearDispatchingToken = token;
+      const expectedAutoClearGen = autoClearGeneration;
+      const isDispatchCurrent = () => !disposed && autoClearGeneration === expectedAutoClearGen && sessionId === scheduledSessionId && flow === activeCtrl;
+      void dispatchOrcaAutoClear({
+        view: liveView,
+        sessionId: scheduledSessionId,
+        orcaSessionId,
+        exec: orcaAutoClearExecOverride ?? void 0,
+        isStillCurrent: isDispatchCurrent
+      }).then((result) => {
+        if (autoClearDispatchingToken === token) autoClearDispatchingToken = null;
+        if (!isDispatchCurrent()) return;
+        if (!result.ok) {
+          if (result.reason === "already-dispatched" || result.reason === "cancelled") return;
+          pi.logger.info(`orca auto-clear skipped/failed (${result.reason}): ${result.detail}`);
+          const reasonMsg = result.reason === "loop-cap" ? "\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u4F46\u8FDE\u7EED\u591A\u6B21\u81EA\u52A8\u6E05\u7A7A\u672A\u4EA7\u751F\u4ED3\u5E93/\u5207\u7247\u8FDB\u5C55\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u6E05\u7A7A" : result.reason === "fingerprint-unavailable" ? "\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u672A\u80FD\u6838\u5BF9\u4ED3\u5E93\u8FDB\u5C55\u6307\u7EB9\uFF0C\u5DF2\u8DF3\u8FC7\u81EA\u52A8\u6E05\u7A7A" : "\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u81EA\u52A8\u6E05\u7A7A\u4E0A\u4E0B\u6587\u5931\u8D25";
+          postAcpNotice(ctx, `${reasonMsg}\uFF1B${contextClearInstruction(supportsAutoResume(ctx))}`, "warning");
+          return;
+        }
+        pi.logger.info(`orca auto-clear dispatched token=${result.token} requestId=${result.requestId}`);
+        postAcpNotice(ctx, "\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u6B63\u5728\u81EA\u52A8\u6267\u884C /feat-flow-clear \u91CD\u5EFA\u5E72\u51C0\u4E0A\u4E0B\u6587\u5E76\u7EED\u8DD1\u2026", "info");
+        scheduleManagedTimer(ctx, 2e4, () => {
+          if (!isDispatchCurrent()) return;
+          const checkSnap = activeCtrl.context();
+          const checkView = checkSnap.view;
+          if (!checkView || !checkView.contextWrapUp?.checkpointed) return;
+          const acState = readAutoClearState(checkView.commonDir, checkView.runId);
+          if (acState.pendingToken !== token) return;
+          void markAutoClearCompleted(checkView.commonDir, checkView.runId, token).catch(() => {
+          });
+          postAcpNotice(
+            ctx,
+            `\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u81EA\u52A8 /feat-flow-clear \u5C1A\u672A\u786E\u8BA4\u751F\u6548\uFF08\u82E5\u7A0D\u540E\u672A\u81EA\u52A8\u5207\u6362\uFF0C${contextClearInstruction(supportsAutoResume(ctx))}\uFF09`,
+            "warning"
+          );
+        });
+      }).catch((err) => {
+        if (autoClearDispatchingToken === token) autoClearDispatchingToken = null;
+        if (!isDispatchCurrent()) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        pi.logger.info(`orca auto-clear unexpected error: ${msg}`);
+        postAcpNotice(ctx, `\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u81EA\u52A8\u6E05\u7A7A\u4E0A\u4E0B\u6587\u5F02\u5E38\uFF1B${contextClearInstruction(supportsAutoResume(ctx))}`, "warning");
+      });
+    });
+  };
   pi.on("agent_end", (event, ctx) => {
     if (agentKindOf(ctx) !== "main" || !ctx.hasUI) return;
     if (flow) {
@@ -26013,6 +26581,8 @@ function featFlow(pi) {
     }
     if (event.willContinue || event.awaitingAsyncWork) return;
     scheduleDeliveryAutoResume(ctx);
+    const endMessages = "messages" in event && Array.isArray(event.messages) ? event.messages : void 0;
+    scheduleOrcaAutoClear(ctx, endMessages);
   });
   const formatAcpCommandFailurePrompt = (commandName, errorMessage) => {
     const safeDiagnosticJson = JSON.stringify(errorMessage.slice(0, 1500)).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
@@ -26258,9 +26828,12 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
   registerSimpleCommand("update");
   pi.registerCommand("feat-flow-clear", {
     description: "Reset model context in place via a fresh session and immediately resume from the saved feat-flow checkpoint",
-    handler: async (_args, ctx) => {
+    handler: async (args, ctx) => {
       if (agentKindOf(ctx) !== "main") return;
       context = ctx;
+      const parsedArgs = parseAutoClearCommandArgs(args ?? "");
+      if (parsedArgs.mode === "invalid") return;
+      const isAuto = parsedArgs.mode === "auto";
       const commandNotice = (content, level = "info") => {
         ctx.ui.notify(content, level);
         if (isAcpUi(ctx)) {
@@ -26268,12 +26841,13 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
         }
       };
       if (inFlightCommand) {
-        commandNotice(`\u23F3 \u4E0A\u4E00\u6761 /${inFlightCommand} \u6B63\u5728\u6267\u884C\u4E2D\uFF0C\u8BF7\u7A0D\u5019\uFF08\u65E0\u9700\u91CD\u590D\u63D0\u4EA4\uFF09\u3002`, "info");
+        if (!isAuto) commandNotice(`\u23F3 \u4E0A\u4E00\u6761 /${inFlightCommand} \u6B63\u5728\u6267\u884C\u4E2D\uFF0C\u8BF7\u7A0D\u5019\uFF08\u65E0\u9700\u91CD\u590D\u63D0\u4EA4\uFF09\u3002`, "info");
         return;
       }
       inFlightCommand = "feat-flow-clear";
       const expectedCommandEpoch = ++commandEpoch;
       commandSessionId = sessionId;
+      if (!isAuto) autoClearGeneration += 1;
       let pendingAcpTurnText = null;
       let shouldScheduleTuiResume = null;
       try {
@@ -26281,37 +26855,62 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
         const activeCtrl = controller();
         const before = activeCtrl.context();
         const ownedView = before.view;
-        if (!before.isOwner || !ownedView) {
-          const reason = before.located ? before.waitingReason ?? "owner-not-held" : before.reason;
-          throw new Error(`No run is available: ${reason}.`);
-        }
-        if (before.readiness !== "ready") {
-          throw new Error(`\u5F53\u524D run \u672A\u5C31\u7EEA\uFF08${before.waitingReason ?? before.readiness}\uFF09\uFF0C\u4E0D\u80FD\u6E05\u7A7A\u4E0A\u4E0B\u6587\uFF1B\u8BF7\u5148\u89E3\u51B3\u5F53\u524D\u963B\u585E\u3002`);
-        }
-        if (ownedView.operations.some((op) => op.status === "dispatched" || op.status === "unknown")) {
-          throw new Error("\u5B58\u5728\u672A\u7ED3\u7B97\u7684\u8FDC\u7AEF\u64CD\u4F5C\uFF0C\u6682\u4E0D\u80FD\u6E05\u7A7A\u4E0A\u4E0B\u6587\uFF1B\u8BF7\u5148\u7B49\u5F85\u6216\u5BF9\u8D26\u5B8C\u6210\u3002");
-        }
-        if (ownedView.contextWrapUp && !ownedView.contextWrapUp.checkpointed) {
-          throw new Error("\u4E0A\u4E0B\u6587\u5DF2\u89E6\u53D1\u63A5\u7EED\u9608\u503C\u4F46\u5C1A\u672A\u4FDD\u5B58 checkpoint\uFF0C\u8BF7\u5148\u8BA9\u6A21\u578B\u4FDD\u5B58 checkpoint \u540E\u518D\u6267\u884C /feat-flow-clear\u3002");
-        }
-        if (!supportsAutoResume(ctx) && ownedView.contextWrapUp?.checkpointed && !ownedView.contextWrapUp.sourceSessionId) {
-          throw new Error(`\u65E0\u6CD5\u6838\u5B9E\u65E7\u65AD\u70B9\u6240\u5C5E\u4E0A\u4E0B\u6587\u3002\u4E0D\u8981\u5728 Chat \u53CD\u590D /clear \u6216 /feat-flow-clear\uFF1B\u5148\u9000\u51FA\u6301\u6709 owner \u7684 Chat\uFF0C\u518D\u5728 ${ownedView.worktree} \u7684\u7EC8\u7AEF\u8FD0\u884C omp\uFF0C\u6267\u884C /clear \u540E\u7EE7\u7EED\u3002\u4E0D\u4F1A\u6279\u51C6\u6216\u6539\u52A8\u5F53\u524D\u65B9\u6848\u3002`);
-        }
-        if (ownedView.phase === "delivered") {
-          throw new Error("\u5F53\u524D\u9700\u6C42\u5DF2\u4EA4\u4ED8\uFF08delivered\uFF09\uFF0C\u65E0\u9700\u901A\u8FC7 /feat-flow-clear \u63A5\u7EED\u3002");
+        if (isAuto) {
+          if (!validateAutoClearToken(before, sessionId, parsedArgs.sessionId, parsedArgs.revision)) {
+            if (ownedView) await markAutoClearCompleted(ownedView.commonDir, ownedView.runId, parsedArgs.token).catch(() => {
+            });
+            return;
+          }
+        } else {
+          if (!before.isOwner || !ownedView) {
+            const reason = before.located ? before.waitingReason ?? "owner-not-held" : before.reason;
+            throw new Error(`No run is available: ${reason}.`);
+          }
+          if (before.readiness !== "ready") {
+            throw new Error(`\u5F53\u524D run \u672A\u5C31\u7EEA\uFF08${before.waitingReason ?? before.readiness}\uFF09\uFF0C\u4E0D\u80FD\u6E05\u7A7A\u4E0A\u4E0B\u6587\uFF1B\u8BF7\u5148\u89E3\u51B3\u5F53\u524D\u963B\u585E\u3002`);
+          }
+          if (ownedView.operations.some((op) => op.status === "dispatched" || op.status === "unknown")) {
+            throw new Error("\u5B58\u5728\u672A\u7ED3\u7B97\u7684\u8FDC\u7AEF\u64CD\u4F5C\uFF0C\u6682\u4E0D\u80FD\u6E05\u7A7A\u4E0A\u4E0B\u6587\uFF1B\u8BF7\u5148\u7B49\u5F85\u6216\u5BF9\u8D26\u5B8C\u6210\u3002");
+          }
+          if (ownedView.contextWrapUp && !ownedView.contextWrapUp.checkpointed) {
+            throw new Error("\u4E0A\u4E0B\u6587\u5DF2\u89E6\u53D1\u63A5\u7EED\u9608\u503C\u4F46\u5C1A\u672A\u4FDD\u5B58 checkpoint\uFF0C\u8BF7\u5148\u8BA9\u6A21\u578B\u4FDD\u5B58 checkpoint \u540E\u518D\u6267\u884C /feat-flow-clear\u3002");
+          }
+          if (!supportsAutoResume(ctx) && ownedView.contextWrapUp?.checkpointed && !ownedView.contextWrapUp.sourceSessionId) {
+            throw new Error(`\u65E0\u6CD5\u6838\u5B9E\u65E7\u65AD\u70B9\u6240\u5C5E\u4E0A\u4E0B\u6587\u3002\u4E0D\u8981\u5728 Chat \u53CD\u590D /clear \u6216 /feat-flow-clear\uFF1B\u5148\u9000\u51FA\u6301\u6709 owner \u7684 Chat\uFF0C\u518D\u5728 ${ownedView.worktree} \u7684\u7EC8\u7AEF\u8FD0\u884C omp\uFF0C\u6267\u884C /clear \u540E\u7EE7\u7EED\u3002\u4E0D\u4F1A\u6279\u51C6\u6216\u6539\u52A8\u5F53\u524D\u65B9\u6848\u3002`);
+          }
+          if (ownedView.phase === "delivered") {
+            throw new Error("\u5F53\u524D\u9700\u6C42\u5DF2\u4EA4\u4ED8\uFF08delivered\uFF09\uFF0C\u65E0\u9700\u901A\u8FC7 /feat-flow-clear \u63A5\u7EED\u3002");
+          }
         }
         const cmdCtx = ctx;
         const newSessionFn = cmdCtx.newSession;
         if (typeof newSessionFn !== "function") {
+          if (isAuto) {
+            if (ownedView) await markAutoClearCompleted(ownedView.commonDir, ownedView.runId, parsedArgs.token).catch(() => {
+            });
+            return;
+          }
           throw new Error("\u5F53\u524D\u5BBF\u4E3B\u4E0D\u652F\u6301\u4F1A\u8BDD\u5185\u91CD\u5EFA\u4E0A\u4E0B\u6587\uFF0C\u8BF7\u6267\u884C /clear \u540E\u53D1\u9001\u201C\u7EE7\u7EED\u201D\u3002");
         }
         if (typeof cmdCtx.waitForIdle === "function") {
           await cmdCtx.waitForIdle();
         }
         if (commandEpoch !== expectedCommandEpoch) return;
+        if (isAuto) {
+          const postWaitSnap = activeCtrl.context();
+          if (!validateAutoClearToken(postWaitSnap, sessionId, parsedArgs.sessionId, parsedArgs.revision)) {
+            if (postWaitSnap.view) await markAutoClearCompleted(postWaitSnap.view.commonDir, postWaitSnap.view.runId, parsedArgs.token).catch(() => {
+            });
+            return;
+          }
+        }
         clearCommandActive = true;
         const switched = await newSessionFn();
         if (switched?.cancelled) {
+          if (isAuto && ownedView) {
+            await markAutoClearCompleted(ownedView.commonDir, ownedView.runId, parsedArgs.token).catch(() => {
+            });
+          }
           commandNotice("\u5DF2\u53D6\u6D88 /feat-flow-clear\uFF0C\u539F\u4E0A\u4E0B\u6587\u4FDD\u6301\u4E0D\u53D8\u3002", "info");
           return;
         }
@@ -26319,6 +26918,13 @@ Report this failure and the concrete next step to the user in <=6 lines. Do not 
         const resumedView = after.view;
         if (!after.isOwner || after.readiness !== "ready" || !resumedView || resumedView.contextWrapUp) {
           throw new Error("\u4F1A\u8BDD\u91CD\u5EFA\u540E\u672A\u80FD\u786E\u8BA4 run \u63A5\u7BA1\u6216\u6E05\u9664\u4E0A\u4E0B\u6587\u9501\uFF0C\u8BF7\u68C0\u67E5 /feat-flow-status \u540E\u518D\u7EE7\u7EED\u3002");
+        }
+        if (isAuto) {
+          await markAutoClearCompleted(resumedView.commonDir, resumedView.runId, parsedArgs.token).catch(() => {
+          });
+        } else {
+          await resetAutoClearOnManualClear(resumedView.commonDir, resumedView.runId).catch(() => {
+          });
         }
         activeCtrl.consumeContextResume();
         const warnings = resumedView.handoff?.artifactWarnings ?? [];
@@ -26818,5 +27424,6 @@ ADVISORY: ${outcome.advisory}` : "";
 export {
   INPUT_ESCAPE_RE,
   blocksInteractiveInput,
-  featFlow as default
+  featFlow as default,
+  setOrcaAutoClearExecForTests
 };

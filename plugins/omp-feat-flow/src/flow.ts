@@ -47,6 +47,7 @@ import {
 import { alignmentDocumentSchema, deriveRequirementProfile, parseSealedAlignmentDoc, preserveAmendedReviewOverrides, type AlignmentDocument } from "./profile";
 import { openRun, RunBusyError, type HostBinding, type RequestIntent, type RunKernel, type RunOutcome } from "./run";
 import { executeStart } from "./start";
+import { isAutoClearViewEligible } from "./orca-auto-clear";
 import { buildParentContextBrief, buildParentContextPrompt, buildRecoveryBrief, buildStagePrompt, buildStageWidget, clearCommandLabel, computeRecoveryFingerprint, contextClearInstruction, type GitRecoverySnapshot } from "./steering";
 import { buildAlignmentReadModel, renderTechDesignHtml } from "./tech-design";
 import { inspectUpdate } from "./update";
@@ -1886,8 +1887,11 @@ export function createFlow(host: NativeHost): FlowController {
 			}
 			if (intent.kind === "checkpoint" && outcome.view.contextWrapUp?.checkpointed) {
 				const threshold = Math.round(outcome.view.contextWrapUp.thresholdPct);
-				const notice = `Context usage 超过 ${threshold}% 了，feat-flow 为了防止 context rot，已做好进度接续，${contextClearInstruction(host.autoResumeSupported?.() === true)}`;
-				host.notify(notice, "warning");
+				const willAutoClear = host.autoClearSupported?.() === true && isAutoClearViewEligible(outcome.view);
+				const notice = willAutoClear
+					? `Context usage 超过 ${threshold}% 了，feat-flow 已保存接续断点，本轮结束后将自动执行 /feat-flow-clear 并续跑。`
+					: `Context usage 超过 ${threshold}% 了，feat-flow 为了防止 context rot，已做好进度接续，${contextClearInstruction(host.autoResumeSupported?.() === true)}`;
+				host.notify(notice, willAutoClear ? "info" : "warning");
 				return { ...outcome, advisory: notice };
 			}
 			return outcome;
