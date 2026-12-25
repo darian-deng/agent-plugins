@@ -1318,15 +1318,16 @@ export default function featFlow(pi: ExtensionAPI): void {
 					if (!result.ok) {
 						if (result.reason === "already-dispatched" || result.reason === "cancelled") return;
 						pi.logger.info(`orca auto-clear skipped/failed (${result.reason}): ${result.detail}`);
+						const reasonCode = result.errorCode ? `${result.reason}: ${result.errorCode}` : result.reason;
 						const reasonMsg = result.reason === "loop-cap"
 							? "断点已保存，但连续多次自动清空未产生仓库/切片进展，已停止自动清空"
 							: result.reason === "fingerprint-unavailable"
 								? "断点已保存，未能核对仓库进展指纹，已跳过自动清空"
-								: "断点已保存，自动清空上下文失败";
+								: `断点已保存，自动清空上下文失败（${reasonCode}）`;
 						postAcpNotice(ctx, `${reasonMsg}；${contextClearInstruction(supportsAutoResume(ctx))}`, "warning");
 						return;
 					}
-					pi.logger.info(`orca auto-clear dispatched token=${result.token} requestId=${result.requestId}`);
+					pi.logger.info(`orca auto-clear dispatched token=${result.token} requestId=${result.requestId ?? "none"}`);
 					postAcpNotice(ctx, "断点已保存，正在自动执行 /feat-flow-clear 重建干净上下文并续跑…", "info");
 					scheduleManagedTimer(ctx, 20_000, () => {
 						if (!isDispatchCurrent()) return;

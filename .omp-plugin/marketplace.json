@@ -2,7 +2,7 @@
   "name": "darian-omp-plugins",
   "owner": { "name": "darian-deng" },
   "plugins": [
-    { "name": "omp-feat-flow", "source": "./plugins/omp-feat-flow",       "version": "0.14.0",
+    { "name": "omp-feat-flow", "source": "./plugins/omp-feat-flow",       "version": "0.14.1",
       "description": "AI-led project preparation, optional Orca workspaces, and guarded GitHub PR delivery with resumable context and complete proposal review." }
   ]
 }

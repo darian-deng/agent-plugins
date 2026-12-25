@@ -325,33 +325,55 @@ test("dispatchOrcaAutoClear enforces single-shot dedup, real-progress loop cap, 
 				stderr: "",
 			};
 		}
-		return { code: 0, stdout: JSON.stringify({ ok: true, result: { accepted: true } }), stderr: "" };
+		const sendIndex = calls.filter(c => c.args[0] === "agent" && c.args[1] === "send").length;
+		return {
+			code: 0,
+			stdout: JSON.stringify({
+				id: `env-${sendIndex}`,
+				ok: true,
+				result: { status: "accepted", receipt: { orcaSessionId: "orca-1", requestId: `srv-req-${sendIndex}` } },
+			}),
+			stderr: "",
+		};
 	};
 
 	const env = { ORCA_CLI_COMMAND: "/mock/orca", ORCA_STRUCTURED_SESSION: "1", ORCA_AGENT_SESSION_ID: "orca-1" };
 	const view1 = makeView(commonDir, root, runId, { revision: 10 });
 
-	// 1st clear (baseline progressKey): succeeds
-	const r1 = await dispatchOrcaAutoClear({ view: view1, sessionId: "sess-1", orcaSessionId: "orca-1", exec: mockExec, env, uuid: () => "req-1" });
-	expect(r1).toEqual({ ok: true, token: "sess-1:10", requestId: "req-1" });
-	expect(calls.some(c => c.args.includes("--retry-request") && c.args.includes("req-1") && c.args.includes("/feat-flow-clear --auto sess-1:10"))).toBe(true);
+	// 1st clear (baseline progressKey): succeeds without --retry-request and persists server receipt requestId
+	const r1 = await dispatchOrcaAutoClear({ view: view1, sessionId: "sess-1", orcaSessionId: "orca-1", exec: mockExec, env });
+	expect(r1).toEqual({ ok: true, token: "sess-1:10", requestId: "srv-req-1" });
+	const firstSend = calls.find(c => c.args[0] === "agent" && c.args[1] === "send");
+	expect(firstSend?.args).toEqual([
+		"agent",
+		"send",
+		"--id",
+		"orca_session_id:orca-1",
+		"--environment",
+		"local",
+		"--text",
+		"/feat-flow-clear --auto sess-1:10",
+		"--json",
+	]);
+	expect(firstSend?.args.includes("--retry-request")).toBe(false);
+	expect(readAutoClearState(commonDir, runId).pendingRequestId).toBe("srv-req-1");
 
 	// Same token replay: deduped without calling Orca again
 	const callCountAfterR1 = calls.length;
-	const r1Dup = await dispatchOrcaAutoClear({ view: view1, sessionId: "sess-1", orcaSessionId: "orca-1", exec: mockExec, env, uuid: () => "req-1b" });
+	const r1Dup = await dispatchOrcaAutoClear({ view: view1, sessionId: "sess-1", orcaSessionId: "orca-1", exec: mockExec, env });
 	expect(r1Dup.ok).toBe(false);
 	if (!r1Dup.ok) expect(r1Dup.reason).toBe("already-dispatched");
 	expect(calls.length).toBe(callCountAfterR1);
 
 	// 2nd clear with zero repo/slice/proof progress (only checkpoint revision changed): 1st repeat allowed
 	const view2 = makeView(commonDir, root, runId, { revision: 11, contextWrapUp: { ...view1.contextWrapUp!, sourceSessionId: "sess-2" } });
-	const r2 = await dispatchOrcaAutoClear({ view: view2, sessionId: "sess-2", orcaSessionId: "orca-1", exec: mockExec, env, uuid: () => "req-2" });
+	const r2 = await dispatchOrcaAutoClear({ view: view2, sessionId: "sess-2", orcaSessionId: "orca-1", exec: mockExec, env });
 	expect(r2.ok).toBe(true);
 	expect(readAutoClearState(commonDir, runId).consecutiveWithoutProgress).toBe(1);
 
 	// 3rd clear with still zero progress: hits MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS (2) -> blocked!
 	const view3 = makeView(commonDir, root, runId, { revision: 12, contextWrapUp: { ...view1.contextWrapUp!, sourceSessionId: "sess-3" } });
-	const r3 = await dispatchOrcaAutoClear({ view: view3, sessionId: "sess-3", orcaSessionId: "orca-1", exec: mockExec, env, uuid: () => "req-3" });
+	const r3 = await dispatchOrcaAutoClear({ view: view3, sessionId: "sess-3", orcaSessionId: "orca-1", exec: mockExec, env });
 	expect(r3.ok).toBe(false);
 	if (!r3.ok) expect(r3.reason).toBe("loop-cap");
 
@@ -359,9 +381,153 @@ test("dispatchOrcaAutoClear enforces single-shot dedup, real-progress loop cap, 
 	await writeFile(join(root, "a.txt"), "v2 uncommitted work\n");
 	const kBefore = await computeAutoClearProgressKey(view2, mockExec, env);
 	expect(kBefore).not.toBe(readAutoClearState(commonDir, runId).lastProgressKey);
-	const r4 = await dispatchOrcaAutoClear({ view: view3, sessionId: "sess-3", orcaSessionId: "orca-1", exec: mockExec, env, uuid: () => "req-4" });
+	const r4 = await dispatchOrcaAutoClear({ view: view3, sessionId: "sess-3", orcaSessionId: "orca-1", exec: mockExec, env });
 	expect(r4.ok).toBe(true);
 	expect(readAutoClearState(commonDir, runId).consecutiveWithoutProgress).toBe(0);
+
+	// Server send rejections (mismatched receipt session, non-accepted status, exit 1 error envelope) fail closed and clear pending state
+	const makeSendResponseExec = (sendReply: { code: number; stdout: string; stderr?: string }): AutoClearExec => async (cmd, args, opts) => {
+		if (cmd === "git") {
+			const out = execFileSync("git", [...args], { encoding: "utf8", env: opts.env });
+			return { code: 0, stdout: out, stderr: "" };
+		}
+		if (args[0] === "agent" && args[1] === "show") {
+			return {
+				code: 0,
+				stdout: JSON.stringify({
+					ok: true,
+					result: { kind: "chat", places: [{ kind: "chat", hostId: "local", agent: "omp", worktreeId: `r::${root}` }] },
+				}),
+				stderr: "",
+			};
+		}
+		return { code: sendReply.code, stdout: sendReply.stdout, stderr: sendReply.stderr ?? "" };
+	};
+
+	await writeFile(join(root, "a.txt"), "v3 uncommitted work\n");
+	const rBadReceipt = await dispatchOrcaAutoClear({
+		view: makeView(commonDir, root, runId, { revision: 13, contextWrapUp: { ...view1.contextWrapUp!, sourceSessionId: "sess-bad" } }),
+		sessionId: "sess-bad",
+		orcaSessionId: "orca-1",
+		exec: makeSendResponseExec({
+			code: 0,
+			stdout: JSON.stringify({
+				id: "env-bad",
+				ok: true,
+				result: { status: "accepted", receipt: { orcaSessionId: "other-orca", requestId: "srv-bad" } },
+			}),
+		}),
+		env,
+	});
+	expect(rBadReceipt.ok).toBe(false);
+	if (!rBadReceipt.ok) expect(rBadReceipt.reason).toBe("send-failed");
+	expect(readAutoClearState(commonDir, runId).pendingToken).toBeNull();
+	expect(readAutoClearState(commonDir, runId).pendingRequestId).toBeNull();
+
+	await writeFile(join(root, "a.txt"), "v4 uncommitted work\n");
+	const rNonAccepted = await dispatchOrcaAutoClear({
+		view: makeView(commonDir, root, runId, { revision: 14, contextWrapUp: { ...view1.contextWrapUp!, sourceSessionId: "sess-non-accepted" } }),
+		sessionId: "sess-non-accepted",
+		orcaSessionId: "orca-1",
+		exec: makeSendResponseExec({
+			code: 0,
+			stdout: JSON.stringify({ id: "env-refused", ok: true, result: { status: "refused" } }),
+		}),
+		env,
+	});
+	expect(rNonAccepted.ok).toBe(false);
+	if (!rNonAccepted.ok) expect(rNonAccepted.reason).toBe("send-failed");
+	expect(readAutoClearState(commonDir, runId).pendingToken).toBeNull();
+
+	await writeFile(join(root, "a.txt"), "v5 uncommitted work\n");
+	const rCliErr = await dispatchOrcaAutoClear({
+		view: makeView(commonDir, root, runId, { revision: 15, contextWrapUp: { ...view1.contextWrapUp!, sourceSessionId: "sess-err" } }),
+		sessionId: "sess-err",
+		orcaSessionId: "orca-1",
+		exec: makeSendResponseExec({
+			code: 1,
+			stdout: JSON.stringify({
+				id: "env-err-1",
+				ok: false,
+				error: { code: "retry_not_replayable", message: "no receipt to replay" },
+			}),
+		}),
+		env,
+	});
+	expect(rCliErr.ok).toBe(false);
+	if (!rCliErr.ok) {
+		expect(rCliErr.reason).toBe("send-failed");
+		expect(rCliErr.errorCode).toBe("retry_not_replayable");
+	}
+	expect(readAutoClearState(commonDir, runId).pendingToken).toBeNull();
+
+	// Missing result/status/receipt.orcaSessionId MUST fail closed instead of treating bare ok:true as accepted
+	await writeFile(join(root, "a.txt"), "v6 uncommitted work\n");
+	const rMissingReceipt = await dispatchOrcaAutoClear({
+		view: makeView(commonDir, root, runId, { revision: 16, contextWrapUp: { ...view1.contextWrapUp!, sourceSessionId: "sess-no-receipt" } }),
+		sessionId: "sess-no-receipt",
+		orcaSessionId: "orca-1",
+		exec: makeSendResponseExec({
+			code: 0,
+			stdout: JSON.stringify({ id: "corr-only-id", ok: true, result: { status: "accepted" } }),
+		}),
+		env,
+	});
+	expect(rMissingReceipt.ok).toBe(false);
+	if (!rMissingReceipt.ok) expect(rMissingReceipt.reason).toBe("send-failed");
+	expect(readAutoClearState(commonDir, runId).pendingToken).toBeNull();
+
+	await writeFile(join(root, "a.txt"), "v6b uncommitted work\n");
+	const rBareOk = await dispatchOrcaAutoClear({
+		view: makeView(commonDir, root, runId, { revision: 17, contextWrapUp: { ...view1.contextWrapUp!, sourceSessionId: "sess-bare-ok" } }),
+		sessionId: "sess-bare-ok",
+		orcaSessionId: "orca-1",
+		exec: makeSendResponseExec({
+			code: 0,
+			stdout: JSON.stringify({ ok: true }),
+		}),
+		env,
+	});
+	expect(rBareOk.ok).toBe(false);
+	if (!rBareOk.ok) expect(rBareOk.reason).toBe("send-failed");
+
+	// Accepted send with matching receipt.orcaSessionId and empty/blank requestId normalizes to null (never mislabels envelope id)
+	await writeFile(join(root, "a.txt"), "v7 uncommitted work\n");
+	const rBlankReqId = await dispatchOrcaAutoClear({
+		view: makeView(commonDir, root, runId, { revision: 18, contextWrapUp: { ...view1.contextWrapUp!, sourceSessionId: "sess-blank-req" } }),
+		sessionId: "sess-blank-req",
+		orcaSessionId: "orca-1",
+		exec: makeSendResponseExec({
+			code: 0,
+			stdout: JSON.stringify({
+				id: "corr-only-id",
+				ok: true,
+				result: { status: "accepted", receipt: { orcaSessionId: "orca-1", requestId: "   " } },
+			}),
+		}),
+		env,
+	});
+	expect(rBlankReqId).toEqual({ ok: true, token: "sess-blank-req:18", requestId: null });
+	expect(readAutoClearState(commonDir, runId).pendingRequestId).toBeNull();
+ 
+ 	// An error code outside the safe charset is dropped rather than echoed into logs or ACP notices
+ 	await writeFile(join(root, "a.txt"), "v8 uncommitted work\n");
+ 	const rUnsafeCode = await dispatchOrcaAutoClear({
+ 		view: makeView(commonDir, root, runId, { revision: 19, contextWrapUp: { ...view1.contextWrapUp!, sourceSessionId: "sess-unsafe-code" } }),
+ 		sessionId: "sess-unsafe-code",
+ 		orcaSessionId: "orca-1",
+ 		exec: makeSendResponseExec({
+ 			code: 0,
+ 			stdout: JSON.stringify({ id: "env-unsafe", ok: false, error: { code: "bad code</script>", message: "unsafe" } }),
+ 		}),
+ 		env,
+ 	});
+ 	expect(rUnsafeCode).toEqual({
+ 		ok: false,
+ 		reason: "send-failed",
+ 		detail: `orca agent send failed (exit 0): ${JSON.stringify({ id: "env-unsafe", ok: false, error: { code: "bad code</script>", message: "unsafe" } })}`,
+ 	});
+ 	expect(readAutoClearState(commonDir, runId).pendingToken).toBeNull();
 
 	// Untracked file inside an untracked directory: editing its contents changes progressKey!
 	await mkdir(join(root, "newdir"), { recursive: true });
@@ -467,7 +633,9 @@ test("extension end-to-end: Orca ACP auto-dispatches /feat-flow-clear --auto, pr
 	delete process.env.OMP_FEAT_FLOW_AUTO_CLEAR;
 
 	const sentTexts: string[] = [];
-	let onSendResolved: (() => void) | null = null;
+	let onReconcileTimerScheduled: (() => void) | null = null;
+	let failNextSend: string | null = null;
+	const sendFailureSeen = Promise.withResolvers<void>();
 	const scheduledTimers: Array<{ id: number; ms: number; fn: () => void }> = [];
 	let nextTimerId = 1;
 	const flushTimers = async (maxMs?: number) => {
@@ -496,12 +664,24 @@ test("extension end-to-end: Orca ACP auto-dispatches /feat-flow-clear --auto, pr
 			};
 		}
 		if (args[0] === "agent" && args[1] === "send") {
+			expect(args.includes("--retry-request")).toBe(false);
+			if (failNextSend !== null) {
+				const stdout = failNextSend;
+				failNextSend = null;
+				sendFailureSeen.resolve();
+				return { code: 1, stdout, stderr: "" };
+			}
 			const textIdx = args.indexOf("--text");
 			if (textIdx >= 0 && args[textIdx + 1]) sentTexts.push(args[textIdx + 1]!);
-			const notify = onSendResolved;
-			onSendResolved = null;
-			if (notify) queueMicrotask(notify);
-			return { code: 0, stdout: JSON.stringify({ ok: true, result: { accepted: true } }), stderr: "" };
+			return {
+				code: 0,
+				stdout: JSON.stringify({
+					id: "e2e-env-1",
+					ok: true,
+					result: { status: "accepted", receipt: { orcaSessionId: "orca-e2e-sid", requestId: "e2e-req-1" } },
+				}),
+				stderr: "",
+			};
 		}
 		return { code: 1, stdout: "", stderr: "unexpected" };
 	});
@@ -526,6 +706,11 @@ test("extension end-to-end: Orca ACP auto-dispatches /feat-flow-clear --auto, pr
 			setTimeout: (fn: () => void, ms: number) => {
 				const id = nextTimerId++;
 				scheduledTimers.push({ id, ms, fn });
+				if (ms === 20_000 && onReconcileTimerScheduled) {
+					const notify = onReconcileTimerScheduled;
+					onReconcileTimerScheduled = null;
+					notify();
+				}
 				return id as unknown as NodeJS.Timeout;
 			},
 			ui: {
@@ -599,12 +784,13 @@ test("extension end-to-end: Orca ACP auto-dispatches /feat-flow-clear --auto, pr
 		expect(fake.sentMessages.slice(beforeAbortMsgs).some(e => String(e.msg.content).includes("aborted"))).toBe(true);
 
 		// 3) Normal stop turn auto-dispatches `/feat-flow-clear --auto acp-sess-1:<rev>`
-		const sentPromise = new Promise<void>(resolve => { onSendResolved = resolve; });
+		const reconcileScheduled = Promise.withResolvers<void>();
+		onReconcileTimerScheduled = reconcileScheduled.resolve;
 		await fake.handlers.get("agent_end")!({ willContinue: false, awaitingAsyncWork: false, messages: [{ role: "assistant", stopReason: "stop" }] }, ctx1);
 		await flushTimers(200);
-		await sentPromise;
-		await new Promise<void>(resolve => setImmediate(resolve));
+		await reconcileScheduled.promise;
 		expect(sentTexts).toHaveLength(1);
+		expect(readAutoClearState(repo.commonDir, repo.runId).pendingRequestId).toBe("e2e-req-1");
 		const dispatched = sentTexts[0]!;
 		expect(dispatched).toMatch(/^\/feat-flow-clear --auto acp-sess-1:\d+$/);
 		const autoArgs = dispatched.slice("/feat-flow-clear ".length);
@@ -612,9 +798,8 @@ test("extension end-to-end: Orca ACP auto-dispatches /feat-flow-clear --auto, pr
 		// 4) 20s reconciliation timer fires if queued auto-clear never executed -> clears pendingToken & posts cautious fallback notice
 		const beforeTimeoutMsgs = fake.sentMessages.length;
 		await flushTimers(20_000);
-		for (let i = 0; i < 200 && readAutoClearState(repo.commonDir, repo.runId).pendingToken !== null; i += 1) {
-			await new Promise<void>(resolve => setImmediate(resolve));
-		}
+		// Drain the per-run auto-clear state lock with a non-matching token so the fire-and-forget markAutoClearCompleted has flushed.
+		await markAutoClearCompleted(repo.commonDir, repo.runId, "__drain-lock__");
 		expect(readAutoClearState(repo.commonDir, repo.runId).pendingToken).toBeNull();
 		expect(fake.sentMessages.slice(beforeTimeoutMsgs).some(e => String(e.msg.content).includes("尚未确认生效"))).toBe(true);
 
@@ -649,7 +834,25 @@ test("extension end-to-end: Orca ACP auto-dispatches /feat-flow-clear --auto, pr
 		await clearCmd.handler(`--auto ${buildAutoClearToken("acp-sess-2", errRev)}`, makeAcpCtx());
 		expect(newSessionCalls).toBe(2);
 
-		// 6) TOCTOU drift during waitForIdle(): revision advances before newSession() -> MUST no-op!
+		// 5c) A rejected `orca agent send` clears pending state and surfaces the sanitized Orca error code in the ACP fallback notice
+		const ctxFail = makeAcpCtx();
+		await fake.handlers.get("tool_result")!({ toolCallId: "t-fail", toolName: "read", isError: false, content: [] }, ctxFail);
+		await fake.toolDef.execute("cp-fail", {
+			checkpoint: { reason: "context-wrap-up", activeSliceId: "S01", currentState: "ready before rejected send" },
+		});
+		failNextSend = JSON.stringify({ id: "env-e2e-fail", ok: false, error: { code: "retry_not_replayable", message: "no receipt to replay" } });
+		const beforeFailMsgs = fake.sentMessages.length;
+		await fake.handlers.get("agent_end")!({ willContinue: false, awaitingAsyncWork: false, messages: [{ role: "assistant", stopReason: "stop" }] }, ctxFail);
+		await flushTimers(200);
+		await sendFailureSeen.promise;
+		await new Promise<void>(resolve => setImmediate(resolve));
+		// Drain the per-run auto-clear state lock so the fire-and-forget markAutoClearCompleted has flushed.
+		await markAutoClearCompleted(repo.commonDir, repo.runId, "__drain-lock__");
+		expect(readAutoClearState(repo.commonDir, repo.runId).pendingToken).toBeNull();
+		expect(fake.sentMessages.slice(beforeFailMsgs).some(e => String(e.msg.content).includes("自动清空上下文失败（send-failed: retry_not_replayable）"))).toBe(true);
+ 	expect(newSessionCalls).toBe(2);
+ 
+ 	// 6) TOCTOU drift during waitForIdle(): revision advances before newSession() -> MUST no-op!
 		const ctx2 = makeAcpCtx();
 		await fake.handlers.get("tool_result")!({ toolCallId: "t2", toolName: "read", isError: false, content: [] }, ctx2);
 		const cpRes = await fake.toolDef.execute("cp-2", {

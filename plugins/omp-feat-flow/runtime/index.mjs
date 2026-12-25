@@ -5,7 +5,7 @@ var __export = (target, all) => {
 };
 
 // src/index.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 import { readFile as readFile4 } from "node:fs/promises";
 import { join as join20 } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -22957,7 +22957,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
 
 // src/orca-auto-clear.ts
 import { execFile as execFile4, spawn as spawn2 } from "node:child_process";
-import { createHash as createHash7, randomUUID as randomUUID5 } from "node:crypto";
+import { createHash as createHash7 } from "node:crypto";
 import { createReadStream, readFileSync as readFileSync11, realpathSync as realpathSync9 } from "node:fs";
 import { lstat as lstat5 } from "node:fs/promises";
 import { join as join17, resolve as resolve13 } from "node:path";
@@ -23236,8 +23236,27 @@ var orcaShowEnvelopeSchema = external_exports.object({
   }).optional()
 }).passthrough();
 var orcaSendEnvelopeSchema = external_exports.object({
-  ok: external_exports.boolean().optional()
+  ok: external_exports.boolean().optional(),
+  error: external_exports.object({
+    code: external_exports.string().optional()
+  }).passthrough().optional(),
+  result: external_exports.object({
+    status: external_exports.string().optional(),
+    receipt: external_exports.object({
+      requestId: external_exports.string().optional(),
+      orcaSessionId: external_exports.string().optional()
+    }).passthrough().optional()
+  }).passthrough().optional()
 }).passthrough();
+function extractSafeOrcaErrorCode(stdout) {
+  try {
+    const parsed = orcaSendEnvelopeSchema.safeParse(JSON.parse(stdout));
+    const code = parsed.success ? parsed.data.error?.code : void 0;
+    return code && /^[a-z0-9_-]{1,64}$/.test(code) ? code : void 0;
+  } catch {
+    return void 0;
+  }
+}
 function worktreePathFromId(worktreeId) {
   const idx = worktreeId.indexOf("::");
   if (idx <= 0 || idx + 2 >= worktreeId.length) return null;
@@ -23282,7 +23301,6 @@ async function dispatchOrcaAutoClear(options) {
   const exec = options.exec ?? defaultAutoClearExec();
   const env = options.env ?? process.env;
   const now = options.now ?? (() => (/* @__PURE__ */ new Date()).toISOString());
-  const uuid = options.uuid ?? randomUUID5;
   const isStillCurrent = options.isStillCurrent ?? (() => true);
   const { view, sessionId, orcaSessionId } = options;
   const token = buildAutoClearToken(sessionId, view.revision);
@@ -23304,7 +23322,6 @@ async function dispatchOrcaAutoClear(options) {
   if (!verified.ok) {
     return { ok: false, reason: "target-unverified", detail: verified.detail };
   }
-  const requestId = uuid();
   const commitAttempt = await withAutoClearStateLock(view.commonDir, view.runId, async () => {
     if (!isStillCurrent()) {
       return { proceed: false, result: { ok: false, reason: "cancelled", detail: "session or clear generation changed before state write" } };
@@ -23328,7 +23345,7 @@ async function dispatchOrcaAutoClear(options) {
       consecutiveWithoutProgress: nextConsecutive,
       lastProgressKey: progressKey,
       pendingToken: token,
-      pendingRequestId: requestId,
+      pendingRequestId: null,
       pendingSentAt: now(),
       lastDispatchedToken: token
     };
@@ -23352,8 +23369,6 @@ async function dispatchOrcaAutoClear(options) {
       `orca_session_id:${orcaSessionId}`,
       "--environment",
       "local",
-      "--retry-request",
-      requestId,
       "--text",
       `/feat-flow-clear --auto ${token}`,
       "--json"
@@ -23361,10 +23376,24 @@ async function dispatchOrcaAutoClear(options) {
     { timeoutMs: ORCA_SEND_TIMEOUT_MS, env: cleanEnv }
   );
   let sendOk = sendRes.code === 0;
+  let serverRequestId = null;
   if (sendOk) {
     try {
       const body = orcaSendEnvelopeSchema.safeParse(JSON.parse(sendRes.stdout));
-      if (!body.success || body.data.ok !== true) sendOk = false;
+      if (!body.success || body.data.ok !== true) {
+        sendOk = false;
+      } else {
+        const status = body.data.result?.status;
+        const receiptSessionId = body.data.result?.receipt?.orcaSessionId;
+        if (status !== "accepted") {
+          sendOk = false;
+        } else if (!receiptSessionId || receiptSessionId !== orcaSessionId && receiptSessionId !== `orca_session_id:${orcaSessionId}`) {
+          sendOk = false;
+        } else {
+          const rawRequestId = body.data.result?.receipt?.requestId?.trim();
+          serverRequestId = rawRequestId ? rawRequestId : null;
+        }
+      }
     } catch {
       sendOk = false;
     }
@@ -23372,10 +23401,12 @@ async function dispatchOrcaAutoClear(options) {
   if (!sendOk) {
     await markAutoClearCompleted(view.commonDir, view.runId, token).catch(() => {
     });
+    const errorCode = extractSafeOrcaErrorCode(sendRes.stdout);
     return {
       ok: false,
       reason: "send-failed",
-      detail: `orca agent send failed (exit ${sendRes.code}): ${sendRes.stderr.trim() || sendRes.stdout.trim()}`
+      detail: `orca agent send failed (exit ${sendRes.code}): ${sendRes.stderr.trim() || sendRes.stdout.trim()}`,
+      ...errorCode ? { errorCode } : {}
     };
   }
   if (!isStillCurrent()) {
@@ -23383,7 +23414,19 @@ async function dispatchOrcaAutoClear(options) {
     });
     return { ok: false, reason: "cancelled", detail: "session or clear generation changed while agent send was in flight" };
   }
-  return { ok: true, token, requestId };
+  if (serverRequestId !== null) {
+    await withAutoClearStateLock(view.commonDir, view.runId, async () => {
+      if (!isStillCurrent()) return;
+      const live = readAutoClearState(view.commonDir, view.runId);
+      if (live.pendingToken !== token) return;
+      await writeAutoClearState(view.commonDir, view.runId, {
+        ...live,
+        pendingRequestId: serverRequestId
+      });
+    }).catch(() => {
+    });
+  }
+  return { ok: true, token, requestId: serverRequestId };
 }
 
 // src/update.ts
@@ -25561,7 +25604,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "f2c8b64dc5983ba73b4efa128d2425774b171f5b36131bced76fb42a1c2495d5";
+var BUILD_ID = "ecd7876289aaa69cccad8451ff2fca61ddddb7241a20e0529dca4d0f281c70a7";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -25717,7 +25760,7 @@ function blocksInteractiveInput(view, text4, source) {
   return !INPUT_ESCAPE_RE.test(text4.trim());
 }
 function featFlow(pi) {
-  const processInstanceId = randomUUID6();
+  const processInstanceId = randomUUID5();
   let sessionId = "";
   let context = null;
   let flow = null;
@@ -26676,11 +26719,12 @@ function featFlow(pi) {
         if (!result.ok) {
           if (result.reason === "already-dispatched" || result.reason === "cancelled") return;
           pi.logger.info(`orca auto-clear skipped/failed (${result.reason}): ${result.detail}`);
-          const reasonMsg = result.reason === "loop-cap" ? "\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u4F46\u8FDE\u7EED\u591A\u6B21\u81EA\u52A8\u6E05\u7A7A\u672A\u4EA7\u751F\u4ED3\u5E93/\u5207\u7247\u8FDB\u5C55\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u6E05\u7A7A" : result.reason === "fingerprint-unavailable" ? "\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u672A\u80FD\u6838\u5BF9\u4ED3\u5E93\u8FDB\u5C55\u6307\u7EB9\uFF0C\u5DF2\u8DF3\u8FC7\u81EA\u52A8\u6E05\u7A7A" : "\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u81EA\u52A8\u6E05\u7A7A\u4E0A\u4E0B\u6587\u5931\u8D25";
+          const reasonCode = result.errorCode ? `${result.reason}: ${result.errorCode}` : result.reason;
+          const reasonMsg = result.reason === "loop-cap" ? "\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u4F46\u8FDE\u7EED\u591A\u6B21\u81EA\u52A8\u6E05\u7A7A\u672A\u4EA7\u751F\u4ED3\u5E93/\u5207\u7247\u8FDB\u5C55\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u6E05\u7A7A" : result.reason === "fingerprint-unavailable" ? "\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u672A\u80FD\u6838\u5BF9\u4ED3\u5E93\u8FDB\u5C55\u6307\u7EB9\uFF0C\u5DF2\u8DF3\u8FC7\u81EA\u52A8\u6E05\u7A7A" : `\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u81EA\u52A8\u6E05\u7A7A\u4E0A\u4E0B\u6587\u5931\u8D25\uFF08${reasonCode}\uFF09`;
           postAcpNotice(ctx, `${reasonMsg}\uFF1B${contextClearInstruction(supportsAutoResume(ctx))}`, "warning");
           return;
         }
-        pi.logger.info(`orca auto-clear dispatched token=${result.token} requestId=${result.requestId}`);
+        pi.logger.info(`orca auto-clear dispatched token=${result.token} requestId=${result.requestId ?? "none"}`);
         postAcpNotice(ctx, "\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u6B63\u5728\u81EA\u52A8\u6267\u884C /feat-flow-clear \u91CD\u5EFA\u5E72\u51C0\u4E0A\u4E0B\u6587\u5E76\u7EED\u8DD1\u2026", "info");
         scheduleManagedTimer(ctx, 2e4, () => {
           if (!isDispatchCurrent()) return;

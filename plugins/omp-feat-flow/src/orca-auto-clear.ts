@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createReadStream, readFileSync, realpathSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -46,8 +46,8 @@ export type ParsedClearArgs =
 	| { mode: "invalid" };
 
 export type AutoClearDispatchResult =
-	| { ok: true; token: string; requestId: string }
-	| { ok: false; reason: "already-dispatched" | "cancelled" | "fingerprint-unavailable" | "loop-cap" | "target-unverified" | "send-failed"; detail: string };
+	| { ok: true; token: string; requestId: string | null }
+	| { ok: false; reason: "already-dispatched" | "cancelled" | "fingerprint-unavailable" | "loop-cap" | "target-unverified" | "send-failed"; detail: string; errorCode?: string | undefined };
 
 const EMPTY_STATE: OrcaAutoClearState = {
 	consecutiveWithoutProgress: 0,
@@ -346,7 +346,27 @@ const orcaShowEnvelopeSchema = z.object({
 
 const orcaSendEnvelopeSchema = z.object({
 	ok: z.boolean().optional(),
+	error: z.object({
+		code: z.string().optional(),
+	}).passthrough().optional(),
+	result: z.object({
+		status: z.string().optional(),
+		receipt: z.object({
+			requestId: z.string().optional(),
+			orcaSessionId: z.string().optional(),
+		}).passthrough().optional(),
+	}).passthrough().optional(),
 }).passthrough();
+
+function extractSafeOrcaErrorCode(stdout: string): string | undefined {
+	try {
+		const parsed = orcaSendEnvelopeSchema.safeParse(JSON.parse(stdout));
+		const code = parsed.success ? parsed.data.error?.code : undefined;
+		return code && /^[a-z0-9_-]{1,64}$/.test(code) ? code : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 function worktreePathFromId(worktreeId: string): string | null {
 	const idx = worktreeId.indexOf("::");
@@ -402,13 +422,11 @@ export async function dispatchOrcaAutoClear(options: {
 	exec?: AutoClearExec | undefined;
 	env?: NodeJS.ProcessEnv | undefined;
 	now?: (() => string) | undefined;
-	uuid?: (() => string) | undefined;
 	isStillCurrent?: (() => boolean) | undefined;
 }): Promise<AutoClearDispatchResult> {
 	const exec = options.exec ?? defaultAutoClearExec();
 	const env = options.env ?? process.env;
 	const now = options.now ?? (() => new Date().toISOString());
-	const uuid = options.uuid ?? randomUUID;
 	const isStillCurrent = options.isStillCurrent ?? (() => true);
 	const { view, sessionId, orcaSessionId } = options;
 	const token = buildAutoClearToken(sessionId, view.revision);
@@ -434,7 +452,6 @@ export async function dispatchOrcaAutoClear(options: {
 		return { ok: false, reason: "target-unverified", detail: verified.detail };
 	}
 
-	const requestId = uuid();
 	const commitAttempt = await withAutoClearStateLock(view.commonDir, view.runId, async (): Promise<
 		{ proceed: true; state: OrcaAutoClearState }
 		| { proceed: false; result: AutoClearDispatchResult }
@@ -463,7 +480,7 @@ export async function dispatchOrcaAutoClear(options: {
 			consecutiveWithoutProgress: nextConsecutive,
 			lastProgressKey: progressKey,
 			pendingToken: token,
-			pendingRequestId: requestId,
+			pendingRequestId: null,
 			pendingSentAt: now(),
 			lastDispatchedToken: token,
 		};
@@ -479,6 +496,7 @@ export async function dispatchOrcaAutoClear(options: {
 
 	const orcaBin = resolveOrcaCommand(env);
 	const cleanEnv = sanitizeLocalOrcaEnv(env);
+	// Never pass --retry-request on initial dispatch: Orca reserves it strictly for replaying a previously issued server receipt.
 	const sendRes = await exec(
 		orcaBin,
 		[
@@ -488,8 +506,6 @@ export async function dispatchOrcaAutoClear(options: {
 			`orca_session_id:${orcaSessionId}`,
 			"--environment",
 			"local",
-			"--retry-request",
-			requestId,
 			"--text",
 			`/feat-flow-clear --auto ${token}`,
 			"--json",
@@ -497,25 +513,55 @@ export async function dispatchOrcaAutoClear(options: {
 		{ timeoutMs: ORCA_SEND_TIMEOUT_MS, env: cleanEnv },
 	);
 	let sendOk = sendRes.code === 0;
+	let serverRequestId: string | null = null;
 	if (sendOk) {
 		try {
 			const body = orcaSendEnvelopeSchema.safeParse(JSON.parse(sendRes.stdout));
-			if (!body.success || body.data.ok !== true) sendOk = false;
+			if (!body.success || body.data.ok !== true) {
+				sendOk = false;
+			} else {
+				const status = body.data.result?.status;
+				const receiptSessionId = body.data.result?.receipt?.orcaSessionId;
+				if (status !== "accepted") {
+					sendOk = false;
+				} else if (
+					!receiptSessionId
+					|| (receiptSessionId !== orcaSessionId && receiptSessionId !== `orca_session_id:${orcaSessionId}`)
+				) {
+					sendOk = false;
+				} else {
+					const rawRequestId = body.data.result?.receipt?.requestId?.trim();
+					serverRequestId = rawRequestId ? rawRequestId : null;
+				}
+			}
 		} catch {
 			sendOk = false;
 		}
 	}
 	if (!sendOk) {
 		await markAutoClearCompleted(view.commonDir, view.runId, token).catch(() => {});
+		const errorCode = extractSafeOrcaErrorCode(sendRes.stdout);
 		return {
 			ok: false,
 			reason: "send-failed",
 			detail: `orca agent send failed (exit ${sendRes.code}): ${sendRes.stderr.trim() || sendRes.stdout.trim()}`,
+			...(errorCode ? { errorCode } : {}),
 		};
 	}
 	if (!isStillCurrent()) {
 		await markAutoClearCompleted(view.commonDir, view.runId, token).catch(() => {});
 		return { ok: false, reason: "cancelled", detail: "session or clear generation changed while agent send was in flight" };
 	}
-	return { ok: true, token, requestId };
+	if (serverRequestId !== null) {
+		await withAutoClearStateLock(view.commonDir, view.runId, async () => {
+			if (!isStillCurrent()) return;
+			const live = readAutoClearState(view.commonDir, view.runId);
+			if (live.pendingToken !== token) return;
+			await writeAutoClearState(view.commonDir, view.runId, {
+				...live,
+				pendingRequestId: serverRequestId,
+			});
+		}).catch(() => {});
+	}
+	return { ok: true, token, requestId: serverRequestId };
 }
