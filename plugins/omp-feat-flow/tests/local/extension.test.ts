@@ -1524,3 +1524,84 @@ test("duplicate feat-flow-recovery injection is suppressed in an uncompacted bra
 		await fake4.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx4);
 	}
 });
+
+test("MCP-via-bash tool_call hook explains closed alignment phase accurately and prompts one-shot confirmation in implementation and delivery gate", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({
+		repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "mcp-bash-ui-confirm", branch: "feat/mcp-bash-ui-confirm", worktree: join(fixture.root, "mcp-bash-ui-confirm"),
+	});
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2, git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+
+	const fake = createFakePi();
+	const base = makeCtx();
+	const confirms: Array<{ title: string; body: string }> = [];
+	let confirmAnswer = true;
+	const ctx = makeCtx({
+		cwd: repo.worktree,
+		hasUI: true,
+		isIdle: () => false,
+		ui: {
+			...base.ui,
+			confirm: async (title: string, body: string) => {
+				confirms.push({ title, body });
+				return confirmAnswer;
+			},
+		},
+		sessionManager: { getSessionId: () => "sess-mcp-bash-ui" },
+	});
+
+	try {
+		await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+		const toolCall = fake.handlers.get("tool_call") as (e: unknown, c: unknown) => Promise<{ block?: boolean; reason?: string } | undefined>;
+
+		// Alignment: MCP-via-bash is closed (no confirm dialog) and does NOT falsely claim no UI is available.
+		const alignDeny = await toolCall({ toolCallId: "mb-align", toolName: "bash", input: { command: "mcp-linear save_issue --id DESK-1" } }, ctx);
+		expect(alignDeny?.block).toBe(true);
+		expect(alignDeny?.reason).toContain("closed in this phase/gate");
+		expect(alignDeny?.reason).not.toContain("no interactive UI is available");
+		expect(confirms).toHaveLength(0);
+
+		// Approve plan to enter implementation.
+		await fake.toolDef.execute("r-plan", {
+			boundaries: {
+				decided: [
+					{ category: "goals", answer: "g" },
+					{ category: "non-goals", answer: "ng" },
+					{ category: "business-boundary", answer: "bb" },
+					{ category: "error-path", answer: "ep" },
+					{ category: "acceptance", answer: "acc" },
+				],
+				open: [],
+			},
+			plan: {
+				invariant: "single writer",
+				activities: [],
+				slices: [{ id: "s1", behavior: "step 1", test: "echo ok", dependsOn: [] }],
+			},
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			alignmentDoc: {
+				tldr: "t", problem: "p", goals: ["g"], nonGoals: ["ng"],
+				placement: { summary: "s" }, mechanism: { overview: "m" },
+				changeSurface: [{ path: "a.ts", action: "add", summary: "a" }], verification: "v",
+			},
+		});
+		await fake.commands.get("feat-flow-approve")!.handler("", ctx);
+
+		// Implementation: Yes permits one-shot MCP-via-bash, No declines cleanly.
+		confirmAnswer = true;
+		expect(await toolCall({ toolCallId: "mb-impl-ok", toolName: "bash", input: { command: "mcp-linear save_issue --id DESK-1" } }, ctx)).toBeUndefined();
+		expect(confirms).toHaveLength(1);
+		confirmAnswer = false;
+		const implDecline = await toolCall({ toolCallId: "mb-impl-no", toolName: "bash", input: { command: "mcp-linear save_issue --id DESK-1" } }, ctx);
+		expect(implDecline?.block).toBe(true);
+		expect(implDecline?.reason).toContain("mcp-confirmation-declined");
+		expect(confirms).toHaveLength(2);
+	} finally {
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
+});

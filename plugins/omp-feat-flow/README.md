@@ -1,4 +1,4 @@
-# omp-feat-flow (v0.8.0)
+# omp-feat-flow (v0.15.0)
 
 An oh-my-pi requirement-delivery extension: one owned run per requirement worktree,
 with optional Linear integration, conditional product/design alignment, isolated
@@ -204,12 +204,14 @@ not promise to contain every custom script or daemon.
 
 ## Private Bundled Methods (`resources/skills/`)
 
-Curated methods (`grilling`, `input-maturity`, `tdd`, `code-review`,
+11 curated methods (`grilling`, `input-maturity`, `tdd`, `code-review`,
 `domain-modeling`, `research`, `prototype`, `codebase-design`, `diagnosing-bugs`,
 `retro`, `simplify`) are bundled privately under `resources/skills/`, never
 top-level `skills/`, so the plugin doesn't register duplicate skill commands.
-Methods are content-addressed and pinned per run. Existing runs keep their original
-packs; a plugin update doesn't silently replace their methods.
+Each method has explicit upstream vs `bundled/*` provenance verified by
+`bun scripts/sync-skills.ts --check`. Methods are content-addressed and pinned
+per run. Existing runs keep their original packs; a plugin update doesn't
+silently replace their methods.
 
 ## Commands
 
@@ -340,40 +342,35 @@ remain unchanged.
 A context latch belongs to the context identity that triggered it. `/clear`
 resets that identity so a stale usage sample cannot immediately relatch it.
 Checkpoints retain run-owned snapshots of referenced `local://` materials and
-completed agent reports. Recovery shows the actual source and any warnings;
-missing or unreadable references are not presented as successfully saved reports.
+completed agent reports. Artifact reference parsing supports legal OMP `read`
+selectors and degrades unrecognized selectors to `UNSAVED` warnings instead of
+blocking checkpointing, while path traversal still fails closed. Recovery injects
+a progressive brief (L1 recovery brief + on-demand L2 canonical reads) showing
+actual sources and warnings; missing or unreadable references are never presented
+as saved reports.
 
 In Orca Chat, run `/feat-flow-clear` to reset the model context in place via
 `ctx.newSession()` and automatically resume from the saved checkpoint in one
 step (prior chat UI bubbles stay visible in the panel while the model context
-starts fresh). If you instead use Orca's native `/clear`, send **continue** to
-start the next turn and receive the recovery brief. The terminal TUI retains
-automatic continuation for both `/clear` and `/feat-flow-clear`. If an older
-latch has an unknown source and blocks recovery, first exit the Chat holding the
-run lock, then start terminal OMP in the same worktree and run `/clear`; do not
-start a second owner.
-
-Version 0.7.0 does not understand native provisioning's `prepared` launch state
-or identity/address fields. Restart existing sessions after updating; downgrade
-can reject newly written metadata.
-Version 0.6.2 does not understand the new Orca metadata, checkpoint metadata, or
-user configuration after retired optional fields have been removed. Restart old
-sessions after updating. Downgrading can reject data containing those changes;
-this does not mean every newly written plain-terminal state is unreadable.
+starts fresh). During implementation in Orca Chat, the host can also dispatch
+`/feat-flow-clear` automatically once a checkpoint is saved, bounded by
+`MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS` (`2`) to prevent no-progress
+loops. If you instead use Orca's native `/clear`, send **continue** to start the
+next turn and receive the recovery brief. The terminal TUI retains automatic
+continuation for both `/clear` and `/feat-flow-clear`. If an older latch has an
+unknown source and blocks recovery, first exit the Chat holding the run lock,
+then start terminal OMP in the same worktree and run `/clear`; do not start a
+second owner.
 
 ## Workflow, Gates, & Context Continuity
 
 - **Two Human Gates + Autonomous Execution**:
-  - **Align (non-gate)**: Read-only exploration (`scout` allowed in both flat and batch `tasks[]` forms) + `ask` rounds + `knowledge` diff proposals for `GLOSSARY.md` / ADRs, paired with `codebase-design` & `simplify` guidance (reuse existing repo utilities and apply the deletion test before locking new abstractions). Small-tier fixes may submit `plan` (or `boundaries` + `plan`) concisely in one call; Medium/Large converge 5 boundaries then submit inline `plan` + `signals` + `alignmentDoc` (no temp JSON files needed).
-  - **Plan Gate (Gate 1)**: Host builds offline `tech-design.html` (showing this run's exact tier `small|medium|large`, scrollable Workflow Map SVG displaying ONLY steps active for this requirement — enabled Security/Performance audits and conditional Architecture Maintenance check when repo/directory candidate docs exist — plus Placement SVG, review badges with trigger reasons, change surface, and decision ledger) and **auto-opens it in the browser once generated** in interactive sessions. Approval enforces deterministic host integrity checks (packet, sealed read-model, prototype certificates, Linear binding); background JSON cold-read runs on Medium/Large plans as a persisted, non-blocking advisory check.
-  - **Implement `k/N` + Simplify Pass + Pre-Delivery Quality Chain**: Serial TDD slices with `realpath` worktree containment (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`, and `local://<name>.md` remain available), fail-closed MCP admission, and workflow-guard protection for remote git/gh mutations (`GIT_EDITOR=true git rebase --continue` allowed for conflict continuation; `async`/`notify` background `bash` jobs and `name`/`ready` supervised services like `pnpm dev` are allowed). After each slice goes green and across the full `git diff` before `readyForDelivery`, AI runs a `simplify` pass (Reuse, Quality/Deletion Test, Efficiency); `readyForDelivery` then runs independent Code Review (explicitly auditing Spec, Standards, and Simplify/Anti-Rot + Security/Performance when triggered) with live progress heartbeats and inactivity/max watchdogs **before** opening the Delivery Gate, then advises prompting via `ask` to confirm/skip developer self-testing (`selfTest: "passed" | "skipped"`). During pending Delivery Gate, repo `edit`/`write` stay locked while `bash` remains open.
-  - **Context budget and continuity**: Latches `FINALIZING_SLICE` / `WRAP_UP` at `55%` (with an independent hard cutoff at `75%` that atomically creates/marks `contextWrapUp` on `checkpoint`), preserves authority across same-process `/clear`, `/feat-flow-clear`, `compact`, and clean local sessions (`cleanRelease: true`), re-mints durable `pendingGate` tokens across restarts, and injects a **Recovery Brief** via `before_agent_start`. In Orca Chat, `/feat-flow-clear` resets model context in place and resumes automatically; native `/clear` still requires sending **continue**.
-  - **Delivery Gate (Gate 2) & post-delivery freedom**: `/feat-flow-finish` syncs the
-    configured base, checks review and architecture evidence, pushes the feature
-    branch, and opens or updates its PR. GitHub-only runs need no Linear backwrite.
-    Enabled Linear integrations maintain their configured state/comments;
-    bug-controller routing metadata follows its separate policy. Missing optional
-    backwrites remain visible for retry rather than being reported as completed.
+  - **Align (non-gate)**: Read-only exploration (`scout` allowed in both flat and batch `tasks[]` forms) + `ask` rounds + `knowledge` diff proposals for `GLOSSARY.md` / ADRs, paired with `codebase-design` & `simplify` guidance (reuse existing repo utilities and apply the deletion test before locking new abstractions). Small-tier fixes may submit `plan` (or `boundaries` + `plan`) concisely in one call (default boundaries synthesized when omitted, skipping cold-read); Medium/Large converge 5 boundaries then submit inline `plan` + `signals` + `alignmentDoc` (no temp JSON files needed).
+  - **Plan Gate (Gate 1)**: Host builds offline `tech-design.html` (showing this run's exact tier `small|medium|large`, scrollable Workflow Map SVG displaying ONLY steps active for this requirement — universal Security & Compliance, conditional Performance audit, and conditional Architecture Maintenance check when repo/directory candidate docs exist — plus Placement SVG, review badges with trigger reasons, change surface, and decision ledger) and **auto-opens it in the browser once generated** in interactive sessions. Approval enforces deterministic host integrity checks (packet, sealed read-model, prototype certificates, Linear binding) and preflights cross-family reviewer isolation (verified again at delivery); background JSON cold-read runs on Medium/Large plans as a persisted, non-blocking advisory check.
+  - **Implement `k/N`, Host Containment, & Deferred Deviations**: Serial TDD slices with `realpath` worktree containment covering `write`, `edit` (`@@:open` scripts), `ast_edit`, and `lsp` `rename`/`rename_file` (`lsp` `code_actions` with `apply: true` fails closed while bound); read-only subagents (`scout`, `adversarial-review-*`, `reviewer`, `security-reviewer`, `vision-describer`) and `local://<name>.md` remain available. Non-readonly `mcp__*` tools and `bash` `mcp__*` / namespaced `mcp-<server>` calls require one-shot interactive confirmation during implementation and the delivery gate; remote git/gh mutations remain workflow-guarded (`GIT_EDITOR=true git rebase --continue`, `async`/`notify` background `bash` jobs, and `name`/`ready` supervised services like `pnpm dev` are allowed). Normal mid-implementation boundary/plan adjustments record silently into `state.deviations` without interrupting the developer (only newly introduced irreversible risk surfaces trigger immediate confirmation, excluding `non-goals`).
+  - **Pre-Delivery Two-Layer Quality Chain**: After each slice goes green and across the full `git diff` before `readyForDelivery`, AI runs a `simplify` pass (Reuse, Quality/Deletion Test, Efficiency). `readyForDelivery` then runs **Layer 1** deterministic secret/sink scanning before spawning any LLM, followed by **Layer 2** parallel cross-family audits (re-verifying cross-family isolation): **Independent CR** (receiving the canonical alignment doc pointer, all standards docs, and cross-checking all recorded/unreported deviations), **Security & Compliance** (+ **Performance** whenever declared OR diff-derived `hot-path`/`memory-sensitive`), and **Test Sufficiency** (cross-checking host-observed check receipts) with live heartbeats **before** opening the Delivery Gate, then prompts to confirm/skip developer self-testing (`selfTest: "passed" | "skipped"`). During pending Delivery Gate, repo `edit`/`write` stay locked while `bash` remains open.
+  - **Context budget and continuity**: Latches `FINALIZING_SLICE` / `WRAP_UP` at `55%` (with an independent hard cutoff at `75%` that atomically creates/marks `contextWrapUp` on `checkpoint`), preserves authority across same-process `/clear`, `/feat-flow-clear`, `compact`, and clean local sessions (`cleanRelease: true`), re-mints durable `pendingGate` tokens across restarts, and injects a progressive **Recovery Brief** (L1 brief + on-demand L2 canonical reads) via `before_agent_start`. In Orca Chat, `/feat-flow-clear` resets model context in place and resumes automatically, with bounded automatic dispatch during implementation (`MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS`); native `/clear` still requires sending **continue**.
+  - **Delivery Gate (Gate 2) & post-delivery freedom**: Before PR creation, `/feat-flow-finish` presents any recorded or CR-surfaced deviations for per-item accept/rework confirmation, syncs the configured base, checks review and architecture evidence, pushes the feature branch, and opens or updates its PR. GitHub-only runs need no Linear backwrite. Enabled Linear integrations maintain their configured state/comments; bug-controller routing metadata follows its separate policy. Missing optional backwrites remain visible for retry rather than being reported as completed.
 
 ## Development
 

@@ -1475,11 +1475,13 @@ export function createFlow(host: NativeHost): FlowController {
 				// Irreversible surfaces named anywhere in the staged amendment (changed answers, scope, plan, alignmentDoc, summary) count even when signals omit or under-report them.
 				const doneSliceIds = new Set((snapView.plan?.slices ?? []).filter(s => s.status === "done").map(s => s.id));
 				const amendedText = [
-					...[...boundaryChangedCats].map(category => {
-						const previous = boundaryPrevAnswers.get(category);
-						const next = intent.decided.find(d => d.category === category)?.answer ?? "";
-						return previous && next.startsWith(previous) ? next.slice(previous.length) : next;
-					}),
+					...[...boundaryChangedCats]
+						.filter(category => category !== "non-goals")
+						.map(category => {
+							const previous = boundaryPrevAnswers.get(category);
+							const next = intent.decided.find(d => d.category === category)?.answer ?? "";
+							return previous && next.startsWith(previous) ? next.slice(previous.length) : next;
+						}),
 					...(intent.scope && intent.scope !== boundaryPrevScope ? [intent.scope] : []),
 					...(intent.summary ? [intent.summary] : []),
 					...(intent.proposalContent ? [intent.proposalContent] : []),
@@ -1496,7 +1498,6 @@ export function createFlow(host: NativeHost): FlowController {
 							intent.alignmentDoc.tldr,
 							intent.alignmentDoc.problem,
 							...intent.alignmentDoc.goals,
-							...intent.alignmentDoc.nonGoals,
 							intent.alignmentDoc.placement.summary,
 							...(intent.alignmentDoc.placement.upstreamDownstream ?? []),
 							...(intent.alignmentDoc.placement.constraints ?? []),

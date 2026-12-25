@@ -78,8 +78,8 @@
       "upstream": "bundled/input-maturity",
       "files": {
         "SKILL.md": {
-          "bytes": 7032,
-          "sha256": "e080a0bf5d82caf3833c6561ffd6ca1ca6608b7f825abf6ec4dba114b28d0a18"
+          "bytes": 7357,
+          "sha256": "bcaf249bb6604f70cd097bb70124510d59165ca5ba8720897b13d65548f8f046"
         }
       }
     },
@@ -103,11 +103,11 @@
     },
     "research": {
       "role": "conditional",
-      "upstream": "skills/engineering/research",
+      "upstream": "bundled/research",
       "files": {
         "SKILL.md": {
-          "bytes": 19552,
-          "sha256": "87d988639cf26b8971b69702cc0353cce4a781ca316914cce11cb1e29fe01e28"
+          "bytes": 19847,
+          "sha256": "19d21fb15c8b7f57f935bdadfe76f98b8ef07d0aebcb3b870029fa2634f24284"
         }
       }
     },
@@ -133,11 +133,11 @@
     },
     "tdd": {
       "role": "core",
-      "upstream": "skills/engineering/tdd",
+      "upstream": "bundled/tdd",
       "files": {
         "SKILL.md": {
-          "bytes": 3629,
-          "sha256": "5505d25bbaa8fc14a79e4d20163936958992a2995b7f1dd1d6197edc9ed722e0"
+          "bytes": 4009,
+          "sha256": "b69c3de106bb92461b788edc2cf161c68150072caf60485d5ec6144ac9ce954c"
         },
         "mocking.md": {
           "bytes": 1481,

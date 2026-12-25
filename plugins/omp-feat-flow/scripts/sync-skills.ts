@@ -9,10 +9,10 @@ const MANIFEST_PATH = join(ROOT, "resources", "skills-manifest.json");
 
 const SKILL_CATALOG: Record<string, { role: "core" | "conditional"; upstream: string }> = {
 	grilling: { role: "core", upstream: "skills/productivity/grilling" },
-	tdd: { role: "core", upstream: "skills/engineering/tdd" },
+	tdd: { role: "core", upstream: "bundled/tdd" },
 	"code-review": { role: "core", upstream: "skills/engineering/code-review" },
 	"domain-modeling": { role: "core", upstream: "skills/engineering/domain-modeling" },
-	research: { role: "conditional", upstream: "skills/engineering/research" },
+	research: { role: "conditional", upstream: "bundled/research" },
 	prototype: { role: "conditional", upstream: "skills/engineering/prototype" },
 	"codebase-design": { role: "conditional", upstream: "skills/engineering/codebase-design" },
 	"diagnosing-bugs": { role: "conditional", upstream: "skills/engineering/diagnosing-bugs" },

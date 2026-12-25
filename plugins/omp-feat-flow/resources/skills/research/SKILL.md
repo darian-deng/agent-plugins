@@ -22,7 +22,7 @@ Phase 2: Cross-Validation via Consensus Matrix
     ↓
 Phase 3: Socratic Examination (Oracle agent)
     ↓
-Phase 4: Report Generation → Write .md file
+Phase 4: Report Generation → Write `local://` .md file
 ```
 
 | Rule | Value |
@@ -30,7 +30,7 @@ Phase 4: Report Generation → Write .md file
 | Research agents | 5-8 per topic, ALL `run_in_background=true` |
 | Validation | Consensus matrix: CONSENSUS / DISPUTED / UNVERIFIED |
 | Socratic depth | 5 question categories, applied to ALL key findings |
-| Output | `deepresearch-{topic-slug}-{YYYY-MM-DD}.md` in current working directory |
+| Output | `local://deepresearch-{topic-slug}-{YYYY-MM-DD}.md` (scratch doc; works inside read-only alignment containment without touching repo files) |
 | Report language | Match the user's language (detect from their input) |
 | Code editing | **NONE** — this is a read-only research skill |
 
@@ -99,7 +99,7 @@ Type: [Technical / Business / Scientific / Social / Mixed]
 Scope: [constraints]
 Angles: [list of 5-8 angles with assigned agent strategy]
 Agent allocation: [which agent type per angle]
-Expected output: deepresearch-{slug}-{date}.md
+Expected output: local://deepresearch-{slug}-{date}.md
 ```
 
 ---
@@ -388,16 +388,16 @@ Detect the user's language from their original input:
 
 ### Step 4.2: Generate Report
 
-Use the `Write` tool to create the markdown file.
+Use the `write` tool to create the markdown file in the `local://` scratch-doc namespace (repository writes are locked during `omp-feat-flow` alignment; `local://<name>.md` stays within alignment containment without hitting repo write locks).
 
 **File naming convention:**
 ```
-deepresearch-{topic-slug}-{YYYY-MM-DD}.md
+local://deepresearch-{topic-slug}-{YYYY-MM-DD}.md
 ```
 
 Where `{topic-slug}` is a URL-safe, lowercase, hyphen-separated version of the topic (max 50 chars).
 
-**Example:** `deepresearch-rust-vs-go-performance-2026-04-15.md`
+**Example:** `local://deepresearch-rust-vs-go-performance-2026-04-15.md`
 
 ### Step 4.3: Report Template
 

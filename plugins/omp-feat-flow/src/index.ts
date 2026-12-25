@@ -13,13 +13,14 @@ import {
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { projectConfigSchemaV2, readUserConfigSafe, type RoleEffort, type UserConfigV1 } from "./config";
 import { assertPreparationAllowed, ProjectPreparationRequired, savePreparedProject } from "./preparation";
+import { isMcpBashToolCall } from "./admission";
 import { createFlow, effectOf, FeatFlowRecoveryError, flowCommandDescription, READ_ONLY_SUBAGENTS, recoveryReceipt, type FlowController, type ModelStatus, type RecoveryWakeKind } from "./flow";
 import { grillFromPrd, mergeBoundaryDecisions, type BoundaryDecision } from "./grilling";
 import { countProvidedIntents, isAllowedIntentCombination } from "./intents";
 import type { ImplementationPlan } from "./plan";
 import { alignmentDocumentSchema, deriveRequirementProfile, PRODUCT_DESIGN_EVIDENCE_BASES, PRODUCT_DESIGN_ROUTES, type RiskFlag } from "./profile";
 import { prototypeActionSchema } from "./prototype";
-import type { FlowRequestIntent, GateKind } from "./run";
+import type { FlowRequestIntent, GateKind, RunView } from "./run";
 import {
 	buildAutoClearToken,
 	dispatchOrcaAutoClear,
@@ -896,31 +897,40 @@ export default function featFlow(pi: ExtensionAPI): void {
 			ctrl.noteWriteToolStart(event.toolCallId, event.toolName, input, admission);
 			return;
 		}
+		const isDirectMcp = event.toolName.startsWith("mcp__");
+		const isMcpBash = !isDirectMcp && isMcpBashToolCall(event.toolName, input);
+		const isConfirmableMcpView = (view: RunView | null): boolean => {
+			if (!view || view.readiness !== "ready") return false;
+			if (isDirectMcp) return true;
+			// MCP-via-bash one-shot confirmation is permitted only during implementation or delivery gate, never in alignment or non-delivery gates.
+			return (view.phase === "implementation" && !view.pendingGate) || view.pendingGate?.kind === "delivery";
+		};
 		if (
 			agentKindOf(ctx) === "main"
-			&& event.toolName.startsWith("mcp__")
+			&& (isDirectMcp || isMcpBash)
 			&& admission.reason === "workflow-guard"
 			&& ctx.hasUI
 			&& typeof ctx.ui?.confirm === "function"
 		) {
-			if (activeMcpConfirmToken !== null) {
-				if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
-				pi.logger.info(`denied ${event.toolName} (write): mcp-confirmation-pending`);
-				return {
-					block: true,
-					reason: `feat-flow denied this write: mcp-confirmation-pending (another non-readonly MCP confirmation is already open; invoke non-readonly MCP tools sequentially)`,
-				};
-			}
 			const preSnap = controller().context();
-			if (preSnap.isOwner && preSnap.view && preSnap.view.readiness === "ready") {
+			if (preSnap.isOwner && isConfirmableMcpView(preSnap.view)) {
+				if (activeMcpConfirmToken !== null) {
+					if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
+					pi.logger.info(`denied ${event.toolName} (write): mcp-confirmation-pending`);
+					return {
+						block: true,
+						reason: `feat-flow denied this write: mcp-confirmation-pending (another non-readonly MCP confirmation is already open; invoke non-readonly MCP tools sequentially)`,
+					};
+				}
 				const confirmEpoch = mcpConfirmEpoch;
 				const confirmToken = ++mcpConfirmSeq;
 				activeMcpConfirmToken = confirmToken;
 				try {
-					const gateTag = preSnap.view.pendingGate ? ` · 待批门禁：${preSnap.view.pendingGate.kind}` : "";
+					const preView = preSnap.view!;
+					const gateTag = preView.pendingGate ? ` · 待批门禁：${preView.pendingGate.kind}` : "";
 					const confirmBody = [
-						`工具：${event.toolName}`,
-						`需求：${preSnap.view.runId}（阶段：${preSnap.view.phase}${gateTag}）`,
+						`工具：${isMcpBash ? "bash (MCP)" : event.toolName}`,
+						`需求：${preView.runId}（阶段：${preView.phase}${gateTag}）`,
 						`参数摘要：${summarizeMcpInputForConfirm(input)}`,
 						"仅放行这一次调用；不会修改全局白名单或持久权限。",
 					].join("\n");
@@ -966,15 +976,16 @@ export default function featFlow(pi: ExtensionAPI): void {
 						controller().noteWriteToolStart(event.toolCallId, event.toolName, input, recheck);
 						return;
 					}
-					if (recheck.reason === "workflow-guard" && postSnap.isOwner && postSnap.view && postSnap.view.readiness === "ready") {
+					if (recheck.reason === "workflow-guard" && postSnap.isOwner && isConfirmableMcpView(postSnap.view)) {
+						const postView = postSnap.view!;
 						const confirmedAdmission = {
 							allow: true,
 							reason: "allowed-user-confirmed-mcp",
-							runId: postSnap.view.runId,
-							revision: postSnap.view.revision,
-							ownerEpoch: postSnap.view.ownerEpoch,
+							runId: postView.runId,
+							revision: postView.revision,
+							ownerEpoch: postView.ownerEpoch,
 						};
-						pi.logger.info(`confirmed one-shot non-readonly MCP ${event.toolName} (run=${postSnap.view.runId}, rev=${postSnap.view.revision})`);
+						pi.logger.info(`confirmed one-shot non-readonly MCP ${event.toolName} (run=${postView.runId}, rev=${postView.revision})`);
 						controller().noteWriteToolStart(event.toolCallId, event.toolName, input, confirmedAdmission);
 						return;
 					}
@@ -988,19 +999,31 @@ export default function featFlow(pi: ExtensionAPI): void {
 		}
 		if (event.toolCallId) deniedToolCallIds.add(event.toolCallId);
 		pi.logger.info(`denied ${event.toolName} (${effectOf(event.toolName, input)}): ${admission.reason}`);
+		const currentMcpSnap = (isDirectMcp || isMcpBash) && admission.reason === "workflow-guard"
+			? controller().context()
+			: null;
+		const mcpDeniedOutsideConfirmWindow = Boolean(
+			currentMcpSnap && (!currentMcpSnap.isOwner || !isConfirmableMcpView(currentMcpSnap.view)),
+		);
 		const hintSuffix = admission.reason === "delivered-remote-mutation-blocked"
 			? " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)"
 			: admission.reason === "workflow-guard"
-				? (event.toolName.startsWith("mcp__")
-					? " (non-readonly MCP tools require interactive one-shot confirmation while bound, and no interactive UI is available; only MCP tools declaring mcpReadOnlyHint: true are auto-permitted, plus Linear issue comments during implementation)"
+				? ((isDirectMcp || isMcpBash)
+					? (mcpDeniedOutsideConfirmWindow
+						? " (non-readonly MCP-via-bash tools are closed in this phase/gate; only read-only mcp__* tools declaring mcpReadOnlyHint: true are auto-permitted here)"
+						: " (non-readonly MCP tools require interactive one-shot confirmation while bound, and no interactive UI is available; only MCP tools declaring mcpReadOnlyHint: true are auto-permitted, plus Linear issue comments during implementation)")
 					: " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)")
-				: admission.reason === "subagent-not-readonly"
-					? " (feat-flow permits only read-only/review subagents: scout, adversarial-review-*, reviewer, security-reviewer, vision-describer; specify `agent` explicitly)"
-					: admission.reason === "subagent-read-only"
-						? " (all bash, write, edit, and feat_flow_request calls are disabled in feat-flow read-only subagents; use read, grep, glob, lsp, web_search, or git:// URIs instead)"
-						: admission.reason === "invalid-local-doc-path"
-							? " (direct write/edit under local:// only permits markdown scratch docs matching local://<name>.md)"
-							: "";
+				: admission.reason === "invalid-edit-header"
+					? " (edit @@:open header has a malformed or empty path; provide a valid relative path inside the bound worktree)"
+					: admission.reason === "lsp-apply-uncontained"
+						? " (lsp code_actions with apply: true can edit arbitrary workspace URIs outside the bound worktree; preview with apply: false and apply edits via edit/write instead)"
+					: admission.reason === "subagent-not-readonly"
+						? " (feat-flow permits only read-only/review subagents: scout, adversarial-review-*, reviewer, security-reviewer, vision-describer; specify `agent` explicitly)"
+						: admission.reason === "subagent-read-only"
+							? " (all bash, write, edit, and feat_flow_request calls are disabled in feat-flow read-only subagents; use read, grep, glob, lsp, web_search, or git:// URIs instead)"
+							: admission.reason === "invalid-local-doc-path"
+								? " (direct write/edit under local:// only permits markdown scratch docs matching local://<name>.md)"
+								: "";
 		return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}${hintSuffix}` };
 	});
 

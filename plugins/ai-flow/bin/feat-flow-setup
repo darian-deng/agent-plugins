@@ -1,6 +1,0 @@
-#!/usr/bin/env bash
-# feat-flow-setup is deprecated.
-# Project initialisation is now handled automatically by `feat-flow init`
-# (triggered on first use of any feat-flow command).
-echo "feat-flow-setup is deprecated. Use: feat-flow init"
-exit 0

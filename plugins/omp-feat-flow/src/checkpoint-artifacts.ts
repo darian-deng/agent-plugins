@@ -19,30 +19,75 @@ export const CHECKPOINT_ARTIFACT_LIMITS = {
 // reference because ownedPath permits only ASCII [A-Za-z0-9_.-]+ segments; trailing ASCII . , ; : ! ? may
 // belong to a file name, so they are trimmed instead.
 const references = /\b(local|agent):\/\/(?:(?![,;](?:local|agent):\/\/)[^\s<>"'`\[\](){}\u0080-\uffff])+/g;
-const localNumericSelector = /^(local:\/\/([A-Za-z0-9_.-]+))(:([1-9]\d*)(?:-([1-9]\d*))?)$/;
 const referenceBudgetWarning = "UNSAVED: reference budget exceeded; additional references were not preserved";
 const referenceBudgetMarker = "[UNSAVED: reference budget exceeded]";
-interface Reference { uri: string; kind: "local" | "agent"; name: string; dynamic: boolean }
-interface ParsedReferenceToken { baseUri: string; selector: string; trailing: string }
+interface Reference { uri: string; kind: "local" | "agent"; name: string; dynamic: boolean; unsupportedSelector?: string }
+interface ParsedReferenceToken { baseUri: string; queueKey: string; selector: string; trailing: string; unsupportedSelector: boolean }
+
+function isSafePositiveInt(raw: string): boolean {
+	return /^[1-9]\d*$/.test(raw) && Number.isSafeInteger(Number(raw));
+}
+
+function isKnownLocalRangeList(raw: string): boolean {
+	if (!raw) return false;
+	for (const part of raw.split(",")) {
+		if (!part) return false;
+		if (part.startsWith("-")) {
+			if (!isSafePositiveInt(part.slice(1))) return false;
+			continue;
+		}
+		const plusIdx = part.indexOf("+");
+		if (plusIdx > 0) {
+			if (!isSafePositiveInt(part.slice(0, plusIdx)) || !isSafePositiveInt(part.slice(plusIdx + 1))) return false;
+			continue;
+		}
+		const dashIdx = part.indexOf("-");
+		if (dashIdx > 0) {
+			const startStr = part.slice(0, dashIdx);
+			const endStr = part.slice(dashIdx + 1);
+			if (!isSafePositiveInt(startStr)) return false;
+			if (endStr === "") continue;
+			if (!isSafePositiveInt(endStr) || Number(endStr) < Number(startStr)) return false;
+			continue;
+		}
+		if (!isSafePositiveInt(part)) return false;
+	}
+	return true;
+}
+
+function isKnownLocalReadSelector(selector: string): boolean {
+	if (!selector.startsWith(":")) return false;
+	const parts = selector.slice(1).split(":");
+	if (parts.length === 1) return parts[0] === "raw" || isKnownLocalRangeList(parts[0]!);
+	if (parts.length === 2) {
+		if (parts[0] === "raw") return isKnownLocalRangeList(parts[1]!);
+		if (parts[1] === "raw") return isKnownLocalRangeList(parts[0]!);
+	}
+	return false;
+}
 
 function parseReferenceToken(raw: string): ParsedReferenceToken {
 	const trimmed = raw.replace(/[.,;:!?]+$/, "");
 	const trailing = raw.slice(trimmed.length);
-	const m = localNumericSelector.exec(trimmed);
-	if (m) {
-		const [, baseUri, name, selector, startStr, endStr] = m;
-		const start = Number(startStr);
-		const end = endStr === undefined ? undefined : Number(endStr);
-		if (
-			name !== "."
-			&& name !== ".."
-			&& Number.isSafeInteger(start)
-			&& (end === undefined || (Number.isSafeInteger(end) && end >= start))
-		) {
-			return { baseUri: baseUri!, selector: selector!, trailing };
+	const schemeEnd = trimmed.indexOf("://");
+	if (schemeEnd > 0) {
+		const kind = trimmed.slice(0, schemeEnd);
+		const rest = trimmed.slice(schemeEnd + 3);
+		const sepIdx = rest.search(/[:?]/);
+		if (sepIdx > 0) {
+			const basePart = rest.slice(0, sepIdx);
+			const selectorPart = rest.slice(sepIdx);
+			// Never strip selectors containing path separators, null bytes, or traversal — let base validation throw.
+			if (!selectorPart.includes("/") && !selectorPart.includes("\\") && !selectorPart.includes("\0") && !selectorPart.includes("..")) {
+				const baseUri = `${kind}://${basePart}`;
+				if (kind === "local" && isKnownLocalReadSelector(selectorPart)) {
+					return { baseUri, queueKey: baseUri, selector: selectorPart, trailing, unsupportedSelector: false };
+				}
+				return { baseUri, queueKey: trimmed, selector: selectorPart, trailing, unsupportedSelector: true };
+			}
 		}
 	}
-	return { baseUri: trimmed, selector: "", trailing };
+	return { baseUri: trimmed, queueKey: trimmed, selector: "", trailing, unsupportedSelector: false };
 }
 interface Collected { reference: Reference; text: string }
 function missing(error: unknown): boolean { return (error as NodeJS.ErrnoException)?.code === "ENOENT"; }
@@ -143,15 +188,21 @@ export async function persistCheckpointReferences<T extends CheckpointText>({ ru
 		let occurrences = 0;
 		for (const match of text.matchAll(references)) {
 			if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText) { exceeded = true; break; }
-			const { baseUri } = parseReferenceToken(match[0]);
-			if (queued.has(baseUri)) continue;
+			const { baseUri, queueKey, selector, unsupportedSelector } = parseReferenceToken(match[0]);
+			if (queued.has(queueKey)) continue;
 			if (queued.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences) { exceeded = true; break; }
 			const kind = match[1] as Reference["kind"];
 			const name = baseUri.slice(kind.length + 3);
 			const segments = name.split("/");
 			if (segments.some(s => !s || s === "." || s === ".." || !/^[A-Za-z0-9_.-]+$/.test(s))) throw new Error(`Unsafe checkpoint artifact reference: ${kind} ${name}`);
 			if (kind === "local" && segments.length !== 1) throw new Error(`Unsafe checkpoint local artifact path: ${name}`);
-			queued.set(baseUri, { uri: baseUri, kind, name, dynamic: kind === "agent" && segments.length !== 1 });
+			queued.set(queueKey, {
+				uri: queueKey,
+				kind,
+				name,
+				dynamic: kind === "agent" && segments.length !== 1,
+				...(unsupportedSelector ? { unsupportedSelector: selector } : {}),
+			});
 		}
 		return text;
 	};
@@ -170,7 +221,8 @@ export async function persistCheckpointReferences<T extends CheckpointText>({ ru
 	for (const ref of queued.values()) {
 		let reason: string | null = null;
 		let text: string | null = null;
-		if (ref.name.toLowerCase().endsWith(".jsonl")) reason = "session transcripts are not checkpoint report text";
+		if (ref.unsupportedSelector) reason = "unsupported selector or query";
+		else if (ref.name.toLowerCase().endsWith(".jsonl")) reason = "session transcripts are not checkpoint report text";
 		else if (ref.dynamic) reason = "dynamic agent path is not a completed report";
 		else if (sourceMissing) reason = "source file missing";
 		else if (!sourceRoot) reason = "source artifact capability unavailable";
@@ -182,7 +234,11 @@ export async function persistCheckpointReferences<T extends CheckpointText>({ ru
 			if (!reason && text === null) reason = "per-file size budget exceeded";
 			if (text !== null && totalBytes + Buffer.byteLength(text) > CHECKPOINT_ARTIFACT_LIMITS.totalBytes) reason = "total size budget exceeded";
 		}
-		if (reason) { unsaved.set(ref.uri, `UNSAVED ${ref.kind} artifact ${ref.name}: ${reason}`); continue; }
+		if (reason) {
+			const label = ref.unsupportedSelector ? `${ref.name}${ref.unsupportedSelector}` : ref.name;
+			unsaved.set(ref.uri, `UNSAVED ${ref.kind} artifact ${label}: ${reason}`);
+			continue;
+		}
 		totalBytes += Buffer.byteLength(text!);
 		collected.set(ref.uri, { reference: ref, text: text! });
 		collectReferences(text!);
@@ -196,11 +252,11 @@ export async function persistCheckpointReferences<T extends CheckpointText>({ ru
 	const rewrite = (text: string) => {
 		let occurrences = 0;
 		return text.replace(references, raw => {
-			const { baseUri, selector, trailing } = parseReferenceToken(raw);
-			const suffix = selector + trailing;
-			if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !queued.has(baseUri)) { exceeded = true; return referenceBudgetMarker + suffix; }
-			const file = collected.get(baseUri);
-			return (file ? ownedPath(snapshotDir, file.reference) : `[${unsaved.get(baseUri)!}]`) + suffix;
+			const { queueKey, selector, trailing, unsupportedSelector } = parseReferenceToken(raw);
+			const suffix = unsupportedSelector ? trailing : selector + trailing;
+			if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !queued.has(queueKey)) { exceeded = true; return referenceBudgetMarker + selector + trailing; }
+			const file = collected.get(queueKey);
+			return (file ? ownedPath(snapshotDir, file.reference) : `[${unsaved.get(queueKey)!}]`) + suffix;
 		});
 	};
 	// Validate the complete graph and every existing destination before any writes.

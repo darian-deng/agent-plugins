@@ -1,9 +1,8 @@
 #!/bin/sh
-# Pre-push: full test suite for ai-flow (catches regressions before push)
+# Pre-push: typecheck and test suite for omp-feat-flow (catches regressions before push)
 # git pre-push receives $1=remote-name $2=remote-url; SHA pairs come on stdin.
 set -e
 
-AIFLOW_DIR="plugins/ai-flow"
 REPO_ROOT=$(git rev-parse --show-toplevel)
 
 CHANGED=""
@@ -18,13 +17,6 @@ while read local_ref local_sha remote_ref remote_sha; do
     CHANGED="$CHANGED$(git diff --name-only "$remote_sha".."$local_sha" 2>/dev/null || true)"
   fi
 done
-
-if echo "$CHANGED" | grep -q "^$AIFLOW_DIR/"; then
-  echo "[pre-push] ai-flow changes detected — running tests..."
-  cd "$REPO_ROOT/$AIFLOW_DIR"
-  npm test
-  echo "[pre-push] all tests passed ✓"
-fi
 
 FEATFLOW_DIR="plugins/omp-feat-flow"
 

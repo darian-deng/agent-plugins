@@ -267,24 +267,65 @@ test("accepts narrow local:// :N and :N-M line selectors transitively, deduplica
  expect(recovery.checkpoint.currentState).toContain("]:20-30.");
 });
 
-test("rejects malformed/unsupported local selectors, reversed ranges, agent selectors, and traversal before writing any snapshot", async () => {
- const invalidUris = [
-  "local://s11-design.md:0",
-  "local://s11-design.md:0-5",
-  "local://s11-design.md:119-115",
+test("snapshots legal OMP local read selectors and degrades unsupported safe-base selectors/queries to UNSAVED warnings", async () => {
+ const f = await fixture();
+ await writeFile(join(f.artifactsDir, "good.md"), "safe");
+ await writeFile(join(f.artifactsDir, "local", "s11-design.md"), "line1\nline2\nline3\n");
+
+ const legalSelectors = [
+  "local://s11-design.md:raw",
   "local://s11-design.md:raw:1-5",
+  "local://s11-design.md:1-5:raw",
   "local://s11-design.md:1-5,10-12",
   "local://s11-design.md:-5",
   "local://s11-design.md:5-",
   "local://s11-design.md:5+10",
+ ];
+ const legalRes = await persistCheckpointReferences({
+  ...f,
+  checkpoint: { currentState: legalSelectors.join(" ") },
+ });
+ expect(legalRes.warnings).toEqual([]);
+ expect(legalRes.checkpoint.currentState).not.toContain("local://");
+ for (const suffix of [":raw", ":raw:1-5", ":1-5:raw", ":1-5,10-12", ":-5", ":5-", ":5+10"]) {
+  expect(legalRes.checkpoint.currentState).toContain(`/local/s11-design.md${suffix}`);
+ }
+ const snap = paths(legalRes.checkpoint.currentState)[0]!;
+ expect(await readdir(dirname(snap))).toEqual(["s11-design.md"]);
+
+ // Unsupported selectors or query strings on safe bases degrade to UNSAVED warnings without deadlocking checkpoint.
+ const unsupportedUris = [
+  "local://s11-design.md:0",
+  "local://s11-design.md:0-5",
+  "local://s11-design.md:119-115",
   "local://s11-design.md:1:2",
   "local://s11-design.md:foo",
+  "local://s11-design.md:99999999999999999999",
+  "agent://ServiceControlDeltaKimi:1-5",
+  "agent://peers?all",
+ ];
+ for (const uri of unsupportedUris) {
+  const fx = await fixture();
+  await writeFile(join(fx.artifactsDir, "good.md"), "safe");
+  await writeFile(join(fx.artifactsDir, "local", "s11-design.md"), "safe");
+  const res = await persistCheckpointReferences({ ...fx, checkpoint: { currentState: `agent://good ${uri}` } });
+  expect(res.warnings).toHaveLength(1);
+  expect(res.warnings[0]).toContain("UNSAVED");
+  expect(res.warnings[0]).toContain("unsupported selector or query");
+  expect(res.checkpoint.currentState).not.toContain("local://");
+  expect(res.checkpoint.currentState).not.toContain("agent://");
+ }
+});
+
+test("rejects traversal, subpaths, and nested schemes even with selectors before writing any snapshot", async () => {
+ const invalidUris = [
   "local://..:1-5",
   "local://.:1",
   "local://../secret.md:1-5",
+  "local:///etc/passwd",
   "local://sub/file.md:1-5",
-  "local://s11-design.md:99999999999999999999",
-  "agent://ServiceControlDeltaKimi:1-5",
+  "agent://../x",
+  "agent://../x?all",
   "local://s11-design.md:local://good.md",
   "agent://good:agent://good",
   "local://local://good.md",
@@ -292,8 +333,6 @@ test("rejects malformed/unsupported local selectors, reversed ranges, agent sele
   "local://s11-design.md:5local://good.md",
   "local://s11-design.md,local://../secret.md",
   "local://s11-design.md;local://sub/file.md",
-  "local://s11-design.md,agent://good:3",
-  "local://s11-design.md;local://s11-design.md:1-5,10-12",
  ];
  for (const uri of invalidUris) {
   const f = await fixture();
@@ -314,9 +353,11 @@ test("deduplicates >uniqueReferences selector variants of one base URI and enfor
  const snap = paths(res.checkpoint.currentState)[0]!;
  expect(await readdir(dirname(snap))).toEqual(["shared.md"]);
 
- // MAX_SAFE_INTEGER (9007199254740991) accepted; MAX_SAFE_INTEGER + 1 (9007199254740992) rejected.
+ // MAX_SAFE_INTEGER (9007199254740991) snapshots cleanly; MAX_SAFE_INTEGER + 1 (9007199254740992) degrades to UNSAVED warning.
  const maxOk = await persistCheckpointReferences({ ...f, checkpoint: { currentState: "local://shared.md:9007199254740991" } });
  expect(maxOk.warnings).toEqual([]);
  expect(maxOk.checkpoint.currentState).toMatch(/\/local\/shared\.md:9007199254740991$/);
- await expect(persistCheckpointReferences({ ...f, checkpoint: { currentState: "local://shared.md:9007199254740992" } })).rejects.toThrow();
+ const maxOver = await persistCheckpointReferences({ ...f, checkpoint: { currentState: "local://shared.md:9007199254740992" } });
+ expect(maxOver.warnings).toHaveLength(1);
+ expect(maxOver.warnings[0]).toContain("UNSAVED local artifact shared.md:9007199254740992");
 });

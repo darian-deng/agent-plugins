@@ -479,24 +479,27 @@ test("v0.12.0: cross-family enforcement auto-switches when alternative exists an
 	const authorModel = { provider: "openai-codex", id: "gpt-6.1-sol" } as never;
 	const altModel = { provider: "llm-proxy-v2", id: "glm-5.4" } as never;
 
-	// Case 0: Missing cross-family resolver -> fails closed (never falls back to author model)!
-	const { wt: wtNoRes, flow: flowNoRes } = await setupApprovedSmallRun("gov-xfam-nores", {
+	// Case 0: Missing cross-family resolver -> fails closed immediately at Gate 1 preflight!
+	await expect(setupApprovedSmallRun("gov-xfam-nores", {
 		model: () => authorModel,
 		resolveRoleModel: undefined as never,
-	});
-	await writeFile(join(wtNoRes, "z.ts"), "export const z = 0;\n");
-	await git(wtNoRes, ["add", "z.ts"]);
-	await git(wtNoRes, ["commit", "-m", "feat: z"]);
-	await flowNoRes.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-xf0");
-	await expect(flowNoRes.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-xf0"))
-		.rejects.toThrow(/requires a cross-family model resolver/i);
+	})).rejects.toThrow(/requires a cross-family model resolver/i);
 
-	// Case A: Only author family available -> fails closed!
-	const { wt: wtFail, flow: flowFail } = await setupApprovedSmallRun("gov-xfam-fail", {
+	// Case A1: Only author family available -> fails closed immediately at Gate 1 preflight!
+	await expect(setupApprovedSmallRun("gov-xfam-fail-g1", {
 		model: () => authorModel,
 		resolveRoleModel: () => ({ model: authorModel, effort: "high" }),
 		availableRoleModels: () => [authorModel],
+	})).rejects.toThrow(/requires a cross-family model/i);
+
+	// Case A2: Cross-family candidate disappears mid-implementation -> ready_for_delivery still fails closed!
+	let crossFamilyAvailable = true;
+	const { wt: wtFail, flow: flowFail } = await setupApprovedSmallRun("gov-xfam-fail", {
+		model: () => authorModel,
+		resolveRoleModel: () => ({ model: authorModel, effort: "high" }),
+		availableRoleModels: () => (crossFamilyAvailable ? [authorModel, altModel] : [authorModel]),
 	});
+	crossFamilyAvailable = false;
 	await writeFile(join(wtFail, "a.ts"), "export const a = 1;\n");
 	await git(wtFail, ["add", "a.ts"]);
 	await git(wtFail, ["commit", "-m", "feat: a"]);
@@ -995,4 +998,91 @@ test("v0.14.0: per-item formDialog resolves accepted vs rework independently and
 	expect(flow.context().phase).toBe("delivered");
 	expect(prs).toHaveLength(1);
 	expect(flow.context().view?.deviations?.every(d => d.status === "accepted")).toBe(true);
+});
+
+test("diff-derived performance risk enables sec-perf performance axis, projectVocabulary loads all standards docs, and non-goals amendments avoid false-positive irreversible prompts", async () => {
+	const confirmDialogs: Array<{ title: string; message: string }> = [];
+	const reviewPrompts: string[] = [];
+	const secPerfPrompts: string[] = [];
+	const { wt, flow } = await setupApprovedSmallRun("gov-perf-std-nongoals", {
+		ui: {
+			hasUI: true,
+			notify: () => {},
+			confirm: async (title, message) => {
+				confirmDialogs.push({ title, message });
+				return true;
+			},
+			select: async () => undefined,
+			input: async () => undefined,
+		},
+		helperSdk: () => ({
+			SessionManager: { inMemory: () => ({}) as never },
+			createAgentSession: async () => {
+				return {
+					session: {
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" } as never,
+						prompt: async (text: string) => {
+							if (text.includes("Security and Compliance")) secPerfPrompts.push(text);
+							else if (text.includes("Review this change against the approved scope")) reviewPrompts.push(text);
+							return true;
+						},
+						waitForIdle: async () => {},
+						getLastAssistantText: () => JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "ok" }),
+						dispose: () => {},
+					},
+				};
+			},
+		}),
+	});
+
+	// 1. Updating non-goals & alignmentDoc.nonGoals with irreversible keywords must NOT trigger immediate confirmation.
+	await flow.request({
+		kind: "boundaries.amend",
+		decided: [
+			{ category: "goals", answer: "Deliver feature cleanly" },
+			{ category: "non-goals", answer: "No payment or db schema changes" },
+			{ category: "business-boundary", answer: "Standard local config" },
+			{ category: "error-path", answer: "Return structured errors" },
+			{ category: "acceptance", answer: "Unit tests pass" },
+		],
+		open: [],
+		summary: "Clarify non-goals explicitly",
+		alignmentDoc: {
+			tldr: "Small feature",
+			problem: "Need small feature",
+			goals: ["Deliver feature cleanly"],
+			nonGoals: ["No payment or db schema changes"],
+			placement: { summary: "src/feature.ts", upstreamDownstream: [], constraints: [], nodes: [], edges: [] },
+			mechanism: { overview: "Pure helper", contracts: [], failureModes: [], persistenceOrMigration: "No persistence or migration change." },
+			changeSurface: [{ path: "src/feature.ts", action: "add", summary: "Feature module" }],
+			decisions: [],
+			risksAndAssumptions: [],
+			verification: "bun test",
+		},
+		profile: deriveRequirementProfile({
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["src/feature.ts"],
+		}),
+	}, "ba-nongoals-safe");
+	expect(confirmDialogs).toHaveLength(0);
+
+	// 2. Add both CODING_STANDARDS.md and CONTRIBUTING.md plus a diff containing Buffer.allocUnsafe (author declared riskFlags: []).
+	await writeFile(join(wt, "CODING_STANDARDS.md"), "RULE_CS: prefer boring explicit code.\n");
+	await writeFile(join(wt, "CONTRIBUTING.md"), "RULE_CONTRIB: keep commits focused.\n");
+	await writeFile(join(wt, "feature.ts"), "export const rawBuf = () => Buffer.allocUnsafe(1024);\nexport const tick = () => requestAnimationFrame(() => {});\n");
+	await git(wt, ["add", "CODING_STANDARDS.md", "CONTRIBUTING.md", "feature.ts"]);
+	await git(wt, ["commit", "-m", "feat: add buffer and frame helper"]);
+	await flow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-perf1");
+	await flow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-perf1");
+
+	// Independent CR receives BOTH standards files and canonical alignment doc pointer.
+	expect(reviewPrompts).toHaveLength(1);
+	expect(reviewPrompts[0]).toContain("RULE_CS: prefer boring explicit code.");
+	expect(reviewPrompts[0]).toContain("RULE_CONTRIB: keep commits focused.");
+	expect(reviewPrompts[0]).toContain("Canonical Alignment Doc JSON:");
+
+	// Sec-perf review flips includePerformance=true from diff-derived memory-sensitive/hot-path flags even with riskFlags: [].
+	expect(secPerfPrompts).toHaveLength(1);
+	expect(secPerfPrompts[0]).toContain("Security and Compliance and Performance review (deep)");
+	expect(secPerfPrompts[0]).toContain("7. Performance:");
 });

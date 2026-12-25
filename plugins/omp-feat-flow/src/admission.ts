@@ -39,6 +39,9 @@ const JQ_SAFE_LONG_FLAGS: Record<string, true> = {
 };
 const JQ_SAFE_SHORT_RE = /^-[crRsSenjaM]+$/;
 const STRICT_MCP_TOOL_HEAD_RE = /^mcp__[A-Za-z0-9_]+$/;
+const MCP_BASH_COMMAND_HEAD_RE = /^(?:mcp__[A-Za-z0-9_.-]+|mcp-[A-Za-z0-9][A-Za-z0-9_.-]*)$/;
+const MCP_BASH_HINT_RE = /mcp(?:__|-)[A-Za-z0-9]/;
+const MCP_BASH_UNEXTRACTABLE_RE = /(?:^|[\s;|&`(])mcp(?:__[A-Za-z0-9_.-]+|-[A-Za-z0-9][A-Za-z0-9_.-]*)(?=$|[\s;|&`)'"])/;
 
 function isSafeMcpPipeFormatter(cmdName: string, args: string[]): boolean {
 	if (cmdName === "jq") {
@@ -298,11 +301,40 @@ function normalizeHashlineHeaderPath(raw: string): string | undefined {
 	return withoutTag.length > 0 ? withoutTag : undefined;
 }
 
-function extractEditPatchPaths(patchText: string): string[] {
+type EditOpenPathResult = { ok: true; path: string } | { ok: false };
+
+// Mirrors OMP's decodePath for @@:open headers: double-quoted values are JSON-decoded (preserving spaces);
+// malformed/empty quoted headers fail closed instead of being silently skipped.
+function decodeEditOpenPath(raw: string): EditOpenPathResult {
+	const trimmed = raw.trim();
+	if (trimmed.length === 0) return { ok: false };
+	if (trimmed.startsWith('"')) {
+		try {
+			const parsed: unknown = JSON.parse(trimmed);
+			if (typeof parsed !== "string" || parsed.length === 0 || /[\x00-\x1f]/.test(parsed)) return { ok: false };
+			return { ok: true, path: parsed };
+		} catch {
+			return { ok: false };
+		}
+	}
+	return { ok: true, path: trimmed };
+}
+
+const EDIT_OPEN_HEADER_RE = /^@@:open(?:[ \t]+(.*)|[ \t]*)$/;
+
+function extractEditPatchTargets(patchText: string): { paths: string[]; invalidEditHeader: boolean } {
 	const out: string[] = [];
+	let invalidEditHeader = false;
 	const content = patchText.startsWith("\uFEFF") ? patchText.slice(1) : patchText;
 	for (const rawLine of content.split("\n")) {
 		const line = rawLine.replace(/\r$/, "");
+		const openMatch = EDIT_OPEN_HEADER_RE.exec(line);
+		if (openMatch) {
+			const decoded = decodeEditOpenPath(openMatch[1] ?? "");
+			if (decoded.ok) out.push(decoded.path);
+			else invalidEditHeader = true;
+			continue;
+		}
 		let headerInner: string;
 		if (line.startsWith("[") && line.endsWith("]")) {
 			headerInner = line.slice(1, -1);
@@ -316,12 +348,13 @@ function extractEditPatchPaths(patchText: string): string[] {
 		const parsed = normalizeHashlineHeaderPath(headerInner);
 		if (parsed) out.push(parsed);
 	}
-	return out;
+	return { paths: out, invalidEditHeader };
 }
 
-function targetPathsOf(toolName: string, input?: Record<string, unknown>): string[] {
-	if (!input) return [];
+function targetPathsOf(toolName: string, input?: Record<string, unknown>): { paths: string[]; invalidEditHeader: boolean } {
+	if (!input) return { paths: [], invalidEditHeader: false };
 	const paths: string[] = [];
+	let invalidEditHeader = false;
 	const pushNonEmpty = (val: unknown) => {
 		if (typeof val === "string") {
 			const trimmed = val.trim();
@@ -334,10 +367,25 @@ function targetPathsOf(toolName: string, input?: Record<string, unknown>): strin
 		for (const item of input.paths) pushNonEmpty(item);
 	}
 	if (toolName === "edit") {
-		if (typeof input.input === "string") paths.push(...extractEditPatchPaths(input.input));
-		if (typeof input._input === "string") paths.push(...extractEditPatchPaths(input._input));
+		if (typeof input.input === "string") {
+			const extracted = extractEditPatchTargets(input.input);
+			paths.push(...extracted.paths);
+			invalidEditHeader = invalidEditHeader || extracted.invalidEditHeader;
+		}
+		if (typeof input._input === "string") {
+			const extracted = extractEditPatchTargets(input._input);
+			paths.push(...extracted.paths);
+			invalidEditHeader = invalidEditHeader || extracted.invalidEditHeader;
+		}
 	}
-	return [...new Set(paths)];
+	if (toolName === "lsp") {
+		const action = typeof input.action === "string" ? input.action : "";
+		if (action === "rename" || action === "rename_file") {
+			pushNonEmpty(input.file);
+			pushNonEmpty(input.new_name);
+		}
+	}
+	return { paths: [...new Set(paths)], invalidEditHeader };
 }
 
 function effectiveWriteBaseDir(rt: FlowRuntime, worktree: string, workSubdir?: string | null): string {
@@ -1132,6 +1180,108 @@ function isRemoteGitOrGhCommand(
 	return false;
 }
 
+function stripHeredocBodies(cmd: string): string {
+	const lines = cmd.split("\n");
+	const out: string[] = [];
+	const pendingDelims: Array<{ delim: string; stripTabs: boolean }> = [];
+	for (const line of lines) {
+		if (pendingDelims.length > 0) {
+			const active = pendingDelims[0]!;
+			const candidate = active.stripTabs ? line.replace(/^\t+/, "") : line;
+			if (candidate.replace(/\r$/, "") === active.delim) {
+				pendingDelims.shift();
+			}
+			continue;
+		}
+		out.push(line);
+		const re = /<<(-?)[ \t]*(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z0-9_.-]+))/g;
+		let match: RegExpExecArray | null;
+		while ((match = re.exec(line)) !== null) {
+			const delim = match[2] ?? match[3] ?? match[4];
+			if (delim) pendingDelims.push({ delim, stripTabs: match[1] === "-" });
+		}
+	}
+	return out.join("\n");
+}
+
+function segmentHasMcpCommand(tokens: string[], depth = 0): boolean {
+	if (depth >= 3 || tokens.length === 0) return false;
+	let i = 0;
+	while (i < tokens.length && (ENV_ASSIGN_RE.test(tokens[i]!) || SHELL_GROUPING_HEADS[tokens[i]!] === true)) {
+		i += 1;
+	}
+	if (i >= tokens.length) return false;
+	const rawHead = tokens[i]!;
+	// OMP never dispatches slash-qualified paths (e.g. ./scripts/mcp-sync.sh) as built-in MCP tool commands.
+	if (!rawHead.includes("/") && MCP_BASH_COMMAND_HEAD_RE.test(rawHead)) return true;
+	const head = commandBase(rawHead);
+	if (head === "eval") {
+		const rest = tokens.slice(i + 1).filter((tok, idx) => !(idx === 0 && tok === "--"));
+		return rest.length > 0 && hasMcpBashInvocation(rest.join(" "), depth + 1);
+	}
+	if (head === "timeout") {
+		let j = i + 1;
+		while (j < tokens.length) {
+			const tok = tokens[j]!;
+			if (tok === "--") { j += 1; break; }
+			if (TIMEOUT_VALUE_FLAGS[tok] === true) { j += 2; continue; }
+			if (tok.startsWith("-")) { j += 1; continue; }
+			break;
+		}
+		// Skip the duration positional argument of `timeout <duration> <cmd...>`.
+		if (j < tokens.length) j += 1;
+		return j < tokens.length && segmentHasMcpCommand(tokens.slice(j), depth + 1);
+	}
+	if (head === "env" || head === "command" || head === "builtin" || head === "nohup" || head === "exec" || head === "time" || head === "setsid") {
+		let j = i + 1;
+		while (j < tokens.length) {
+			const tok = tokens[j]!;
+			if (tok === "--") { j += 1; break; }
+			if (head === "env" && ENV_ASSIGN_RE.test(tok)) { j += 1; continue; }
+			if (head === "env" && ENV_VALUE_FLAGS[tok] === true) { j += 2; continue; }
+			if (tok.startsWith("-")) { j += 1; continue; }
+			break;
+		}
+		return j < tokens.length && segmentHasMcpCommand(tokens.slice(j), depth + 1);
+	}
+	if (head === "sh" || head === "bash" || head === "zsh" || head === "dash" || head === "ksh") {
+		for (let j = i + 1; j < tokens.length; j += 1) {
+			const tok = tokens[j]!;
+			if (tok === "-c" || tok === "--command") {
+				const script = tokens[j + 1];
+				return typeof script === "string" && hasMcpBashInvocation(script, depth + 1);
+			}
+			if (tok.startsWith("--command=")) {
+				return hasMcpBashInvocation(tok.slice("--command=".length), depth + 1);
+			}
+		}
+	}
+	return false;
+}
+
+function hasMcpBashInvocation(cmd: string, depth = 0): boolean {
+	if (depth >= 3 || !MCP_BASH_HINT_RE.test(cmd)) return false;
+	const stripped = stripHeredocBodies(cmd);
+	if (!MCP_BASH_HINT_RE.test(stripped)) return false;
+	const split = splitShellSegmentsAndSubstitutions(stripped);
+	if (split.unextractable) {
+		return MCP_BASH_UNEXTRACTABLE_RE.test(stripped);
+	}
+	for (const seg of split.segments) {
+		if (segmentHasMcpCommand(seg.tokens, depth)) return true;
+	}
+	for (const sub of split.substitutions) {
+		if (hasMcpBashInvocation(sub, depth + 1)) return true;
+	}
+	return false;
+}
+
+export function isMcpBashToolCall(toolName: string, input?: Record<string, unknown>): boolean {
+	if (toolName !== "bash") return false;
+	const cmd = typeof input?.command === "string" ? input.command : "";
+	return Boolean(cmd && hasMcpBashInvocation(cmd) && !isRemoteGitOrGhCommand(cmd));
+}
+
 function isStrictlyScoutSpawn(input?: Record<string, unknown>): boolean {
 	if (!input) return false;
 	if (input.agent === "scout") return true;
@@ -1340,8 +1490,21 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			return rt.deny("workflow-guard");
 		}
 	}
-	// Validate EVERY target path across path/file_path/paths[]/edit patch headers; resolve relative paths from session cwd (monorepo workSubdir) within worktree containment.
-	const writeTargets = (call.toolName === "write" || call.toolName === "edit") ? targetPathsOf(call.toolName, call.input) : [];
+	// LSP code_actions with apply: true applies an arbitrary multi-file WorkspaceEdit unknown pre-call; fail closed while bound.
+	if (call.toolName === "lsp" && call.input?.action === "code_actions" && call.input?.apply === true) {
+		return rt.deny("lsp-apply-uncontained");
+	}
+	// Validate EVERY target path across path/file_path/paths[]/edit patch headers/ast_edit/lsp rename; resolve relative paths from session cwd (monorepo workSubdir) within worktree containment.
+	const extractedTargets = (
+		call.toolName === "write"
+		|| call.toolName === "edit"
+		|| call.toolName === "ast_edit"
+		|| call.toolName === "lsp"
+	) ? targetPathsOf(call.toolName, call.input) : { paths: [], invalidEditHeader: false };
+	if (extractedTargets.invalidEditHeader) {
+		return rt.deny("invalid-edit-header");
+	}
+	const writeTargets = extractedTargets.paths;
 	const writeBaseDir = writeTargets.length > 0 ? effectiveWriteBaseDir(rt, view.worktree, view.workSubdir) : view.worktree;
 	let hasLocalScratch = false;
 	let hasRepoWrite = false;
@@ -1356,7 +1519,7 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			hasRepoWrite = true;
 		}
 	}
-	const allowedLocalScratchWrite = hasLocalScratch && !hasRepoWrite;
+	const allowedLocalScratchWrite = (call.toolName === "write" || call.toolName === "edit") && hasLocalScratch && !hasRepoWrite;
 	const usage = rt.host.contextUsage?.();
 	const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
 	const hardCutoffPct = 75;
@@ -1382,19 +1545,23 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	if (hardCutoffReached) {
 		return rt.deny("context-wrap-up");
 	}
-	if (
-		call.toolName === "bash"
-		&& view.readiness === "ready"
-		&& (view.phase === "alignment" || view.pendingGate !== null || view.phase === "delivered")
-		&& isAllowedMcpBashWrapper(typeof call.input?.command === "string" ? call.input.command : "", rt, view)
-	) {
-		return {
-			allow: true,
-			reason: "allowed-mcp-bash",
-			runId: view.runId,
-			revision: view.revision,
-			ownerEpoch: view.ownerEpoch,
-		};
+	if (call.toolName === "bash") {
+		const cmd = typeof call.input?.command === "string" ? call.input.command : "";
+		if (cmd && hasMcpBashInvocation(cmd)) {
+			if (view.readiness !== "ready") {
+				return rt.deny(view.waitingReason ?? "recovery-not-ready");
+			}
+			if (isAllowedMcpBashWrapper(cmd, rt, view)) {
+				return {
+					allow: true,
+					reason: "allowed-mcp-bash",
+					runId: view.runId,
+					revision: view.revision,
+					ownerEpoch: view.ownerEpoch,
+				};
+			}
+			return rt.deny("workflow-guard");
+		}
 	}
 	return rt.live.kernel.admit({
 		toolCallId: call.toolCallId,

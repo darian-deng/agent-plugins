@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>omp-feat-flow v0.8.0 — 零基础开发者实战指南</title>
+<title>omp-feat-flow v0.15.0 — 零基础开发者实战指南</title>
 <style>
   :root {
     --fg:#1a1d23; --muted:#6b7280; --border:#e5e7eb; --surface:#f7f8fa; --card:#ffffff;
@@ -76,7 +76,7 @@
 <body>
 <div class="wrap">
 
-<h1>omp-feat-flow v0.8.0 — 零基础开发者实战指南</h1>
+<h1>omp-feat-flow v0.15.0 — 零基础开发者实战指南</h1>
 <div class="sub">OMP + 可选 Orca + 可选 Linear + GitHub PR · 从目标项目的普通会话开始</div>
 
 <div class="intro">
@@ -93,7 +93,7 @@
     <tr><th>内部组件</th><th>它具体是什么（存在哪）</th><th>为什么需要它 / 给开发者什么体验</th></tr>
     <tr>
       <td><b>1. 私有内置方法包<br><code>MethodPack</code></b></td>
-      <td>随插件打包在 <code>resources/skills/</code> 下的 10 个策展方法（<code>grilling</code>、<code>tdd</code>、<code>code-review</code>、<code>domain-modeling</code>、<code>research</code>、<code>prototype</code>、<code>codebase-design</code>、<code>diagnosing-bugs</code>、<code>retro</code>、<code>simplify</code>），新建需求时按内容 SHA-256 快照进 <code>&lt;commonDir&gt;/omp-feat-flow/packs/&lt;digest&gt;/</code></td>
+      <td>随插件打包在 <code>resources/skills/</code> 下的 11 个策展方法（<code>grilling</code>、<code>input-maturity</code>、<code>tdd</code>、<code>code-review</code>、<code>domain-modeling</code>、<code>research</code>、<code>prototype</code>、<code>codebase-design</code>、<code>diagnosing-bugs</code>、<code>retro</code>、<code>simplify</code>），每个方法均声明明确的上游或 <code>bundled/*</code> 来源并由 <code>bun scripts/sync-skills.ts --check</code> 校验，新建需求时按内容 SHA-256 快照进 <code>&lt;commonDir&gt;/omp-feat-flow/packs/&lt;digest&gt;/</code></td>
       <td><b>零前置安装、零斜杠污染：</b>你装完插件就能直接用，不需要另装外部 skill 仓，你的 <code>/</code> 菜单里也绝不会多出一堆重复的 <code>/skill:grill-me</code> 命令；同时每个进行中的需求严格锁定创建时的 <code>methodDigest</code>，插件升级也不会半路篡改旧需求的规则。</td>
     </tr>
     <tr>
@@ -108,7 +108,7 @@
     </tr>
     <tr>
       <td><b>4. 四个隔离 AI 角色</b></td>
-      <td><b>author</b>（当前主会话）、<b>scout</b>（只读代码库探路子代理）、<b>coldReader</b>（零工具冷读检验员）、<b>reviewer</b>（只读独立代码/安全/性能审计员）</td>
+      <td><b>author</b>（当前主会话）、<b>scout</b>（只读代码库探路子代理）、<b>coldReader</b>（零工具冷读检验员）、<b>reviewer</b>（只读独立代码 / 安全合规 / 性能 / 测试充分性审计员）</td>
       <td><b>分工制衡防自吹：</b>写代码的看不到审核提示词的宽容借口；冷读员与审查员每次都是全新干净的内存会话（关 MCP/LSP/扩展），只读提交物与完整 diff 补丁。</td>
     </tr>
     <tr>
@@ -198,9 +198,9 @@
     <li><b>按规模自适应提交方案（零临时 JSON 文件）：</b>AI 直接内联调用 <code>feat_flow_request</code> 提交 <code>plan</code>（含严格串行切片 <code>slices</code>、行为与测试描述、不变式 <code>invariant</code>）、必填的风险/规模画像 <code>signals</code>、<code>declaredFiles</code> 与结构化技术方案 <code>alignmentDoc</code>（不再允许写入临时 JSON 文件）：
       <table>
         <tr><th>宿主判定的需求等级</th><th>判定尺度</th><th>对齐与审批节奏差异</th></tr>
-        <tr><td><b>Small（快车道）</b></td><td>≤3 文件 · 0 风险标记 · ≤1 切片</td><td>保留 worktree 隔离与测试/CR；<b>允许单次内联直交 <code>plan</code></b>（宿主自动合成精简边界，或一次合交 <code>boundaries + plan</code>），跳过 LLM 冷读秒开 Gate 1，并支持人工在 Gate 1 勾选受限 <code>autoDeliver</code>。</td></tr>
-        <tr><td><b>Medium</b></td><td>≤10 文件 · ≤1 风险标记 · ≤3 切片</td><td>必须收敛全部 5 类边界 → 生成完整离线 <code>tech-design.html</code> → 后台自动触发全 7 核心节校准冷读 → Gate 1 与 Gate 2 双闸把关。</td></tr>
-        <tr><td><b>Large</b></td><td>&gt;10 文件或 ≥2 风险标记或 ≥4 切片或涉及 <code>db-schema</code> / <code>data-migration</code> / <code>payment</code></td><td>完整 5 类边界 + 完整 <code>tech-design.html</code> + 全 7 核心节校准冷读 + 批准后主动建议先 <code>/clear</code> + <b>Gate 1 可选开启「中段复核 Checkpoint Gate」与中途 <code>plan.amend</code> 调整剩余切片</b>。</td></tr>
+        <tr><td><b>Small（快车道）</b></td><td>≤3 文件 · 0 风险标记 · ≤1 切片</td><td>保留 worktree 隔离、测试/CR 与 <b>Gate 1 + Gate 2 + 自测确认</b>；<b>允许单次内联直交 <code>plan</code></b>（未填边界时宿主自动合成精简默认边界，或一次合交 <code>boundaries + plan</code>），跳过 LLM 冷读直接进入 Gate 1。</td></tr>
+        <tr><td><b>Medium</b></td><td>≤10 文件 · ≤1 风险标记 · ≤3 切片</td><td>必须收敛全部 5 类边界 → 生成完整离线 <code>tech-design.html</code> → 后台自动触发全 7 核心节校准冷读 → Gate 1 与 Gate 2 双业务闸把关（另加交付前自测确认）。</td></tr>
+        <tr><td><b>Large</b></td><td>&gt;10 文件或 ≥2 风险标记或 ≥4 切片或涉及 <code>db-schema</code> / <code>data-migration</code> / <code>payment</code></td><td>完整 5 类边界 + 完整 <code>tech-design.html</code> + 全 7 核心节校准冷读 + 保持统一双业务闸（Gate 1 + Gate 2 + 自测确认），实现期中途可无阻塞 <code>plan.amend</code> 调整剩余切片并由延迟偏离台账统一在交付前复核。</td></tr>
       </table>
     </li>
   </ul>
@@ -239,19 +239,17 @@
   <div class="story"><b>场景故事：</b>方案刚提交，插件就在本机默认浏览器<b>自动为你打开了 <code>tech-design.html</code></b>（无需额外敲看图命令），同时 AI 总结 4 行要点并停下；对话进入空闲后，Gate 1 自动弹出原生表单（也可随时手动输入 <code>/feat-flow-approve</code>）。</div>
   <ol class="steps">
     <li><b>先看「本次需求专属工作流图」与安全/性能标识：</b>
-      浏览器自动弹出的 <code>tech-design.html</code> 第一屏就是由宿主按本次真实画像生成的 SVG 流程图与徽章（长流程支持横向平滑滚动）——小王一眼能看清：哪些节点自动跑、哪几步是 <code>HUMAN GATE</code>、以及 <b>Security Review: ON/OFF</b> 和 <b>Performance Review: ON/OFF</b> 为什么开或关。
-      <div class="check"><b>通用插件原则（不硬编码仓库私有路径）：</b>插件不会用僵硬的路径规则替你的团队乱猜；<code>signals.riskFlags</code>（<code>auth</code>、<code>crypto</code>、<code>secrets</code>、<code>untrusted-input</code>、<code>network-protocol</code>、<code>ipc</code>、<code>db-schema</code>、<code>data-migration</code>、<code>payment</code>、<code>lockfile-change</code>、<code>permissions</code>、<code>hot-path</code>、<code>memory-sensitive</code>）由模型在提交方案时必填并透明展示，而小王在 Gate 1 的原生 <code>ui.formDialog</code> 里可以直接做<b>人工覆写（强制开启 / 豁免关闭）</b>，提交后插件会立即重绘更新 <code>tech-design.html</code>。</div>
+      浏览器自动弹出的 <code>tech-design.html</code> 第一屏就是由宿主按本次真实画像生成的 SVG 流程图与徽章（长流程支持横向平滑滚动）——小王一眼能看清：哪些节点自动跑、哪几步是 <code>HUMAN GATE</code>、全量默认开启的两层 <b>Security &amp; Compliance</b> 审计，以及 <b>Performance Review</b> 的触发条件（显式声明或交付 diff 检出 <code>hot-path</code>/<code>memory-sensitive</code> 时自动开启）。
+      <div class="check"><b>通用插件原则（不硬编码仓库私有路径）：</b>插件不会用僵硬的路径规则替你的团队乱猜；<code>signals.riskFlags</code>（<code>auth</code>、<code>crypto</code>、<code>secrets</code>、<code>untrusted-input</code>、<code>network-protocol</code>、<code>ipc</code>、<code>db-schema</code>、<code>data-migration</code>、<code>payment</code>、<code>lockfile-change</code>、<code>permissions</code>、<code>hot-path</code>、<code>memory-sensitive</code>）由模型在提交方案时必填并透明展示，而小王在 Gate 1 的原生 <code>ui.formDialog</code> 里可以直接做<b>人工覆写</b>，提交后插件会立即重绘更新 <code>tech-design.html</code>。</div>
     </li>
-    <li><b>后台辅助冷读查漏（持久化提醒，不硬拦人工审批）：</b>
-      对于 Medium / Large 方案正文（<code>AlignmentReadModel</code>），提交后插件在后台派发零工具的 <code>coldReader</code> 会话跑一次严格 JSON 查漏（见 <a href="#ch-b">第 B 章</a>）：有效结论随候选持久化并在对齐阶段上下文透出，助手或解析异常则记录非阻断警告；<b>明确的人工 <code>/feat-flow-approve</code> 只受宿主确定性完整性校验、原型证书、owner 绑定与 Linear 必填约束，不会被 LLM 冷读结果一票否决。</b>
+    <li><b>后台辅助冷读查漏 + 跨家族审查员预检：</b>
+      对于 Medium / Large 方案正文（<code>AlignmentReadModel</code>），提交后插件在后台派发零工具的 <code>coldReader</code> 会话跑一次严格 JSON 查漏（见 <a href="#ch-b">第 B 章</a>）：有效结论随候选持久化并在对齐阶段上下文透出，助手或解析异常则记录非阻断警告；<b>明确的人工 <code>/feat-flow-approve</code> 只受宿主确定性完整性校验、原型证书、跨家族审查员预检（交付时还会再次复验）、owner 绑定与 Linear 必填约束，不会被 LLM 冷读结果一票否决。</b>
     </li>
     <li><b>Gate 1 原生表单决策（<code>ui.formDialog</code>）：</b>
-      在一个交互框里呈现摘要、范围、分级、安全/性能状态、切片清单与 HTML 路径，小王可选择：
+      全流程统一保持 <b>2 道业务人工闸（Gate 1 + Gate 2）+ 交付前自测确认</b>。在一个交互框里呈现摘要、范围、分级、安全/性能状态、切片清单与 HTML 路径，小王可选择：
       <ul class="steps">
-        <li><b>批准进入实现</b>（默认流程：做完全部切片后经 Gate 2 人工确认再交付，2 个 Gate）；</li>
-        <li><b>（仅 Large / ≥4 切片 / 含不确定性活动时出现）执行节奏选择：</b>可保持全程直通 Gate 2，也可勾选<b>在指定中段切片完成后暂停一次 Mid-Checkpoint 复核</b>（含 <code>prototype</code>/<code>research</code> 活动时默认推荐在首片验证后即停下检查）；</li>
-        <li><b>（仅 Small 且填了精确 <code>declaredFiles</code> 时出现）批准并自动交付：</b>全由人工在 Gate 1 显式授予，且后续如果实改文件超出声明清单、或交付前变基改写了 <code>HEAD</code>，会自动吊销并退回人工 Gate 2；</li>
-        <li><b>重新打开 <code>tech-design.html</code> 查看流程图</b>、<b>单独覆写 Security / Performance 独立审计开关</b>，或选<b>暂不批准</b>继续在聊天里调整方案。</li>
+        <li><b>批准进入实现</b>（做完全部切片并通过两层前置质量链与自测确认后，进入 Gate 2 人工确认交付）；</li>
+        <li><b>重新打开 <code>tech-design.html</code> 查看流程图</b>、<b>覆写独立审计开关</b>，或选<b>暂不批准</b>继续在聊天里调整方案。</li>
       </ul>
     </li>
     <li><b><code>linear.mode === "required"</code> 硬门禁建/绑单：</b>
@@ -267,21 +265,20 @@
   <ul class="steps">
     <li><b>宿主亲自验票（不搞脆弱的命令行正则猜测）：</b>AI 完成切片调 <code>feat_flow_request({ sliceUpdate: { status: "done" } })</code> 时，插件检查硬事实：
       ① 工作区干净（<code>git status --porcelain</code> 无未提交文件）；
-      ② 若传入 <code>commitSha</code>，<code>HEAD</code> 严格位于当前基线之后并满足祖先关系（允许合并提交多片，不再卡「每片必须独占独立 commit」或用正则猜测试命令）。
-      ③ 若此前勾选了 Small 级 <code>autoDeliver</code>，顺带预检是否超出 <code>declaredFiles</code>。
+      ② 若传入 <code>commitSha</code>，<code>HEAD</code> 严格位于当前基线之后并满足祖先关系（允许合并提交多片，不再卡「每片必须独占独立 commit」或用正则猜测试命令）；宿主同时持续记录观测到的测试/类型检查等 check 回执，供交付前测试充分性审计核对。
     </li>
     <li><b>worktree 文件防火墙 + 命令行/MCP 护栏：</b>
       <ul class="steps">
-        <li>所有 <code>write</code> / <code>edit</code> 以及 <code>knowledge</code> 写入都会先解析 <code>realpath</code>，哪怕通过 <code>../</code> 或符号链接指向 worktree 外部也会被立刻拦下（<code>path-outside-worktree</code>）；</li>
-        <li><code>bash</code> 放开用于本地测试、构建、<code>git commit</code>、冲突续接（<code>GIT_EDITOR=true git rebase --continue</code>）以及 <code>pnpm dev</code> 等长驻服务（<code>name</code>/<code>ready</code> 走宿主独立 service 注册表，不由 <code>AsyncJobSnapshot</code> 阻塞；<code>async</code>/超时自动后台化的 <code>bash</code> 作业则在进入 <code>/feat-flow-sync</code> / <code>/feat-flow-finish</code> 时由 <code>reconcileAsyncWriteJobs</code> 确认结算完成；Delivery Gate 等待期间也保留 <code>bash</code> 方便本地自测与排障，同时继续锁定仓库 <code>edit</code>/<code>write</code> 并由 <code>finish</code> 强校验干净树与当前 <code>HEAD</code> 的 CR），精确拦截 <code>prBase</code>/<code>main</code> 推送、强推、<code>gh pr/api</code> 写入、remote URL 改写与 Linear GraphQL（仅在用户明确授权推中间分支跑 CI 时允许非强推到当前 Run 自身特性分支）；</li>
-        <li>只读查询类 MCP（<code>mcpReadOnlyHint === true</code>，如读 Linear 单、查 PostHog/Notion）正常放行；其余非只读远端写 MCP 默认一律拒绝（<code>workflow-guard</code>），仅在实现期放行针对当前绑定单号的新增评论（<code>mcp__linear_save_comment</code>），以及交付后仅对当前单号做状态/链接/评论收尾，确保所有对外交付收敛到 Gate 2。</li>
+        <li><code>realpath</code> 工作树隔离覆盖 <code>write</code>、<code>edit</code>（含 <code>@@:open</code> 补丁脚本）、<code>ast_edit</code>、<code>lsp</code> 的 <code>rename</code>/<code>rename_file</code> 以及 <code>knowledge</code> 写入，哪怕通过 <code>../</code> 或符号链接指向 worktree 外部也会被立刻拦下（<code>path-outside-worktree</code>）；绑定期间调用 <code>lsp</code> <code>code_actions</code> 且 <code>apply: true</code> 会直接 fail-closed 拦截（<code>lsp-apply-uncontained</code>）；</li>
+        <li><code>bash</code> 放开用于本地测试、构建、<code>git commit</code>、冲突续接（<code>GIT_EDITOR=true git rebase --continue</code>）以及 <code>pnpm dev</code> 等长驻服务（<code>name</code>/<code>ready</code> 走宿主独立 service 注册表，不由 <code>AsyncJobSnapshot</code> 阻塞；<code>async</code>/超时自动后台化的 <code>bash</code> 作业则在进入 <code>/feat-flow-sync</code> / <code>/feat-flow-finish</code> 时由 <code>reconcileAsyncWriteJobs</code> 确认结算完成；Delivery Gate 等待期间也保留 <code>bash</code> 方便本地自测与排障，同时继续锁定仓库 <code>edit</code>/<code>write</code> 并由 <code>finish</code> 强校验干净树与当前 <code>HEAD</code> 的 CR），精确拦截 <code>prBase</code>/<code>main</code> 推送、强推、<code>gh pr/api</code> 写入、remote URL 改写与 Linear GraphQL（中途推送走原生确认的 <code>feat_flow_request({ push: true })</code>）；</li>
+        <li>只读查询类 MCP（<code>mcpReadOnlyHint === true</code>，如读 Linear 单、查 PostHog/Notion）正常放行；在实现期与交付门等待期间，所有非只读 <code>mcp__*</code> 工具以及通过 <code>bash</code> 调用的 <code>mcp__*</code> / 命名空间 <code>mcp-&lt;server&gt;</code> 命令均需经一次性的交互确认（one-shot confirmation）后才放行，确保所有对外副作用可控可审计。</li>
       </ul>
     </li>
-    <li><b>实现期遇到新发现或需要调整计划怎么办？（回归自然对话 + 无阻塞 <code>plan.amend</code>）：</b>
+    <li><b>实现期遇到新发现或需要调整计划怎么办？（延迟偏离台账 + 无阻塞 <code>plan.amend</code>）：</b>
       <ul class="steps">
-        <li><b>实现期按正常方式交互（含交付前 Simplify 自检与交付期架构保养）：</b>只有 Gate 1（方案批准）、Gate 2（远端交付）与对齐期修改知识文档（<code>knowledge</code>）是硬门禁；实现期内遇到预期外 bug、增删辅助/测试文件或需要与用户确认实现细节，直接改代码并用正常对话 / <code>ask</code> 沟通，不再强加中段硬锁或中断要求敲 <code>/feat-flow-approve</code>。所有切片完成后、调用 <code>readyForDelivery</code> 之前，AI 会先对照 <code>simplify</code> 规范过一遍全量改动（优先复用已有工具、删减冗余包装与死代码）再跑测提交并触发独立 CR；随后在 <code>/feat-flow-finish</code> 同步基线与 CR 之后执行「方案 A 架构保养」（无陈旧则自动跳过不制造文档噪音；仅在需要修改文档时暂停并把真实 <code>git diff</code> 展示给你确认后提交）。</li>
+        <li><b>实现期按正常方式交互（含交付前 Simplify 自检与交付期架构保养）：</b>只有 Gate 1（方案批准）、Gate 2（远端交付）与对齐期修改知识文档（<code>knowledge</code>）是硬门禁；实现期内遇到预期外 bug、增删辅助/测试文件或需要与用户确认实现细节，直接改代码并用正常对话 / <code>ask</code> 沟通，不再强加中段硬锁或中断要求敲 <code>/feat-flow-approve</code>。所有切片完成后、调用 <code>readyForDelivery</code> 之前，AI 会先对照 <code>simplify</code> 规范过一遍全量改动（优先复用已有工具、删减冗余包装与死代码）再跑测提交并触发两层前置质量链；随后在 <code>/feat-flow-finish</code> 同步基线与 CR 之后执行「方案 A 架构保养」（无陈旧则自动跳过不制造文档噪音；仅在需要修改文档时暂停并把真实 <code>git diff</code> 展示给你确认后提交）。</li>
         <li><b>实现期继续使用只读子代理：</b>主会话仍可派发 <code>scout</code>、<code>adversarial-review-*</code> 等只读子代理探路与局部复核，避免上下文膨胀；</li>
-        <li><b>无阻塞路线图与人类确认边界更新（<code>plan.amend</code> / <code>boundaries.amend</code>）：</b>若只需重排剩余切片，<code>plan.amend</code> 立即生效，<b>不锁写入、不弹窗</b>并保留原边界与已完成切片；若开发者明确决定调整先前拍板的边界或决策点，AI 可带 <code>boundaries</code>（+ <code>signals</code>）提交一次原子单步对比确认，在不丢弃已完成切片的前提下同步更新核准边界、设计稿与 Gate 2 CR 溯源记录。</li>
+        <li><b>延迟偏离台账（<code>state.deviations</code>）与无阻塞 <code>plan.amend</code>：</b>实现期常规的边界或计划调整（如重排剩余切片或微调边界）会自动静默记入 <code>state.deviations</code> 而不打断开发者（仅在引入新的不可逆高风险面时才触发即时确认，且不含 <code>non-goals</code>）；进入交付前，独立 CR 会交叉核对全部已记录及未报偏离，并在创建 PR 前向开发者展示<b>逐项接受 / 退回返工（per-item accept/rework）</b>确认。</li>
       </ul>
     </li>
   </ul>
@@ -294,38 +291,35 @@
   <table>
     <tr><th>触发场景 / 阈值</th><th>插件自动做什么</th><th>开发者只需要做什么</th></tr>
     <tr>
-      <td><b>上下文 ≥ <code>55%</code></b>（含实现期 <code>FINALIZING_SLICE</code> 与非实现期 <code>WRAP_UP</code>）</td>
-      <td>达阈值后 55%–74% 窗口仍允许做完当前收尾并提交，但要求尽快保存 <code>checkpoint</code>（把当前进展、未决问题、真实 <code>gitHead</code> 写入 <code>handoff</code>）；一旦断点已保存，立即弹窗/提示并锁死普通对话输入（仅放行 <code>/clear</code> / <code>/feat-flow-clear</code> / 其他 <code>/feat-flow-*</code> 等少数命令）。</td>
-      <td>在 Orca Chat 保存断点后执行 <code>/feat-flow-clear</code>，原地新建干净模型上下文并立即自动继续（旧聊天气泡仍保留在界面，若改用宿主原生 <code>/clear</code> 则清空后需再发「继续」）。终端 TUI 直接 <code>/clear</code> 即自动接续。</td>
+      <td><b>上下文 ≥ <code>55%</code> 软收尾 / <code>75%</code> 硬截断</b>（实现期 <code>FINALIZING_SLICE</code> 与非实现期 <code>WRAP_UP</code>）</td>
+      <td>55%–74% 窗口允许收尾并保存 <code>checkpoint</code>（写入进展、未决问题与真实 <code>gitHead</code>）；75% 独立硬截断自动原子标记 <code>contextWrapUp</code>。断点保存后锁死普通对话输入（仅放行 <code>/clear</code> / <code>/feat-flow-clear</code> 等命令）；在 <b>Orca Chat 实现期</b>，宿主可自动派发 <code>/feat-flow-clear</code> 原地清上下文续跑（受 <code>MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS = 2</code> 防空转上限保护）。</td>
+      <td>Orca Chat 实现期通常自动完成清屏续跑；手动触发时执行 <code>/feat-flow-clear</code> 一键原地重置模型上下文并自动继续（若改用原生 <code>/clear</code> 需再发「继续」）。终端 TUI 直接 <code>/clear</code> 或 <code>/feat-flow-clear</code> 即自动接续。</td>
     </tr>
     <tr>
-      <td><b>直接 <code>/clear</code> 或自动 <code>compact</code></b></td>
-      <td>只要没有未结算的外部操作且材料摘要完整，同进程 <code>/clear</code> / <code>compact</code> <b>绝不吊销写权限</b>，仅原子递增 <code>contextEpoch</code> 并清除上下文锁。下一轮对话首条 <code>before_agent_start</code> 自动从磁盘和真实 Git（<code>git log</code>、脏文件、已决边界、切片 <code>[x]/[>]/[ ]</code> 与 <code>handoff</code>）重建一份权威 <b>Recovery Brief</b> 注入系统上下文（也在压缩钩子 <code>session.compacting</code> 同步注入）。</td>
-      <td>什么多余口令都不用背，直接接着发下一句需求或说「继续」。</td>
+      <td><b>直接 <code>/clear</code>、<code>/feat-flow-clear</code> 或自动 <code>compact</code></b></td>
+      <td>只要没有未结算的外部操作且材料摘要完整，同进程清屏/压缩<b>绝不吊销写权限</b>，仅原子递增 <code>contextEpoch</code> 并清除上下文锁。下一轮 <code>before_agent_start</code> 自动从磁盘与真实 Git 注入<b>渐进式 Recovery Brief</b>（L1 精简恢复摘要 + 按需 L2 权威文件直读，也在 <code>session.compacting</code> 同步注入）。</td>
+      <td>什么多余口令都不用背，直接接着发下一句需求或等待自动续跑。</td>
     </tr>
     <tr>
       <td><b>正常退出后次日重开窗口<br><code>cd &lt;worktree&gt; &amp;&amp; omp</code></b></td>
-      <td>上次干净退出时内核核验 <code>readiness === "ready"</code>、0 未决操作、权限合法后写入 <code>cleanRelease: true</code>。这些 worktree 本就是为该需求专建的——哪怕新开窗口换了全新的 <code>sessionId</code>，只要互斥锁空闲且摘要校验完整，新会话自动继承已批准的实现写权（若退出前正停在 <code>pendingGate</code> 审批点，重开后会自动用新世代重铸门禁令牌继续锁住写权并弹窗，绝不丢失闸门）并首轮注入 Recovery Brief。</td>
+      <td>上次干净退出时内核核验 <code>readiness === "ready"</code>、0 未决操作、权限合法后写入 <code>cleanRelease: true</code>。这些 worktree 本就是为该需求专建的——哪怕新开窗口换了全新的 <code>sessionId</code>，只要互斥锁空闲且摘要校验完整，新会话自动继承已批准的实现写权（若退出前正停在 <code>pendingGate</code> 审批点，重开后会自动用新世代重铸门禁令牌继续锁住写权并弹窗，绝不丢失闸门）并首轮注入渐进式 Recovery Brief。</td>
       <td>进入对应 worktree 启动 <code>omp</code> 直接继续工作（若发现上次未干净退出/崩溃或有未决操作，则会严格锁住并先要求对账/确认，绝不盲目放行）。</td>
     </tr>
   </table>
-  <p><b>上下文身份与材料：</b>latch 绑定触发它的上下文身份，clear 后旧采样不能立即重新锁住新上下文。
-  断点把引用的 <code>local://</code> 内容与已完成 agent 报告保存为 run-owned 快照；
-  Recovery Brief 标明真实 source 和 warnings。缺失或不可读的材料不会伪装成已保存的报告。</p>
+  <p><b>上下文身份与弹性断点材料：</b>latch 绑定触发它的上下文身份，clear 后旧采样不能立即重新锁住新上下文。
+  断点把引用的 <code>local://</code> 内容与已完成 agent 报告保存为 run-owned 快照：解析器支持合法的 OMP <code>read</code> 选择器，遇到无法识别的选择器时降级为 <code>UNSAVED</code> 警告而不阻断断点落盘，路径穿越则始终 fail-closed 拦截；Recovery Brief 标明真实 source 和 warnings，缺失或不可读的材料不会伪装成已保存的报告。</p>
   <p><b>旧 latch 来源未知：</b>若旧会话无法清除阻塞，先退出持有 run 锁的 Orca Chat，
   再在同一工作树终端启动 OMP 执行 <code>/clear</code>。不要同时启动第二个拥有者。</p>
-  <p><b>升级与降级：</b>升级后需重启旧会话。0.7.0 不认识原生建树的 <code>prepared</code> 启动状态及 identity/address 元数据。0.6.2 不认识新的 Orca 元数据、断点元数据，
-  或删除退休可选项后的用户配置；降级可能拒绝这些数据。这不意味着所有新写的普通终端 state 都不可读。</p>
   <div class="warn"><b>防洗白安全底线：</b>如果一个未获授权的陌生会话在阻塞态（<code>owner-recovery</code> / <code>owner-authorization-required</code>）打开 run 后正常退出，<code>dispose({ clean: true })</code> <b>绝不会</b>为它写入 <code>cleanRelease: true</code>，彻底杜绝通过「进门退出再进门」绕过人工授权。</div>
 </section>
 
 <!-- step 6 -->
 <section id="s6">
   <h2><span class="n">6</span>Gate 2：独立代码/安全/性能审查与事务化幂等交付</h2>
-  <div class="story"><b>场景故事：</b>最后一个切片完成并自测通过后，AI 核验工作区干净并调用 <code>readyForDelivery</code>：独立 CR（及触发的安全/性能审计）会在<b>进入交付门之前</b>先完成评审并给出心跳进度，随后引导通过 <code>ask</code> 或对话确认开发者是否自测通过或跳过自测，通过后才开放 <code>/feat-flow-finish</code> 交付门。</div>
+  <div class="story"><b>场景故事：</b>最后一个切片完成后，AI 核验工作区干净并调用 <code>readyForDelivery</code>：全量两层质量链（Layer 1 确定性密钥/危险汇点扫描 → Layer 2 并行跨家族独立 CR、安全合规 [+ 性能] 审计与测试充分性审计）会在<b>进入交付门之前</b>完成评审并给出心跳进度，随后确认开发者自测状态，通过后才开放 <code>/feat-flow-finish</code> 交付门。</div>
   <ol class="steps">
-    <li><b>前置质量链与自测确认：</b>代码审查（独立 CR + Sec/Perf）与开发者自测确认均前置到 <code>readyForDelivery</code>，不让开发者输入 <code>/feat-flow-finish</code> 后才被漫长审查打回；若有驳回直接在实施阶段修好再提交。</li>
-    <li><b><code>/feat-flow-finish</code>：同步基线 → 方案 A 架构保养 → 提 PR：</b>先将最新远端 <code>prBase</code> 变基进来（若无冲突且功能差异字节一致，直接复用前置 CR proof 免重复评审；若遇变基冲突则由 <code>syncConflict</code> + <code>finishContinuation</code> 交回 AI 解决后自动续跑）；随后执行<b>方案 A 架构保养检查</b>（无需改文档秒过；确有契约/踩坑过时才唤醒 AI 更新提交后自动续接）。</li>
+    <li><b>前置两层质量链与自测确认：</b><code>readyForDelivery</code> 首先运行 <b>Layer 1 确定性安全扫描器</b>（零 LLM 成本，命中泄露密钥/危险汇点直接阻断）；通过后复验<b>跨家族审查员隔离</b>，并行派发 <b>Layer 2</b> 三路独立审计：① <b>独立 CR</b>（接收权威 alignment 文档指针与全部规范文档，交叉核对全部已记录及未报偏离）；② <b>Security &amp; Compliance</b>（全量默认开启；若显式声明或 diff 检出 <code>hot-path</code>/<code>memory-sensitive</code> 则同步附加 <b>Performance</b> 审计）；③ <b>Test Sufficiency</b>（对照宿主观测到的 check 回执核验测试充分性）。全部通过并确认开发者自测状态后才开放交付门；若有驳回直接在实施阶段修好再提交。</li>
+    <li><b><code>/feat-flow-finish</code>：偏离逐项确认 → 同步基线 → 方案 A 架构保养 → 提 PR：</b>若存在实现期记录或独立 CR 检出的偏离项，先弹出<b>逐项接受 / 退回返工（per-item accept/rework）</b>确认（任一项选返工即退回实现期修复）；确认后将最新远端 <code>prBase</code> 变基进来（若无冲突且功能差异字节一致，直接复用前置 CR proof 免重复评审；若遇变基冲突则由 <code>syncConflict</code> + <code>finishContinuation</code> 交回 AI 解决后自动续跑）；随后执行<b>方案 A 架构保养检查</b>（无需改文档秒过；确有契约/踩坑过时才唤醒 AI 更新提交后自动续接）。</li>
     <li><b>锁定旧 Tip 的四步幂等交付事务：</b>进入 <code>delivery</code> 后，台账先持久钉死首次观测到的远端分支旧 tip（<code>expectedRemoteTip</code>），再按 <code>push → pr → linearState → linearComment</code> 分步落地回执（任一步持久化失败立即中止而不盲目推进下一外部副作用）：
       <ul class="steps">
         <li><b>开且仅开 1 个同仓 PR：</b>在证明 <code>remoteSha === HEAD</code> 后按同仓（<code>!isCrossRepository</code>）+ 分支 + <code>prBase</code> + <code>OPEN</code> 匹配现有 PR（免受 GitHub <code>headRefOid</code> 短暂索引延迟导致重复建 PR 的坑）；</li>
@@ -368,7 +362,7 @@
       <td><b>author</b>（主会话）</td>
       <td>默认跟随宿主当前 <code>/model</code>（可在引导里固定模型+effort）</td>
       <td>正常主会话（可交互、可看历史与 MCP）</td>
-      <td>读始终放行；写受 <code>RunKernel</code> 阶段/边界/<code>realpath</code> 防火墙与护栏控制；<code>task</code> 仅允许 <code>scout</code></td>
+      <td>读始终放行；写受 <code>RunKernel</code> 阶段/边界/<code>realpath</code> 防火墙与护栏控制；<code>task</code> 仅允许只读/审查子代理（<code>scout</code>、<code>adversarial-review-*</code>、<code>reviewer</code>、<code>security-reviewer</code>、<code>vision-describer</code>）</td>
     </tr>
     <tr>
       <td><b>scout</b>（探索子代理）</td>
@@ -383,10 +377,10 @@
       <td><b>零工具</b>（<code>[]</code>），只读待检文档的纯文本投影，防模型回退降级</td>
     </tr>
     <tr>
-      <td><b>reviewer</b>（独立/安全/性能审计员）</td>
-      <td>个人配置 <code>roles.reviewer</code>（完全信任用户选型，不弹同族警告）</td>
-      <td>同上全新隔离内存会话（支持自选强推理模型）</td>
-      <td>仅 <code>read</code> / <code>grep</code> / <code>glob</code>；只读已封存补丁与 containment 校验过的域文档</td>
+      <td><b>reviewer</b>（独立 CR / 安全合规 / 性能 / 测试充分性审计员）</td>
+      <td>个人配置 <code>roles.reviewer</code>（<b>强制跨家族隔离</b>：Gate 1 预检，交付前再次复验，同族模型 fail-closed 拦截）</td>
+      <td>Layer 1 确定性扫描后并行启动的全新隔离内存会话（关 MCP/LSP/扩展）</td>
+      <td>仅 <code>read</code> / <code>grep</code> / <code>glob</code>；只读已封存补丁、权威 alignment 文档指针、全部规范文档与宿主 check 回执</td>
     </tr>
   </table>
 
@@ -421,7 +415,7 @@
       <br>• <b>给 <code>coldReader</code> 看的 <code>AlignmentReadModel</code>：</b>彻底剥离 HTML/CSS/SVG 语法噪音，按 <code>core</code>（核心）与 <code>appendix</code>（附录）整理成纯文本章节，让冷读员检验的是「信息自洽性」而不是在读 HTML 标签。
     </li>
     <li><b>首屏第一眼：宿主程序亲自画出「本次真实流程地图」，绝不让 AI 凭记忆编造：</b>
-      <br><code>tech-design.html</code> 的最顶部（TL;DR + 第 1 节 Workflow Map）<b>不由 AI 自由填写</b>，而是宿主根据实际 <code>RequirementProfile</code> 与 <code>project.json</code> 确定性绘制的 SVG 流程图与徽章——清清楚楚标明本次是 <code>SMALL / MEDIUM / LARGE</code>、哪些步骤 <code>AUTO</code> 自动跑、哪些是 <code>HUMAN GATE</code>、<code>Security Review</code> 与 <code>Performance Review</code> 各自是 <b>ON 还是 OFF</b> 及原因、以及是否启用了 Small 级 <code>Auto-Deliver</code>。人类签字前第一秒就能纠正「小改动误触高风险」或「高危改动漏了审计」。
+      <br><code>tech-design.html</code> 的最顶部（TL;DR + 第 1 节 Workflow Map）<b>不由 AI 自由填写</b>，而是宿主根据实际 <code>RequirementProfile</code> 与 <code>project.json</code> 确定性绘制的 SVG 流程图与徽章——清清楚楚标明本次是 <code>SMALL / MEDIUM / LARGE</code>、哪些步骤 <code>AUTO</code> 自动跑、哪些是 <code>HUMAN GATE</code>（统一为 Gate 1 + Gate 2）、全量开启的两层 <code>Security &amp; Compliance</code> 审计以及 <code>Performance Review</code> 是否开启（含声明触发或交付 diff 自动检出说明）。人类签字前第一秒就能纠正风险画像或审计范围。
     </li>
     <li><b>渐进式披露（核心决策默认全展开，庞杂明细收进附录折叠）：</b>
       <br>遵循「不点开附录就能拍板核心决策」的信息分层原则：
@@ -446,11 +440,12 @@
   <table>
     <tr><th>命令</th><th>常用参数</th><th>何时使用与效果</th></tr>
     <tr><td><code>/feat-flow-start</code></td><td>任意需求描述 / Linear ID 或 URL / <code>config</code> / 空</td><td>从目标项目 cwd 启动：首次引导、查重恢复或新建 worktree/run，按条件接入 Orca；传 <code>config</code> 修改配置，不按需求文字切换项目</td></tr>
-    <tr><td><code>/feat-flow-approve</code></td><td>无</td><td>手动呼出 Gate 1 / Mid-Checkpoint / Plan Amendment / 知识变更审批，执行宿主确定性完整性校验与 Linear 建/绑单并解锁实施（ACP 宿主下通过 <code>sendUserMessage</code> 实时展示报错或自动开工）</td></tr>
-    <tr><td><code>/feat-flow-finish</code></td><td>无 / <code>reopen</code> / <code>close</code></td><td>触发 Gate 2 交付；传 <code>reopen</code> 可在开 PR 前退回实施；<code>close</code> 仅关闭核实属于 run 且非调用者的终端，不删 Orca checkout、不关闭所有终端，也不自动关闭原生 Chat 或未核实会话。关闭失败保留记录。</td></tr>
+    <tr><td><code>/feat-flow-approve</code></td><td>无</td><td>手动呼出 Gate 1 / 知识变更审批（及历史遗留门禁恢复），执行宿主确定性完整性校验、跨家族审查员预检与 Linear 建/绑单并解锁实施（ACP 宿主下通过 <code>sendUserMessage</code> 实时展示报错或自动开工）</td></tr>
+    <tr><td><code>/feat-flow-finish</code></td><td>无 / <code>reopen</code> / <code>close</code></td><td>触发 Gate 2 交付（先做偏离项逐条 accept/rework 确认，再同步基线、架构保养并开/更 PR）；传 <code>reopen</code> 可在开 PR 前退回实施；<code>close</code> 仅关闭核实属于 run 且非调用者的终端，不删 Orca checkout、不关闭所有终端，也不自动关闭原生 Chat 或未核实会话。关闭失败保留记录。</td></tr>
     <tr><td><code>/feat-flow-sync</code></td><td>无 / <code>abort</code></td><td>拉取最新 <code>prBase</code> 并变基到当前分支（遇冲突时原子交还 AI 解决，传 <code>abort</code> 可中止本轮由流控发起的活跃变基冲突）</td></tr>
+    <tr><td><code>/feat-flow-clear</code></td><td>无</td><td>通过全新会话原地重置模型上下文并立即从已保存断点续跑（Orca Chat 一步到位无需手敲「继续」；实现期也可受限自动触发）。run 非就绪、存在未结算远端操作或上下文锁死但无断点时拒绝执行。</td></tr>
     <tr><td><code>/feat-flow-status</code></td><td>无</td><td>查看实时阶段、<code>readiness</code>、阻塞原因、基线/HEAD、proof 新鲜度与构建版本</td></tr>
-    <tr><td><code>/feat-flow-update</code></td><td>无</td><td>检查私有方法包完整性、本地覆盖状态与当前运行/已安装插件版本是否需要重启更新</td></tr>
+    <tr><td><code>/feat-flow-update</code></td><td>无</td><td>检查私有方法包完整性、上游与 <code>bundled/*</code> 来源、本地覆盖状态与当前运行/已安装插件版本是否需要重启更新</td></tr>
   </table>
 
   <h3>遇到这些报错怎么办（速查排障）</h3>
@@ -463,7 +458,7 @@
   </table>
 </section>
 
-<footer>omp-feat-flow v0.8.0 · 需求交付与恢复指南</footer>
+<footer>omp-feat-flow v0.15.0 · 需求交付与恢复指南</footer>
 </div>
 </body>
 </html>

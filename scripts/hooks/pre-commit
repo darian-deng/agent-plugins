@@ -1,24 +1,16 @@
 #!/bin/sh
-# Pre-commit: typecheck ai-flow and omp-feat-flow (fast, catches TS errors before they land)
+# Pre-commit: typecheck, skills manifest check, and runtime fingerprint check for omp-feat-flow
 set -e
 
-AIFLOW_DIR="plugins/ai-flow"
 REPO_ROOT=$(git rev-parse --show-toplevel)
-
-if git diff --cached --name-only | grep -q "^$AIFLOW_DIR/"; then
-  echo "[pre-commit] ai-flow changes detected — running typecheck..."
-  cd "$REPO_ROOT/$AIFLOW_DIR"
-  npm run typecheck
-  echo "[pre-commit] typecheck passed ✓"
-fi
-
 FEATFLOW_DIR="plugins/omp-feat-flow"
 
 if git diff --cached --name-only | grep -q "^$FEATFLOW_DIR/"; then
-  echo "[pre-commit] omp-feat-flow changes detected — running typecheck..."
+  echo "[pre-commit] omp-feat-flow changes detected — running typecheck and skills manifest check..."
   cd "$REPO_ROOT/$FEATFLOW_DIR"
   npm run typecheck
-  echo "[pre-commit] omp-feat-flow typecheck passed ✓"
+  bun scripts/sync-skills.ts --check
+  echo "[pre-commit] omp-feat-flow typecheck and skills manifest check passed ✓"
 fi
 
 # The committed runtime must be exactly what this source produces.

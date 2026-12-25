@@ -583,6 +583,12 @@ async function executeApproveInternal(rt: FlowRuntime): Promise<void> {
 		throw new Error(`Recovery is not ready (${readyBefore.waitingReason ?? readyBefore.readiness}); approve is refused.`);
 	}
 
+	// Preflight cross-family reviewer availability before unlocking implementation so misconfigured
+	// reviewer models fail fast at Gate 1 instead of after all implementation slices complete.
+	if (rt.host.model()) {
+		rt.roleModelAndEffort("reviewer", { enforceCrossFamily: true });
+	}
+
 	const hostProof = await validateCandidateHostGate(rt, readyBefore);
 	rt.backgroundColdRead = null;
 	if (readyBefore.coldReadProof?.candidateDigest !== candidate.digest) {

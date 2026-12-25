@@ -3,6 +3,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deliver, deliveryMarker, hasDeliveryMarker, type DeliveryPorts, type PullRequestHandle } from "../../src/delivery";
+import { buildSpecContextForReview } from "../../src/delivery-saga";
+import type { RunView } from "../../src/run";
 import { upsertBugControllerMetadata } from "../../src/linear";
 import type { Proof, ProofCurrent } from "../../src/evidence";
 import { git as realGit } from "../support/git-fixture";
@@ -351,4 +353,54 @@ test("deliver with skipLinearBackwrite=true and skipLinearReason=optional-no-cre
 	expect(receipt.outcome).toBe("delivered");
 	expect(receipt.detail).toContain("backwrite pending: no credentials");
 	expect(receipt.detail).not.toContain("via Linear MCP");
+});
+
+test("buildSpecContextForReview includes canonical pointers and full AlignmentDocument summary fields", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "omp-feat-spec-ctx-"));
+	roots.push(dir);
+	const alignmentDocPath = join(dir, "alignment-doc.json");
+	const approvedScopePath = join(dir, "approved-scope.json");
+	await writeFile(alignmentDocPath, JSON.stringify({
+		doc: {
+			tldr: "Add bounded retry queue for outbound webhooks",
+			problem: "Transient 503s drop webhook deliveries",
+			goals: ["Retry transient 5xx up to 3 times"],
+			nonGoals: ["No billing or payment changes"],
+			placement: { summary: "Inside webhook dispatcher" },
+			mechanism: {
+				overview: "Enqueue failed deliveries into an in-memory bounded ring buffer with exponential backoff.",
+				contracts: ["At-most-3 attempts per delivery ID"],
+				failureModes: ["Queue full drops oldest expired entry"],
+				persistenceOrMigration: "Add retry_count column with default 0.",
+			},
+			changeSurface: [
+				{ path: "src/webhook/retry.ts", action: "add", summary: "Bounded ring buffer & backoff timer" },
+			],
+			decisions: [
+				{ decision: "Storage backend", choice: "In-memory ring buffer", rejected: "Redis queue", rationale: "Zero extra infra", impact: "Retries reset on restart" },
+			],
+			risksAndAssumptions: ["Assumes webhook handlers are idempotent"],
+			verification: "bun test tests/webhook-retry.test.ts",
+		},
+	}));
+	const view = {
+		alignmentDocPath,
+		approvedScope: { scope: "src/webhook/retry.ts", contentPath: approvedScopePath, digest: "a".repeat(64) },
+		initialTask: "Retry failed webhooks",
+		boundaryRevisions: [],
+		grilling: { decided: [{ category: "goals", answer: "Retry transient 5xx" }], open: [] },
+		plan: { slices: [{ id: "s1", behavior: "Retry 503", test: "retry.test.ts", dependsOn: [], status: "done" }], invariant: "single writer" },
+	} as unknown as RunView;
+
+	const ctx = buildSpecContextForReview(view);
+	expect(ctx).toContain(`Canonical Alignment Doc JSON: ${alignmentDocPath}`);
+	expect(ctx).toContain(`Sealed Approved Scope: ${approvedScopePath}`);
+	expect(ctx).toContain("Mechanism Overview: Enqueue failed deliveries");
+	expect(ctx).toContain("Persistence / Migration: Add retry_count column");
+	expect(ctx).toContain("Change Surface:");
+	expect(ctx).toContain("[add] src/webhook/retry.ts");
+	expect(ctx).toContain("Decisions:");
+	expect(ctx).toContain("Storage backend => In-memory ring buffer");
+	expect(ctx).toContain("Risks & Assumptions:");
+	expect(ctx).toContain("Assumes webhook handlers are idempotent");
 });

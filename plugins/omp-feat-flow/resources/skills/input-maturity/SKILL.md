@@ -74,7 +74,11 @@ The request value is an action object, for example:
 2. `write`: send prototype file contents through the contained file API. Prefer
    a prototype variant on an existing page, retaining its real shell and density.
 3. `run`: submit the exact argv for dependency setup, checks, or a preview server.
-   The host asks permission for each command. Use fixture data and stub writes;
+   Execution authorization is granted once per prototype activity for the current
+   owner/context/process (at `start` or the first `run` of an existing activity),
+   covering subsequent `run` commands without per-command prompts; authorization
+   expires on `complete`/`discard`, context clear/switch, owner change, or process
+   exit (call `status` for current state). Use fixture data and stub writes;
    disconnect production APIs and credentials. This is local code execution with
    normal machine permissions, **not a security sandbox**. Dependency setup is
    explicit; do not share writable dependency directories with the main checkout.

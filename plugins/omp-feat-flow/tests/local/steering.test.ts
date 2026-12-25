@@ -652,12 +652,31 @@ test("steering guards input-maturity by pack presence, shows prototype blocking,
 	}), undefined, null);
 	expect(protoBlockedGatePrompt).toContain("Blocked by Prototype (active)");
 	expect(protoBlockedGatePrompt).toContain("complete");
-	const authorizationPrompt = buildStagePrompt(baseView({ phase: "alignment", approvedScope: null }), undefined, null);
+	const idleAlignPrompt = buildStagePrompt(baseView({ phase: "alignment", approvedScope: null }), undefined, null);
+	expect(idleAlignPrompt).toContain("status");
+	expect(idleAlignPrompt).not.toContain("once per activity");
+	expect(idleAlignPrompt).not.toContain("not an OS sandbox");
+	const authorizationPrompt = buildStagePrompt(baseView({
+		phase: "alignment",
+		approvedScope: null,
+		prototype: { status: "active", hasProcess: false, pid: null, command: null, snapshotDigest: null, selectionDigest: null, selectedId: null, summary: null },
+	}), undefined, null);
 	expect(authorizationPrompt).toContain("once per activity");
 	expect(authorizationPrompt).toContain("arbitrary");
 	expect(authorizationPrompt).toContain("stop");
 	expect(authorizationPrompt).toContain("not an OS sandbox");
 	expect(authorizationPrompt).toContain("do not isolate");
+
+	// Implementation prompt avoids internal D7/D2 audit jargon; review-rejected recovery prompts local check/repro.
+	const implPrompt = buildStagePrompt(baseView({ phase: "implementation" }), undefined, null);
+	expect(implPrompt).toContain("host check receipts");
+	expect(implPrompt).not.toContain("D7/D2");
+	const reviewRejectedPrompt = buildStagePrompt(baseView({
+		phase: "implementation",
+		lastRecoveryNotice: { kind: "review-rejected", reason: "Claimed runtime throw on empty input", revision: 4, deliveryGateEpoch: 1 },
+	}), undefined, null);
+	expect(reviewRejectedPrompt).toContain("runtime-falsifiable CR blockers");
+	expect(reviewRejectedPrompt).toContain("minimal local check/repro");
 	expect(buildStageWidget(baseView({
 		phase: "alignment",
 		approvedScope: null,

@@ -27,6 +27,25 @@ test("bundled private methods verify cleanly and expose zero top-level plugin sk
 	expect(check.skills).toContain("retro");
 	expect(check.skills).toContain("prototype");
 	expect(check.skills).toContain("simplify");
+	expect(check.skills).toContain("research");
+
+	const manifest = JSON.parse(await readFile(join(pluginRoot, "resources", "skills-manifest.json"), "utf8")) as {
+		skills: Record<string, { upstream: string }>;
+	};
+	expect(manifest.skills.research?.upstream).toBe("bundled/research");
+	expect(manifest.skills.tdd?.upstream).toBe("bundled/tdd");
+
+	const researchSkill = await readFile(join(pluginRoot, "resources", "skills", "research", "SKILL.md"), "utf8");
+	expect(researchSkill).toContain("local://deepresearch-{topic-slug}-{YYYY-MM-DD}.md");
+	expect(researchSkill).not.toContain("in current working directory");
+
+	const inputMaturitySkill = await readFile(join(pluginRoot, "resources", "skills", "input-maturity", "SKILL.md"), "utf8");
+	expect(inputMaturitySkill).not.toContain("The host asks permission for each command.");
+	expect(inputMaturitySkill).toContain("once per prototype activity");
+
+	const tddSkill = await readFile(join(pluginRoot, "resources", "skills", "tdd", "SKILL.md"), "utf8");
+	expect(tddSkill).toContain("omp-feat-flow host integration");
+	expect(tddSkill).toContain("simplify");
 });
 
 test("materializeMethodPack snapshots content-addressed bundle and tracks user overrides cleanly", async () => {

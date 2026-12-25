@@ -40,6 +40,10 @@ jobs:
         run: npm run typecheck
         working-directory: plugins/omp-feat-flow
 
+      - name: Skills manifest check
+        run: bun scripts/sync-skills.ts --check
+        working-directory: plugins/omp-feat-flow
+
       - name: Local cases
         run: npm test
         working-directory: plugins/omp-feat-flow

@@ -672,8 +672,21 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 			};
 			const listMarkdown = (directory: string): string[] =>
 				existsSync(directory) ? readdirSync(directory).filter(name => name.endsWith(".md")).sort().slice(0, 40) : [];
-			const standards = (await readContained("CODING_STANDARDS.md")).slice(0, 8000);
-			const standardsBlock = standards.trim() ? `Standards:\n${standards}\n\n` : "";
+			const STANDARDS_FILES = ["CODING_STANDARDS.md", "CONTRIBUTING.md"] as const;
+			const PER_STANDARDS_FILE_CAP = 6000;
+			const TOTAL_STANDARDS_CAP = 10000;
+			const standardSections: string[] = [];
+			let standardsRemaining = TOTAL_STANDARDS_CAP;
+			for (const rel of STANDARDS_FILES) {
+				if (standardsRemaining <= 0) break;
+				const text = (await readContained(rel)).trim();
+				if (!text) continue;
+				const section = `### ${rel}\n${text.slice(0, Math.min(PER_STANDARDS_FILE_CAP, standardsRemaining))}`;
+				standardSections.push(section);
+				standardsRemaining -= section.length;
+			}
+			const standardsText = standardSections.join("\n\n");
+			const standardsBlock = standardsText ? `Standards:\n${standardsText}\n\n` : "";
 			if (entryPaths && entryPaths.length > 0) {
 				const blocks: string[] = [];
 				for (const entry of entryPaths) {
@@ -699,8 +712,6 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 			const glossary = (await readContained("GLOSSARY.md")).slice(0, 8000);
 			const adrDir = resolveContainedWorktreePath(worktree, join("docs", "adr"));
 			const adrs = adrDir && existsSync(adrDir) ? listMarkdown(adrDir) : [];
-			const standardsText = [await readContained("CODING_STANDARDS.md"), await readContained("CONTRIBUTING.md")]
-				.find(text => text.trim())?.slice(0, 8000) ?? "";
 			if (!glossary && adrs.length === 0 && !standardsText) return "";
 			return `Project vocabulary:\n${glossary || "(no GLOSSARY.md)"}\n`
 				+ `Decisions on record (docs/adr): ${adrs.join(", ") || "none"}\n`
