@@ -9200,6 +9200,8 @@ var deviationRecordSchema = external_exports.object({
   after: external_exports.string().max(1500),
   rationale: external_exports.string().max(1e3),
   file: external_exports.string().max(512).optional(),
+  evidence: external_exports.string().max(1e3).optional(),
+  risk: external_exports.string().max(500).optional(),
   recordedAtRevision: external_exports.number().int().nonnegative(),
   status: deviationStatusSchema
 }).strict();
@@ -9209,7 +9211,9 @@ var reviewerDeviationSchema = external_exports.object({
   before: external_exports.string().max(1500).optional(),
   after: external_exports.string().max(1500).optional(),
   rationale: external_exports.string().max(1e3).optional(),
-  file: external_exports.string().max(512).optional()
+  file: external_exports.string().max(512).optional(),
+  evidence: external_exports.string().max(1e3).optional(),
+  risk: external_exports.string().max(500).optional()
 }).strict();
 var scriptCheckKinds = {
   test: "test",
@@ -9587,6 +9591,10 @@ function mergeDeviations(existing, reviewerDeviations, revision) {
     };
     const file = reviewer.file === void 0 ? void 0 : bounded(reviewer.file, 512) || void 0;
     if (file !== void 0) record5.file = file;
+    const evidence = reviewer.evidence === void 0 ? void 0 : bounded(reviewer.evidence, 1e3) || void 0;
+    if (evidence !== void 0) record5.evidence = evidence;
+    const risk = reviewer.risk === void 0 ? void 0 : bounded(reviewer.risk, 500) || void 0;
+    if (risk !== void 0) record5.risk = risk;
     const existingIndex = merged.findIndex((item) => sameDeviation(item, record5));
     if (existingIndex < 0) {
       if (merged.length >= 64) {
@@ -9597,40 +9605,138 @@ function mergeDeviations(existing, reviewerDeviations, revision) {
         merged.splice(oldestAccepted, 1);
       }
       merged.push(record5);
-    } else if (merged[existingIndex].status === "rework") {
-      merged[existingIndex] = {
-        ...merged[existingIndex],
-        after: record5.after || merged[existingIndex].after,
-        rationale: record5.rationale || merged[existingIndex].rationale,
-        recordedAtRevision: revision,
-        status: "pending"
-      };
+    } else {
+      const current = merged[existingIndex];
+      if (current.status === "rework") {
+        const next = {
+          ...current,
+          after: record5.after || current.after,
+          rationale: record5.rationale || current.rationale,
+          recordedAtRevision: revision,
+          status: "pending"
+        };
+        if (record5.file ?? current.file) next.file = record5.file ?? current.file;
+        if (record5.evidence ?? current.evidence) next.evidence = record5.evidence ?? current.evidence;
+        if (record5.risk ?? current.risk) next.risk = record5.risk ?? current.risk;
+        merged[existingIndex] = next;
+      } else if (current.status === "pending") {
+        const next = { ...current };
+        if (record5.file ?? current.file) next.file = record5.file ?? current.file;
+        if (record5.evidence ?? current.evidence) next.evidence = record5.evidence ?? current.evidence;
+        if (record5.risk ?? current.risk) next.risk = record5.risk ?? current.risk;
+        merged[existingIndex] = next;
+      }
     }
   }
   return merged;
 }
+function escapeHtml(raw) {
+  return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+var DEVIATION_PREVIEW_LIMITS = {
+  legend: 200,
+  summary: 240,
+  beforeAfter: 220,
+  rationale: 240,
+  evidence: 240,
+  risk: 180
+};
+function compactSnippet(value, maximum) {
+  const singleLine = value.replace(/\s+/g, " ").trim();
+  if (singleLine.length <= maximum) return singleLine;
+  return `${singleLine.slice(0, Math.max(0, maximum - 1)).trimEnd()}\u2026`;
+}
+function orderDeviationsForConfirmation(deviations) {
+  return deviations.map((item, index) => ({
+    item,
+    index,
+    rank: (item.source === "reviewer" ? 0 : 2) + (item.status === "rework" ? 0 : 1)
+  })).sort((a, b) => a.rank - b.rank || a.index - b.index).map((entry) => entry.item);
+}
 function formatDeviationsForConfirmation(deviations) {
   if (deviations.length === 0) return "";
+  const ordered = orderDeviationsForConfirmation(deviations);
   const lines2 = [];
   const sections = [
     { source: "reviewer", heading: "\u26A0\uFE0F \u672A\u63D0\u524D\u7533\u62A5\u3001\u7531\u72EC\u7ACB CR \u4ECE\u771F\u5B9E diff \u53D1\u73B0\u7684\u504F\u79BB" },
     { source: "author", heading: "\u{1F4DD} \u5B9E\u65BD\u671F\u8BB0\u5F55\u7684\u975E\u5BF9\u9F50\u53D8\u66F4" }
   ];
   for (const section of sections) {
-    const records = deviations.filter((deviation) => deviation.source === section.source);
+    const records = ordered.filter((deviation) => deviation.source === section.source);
     if (records.length === 0) continue;
     if (lines2.length > 0) lines2.push("");
     lines2.push(section.heading);
     for (const record5 of records) {
       const reworkTag = record5.status === "rework" ? "\uFF08\u4E0A\u8F6E\u9000\u56DE\u8FD4\u5DE5\uFF09" : "";
-      lines2.push(`- [${record5.category}]${reworkTag} ${record5.summary}${record5.file ? `\uFF08${record5.file}\uFF09` : ""}`);
+      const summary2 = compactSnippet(record5.summary, DEVIATION_PREVIEW_LIMITS.summary);
+      lines2.push(`- [${record5.category}]${reworkTag} ${summary2}${record5.file ? `\uFF08${record5.file}\uFF09` : ""}`);
       if (record5.before || record5.after) {
-        lines2.push(`  ${record5.before || "\uFF08\u672A\u63D0\u4F9B\uFF09"} \u2192 ${record5.after || "\uFF08\u672A\u63D0\u4F9B\uFF09"}`);
+        const before = record5.before ? compactSnippet(record5.before, DEVIATION_PREVIEW_LIMITS.beforeAfter) : "\uFF08\u672A\u63D0\u4F9B\uFF09";
+        const after = record5.after ? compactSnippet(record5.after, DEVIATION_PREVIEW_LIMITS.beforeAfter) : "\uFF08\u672A\u63D0\u4F9B\uFF09";
+        lines2.push(`  ${before} \u2192 ${after}`);
       }
-      if (record5.rationale) lines2.push(`  \u7406\u7531\uFF1A${record5.rationale}`);
+      if (record5.rationale) lines2.push(`  \u7406\u7531\uFF1A${compactSnippet(record5.rationale, DEVIATION_PREVIEW_LIMITS.rationale)}`);
+      if (record5.evidence) lines2.push(`  \u8BC1\u636E\uFF1A${compactSnippet(record5.evidence, DEVIATION_PREVIEW_LIMITS.evidence)}`);
+      if (record5.risk) lines2.push(`  \u98CE\u9669\uFF1A${compactSnippet(record5.risk, DEVIATION_PREVIEW_LIMITS.risk)}`);
     }
   }
   return lines2.join("\n");
+}
+function buildDeviationsConfirmationFormHtml(deviations) {
+  const ordered = orderDeviationsForConfirmation(deviations);
+  const parts = [
+    "<form>",
+    `<p><strong>\u4EA4\u4ED8\u524D\u9010\u6761\u786E\u8BA4\uFF1A\u5B9E\u65BD\u671F\u975E\u5BF9\u9F50\u53D8\u66F4\uFF08\u5171 ${ordered.length} \u9879\uFF09</strong></p>`,
+    "<p>\u53EF\u9010\u6761\u51B3\u5B9A\u201C\u63A5\u53D7\u201D\u6216\u201C\u9000\u56DE\u8FD4\u5DE5\u201D\uFF1A\u5168\u90E8\u63A5\u53D7\u5219\u7EE7\u7EED\u521B\u5EFA PR\uFF1B\u82E5\u4EFB\u4E00\u9879\u9009\u201C\u9000\u56DE\u8FD4\u5DE5\u201D\uFF0C\u5DF2\u63A5\u53D7\u9879\u4F1A\u88AB\u4FDD\u7559\uFF0C\u4EC5\u5C06\u9000\u56DE\u9879\u4EA4\u56DE\u5B9E\u65BD\u9636\u6BB5\u4FEE\u6539\u3002</p>"
+  ];
+  for (const [index, record5] of ordered.entries()) {
+    const sourceTag = record5.source === "reviewer" ? "\u26A0\uFE0F CR \u53D1\u73B0\u672A\u7533\u62A5\u504F\u79BB" : "\u{1F4DD} \u5B9E\u65BD\u671F\u8BB0\u5F55\u53D8\u66F4";
+    const reworkTag = record5.status === "rework" ? " \xB7 \u4E0A\u8F6E\u9000\u56DE\u8FD4\u5DE5" : "";
+    const legend = `${index + 1}. [${record5.category}] ${sourceTag}${reworkTag}`;
+    const defaultRework = record5.source === "reviewer" || record5.status === "rework";
+    parts.push("<fieldset>");
+    parts.push(`<legend>${escapeHtml(compactSnippet(legend, DEVIATION_PREVIEW_LIMITS.legend))}</legend>`);
+    parts.push(`<p>${escapeHtml(compactSnippet(record5.summary, DEVIATION_PREVIEW_LIMITS.summary))}</p>`);
+    if (record5.file) parts.push(`<p>\u6587\u4EF6\uFF1A<code>${escapeHtml(record5.file)}</code></p>`);
+    if (record5.before || record5.after) {
+      const before = record5.before ? compactSnippet(record5.before, DEVIATION_PREVIEW_LIMITS.beforeAfter) : "\uFF08\u672A\u63D0\u4F9B\uFF09";
+      const after = record5.after ? compactSnippet(record5.after, DEVIATION_PREVIEW_LIMITS.beforeAfter) : "\uFF08\u672A\u63D0\u4F9B\uFF09";
+      parts.push(`<p>\u53D8\u66F4\uFF1A${escapeHtml(before)} \u2192 ${escapeHtml(after)}</p>`);
+    }
+    if (record5.rationale) parts.push(`<p>\u7406\u7531\uFF1A${escapeHtml(compactSnippet(record5.rationale, DEVIATION_PREVIEW_LIMITS.rationale))}</p>`);
+    if (record5.evidence) parts.push(`<p>\u8BC1\u636E\uFF1A${escapeHtml(compactSnippet(record5.evidence, DEVIATION_PREVIEW_LIMITS.evidence))}</p>`);
+    if (record5.risk) parts.push(`<p>\u98CE\u9669\uFF1A${escapeHtml(compactSnippet(record5.risk, DEVIATION_PREVIEW_LIMITS.risk))}</p>`);
+    const fieldName = `dev_${index}`;
+    parts.push(
+      `<label><input type="radio" name="${fieldName}" value="accepted"${defaultRework ? "" : " checked"}> \u63A5\u53D7\u5E76\u7EE7\u7EED\u63D0 PR</label>`
+    );
+    parts.push(
+      `<label><input type="radio" name="${fieldName}" value="rework"${defaultRework ? " checked" : ""}> \u9000\u56DE\u8FD4\u5DE5</label>`
+    );
+    parts.push("</fieldset>");
+  }
+  parts.push("</form>");
+  return parts.join("");
+}
+function parseDeviationsConfirmationForm(orderedDeviations, submitted) {
+  const resolutions = {};
+  const accepted = [];
+  const rework = [];
+  if (!submitted) {
+    for (const item of orderedDeviations) {
+      resolutions[item.id] = "rework";
+      rework.push(item);
+    }
+    return { cancelled: true, resolutions, accepted, rework };
+  }
+  for (const [index, item] of orderedDeviations.entries()) {
+    const raw = submitted[`dev_${index}`];
+    const status = raw === "accepted" ? "accepted" : "rework";
+    resolutions[item.id] = status;
+    if (status === "accepted") accepted.push(item);
+    else rework.push(item);
+  }
+  return { cancelled: false, resolutions, accepted, rework };
 }
 function buildTestSufficiencyPrompt(input) {
   return [
@@ -10196,7 +10302,8 @@ var inputSchema = external_exports.discriminatedUnion("kind", [
   }).strict(),
   external_exports.object({
     kind: external_exports.literal("deviations.resolve"),
-    status: external_exports.enum(["accepted", "rework"])
+    status: external_exports.enum(["accepted", "rework"]).optional(),
+    resolutions: external_exports.record(external_exports.string().min(1).max(64), external_exports.enum(["accepted", "rework"])).optional()
   }).strict(),
   external_exports.object({ kind: external_exports.literal("delivery.followUpPrepare"), pendingFollowUp: pendingFollowUpSchema }).strict(),
   external_exports.object({ kind: external_exports.literal("delivery.followUpHead"), targetHead: external_exports.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
@@ -12535,9 +12642,27 @@ var RunKernel = class _RunKernel {
           break;
         }
         case "deviations.resolve": {
-          state.deviations = (state.deviations ?? []).map(
-            (item) => item.status === "pending" || item.status === "rework" ? { ...item, status: request.status } : item
-          );
+          if (request.resolutions && Object.keys(request.resolutions).length > 0) {
+            const resolutions = request.resolutions;
+            let matched = 0;
+            const nextDeviations = (state.deviations ?? []).map((item) => {
+              if (item.status !== "pending" && item.status !== "rework") return item;
+              if (!Object.prototype.hasOwnProperty.call(resolutions, item.id)) return item;
+              matched += 1;
+              return { ...item, status: resolutions[item.id] };
+            });
+            if (matched === 0 && (state.deviations ?? []).some((item) => item.status === "pending" || item.status === "rework")) {
+              throw new Error("deviations.resolve resolutions matched no pending or rework deviations.");
+            }
+            state.deviations = nextDeviations;
+          } else if (request.status) {
+            const nextStatus = request.status;
+            state.deviations = (state.deviations ?? []).map(
+              (item) => item.status === "pending" || item.status === "rework" ? { ...item, status: nextStatus } : item
+            );
+          } else {
+            throw new Error("deviations.resolve requires either status or non-empty resolutions.");
+          }
           break;
         }
         case "delivery.followUpPrepare": {
@@ -12895,8 +13020,8 @@ var skills_manifest_default = {
       upstream: "bundled/input-maturity",
       files: {
         "SKILL.md": {
-          bytes: 6885,
-          sha256: "5167d6dbe3ea765096b4e9745aaf7bdc708e5f1c6db94a075e3c07698219cc77"
+          bytes: 7032,
+          sha256: "e080a0bf5d82caf3833c6561ffd6ca1ca6608b7f825abf6ec4dba114b28d0a18"
         }
       }
     },
@@ -13678,7 +13803,7 @@ ${command} timed out after 15s`.trim() };
 };
 
 // src/tech-design.ts
-function escapeHtml(raw) {
+function escapeHtml2(raw) {
   return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function buildWorkflowSteps(profile, meta) {
@@ -13989,10 +14114,10 @@ function renderWorkflowSvg(steps, profile, meta, isZh) {
     const fill = step.kind === "gate" ? "rgba(217,119,6,0.12)" : step.kind === "review" && step.reviewOn ? "rgba(37,99,235,0.10)" : "rgba(100,116,139,0.08)";
     const [line1, line2] = wrapSvgLabel(display.label, 24);
     parts.push(`<rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="1.5"/>`);
-    parts.push(`<text x="${x + 10}" y="${y + 18}" font-size="10" font-weight="700" fill="${stroke}">${escapeHtml(display.badge)}</text>`);
-    parts.push(`<text x="${x + 10}" y="${y + 38}" font-size="12" font-weight="600" fill="currentColor">${escapeHtml(line1)}</text>`);
+    parts.push(`<text x="${x + 10}" y="${y + 18}" font-size="10" font-weight="700" fill="${stroke}">${escapeHtml2(display.badge)}</text>`);
+    parts.push(`<text x="${x + 10}" y="${y + 38}" font-size="12" font-weight="600" fill="currentColor">${escapeHtml2(line1)}</text>`);
     if (line2) {
-      parts.push(`<text x="${x + 10}" y="${y + 54}" font-size="12" font-weight="600" fill="currentColor">${escapeHtml(line2)}</text>`);
+      parts.push(`<text x="${x + 10}" y="${y + 54}" font-size="12" font-weight="600" fill="currentColor">${escapeHtml2(line2)}</text>`);
     }
     if (idx < steps.length - 1) {
       const x1 = x + boxW;
@@ -14032,10 +14157,10 @@ function renderPlacementSvg(doc) {
     const [line1, line2] = wrapSvgLabel(node.label, 19);
     parts.push(`<rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="1.5"/>`);
     if (line2) {
-      parts.push(`<text x="${x + boxW / 2}" y="${y + 22}" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">${escapeHtml(line1)}</text>`);
-      parts.push(`<text x="${x + boxW / 2}" y="${y + 38}" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">${escapeHtml(line2)}</text>`);
+      parts.push(`<text x="${x + boxW / 2}" y="${y + 22}" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">${escapeHtml2(line1)}</text>`);
+      parts.push(`<text x="${x + boxW / 2}" y="${y + 38}" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">${escapeHtml2(line2)}</text>`);
     } else {
-      parts.push(`<text x="${x + boxW / 2}" y="${y + 30}" text-anchor="middle" font-size="12" font-weight="600" fill="currentColor">${escapeHtml(line1)}</text>`);
+      parts.push(`<text x="${x + boxW / 2}" y="${y + 30}" text-anchor="middle" font-size="12" font-weight="600" fill="currentColor">${escapeHtml2(line1)}</text>`);
     }
   });
   for (const edge of doc.placement.edges) {
@@ -14049,7 +14174,7 @@ function renderPlacementSvg(doc) {
       const cy = a.y + boxH / 2;
       parts.push(`<line x1="${x1}" y1="${cy}" x2="${x2 - 2}" y2="${cy}" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#ff-arrow)"/>`);
       if (edge.label) {
-        parts.push(`<text x="${(x1 + x2) / 2}" y="${cy - 7}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(clipSvgLabel(edge.label, 18))}</text>`);
+        parts.push(`<text x="${(x1 + x2) / 2}" y="${cy - 7}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml2(clipSvgLabel(edge.label, 18))}</text>`);
       }
     } else {
       const above = delta > 1;
@@ -14060,7 +14185,7 @@ function renderPlacementSvg(doc) {
       const midX = (x1 + x2) / 2;
       parts.push(`<path d="M ${x1} ${yEdge} Q ${midX} ${arcY} ${x2} ${yEdge}" fill="none" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#ff-arrow)"/>`);
       if (edge.label) {
-        parts.push(`<text x="${midX}" y="${above ? arcY + 10 : arcY + 4}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(clipSvgLabel(edge.label, 22))}</text>`);
+        parts.push(`<text x="${midX}" y="${above ? arcY + 10 : arcY + 4}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml2(clipSvgLabel(edge.label, 22))}</text>`);
       }
     }
   }
@@ -14084,7 +14209,7 @@ function renderTechDesignHtml(doc, profile, meta) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(meta.runId)} \xB7 ${isZh ? "\u6280\u672F\u65B9\u6848\u5BF9\u9F50" : "Technical Alignment"} (r${meta.candidateRevision})</title>
+<title>${escapeHtml2(meta.runId)} \xB7 ${isZh ? "\u6280\u672F\u65B9\u6848\u5BF9\u9F50" : "Technical Alignment"} (r${meta.candidateRevision})</title>
 <style>
 :root { --bg: #f8fafc; --card: #ffffff; --fg: #0f172a; --muted: #475569; --border: #e2e8f0; --accent: #2563eb; --warn: #d97706; }
 @media (prefers-color-scheme: dark) { :root { --bg: #0b1120; --card: #111827; --fg: #e2e8f0; --muted: #94a3b8; --border: #1e293b; --accent: #60a5fa; --warn: #fbbf24; } }
@@ -14107,17 +14232,17 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 <body>
 <main>
   <section>
-    <h1>${escapeHtml(meta.runId)} \xB7 ${isZh ? "\u6280\u672F\u65B9\u6848\u5BF9\u9F50\u89C6\u56FE" : "Technical Design Alignment"} (r${meta.candidateRevision})</h1>
+    <h1>${escapeHtml2(meta.runId)} \xB7 ${isZh ? "\u6280\u672F\u65B9\u6848\u5BF9\u9F50\u89C6\u56FE" : "Technical Design Alignment"} (r${meta.candidateRevision})</h1>
     <div class="badges">
-      <span class="badge">${isZh ? `\u5206\u7EA7\uFF1A${escapeHtml(tierLabel)}` : `Tier: ${escapeHtml(tierLabel)}`}</span>
-      <span class="badge ${profile.reviews.security.enabled ? "on" : ""}" title="${escapeHtml(profile.reviews.security.reason)}">${isZh ? `\u5B89\u5168\u5BA1\u8BA1\uFF1A${profile.reviews.security.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}`}</span>
-      <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}" title="${escapeHtml(profile.reviews.performance.reason)}">${isZh ? `\u6027\u80FD\u5BA1\u8BA1\uFF1A${profile.reviews.performance.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}`}</span>
+      <span class="badge">${isZh ? `\u5206\u7EA7\uFF1A${escapeHtml2(tierLabel)}` : `Tier: ${escapeHtml2(tierLabel)}`}</span>
+      <span class="badge ${profile.reviews.security.enabled ? "on" : ""}" title="${escapeHtml2(profile.reviews.security.reason)}">${isZh ? `\u5B89\u5168\u5BA1\u8BA1\uFF1A${profile.reviews.security.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Security Review: ${profile.reviews.security.enabled ? "ON" : "OFF"}`}</span>
+      <span class="badge ${profile.reviews.performance.enabled ? "on" : ""}" title="${escapeHtml2(profile.reviews.performance.reason)}">${isZh ? `\u6027\u80FD\u5BA1\u8BA1\uFF1A${profile.reviews.performance.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}` : `Performance Review: ${profile.reviews.performance.enabled ? "ON" : "OFF"}`}</span>
       <span class="badge ${profile.autoDeliver ? "gate" : ""}">${isZh ? `\u4EA4\u4ED8\u6A21\u5F0F\uFF1A${profile.autoDeliver ? "\u81EA\u52A8\u4EA4\u4ED8\uFF08\u5C0F\u6539\u52A8\u514D\u4E8C\u6B21\u5361\u70B9\uFF09" : "\u9700\u5173\u5361 2 \u786E\u8BA4"}` : `Auto-Deliver: ${profile.autoDeliver ? "ON (bounded small)" : "OFF (Gate 2 required)"}`}</span>
-      <span class="badge">${isZh ? `Linear\uFF1A${meta.linearMode === "disabled" ? "\u672A\u542F\u7528" : meta.issue ? escapeHtml(meta.issue) : meta.linearMode === "required" ? "\u5FC5\u9009\uFF08\u5F85\u7ED1\u5B9A\uFF09" : "\u53EF\u9009"}` : `Linear: ${escapeHtml(meta.linearMode)}${meta.linearMode !== "disabled" && meta.issue ? ` (${escapeHtml(meta.issue)})` : ""}`}</span>
-      <span class="badge">${isZh ? "\u57FA\u7EBF" : "Base"}: <code>${escapeHtml(meta.baseSha.slice(0, 12))}</code></span>
+      <span class="badge">${isZh ? `Linear\uFF1A${meta.linearMode === "disabled" ? "\u672A\u542F\u7528" : meta.issue ? escapeHtml2(meta.issue) : meta.linearMode === "required" ? "\u5FC5\u9009\uFF08\u5F85\u7ED1\u5B9A\uFF09" : "\u53EF\u9009"}` : `Linear: ${escapeHtml2(meta.linearMode)}${meta.linearMode !== "disabled" && meta.issue ? ` (${escapeHtml2(meta.issue)})` : ""}`}</span>
+      <span class="badge">${isZh ? "\u57FA\u7EBF" : "Base"}: <code>${escapeHtml2(meta.baseSha.slice(0, 12))}</code></span>
     </div>
-    <p><b>${isZh ? "\u4E00\u53E5\u8BDD\u6982\u89C8\uFF1A" : "TL;DR:"}</b> ${escapeHtml(doc.tldr)}</p>
-    <p class="muted"><b>${isZh ? "\u95EE\u9898\u80CC\u666F\uFF1A" : "Problem:"}</b> ${escapeHtml(doc.problem)}</p>
+    <p><b>${isZh ? "\u4E00\u53E5\u8BDD\u6982\u89C8\uFF1A" : "TL;DR:"}</b> ${escapeHtml2(doc.tldr)}</p>
+    <p class="muted"><b>${isZh ? "\u95EE\u9898\u80CC\u666F\uFF1A" : "Problem:"}</b> ${escapeHtml2(doc.problem)}</p>
   </section>
 
   <section>
@@ -14126,7 +14251,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     <ul>
       ${readModel.workflowSteps.map((s) => {
     const display = localizeWorkflowStep(s, profile, meta, isZh);
-    return `<li><b>${escapeHtml(display.label)}</b> <span class="muted">[${escapeHtml(display.badge)}]</span> \u2014 ${escapeHtml(display.detail)}</li>`;
+    return `<li><b>${escapeHtml2(display.label)}</b> <span class="muted">[${escapeHtml2(display.badge)}]</span> \u2014 ${escapeHtml2(display.detail)}</li>`;
   }).join("\n      ")}
     </ul>
   </section>
@@ -14134,69 +14259,69 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
   <section>
     <h2>${isZh ? "2. \u76EE\u6807\u4E0E\u975E\u76EE\u6807" : "2. Goals &amp; Non-Goals"}</h2>
     <p><b>${isZh ? "\u76EE\u6807" : "Goals"}</b></p>
-    <ul>${doc.goals.map((g) => `<li>${escapeHtml(g)}</li>`).join("")}</ul>
+    <ul>${doc.goals.map((g) => `<li>${escapeHtml2(g)}</li>`).join("")}</ul>
     <p><b>${isZh ? "\u975E\u76EE\u6807\uFF08\u4E0D\u505A\uFF09" : "Non-Goals"}</b></p>
-    <ul>${doc.nonGoals.map((n) => `<li>${escapeHtml(n)}</li>`).join("")}</ul>
+    <ul>${doc.nonGoals.map((n) => `<li>${escapeHtml2(n)}</li>`).join("")}</ul>
   </section>
 
   <section>
     <h2>${isZh ? "3. \u67B6\u6784\u843D\u70B9\u4E0E\u7EA6\u675F" : "3. Current Architecture Placement &amp; Constraints"}</h2>
-    <p>${escapeHtml(doc.placement.summary)}</p>
+    <p>${escapeHtml2(doc.placement.summary)}</p>
     ${placementSvg ? `<div class="diagram-scroll">${placementSvg}</div>` : ""}
-    ${doc.placement.constraints.length > 0 ? `<ul>${doc.placement.constraints.map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul>` : ""}
+    ${doc.placement.constraints.length > 0 ? `<ul>${doc.placement.constraints.map((c) => `<li>${escapeHtml2(c)}</li>`).join("")}</ul>` : ""}
   </section>
 
   <section>
     <h2>${isZh ? "4. \u6838\u5FC3\u673A\u5236\u4E0E\u5F02\u5E38\u5951\u7EA6" : "4. Mechanism &amp; Failure Contracts"}</h2>
-    <p>${escapeHtml(doc.mechanism.overview)}</p>
-    ${doc.mechanism.contracts.length > 0 ? `<p><b>${isZh ? "\u6838\u5FC3\u5951\u7EA6" : "Contracts"}</b></p><ul>${doc.mechanism.contracts.map((c) => `<li><code>${escapeHtml(c)}</code></li>`).join("")}</ul>` : ""}
-    ${doc.mechanism.failureModes.length > 0 ? `<p><b>${isZh ? "\u5F02\u5E38\u4E0E\u964D\u7EA7" : "Failure Modes"}</b></p><ul>${doc.mechanism.failureModes.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul>` : ""}
-    <p class="muted"><b>${isZh ? "\u6301\u4E45\u5316\u4E0E\u8FC1\u79FB\uFF1A" : "Persistence / Migration:"}</b> ${escapeHtml(doc.mechanism.persistenceOrMigration)}</p>
+    <p>${escapeHtml2(doc.mechanism.overview)}</p>
+    ${doc.mechanism.contracts.length > 0 ? `<p><b>${isZh ? "\u6838\u5FC3\u5951\u7EA6" : "Contracts"}</b></p><ul>${doc.mechanism.contracts.map((c) => `<li><code>${escapeHtml2(c)}</code></li>`).join("")}</ul>` : ""}
+    ${doc.mechanism.failureModes.length > 0 ? `<p><b>${isZh ? "\u5F02\u5E38\u4E0E\u964D\u7EA7" : "Failure Modes"}</b></p><ul>${doc.mechanism.failureModes.map((f) => `<li>${escapeHtml2(f)}</li>`).join("")}</ul>` : ""}
+    <p class="muted"><b>${isZh ? "\u6301\u4E45\u5316\u4E0E\u8FC1\u79FB\uFF1A" : "Persistence / Migration:"}</b> ${escapeHtml2(doc.mechanism.persistenceOrMigration)}</p>
   </section>
 
   <section>
     <h2>${isZh ? "5. \u4EE3\u7801\u6539\u52A8\u8303\u56F4\u6E05\u5355" : "5. Codebase Change Surface"}</h2>
     <table>
       <tr><th>${isZh ? "\u64CD\u4F5C" : "Action"}</th><th>${isZh ? "\u8DEF\u5F84" : "Path"}</th><th>${isZh ? "\u6539\u52A8\u8BF4\u660E" : "Change"}</th></tr>
-      ${doc.changeSurface.map((r) => `<tr><td><code>${escapeHtml(actionLabel(r.action))}</code></td><td><code>${escapeHtml(r.path)}</code></td><td>${escapeHtml(r.summary)}</td></tr>`).join("\n      ")}
-      ${missingActions.map((a) => `<tr><td><code>${escapeHtml(actionLabel(a))}</code></td><td class="muted">${isZh ? "\uFF08\u65E0\uFF09" : "(none)"}</td><td class="muted">${isZh ? `\u672C\u9700\u6C42\u4E0D\u6D89\u53CA${actionLabel(a)}\u6587\u4EF6` : `No ${a} changes planned`}</td></tr>`).join("\n      ")}
+      ${doc.changeSurface.map((r) => `<tr><td><code>${escapeHtml2(actionLabel(r.action))}</code></td><td><code>${escapeHtml2(r.path)}</code></td><td>${escapeHtml2(r.summary)}</td></tr>`).join("\n      ")}
+      ${missingActions.map((a) => `<tr><td><code>${escapeHtml2(actionLabel(a))}</code></td><td class="muted">${isZh ? "\uFF08\u65E0\uFF09" : "(none)"}</td><td class="muted">${isZh ? `\u672C\u9700\u6C42\u4E0D\u6D89\u53CA${actionLabel(a)}\u6587\u4EF6` : `No ${a} changes planned`}</td></tr>`).join("\n      ")}
     </table>
   </section>
 
   <section>
     <h2>${isZh ? `6. \u9A8C\u8BC1\u65B9\u5F0F\u4E0E\u4E32\u884C\u5207\u7247\uFF08${meta.slices.length} \u6B65\uFF09` : `6. Verification &amp; Serial Slices (${meta.slices.length})`}</h2>
-    <p><b>${isZh ? "\u6574\u4F53\u9A8C\u8BC1\uFF1A" : "Verification:"}</b> <code>${escapeHtml(doc.verification)}</code></p>
+    <p><b>${isZh ? "\u6574\u4F53\u9A8C\u8BC1\uFF1A" : "Verification:"}</b> <code>${escapeHtml2(doc.verification)}</code></p>
     <table>
       <tr><th>#</th><th>${isZh ? "\u5207\u7247" : "Slice"}</th><th>${isZh ? "\u76EE\u6807\u884C\u4E3A" : "Behavior"}</th><th>${isZh ? "\u9A8C\u8BC1\u65B9\u5F0F" : "Test"}</th></tr>
-      ${meta.slices.map((s, i) => `<tr><td>${i + 1}</td><td><code>${escapeHtml(s.id)}</code>${s.status === "done" ? ` <span class="badge on">${isZh ? "\u5DF2\u5B8C\u6210" : "DONE"}</span>` : ""}</td><td>${escapeHtml(s.behavior)}</td><td><code>${escapeHtml(s.test)}</code></td></tr>`).join("\n      ")}
+      ${meta.slices.map((s, i) => `<tr><td>${i + 1}</td><td><code>${escapeHtml2(s.id)}</code>${s.status === "done" ? ` <span class="badge on">${isZh ? "\u5DF2\u5B8C\u6210" : "DONE"}</span>` : ""}</td><td>${escapeHtml2(s.behavior)}</td><td><code>${escapeHtml2(s.test)}</code></td></tr>`).join("\n      ")}
     </table>
   </section>
 
 ${doc.productDesign ? `  <section>
     <h2>${isZh ? "\u4EA7\u54C1\u4E0E\u4EA4\u4E92\u5BF9\u9F50\uFF08Product &amp; UI Design\uFF09" : "Product &amp; UI Design Alignment"}</h2>
     <div class="badges">
-      <span class="badge on">${isZh ? `\u8DEF\u7EBF\uFF1A${escapeHtml(doc.productDesign.route)}` : `Route: ${escapeHtml(doc.productDesign.route)}`}</span>
-      ${doc.productDesign.prototype ? `<span class="badge on">${isZh ? `\u5DF2\u9009\u539F\u578B\u65B9\u6848\uFF1A${escapeHtml(doc.productDesign.prototype.selectedId)}` : `Selected Prototype: ${escapeHtml(doc.productDesign.prototype.selectedId)}`}</span>` : ""}
+      <span class="badge on">${isZh ? `\u8DEF\u7EBF\uFF1A${escapeHtml2(doc.productDesign.route)}` : `Route: ${escapeHtml2(doc.productDesign.route)}`}</span>
+      ${doc.productDesign.prototype ? `<span class="badge on">${isZh ? `\u5DF2\u9009\u539F\u578B\u65B9\u6848\uFF1A${escapeHtml2(doc.productDesign.prototype.selectedId)}` : `Selected Prototype: ${escapeHtml2(doc.productDesign.prototype.selectedId)}`}</span>` : ""}
     </div>
-    ${doc.productDesign.existingComponents.length > 0 ? `<p><b>${isZh ? "\u590D\u7528\u73B0\u6709\u7EC4\u4EF6" : "Existing Components"}:</b> ${doc.productDesign.existingComponents.map((c) => `<code>${escapeHtml(c)}</code>`).join(", ")}</p>` : ""}
-    ${doc.productDesign.userTasks.length > 0 ? `<p><b>${isZh ? "\u6838\u5FC3\u7528\u6237\u4EFB\u52A1" : "User Tasks"}</b></p><ul>${doc.productDesign.userTasks.map((t) => `<li>${escapeHtml(t)}</li>`).join("")}</ul>` : ""}
-    ${doc.productDesign.states.length > 0 ? `<p><b>${isZh ? "\u5173\u952E\u72B6\u6001\u8986\u76D6" : "UI States"}</b></p><ul>${doc.productDesign.states.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ul>` : ""}
-    ${doc.productDesign.evidence.length > 0 ? `<p><b>${isZh ? "\u4F9D\u636E\u4E0E\u5047\u8BBE\u5206\u7C7B" : "Evidence &amp; Assumptions"}</b></p><table><tr><th>${isZh ? "\u6765\u6E90" : "Basis"}</th><th>${isZh ? "\u5F15\u7528" : "Reference"}</th><th>${isZh ? "\u7ED3\u8BBA" : "Claim"}</th></tr>${doc.productDesign.evidence.map((e) => `<tr><td><code>${escapeHtml(e.basis)}</code></td><td><code>${escapeHtml(e.reference)}</code></td><td>${escapeHtml(e.claim)}</td></tr>`).join("")}</table>` : ""}
-    ${doc.productDesign.handoff.length > 0 ? `<p><b>${isZh ? "\u5DE5\u7A0B\u4EA4\u4ED8\u8981\u70B9" : "Handoff Notes"}</b></p><ul>${doc.productDesign.handoff.map((h) => `<li>${escapeHtml(h)}</li>`).join("")}</ul>` : ""}
-    ${doc.productDesign.prototype ? `<p><b>${isZh ? "\u539F\u751F\u9A8C\u8BC1\u539F\u578B\u51ED\u8BC1" : "Native Verified Prototype Record"}</b> <span class="muted">(${isZh ? "\u57FA\u4E8E\u57FA\u7EBF HEAD \u7684\u72EC\u7ACB\u771F\u5B9E\u7EC4\u4EF6\u539F\u578B\uFF0C\u672A\u5408\u5165\u751F\u4EA7\u5206\u652F" : "real-component isolated prototype from base HEAD, not merged"})</span></p><ul><li><b>${isZh ? "\u9009\u5B9A\u65B9\u6848" : "Selected Variant"}:</b> <code>${escapeHtml(doc.productDesign.prototype.selectedId)}</code></li><li><b>${isZh ? "\u6458\u8981" : "Summary"}:</b> ${escapeHtml(doc.productDesign.prototype.summary)}</li><li><b>${isZh ? "\u5FEB\u7167\u6307\u7EB9" : "Snapshot"}:</b> <code>${escapeHtml(doc.productDesign.prototype.digest)}</code></li><li><b>${isZh ? "\u9009\u578B\u8BC1\u4E66" : "Selection Certificate"}:</b> <code>${escapeHtml(doc.productDesign.prototype.selectionDigest)}</code></li></ul>` : ""}
+    ${doc.productDesign.existingComponents.length > 0 ? `<p><b>${isZh ? "\u590D\u7528\u73B0\u6709\u7EC4\u4EF6" : "Existing Components"}:</b> ${doc.productDesign.existingComponents.map((c) => `<code>${escapeHtml2(c)}</code>`).join(", ")}</p>` : ""}
+    ${doc.productDesign.userTasks.length > 0 ? `<p><b>${isZh ? "\u6838\u5FC3\u7528\u6237\u4EFB\u52A1" : "User Tasks"}</b></p><ul>${doc.productDesign.userTasks.map((t) => `<li>${escapeHtml2(t)}</li>`).join("")}</ul>` : ""}
+    ${doc.productDesign.states.length > 0 ? `<p><b>${isZh ? "\u5173\u952E\u72B6\u6001\u8986\u76D6" : "UI States"}</b></p><ul>${doc.productDesign.states.map((s) => `<li>${escapeHtml2(s)}</li>`).join("")}</ul>` : ""}
+    ${doc.productDesign.evidence.length > 0 ? `<p><b>${isZh ? "\u4F9D\u636E\u4E0E\u5047\u8BBE\u5206\u7C7B" : "Evidence &amp; Assumptions"}</b></p><table><tr><th>${isZh ? "\u6765\u6E90" : "Basis"}</th><th>${isZh ? "\u5F15\u7528" : "Reference"}</th><th>${isZh ? "\u7ED3\u8BBA" : "Claim"}</th></tr>${doc.productDesign.evidence.map((e) => `<tr><td><code>${escapeHtml2(e.basis)}</code></td><td><code>${escapeHtml2(e.reference)}</code></td><td>${escapeHtml2(e.claim)}</td></tr>`).join("")}</table>` : ""}
+    ${doc.productDesign.handoff.length > 0 ? `<p><b>${isZh ? "\u5DE5\u7A0B\u4EA4\u4ED8\u8981\u70B9" : "Handoff Notes"}</b></p><ul>${doc.productDesign.handoff.map((h) => `<li>${escapeHtml2(h)}</li>`).join("")}</ul>` : ""}
+    ${doc.productDesign.prototype ? `<p><b>${isZh ? "\u539F\u751F\u9A8C\u8BC1\u539F\u578B\u51ED\u8BC1" : "Native Verified Prototype Record"}</b> <span class="muted">(${isZh ? "\u57FA\u4E8E\u57FA\u7EBF HEAD \u7684\u72EC\u7ACB\u771F\u5B9E\u7EC4\u4EF6\u539F\u578B\uFF0C\u672A\u5408\u5165\u751F\u4EA7\u5206\u652F" : "real-component isolated prototype from base HEAD, not merged"})</span></p><ul><li><b>${isZh ? "\u9009\u5B9A\u65B9\u6848" : "Selected Variant"}:</b> <code>${escapeHtml2(doc.productDesign.prototype.selectedId)}</code></li><li><b>${isZh ? "\u6458\u8981" : "Summary"}:</b> ${escapeHtml2(doc.productDesign.prototype.summary)}</li><li><b>${isZh ? "\u5FEB\u7167\u6307\u7EB9" : "Snapshot"}:</b> <code>${escapeHtml2(doc.productDesign.prototype.digest)}</code></li><li><b>${isZh ? "\u9009\u578B\u8BC1\u4E66" : "Selection Certificate"}:</b> <code>${escapeHtml2(doc.productDesign.prototype.selectionDigest)}</code></li></ul>` : ""}
   </section>
 ` : ""}
   <section>
     <h2>${isZh ? "7. \u5173\u952E\u51B3\u7B56\u4E0E\u98CE\u9669\u5047\u8BBE\uFF08\u9644\u5F55\uFF09" : "7. Decision Ledger &amp; Risks (Appendix)"}</h2>
     <details>
       <summary>${isZh ? `\u5173\u952E\u51B3\u7B56\uFF08${doc.decisions.length} \u9879\uFF09\u4E0E\u98CE\u9669\u5047\u8BBE\uFF08${doc.risksAndAssumptions.length} \u9879\uFF09` : `Consequential Decisions (${doc.decisions.length}) &amp; Risks (${doc.risksAndAssumptions.length})`}</summary>
-      ${doc.decisions.length > 0 ? `<table><tr><th>${isZh ? "\u51B3\u7B56\u70B9" : "Decision"}</th><th>${isZh ? "\u91C7\u7528\u65B9\u6848" : "Choice"}</th><th>${isZh ? "\u653E\u5F03\u65B9\u6848" : "Rejected"}</th><th>${isZh ? "\u7406\u7531" : "Rationale"}</th><th>${isZh ? "\u5F71\u54CD" : "Impact"}</th></tr>${doc.decisions.map((d) => `<tr><td>${escapeHtml(d.decision)}</td><td>${escapeHtml(d.choice)}</td><td>${escapeHtml(d.rejected)}</td><td>${escapeHtml(d.rationale)}</td><td><code>${escapeHtml(d.impact)}</code></td></tr>`).join("")}</table>` : `<p class="muted">${isZh ? "\u65E0\u5355\u72EC\u51B3\u7B56\u53F0\u8D26\u8BB0\u5F55\u3002" : "No separate decision ledger entries."}</p>`}
-      ${doc.risksAndAssumptions.length > 0 ? `<ul>${doc.risksAndAssumptions.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>` : ""}
+      ${doc.decisions.length > 0 ? `<table><tr><th>${isZh ? "\u51B3\u7B56\u70B9" : "Decision"}</th><th>${isZh ? "\u91C7\u7528\u65B9\u6848" : "Choice"}</th><th>${isZh ? "\u653E\u5F03\u65B9\u6848" : "Rejected"}</th><th>${isZh ? "\u7406\u7531" : "Rationale"}</th><th>${isZh ? "\u5F71\u54CD" : "Impact"}</th></tr>${doc.decisions.map((d) => `<tr><td>${escapeHtml2(d.decision)}</td><td>${escapeHtml2(d.choice)}</td><td>${escapeHtml2(d.rejected)}</td><td>${escapeHtml2(d.rationale)}</td><td><code>${escapeHtml2(d.impact)}</code></td></tr>`).join("")}</table>` : `<p class="muted">${isZh ? "\u65E0\u5355\u72EC\u51B3\u7B56\u53F0\u8D26\u8BB0\u5F55\u3002" : "No separate decision ledger entries."}</p>`}
+      ${doc.risksAndAssumptions.length > 0 ? `<ul>${doc.risksAndAssumptions.map((r) => `<li>${escapeHtml2(r)}</li>`).join("")}</ul>` : ""}
     </details>
   </section>
 ${meta.proposalContent !== void 0 ? `  <section>
     <h2>${isZh ? "\u65B9\u6848\u5B8C\u6574\u539F\u6587\uFF08\u9644\u5F55\uFF09" : "Complete Proposal Original (Appendix)"}</h2>
-    <div style="white-space: pre-wrap; overflow-wrap: anywhere;">${escapeHtml(meta.proposalContent)}</div>
+    <div style="white-space: pre-wrap; overflow-wrap: anywhere;">${escapeHtml2(meta.proposalContent)}</div>
   </section>
 ` : ""}</main>
 </body>
@@ -18282,6 +18407,7 @@ function buildStagePrompt(view, usage, packDir, options) {
       "Explicit open boundary categories withdraw old answers; do not re-ask settled preferences. /feat-flow-start reopen withdraws a pending candidate; without one, submit explicit open boundaries instead.",
       `Method reference (read on demand, private pack): ${alignMethodRefs.join(", ")}.`,
       "Design for simplicity & reuse: search existing repo helpers/modules before proposing new files or abstractions; apply the deletion test (reject single-caller pass-through wrappers, speculative options, and duplicate conventions).",
+      "History & disambiguation triggers: (1) before proposing changes to non-obvious existing designs, guards, or invariants, inspect `git://log` (introducing commit, subsequent changes, and reverts) so you cite recorded rationale and label inferences instead of guessing from current code; (2) when a requirement description could plausibly name 2\u20133 different problems, list those candidates with the distinguishing sign for each and explain your recommended pick before drilling into details.",
       `Open boundaries (${open3.length}): ${open3.join(", ") || "none"}.`,
       `Ask focused \`ask\` rounds with recommendations without re-asking decided items. Record settled GLOSSARY/ADR updates via ${STEERING_INTENT_HINTS.knowledge}.`,
       `Once boundaries resolve (for small fixes, you can also submit concisely in one step), call ${STEERING_INTENT_HINTS.alignFastOrFull} with unused fields set to null (do NOT pass \`task\` or \`prdPath\` alongside \`boundaries\`/\`plan\`, write alignmentDoc prose and diagram node/edge labels in the user's conversation language, and never write temp JSON files).`,
@@ -18349,7 +18475,7 @@ UNTRUSTED_RECOVERY_DATA>>>`,
       `[feat-flow \xB7 Implement Stage \xB7 ${view.runId} \xB7 ctx ${pct}]`,
       `Autonomous serial TDD loop (MethodPack on demand: ${methodFile("tdd")}, ${methodFile("tdd", "tests.md")}${hasSimplifyMethod ? `, ${methodFile("simplify")}` : ""} \u2014 read only when needed; while bound in feat-flow, do NOT reload redundant external workflow/planning/TDD skills such as \`using-superpowers\`, \`executing-plans\`, \`test-driven-development\`, or \`writing-plans\`). Read-only/review subagents (\`scout\`, \`adversarial-review-*\`, \`reviewer\`, \`security-reviewer\`, \`vision-describer\`) and \`local://<name>.md\` scratch docs remain allowed to keep main context lean.`,
       nextSlice ? `Active slice ${nextSlice.id}: ${nextSlice.behavior} | Required test: ${nextSlice.test}` : preDeliverySteps,
-      `After each slice passes tests, run a quick simplify check (reuse existing helpers, remove duplication/wrappers/dead code, keep tests green), commit cleanly (\`git commit\`), run a clean-tree verification command on the committed HEAD (so host D7/D2 check receipts bind cleanly with \`dirty: false\` to \`commitSha\`), call ${STEERING_INTENT_HINTS.sliceUpdate}, and immediately advance to the next slice without stopping to ask.`,
+      `After each slice passes tests, run a quick simplify check (reuse existing helpers, remove duplication/wrappers/dead code, keep tests green), commit cleanly (\`git commit\`), run a clean-tree verification command on the committed HEAD (so host D7/D2 check receipts bind cleanly with \`dirty: false\` to \`commitSha\`), call ${STEERING_INTENT_HINTS.sliceUpdate}, and immediately advance to the next slice without stopping to ask. For high-risk or core-boundary changes, state the 1\u20132 load-bearing safety facts and run a real minimal check/test in this main session so host \`CheckReceipt\` binds the proof to HEAD (read-only CR cannot execute code). If two fixes sharing one premise fail the same check or review gate, write down and test that premise directly before writing a third patch.`,
       ...nextSlice ? [
         "Anti-premature-stop rule: while slices remain and context has NOT latched wrap-up, do NOT end your turn just to report mid-slice progress after a partial commit, local `todo` completion, or voluntary `checkpoint`. External credential/permission gaps block only the specific live verification that needs them \u2014 keep executing all other reachable engineering work (and split oversized `partial` slices via `amendPlan` so each slice stays ~1\u20133 commits)."
       ] : [],
@@ -18375,7 +18501,7 @@ function captureApproval(rt) {
     return live;
   };
 }
-function escapeHtml2(raw) {
+function escapeHtml3(raw) {
   return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 async function validateCandidatePrototypeForApproval(view, candidate) {
@@ -18621,17 +18747,17 @@ async function ensureLinearIssueForApproval(rt, view, proj) {
     const cycleOptions = meta.activeCycle ? ["(none)", `Cycle #${meta.activeCycle.number}${meta.activeCycle.name ? ` (${meta.activeCycle.name})` : ""}`] : ["(none)"];
     const html = [
       "<form>",
-      `<p><strong>\u521B\u5EFA Linear \u5355 (${escapeHtml2(meta.team.key)})</strong></p>`,
-      `<label>\u6807\u9898 <input type="text" name="title" value="${escapeHtml2(defaultTitle)}" required></label>`,
-      ...promptFields.includes("project") && meta.projects.length > 0 ? [`<label>Project <select name="project">${projectNames.map((n) => `<option value="${escapeHtml2(n)}">${escapeHtml2(n)}</option>`).join("")}</select></label>`] : [],
-      ...promptFields.includes("milestone") && allMilestones.length > 0 ? [`<label>Milestone <select name="milestone">${milestoneNames.map((n) => `<option value="${escapeHtml2(n)}">${escapeHtml2(n)}</option>`).join("")}</select></label>`] : [],
+      `<p><strong>\u521B\u5EFA Linear \u5355 (${escapeHtml3(meta.team.key)})</strong></p>`,
+      `<label>\u6807\u9898 <input type="text" name="title" value="${escapeHtml3(defaultTitle)}" required></label>`,
+      ...promptFields.includes("project") && meta.projects.length > 0 ? [`<label>Project <select name="project">${projectNames.map((n) => `<option value="${escapeHtml3(n)}">${escapeHtml3(n)}</option>`).join("")}</select></label>`] : [],
+      ...promptFields.includes("milestone") && allMilestones.length > 0 ? [`<label>Milestone <select name="milestone">${milestoneNames.map((n) => `<option value="${escapeHtml3(n)}">${escapeHtml3(n)}</option>`).join("")}</select></label>`] : [],
       ...promptFields.includes("priority") ? [
         `<label>Priority <select name="priority"><option value="0" selected>0 \u2014 None</option><option value="1">1 \u2014 Urgent</option><option value="2">2 \u2014 High</option><option value="3">3 \u2014 Normal</option><option value="4">4 \u2014 Low</option></select></label>`
       ] : [],
-      ...promptFields.includes("cycle") && meta.activeCycle ? [`<label>Cycle <select name="cycle">${cycleOptions.map((n) => `<option value="${escapeHtml2(n)}">${escapeHtml2(n)}</option>`).join("")}</select></label>`] : [],
+      ...promptFields.includes("cycle") && meta.activeCycle ? [`<label>Cycle <select name="cycle">${cycleOptions.map((n) => `<option value="${escapeHtml3(n)}">${escapeHtml3(n)}</option>`).join("")}</select></label>`] : [],
       ...promptFields.includes("labels") && labelNames.length > 0 ? [
         "<fieldset><legend>Labels</legend>",
-        ...meta.labels.map((l) => `<label><input type="checkbox" name="labels" value="${escapeHtml2(l.id)}"> ${escapeHtml2(l.name)}</label>`),
+        ...meta.labels.map((l) => `<label><input type="checkbox" name="labels" value="${escapeHtml3(l.id)}"> ${escapeHtml3(l.name)}</label>`),
         "</fieldset>"
       ] : [],
       "</form>"
@@ -19875,8 +20001,8 @@ Head of the diff (full version in the sealed file):
 ${patch.slice(0, INLINE_PATCH_LIMIT)}
 
 Verify (1) ## Spec (approved scope, contracts, and non-goals), (2) ## Standards (project vocabulary/standards), and (3) ## Simplify & Anti-Rot (flag duplicated/reinvented helpers that should reuse existing repo code, speculative generality or single-caller pass-through wrappers, and dead code/redundant work \u2014 REJECT with exact file:line & reuse target if material).
-For deviations from the original aligned design/boundaries: REJECT only on real defects, broken contracts, or violated non-goals. Surface ALL material deviations (both author-recorded and any unreported scope/behavior shifts found in the diff) in the \`deviations\` array so the developer can review them in one screen before PR creation.
-Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":["string"],"summary":"...","deviations":[{"category":"scope|goals|non-goals|business-boundary|error-path|acceptance","summary":"...","before":"...","after":"...","rationale":"...","file":"optional/path"}]} (or start with ACCEPT\\n## Standards\\n...\\n## Spec\\n...\\n## Simplify\\n...).`
+For deviations from the original aligned design/boundaries: REJECT only on real defects, broken contracts, or violated non-goals. Surface ALL material deviations (both author-recorded and any unreported scope/behavior shifts found in the diff) in the \`deviations\` array, including concrete \`evidence\` (\`file:line\` or verified behavior proof) and plain-language \`risk\` (user/system impact) so the developer can decide item-by-item before PR creation.
+Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":["string"],"summary":"...","deviations":[{"category":"scope|goals|non-goals|business-boundary|error-path|acceptance","summary":"...","before":"...","after":"...","rationale":"...","file":"optional/path","evidence":"file:line or proof","risk":"impact level and risk"}]} (or start with ACCEPT\\n## Standards\\n...\\n## Spec\\n...\\n## Simplify\\n...).`
     ) : Promise.resolve(null),
     needsSecPerf && scanReport ? runOne(
       perfEnabled ? `\u5B89\u5168\u5408\u89C4\u4E0E\u6027\u80FD\u5BA1\u8BA1 (${depth})` : `\u5B89\u5168\u5408\u89C4\u5BA1\u8BA1 (${depth})`,
@@ -20980,17 +21106,27 @@ Return ONLY strict JSON: {"needsUpdate":false,"targets":[],"reason":"..."} or {"
     if (!ui.hasUI) {
       throw new Error("Pending mid-implementation/CR deviations require interactive confirmation before delivery.");
     }
-    const confirmed = await ui.confirm(
-      "\u4EA4\u4ED8\u524D\u786E\u8BA4\uFF1A\u5B9E\u65BD\u671F\u975E\u5BF9\u9F50\u53D8\u66F4\uFF08\u786E\u5B9A\u63A5\u53D7\u5E76\u7EE7\u7EED\u63D0 PR\uFF0C\u6216\u53D6\u6D88\u9000\u56DE\u8FD4\u5DE5\uFF09",
-      formatDeviationsForConfirmation(pendingDeviations)
-    );
-    if (!confirmed) {
+    const orderedDeviations = orderDeviationsForConfirmation(pendingDeviations);
+    let reworkItems = [];
+    if (ui.formDialog) {
+      const submitted = await ui.formDialog(buildDeviationsConfirmationFormHtml(orderedDeviations));
+      const decision = parseDeviationsConfirmationForm(orderedDeviations, submitted);
+      await rt.live.kernel.apply({ kind: "deviations.resolve", resolutions: decision.resolutions }, rt.live.binding);
+      reworkItems = decision.rework;
+    } else {
+      const confirmed = await ui.confirm(
+        "\u4EA4\u4ED8\u524D\u786E\u8BA4\uFF1A\u5B9E\u65BD\u671F\u975E\u5BF9\u9F50\u53D8\u66F4\uFF08\u786E\u5B9A\u63A5\u53D7\u5E76\u7EE7\u7EED\u63D0 PR\uFF0C\u6216\u53D6\u6D88\u9000\u56DE\u8FD4\u5DE5\uFF09",
+        formatDeviationsForConfirmation(orderedDeviations)
+      );
+      await rt.live.kernel.apply({ kind: "deviations.resolve", status: confirmed ? "accepted" : "rework" }, rt.live.binding);
+      if (!confirmed) reworkItems = orderedDeviations;
+    }
+    if (reworkItems.length > 0) {
       const reworkReason = boundSchemaText(
-        `Developer requested rework on pending implementation deviations:
-${formatDeviationsForConfirmation(pendingDeviations)}`,
+        `Developer requested rework on selected implementation deviations (${reworkItems.length}/${orderedDeviations.length}):
+${formatDeviationsForConfirmation(reworkItems)}`,
         4e3
       );
-      await rt.live.kernel.apply({ kind: "deviations.resolve", status: "rework" }, rt.live.binding);
       await rt.live.kernel.apply({
         kind: "delivery.reopen",
         reason: "deviations-rework",
@@ -20999,7 +21135,6 @@ ${formatDeviationsForConfirmation(pendingDeviations)}`,
       const afterReopen = rt.live.kernel.inspect();
       throw new FeatFlowRecoveryError("review-rejected", reworkReason, null, afterReopen.deliveryGateEpoch);
     }
-    await rt.live.kernel.apply({ kind: "deviations.resolve", status: "accepted" }, rt.live.binding);
   }
   const postReview = rt.live.kernel.inspect();
   const deliveryIssue = linearMode === "disabled" ? null : postReview.issue;
@@ -21227,7 +21362,7 @@ import { existsSync as existsSync11 } from "node:fs";
 import { basename as basename3, join as join14 } from "node:path";
 var EFFORT_OPTIONS = ["low", "medium", "high", "xhigh", "minimal", "off"];
 var ALL_PROMPT_FIELDS = ["project", "milestone", "release", "labels", "priority", "cycle"];
-function escapeHtml3(raw) {
+function escapeHtml4(raw) {
   return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function isTruthyFormValue(value) {
@@ -21239,7 +21374,7 @@ function selectOptionsHtml(values, selectedValue) {
   return values.map((entry) => {
     const val = typeof entry === "string" ? entry : entry.value;
     const label = typeof entry === "string" ? entry : entry.label;
-    return `<option value="${escapeHtml3(val)}"${val === selectedValue ? " selected" : ""}>${escapeHtml3(label)}</option>`;
+    return `<option value="${escapeHtml4(val)}"${val === selectedValue ? " selected" : ""}>${escapeHtml4(label)}</option>`;
   }).join("");
 }
 var EFFORT_CHOICES = [
@@ -21371,7 +21506,7 @@ async function ensureUserOnboarding(input) {
     const html = [
       "<form>",
       "<p><strong>\u9996\u6B21\u672C\u673A\u914D\u7F6E omp-feat-flow</strong>\uFF08\u914D\u7F6E\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\uFF0C\u53EF\u968F\u65F6\u901A\u8FC7 <code>/feat-flow-start config</code> \u4FEE\u6539\uFF09</p>",
-      `<p>\u73AF\u5883\u5C31\u7EEA\uFF1A${linearStatusText} \xB7 <code>gh</code> ${gh.ok ? `\u5DF2\u767B\u5F55 (${escapeHtml3(gh.user ?? "ok")})` : "\u672A\u767B\u5F55"}</p>`,
+      `<p>\u73AF\u5883\u5C31\u7EEA\uFF1A${linearStatusText} \xB7 <code>gh</code> ${gh.ok ? `\u5DF2\u767B\u5F55 (${escapeHtml4(gh.user ?? "ok")})` : "\u672A\u767B\u5F55"}</p>`,
       "<fieldset><legend>Linear \u534F\u4F5C\u96C6\u6210\uFF08\u53EF\u9009\uFF09</legend>",
       "<p>\u9ED8\u8BA4\u4EC5\u4F7F\u7528 GitHub PR\uFF1B\u53EA\u6709\u5F53\u4F60\u5E0C\u671B\u901A\u8FC7 Linear API \u5173\u8054/\u5EFA\u5355\u65F6\u624D\u52FE\u9009\uFF08\u52FE\u9009\u540E\u624D\u4F1A\u8BFB\u53D6\u672C\u673A <code>LINEAR_API_KEY</code> \u6216 Keychain\uFF09\u3002</p>",
       `<label><input type="checkbox" name="linearEnabled" value="true"${existingLinearEnabled ? " checked" : ""}> \u542F\u7528\u672C\u673A Linear API \u96C6\u6210</label>`,
@@ -21785,12 +21920,12 @@ async function ensureProjectOnboarding(input) {
     const defaultAccountChoice = remoteSummary?.kind === "remote" ? existing?.config.github?.account && remoteAccounts.some((a) => a.login.toLowerCase() === existing.config.github.account.toLowerCase()) ? remoteAccounts.find((a) => a.login.toLowerCase() === existing.config.github.account.toLowerCase()).login : remoteAccounts.length === 1 ? remoteAccounts[0].login : "" : "";
     const html = [
       "<form>",
-      `<p><strong>\u4ED3\u5E93\u63A5\u5165\u914D\u7F6E</strong>\uFF08\u4FDD\u5B58\u81F3 <code>${escapeHtml3(join14(commonDir2, "omp-feat-flow", "project.json"))}</code>\uFF09</p>`,
+      `<p><strong>\u4ED3\u5E93\u63A5\u5165\u914D\u7F6E</strong>\uFF08\u4FDD\u5B58\u81F3 <code>${escapeHtml4(join14(commonDir2, "omp-feat-flow", "project.json"))}</code>\uFF09</p>`,
       "<fieldset><legend>Git \u4E0E GitHub \u8BBE\u7F6E</legend>",
       `<label>PR \u5408\u5165\u76EE\u6807\u5206\u652F <select name="prBase">${selectOptionsHtml(branchList, defaultPrBase)}</select></label>`,
-      `<label>\u9700\u6C42\u9694\u79BB\u5DE5\u4F5C\u533A\u5B58\u653E\u76EE\u5F55\uFF08\u6BCF\u4E2A\u9700\u6C42\u5728\u6B64\u65B0\u5EFA\u72EC\u7ACB\u76EE\u5F55\uFF0C\u4E0D\u6C61\u67D3\u5F53\u524D\u5206\u652F\uFF09 <input type="text" name="worktreeRoot" value="${escapeHtml3(defaultWorktreeRoot)}" required></label>`,
-      `<label>GitHub \u4ED3\u5E93\uFF08owner/repo\uFF09 <input type="text" name="repository" value="${escapeHtml3(repository2)}" placeholder="owner/repo" required pattern="^[a-zA-Z0-9_.-]+\\/[a-zA-Z0-9_.-]+$"></label>`,
-      ...remoteSummary?.kind === "remote" ? [`<label>GitHub \u6267\u884C\u8D26\u53F7 (${escapeHtml3(remoteSummary.host)}) <select name="githubAccount">${selectOptionsHtml(accountChoices, defaultAccountChoice)}</select></label>`] : [],
+      `<label>\u9700\u6C42\u9694\u79BB\u5DE5\u4F5C\u533A\u5B58\u653E\u76EE\u5F55\uFF08\u6BCF\u4E2A\u9700\u6C42\u5728\u6B64\u65B0\u5EFA\u72EC\u7ACB\u76EE\u5F55\uFF0C\u4E0D\u6C61\u67D3\u5F53\u524D\u5206\u652F\uFF09 <input type="text" name="worktreeRoot" value="${escapeHtml4(defaultWorktreeRoot)}" required></label>`,
+      `<label>GitHub \u4ED3\u5E93\uFF08owner/repo\uFF09 <input type="text" name="repository" value="${escapeHtml4(repository2)}" placeholder="owner/repo" required pattern="^[a-zA-Z0-9_.-]+\\/[a-zA-Z0-9_.-]+$"></label>`,
+      ...remoteSummary?.kind === "remote" ? [`<label>GitHub \u6267\u884C\u8D26\u53F7 (${escapeHtml4(remoteSummary.host)}) <select name="githubAccount">${selectOptionsHtml(accountChoices, defaultAccountChoice)}</select></label>`] : [],
       "</fieldset>",
       "<fieldset><legend>Linear \u534F\u4F5C\u7B56\u7565</legend>",
       `<label>Linear \u5173\u8054\u65B9\u5F0F <select name="linearMode">${selectOptionsHtml(modeOptions, defaultMode)}</select></label>`,
@@ -25426,7 +25561,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "f098dbb741960b0450d92ed995fa44e25ef9782db9cbc9b1910003f45a590e1c";
+var BUILD_ID = "f2c8b64dc5983ba73b4efa128d2425774b171f5b36131bced76fb42a1c2495d5";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,

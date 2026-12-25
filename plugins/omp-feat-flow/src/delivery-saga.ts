@@ -15,7 +15,14 @@ import { parseSealedAlignmentDoc, type AlignmentDocument } from "./profile";
 import { parseArchCheckVerdict, parseReviewVerdict, parseTestSufficiencyVerdict } from "./questions";
 import { buildSecurityCompliancePrompt, runDeterministicSecurityScans, scanDiffRiskSurface } from "./security-scan";
 import { isSameModelFamily } from "./model-family";
-import { buildTestSufficiencyPrompt, formatDeviationsForConfirmation, type ReviewerDeviation } from "./verification-receipts";
+import {
+	buildDeviationsConfirmationFormHtml,
+	buildTestSufficiencyPrompt,
+	formatDeviationsForConfirmation,
+	orderDeviationsForConfirmation,
+	parseDeviationsConfirmationForm,
+	type ReviewerDeviation,
+} from "./verification-receipts";
 import { defaultUiFromHost } from "./flow-context";
 import { reconcileInterruptedSync } from "./reconcile";
 import type { DeliveryReceiptState, ProofRecord, RunView } from "./run";
@@ -562,8 +569,8 @@ export async function runPreDeliveryReviews(
 					+ `The full diff is sealed at ${patchPath}; read it with the read tool to inspect every file.\n`
 					+ `Changed files:\n${safeChangedFiles}${truncatedNote}\n\nDiff stat:\n${sliceLinesWithin(diff, 4000)}\n\nHead of the diff (full version in the sealed file):\n${patch.slice(0, INLINE_PATCH_LIMIT)}\n\n`
 					+ "Verify (1) ## Spec (approved scope, contracts, and non-goals), (2) ## Standards (project vocabulary/standards), and (3) ## Simplify & Anti-Rot (flag duplicated/reinvented helpers that should reuse existing repo code, speculative generality or single-caller pass-through wrappers, and dead code/redundant work — REJECT with exact file:line & reuse target if material).\n"
-					+ "For deviations from the original aligned design/boundaries: REJECT only on real defects, broken contracts, or violated non-goals. Surface ALL material deviations (both author-recorded and any unreported scope/behavior shifts found in the diff) in the `deviations` array so the developer can review them in one screen before PR creation.\n"
-					+ 'Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":["string"],"summary":"...","deviations":[{"category":"scope|goals|non-goals|business-boundary|error-path|acceptance","summary":"...","before":"...","after":"...","rationale":"...","file":"optional/path"}]} (or start with ACCEPT\\n## Standards\\n...\\n## Spec\\n...\\n## Simplify\\n...).',
+					+ "For deviations from the original aligned design/boundaries: REJECT only on real defects, broken contracts, or violated non-goals. Surface ALL material deviations (both author-recorded and any unreported scope/behavior shifts found in the diff) in the `deviations` array, including concrete `evidence` (`file:line` or verified behavior proof) and plain-language `risk` (user/system impact) so the developer can decide item-by-item before PR creation.\n"
+					+ 'Return strict JSON: {"verdict":"ACCEPT|REJECT","findings":["string"],"summary":"...","deviations":[{"category":"scope|goals|non-goals|business-boundary|error-path|acceptance","summary":"...","before":"...","after":"...","rationale":"...","file":"optional/path","evidence":"file:line or proof","risk":"impact level and risk"}]} (or start with ACCEPT\\n## Standards\\n...\\n## Spec\\n...\\n## Simplify\\n...).',
 			)
 			: Promise.resolve(null),
 		needsSecPerf && scanReport
@@ -1778,7 +1785,6 @@ async function executeFinishCore(rt: FlowRuntime, options?: { skipAutoDeliverCon
 		}
 	}
 
-	// One-screen developer confirmation for any pending or prior-rework mid-implementation / CR-detected deviations before PR creation.
 	const preConfirmView = rt.live.kernel.inspect();
 	const pendingDeviations = (preConfirmView.deviations ?? []).filter(d => d.status === "pending" || d.status === "rework");
 	if (!pendingDeliveryOp && pendingDeviations.length > 0) {
@@ -1786,16 +1792,26 @@ async function executeFinishCore(rt: FlowRuntime, options?: { skipAutoDeliverCon
 		if (!ui.hasUI) {
 			throw new Error("Pending mid-implementation/CR deviations require interactive confirmation before delivery.");
 		}
-		const confirmed = await ui.confirm(
-			"交付前确认：实施期非对齐变更（确定接受并继续提 PR，或取消退回返工）",
-			formatDeviationsForConfirmation(pendingDeviations),
-		);
-		if (!confirmed) {
+		const orderedDeviations = orderDeviationsForConfirmation(pendingDeviations);
+		let reworkItems: typeof orderedDeviations = [];
+		if (ui.formDialog) {
+			const submitted = await ui.formDialog(buildDeviationsConfirmationFormHtml(orderedDeviations));
+			const decision = parseDeviationsConfirmationForm(orderedDeviations, submitted);
+			await rt.live.kernel.apply({ kind: "deviations.resolve", resolutions: decision.resolutions }, rt.live.binding);
+			reworkItems = decision.rework;
+		} else {
+			const confirmed = await ui.confirm(
+				"交付前确认：实施期非对齐变更（确定接受并继续提 PR，或取消退回返工）",
+				formatDeviationsForConfirmation(orderedDeviations),
+			);
+			await rt.live.kernel.apply({ kind: "deviations.resolve", status: confirmed ? "accepted" : "rework" }, rt.live.binding);
+			if (!confirmed) reworkItems = orderedDeviations;
+		}
+		if (reworkItems.length > 0) {
 			const reworkReason = boundSchemaText(
-				`Developer requested rework on pending implementation deviations:\n${formatDeviationsForConfirmation(pendingDeviations)}`,
+				`Developer requested rework on selected implementation deviations (${reworkItems.length}/${orderedDeviations.length}):\n${formatDeviationsForConfirmation(reworkItems)}`,
 				4000,
 			);
-			await rt.live.kernel.apply({ kind: "deviations.resolve", status: "rework" }, rt.live.binding);
 			await rt.live.kernel.apply({
 				kind: "delivery.reopen",
 				reason: "deviations-rework",
@@ -1804,7 +1820,6 @@ async function executeFinishCore(rt: FlowRuntime, options?: { skipAutoDeliverCon
 			const afterReopen = rt.live.kernel.inspect();
 			throw new FeatFlowRecoveryError("review-rejected", reworkReason, null, afterReopen.deliveryGateEpoch);
 		}
-		await rt.live.kernel.apply({ kind: "deviations.resolve", status: "accepted" }, rt.live.binding);
 	}
 
 	// P1-1: Validate pre-effect prerequisites BEFORE transitioning to phase="delivery"!

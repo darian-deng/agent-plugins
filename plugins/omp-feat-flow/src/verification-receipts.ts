@@ -25,6 +25,8 @@ export const deviationRecordSchema = z.object({
 	after: z.string().max(1500),
 	rationale: z.string().max(1000),
 	file: z.string().max(512).optional(),
+	evidence: z.string().max(1000).optional(),
+	risk: z.string().max(500).optional(),
 	recordedAtRevision: z.number().int().nonnegative(),
 	status: deviationStatusSchema,
 }).strict();
@@ -37,6 +39,8 @@ export const reviewerDeviationSchema = z.object({
 	after: z.string().max(1500).optional(),
 	rationale: z.string().max(1000).optional(),
 	file: z.string().max(512).optional(),
+	evidence: z.string().max(1000).optional(),
+	risk: z.string().max(500).optional(),
 }).strict();
 
 export interface ReviewerDeviation {
@@ -46,6 +50,15 @@ export interface ReviewerDeviation {
 	after?: string | undefined;
 	rationale?: string | undefined;
 	file?: string | undefined;
+	evidence?: string | undefined;
+	risk?: string | undefined;
+}
+
+export interface DeviationConfirmationDecision {
+	cancelled: boolean;
+	resolutions: Record<string, "accepted" | "rework">;
+	accepted: DeviationRecord[];
+	rework: DeviationRecord[];
 }
 
 const scriptCheckKinds: Record<string, CheckKind> = {
@@ -390,6 +403,10 @@ export function mergeDeviations(
 		};
 		const file = reviewer.file === undefined ? undefined : bounded(reviewer.file, 512) || undefined;
 		if (file !== undefined) record.file = file;
+		const evidence = reviewer.evidence === undefined ? undefined : bounded(reviewer.evidence, 1000) || undefined;
+		if (evidence !== undefined) record.evidence = evidence;
+		const risk = reviewer.risk === undefined ? undefined : bounded(reviewer.risk, 500) || undefined;
+		if (risk !== undefined) record.risk = risk;
 		const existingIndex = merged.findIndex(item => sameDeviation(item, record));
 		if (existingIndex < 0) {
 			if (merged.length >= 64) {
@@ -400,41 +417,158 @@ export function mergeDeviations(
 				merged.splice(oldestAccepted, 1);
 			}
 			merged.push(record);
-		} else if (merged[existingIndex]!.status === "rework") {
-			merged[existingIndex] = {
-				...merged[existingIndex]!,
-				after: record.after || merged[existingIndex]!.after,
-				rationale: record.rationale || merged[existingIndex]!.rationale,
-				recordedAtRevision: revision,
-				status: "pending",
-			};
+		} else {
+			const current = merged[existingIndex]!;
+			if (current.status === "rework") {
+				const next: DeviationRecord = {
+					...current,
+					after: record.after || current.after,
+					rationale: record.rationale || current.rationale,
+					recordedAtRevision: revision,
+					status: "pending",
+				};
+				if (record.file ?? current.file) next.file = record.file ?? current.file;
+				if (record.evidence ?? current.evidence) next.evidence = record.evidence ?? current.evidence;
+				if (record.risk ?? current.risk) next.risk = record.risk ?? current.risk;
+				merged[existingIndex] = next;
+			} else if (current.status === "pending") {
+				const next: DeviationRecord = { ...current };
+				if (record.file ?? current.file) next.file = record.file ?? current.file;
+				if (record.evidence ?? current.evidence) next.evidence = record.evidence ?? current.evidence;
+				if (record.risk ?? current.risk) next.risk = record.risk ?? current.risk;
+				merged[existingIndex] = next;
+			}
 		}
+
 	}
 	return merged;
 }
 
+function escapeHtml(raw: string): string {
+	return raw
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/"/g, "&quot;")
+		.replace(/'/g, "&#39;");
+}
+
+const DEVIATION_PREVIEW_LIMITS = {
+	legend: 200,
+	summary: 240,
+	beforeAfter: 220,
+	rationale: 240,
+	evidence: 240,
+	risk: 180,
+} as const;
+
+function compactSnippet(value: string, maximum: number): string {
+	const singleLine = value.replace(/\s+/g, " ").trim();
+	if (singleLine.length <= maximum) return singleLine;
+	return `${singleLine.slice(0, Math.max(0, maximum - 1)).trimEnd()}…`;
+}
+
+export function orderDeviationsForConfirmation(deviations: readonly DeviationRecord[]): DeviationRecord[] {
+	return deviations
+		.map((item, index) => ({
+			item,
+			index,
+			rank: (item.source === "reviewer" ? 0 : 2) + (item.status === "rework" ? 0 : 1),
+		}))
+		.sort((a, b) => a.rank - b.rank || a.index - b.index)
+		.map(entry => entry.item);
+}
+
 export function formatDeviationsForConfirmation(deviations: readonly DeviationRecord[]): string {
 	if (deviations.length === 0) return "";
+	const ordered = orderDeviationsForConfirmation(deviations);
 	const lines: string[] = [];
 	const sections = [
 		{ source: "reviewer", heading: "⚠️ 未提前申报、由独立 CR 从真实 diff 发现的偏离" },
 		{ source: "author", heading: "📝 实施期记录的非对齐变更" },
 	] as const;
 	for (const section of sections) {
-		const records = deviations.filter(deviation => deviation.source === section.source);
+		const records = ordered.filter(deviation => deviation.source === section.source);
 		if (records.length === 0) continue;
 		if (lines.length > 0) lines.push("");
 		lines.push(section.heading);
 		for (const record of records) {
 			const reworkTag = record.status === "rework" ? "（上轮退回返工）" : "";
-			lines.push(`- [${record.category}]${reworkTag} ${record.summary}${record.file ? `（${record.file}）` : ""}`);
+			const summary = compactSnippet(record.summary, DEVIATION_PREVIEW_LIMITS.summary);
+			lines.push(`- [${record.category}]${reworkTag} ${summary}${record.file ? `（${record.file}）` : ""}`);
 			if (record.before || record.after) {
-				lines.push(`  ${record.before || "（未提供）"} → ${record.after || "（未提供）"}`);
+				const before = record.before ? compactSnippet(record.before, DEVIATION_PREVIEW_LIMITS.beforeAfter) : "（未提供）";
+				const after = record.after ? compactSnippet(record.after, DEVIATION_PREVIEW_LIMITS.beforeAfter) : "（未提供）";
+				lines.push(`  ${before} → ${after}`);
 			}
-			if (record.rationale) lines.push(`  理由：${record.rationale}`);
+			if (record.rationale) lines.push(`  理由：${compactSnippet(record.rationale, DEVIATION_PREVIEW_LIMITS.rationale)}`);
+			if (record.evidence) lines.push(`  证据：${compactSnippet(record.evidence, DEVIATION_PREVIEW_LIMITS.evidence)}`);
+			if (record.risk) lines.push(`  风险：${compactSnippet(record.risk, DEVIATION_PREVIEW_LIMITS.risk)}`);
 		}
 	}
 	return lines.join("\n");
+}
+
+export function buildDeviationsConfirmationFormHtml(deviations: readonly DeviationRecord[]): string {
+	const ordered = orderDeviationsForConfirmation(deviations);
+	const parts: string[] = [
+		"<form>",
+		`<p><strong>交付前逐条确认：实施期非对齐变更（共 ${ordered.length} 项）</strong></p>`,
+		"<p>可逐条决定“接受”或“退回返工”：全部接受则继续创建 PR；若任一项选“退回返工”，已接受项会被保留，仅将退回项交回实施阶段修改。</p>",
+	];
+	for (const [index, record] of ordered.entries()) {
+		const sourceTag = record.source === "reviewer" ? "⚠️ CR 发现未申报偏离" : "📝 实施期记录变更";
+		const reworkTag = record.status === "rework" ? " · 上轮退回返工" : "";
+		const legend = `${index + 1}. [${record.category}] ${sourceTag}${reworkTag}`;
+		const defaultRework = record.source === "reviewer" || record.status === "rework";
+		parts.push("<fieldset>");
+		parts.push(`<legend>${escapeHtml(compactSnippet(legend, DEVIATION_PREVIEW_LIMITS.legend))}</legend>`);
+		parts.push(`<p>${escapeHtml(compactSnippet(record.summary, DEVIATION_PREVIEW_LIMITS.summary))}</p>`);
+		if (record.file) parts.push(`<p>文件：<code>${escapeHtml(record.file)}</code></p>`);
+		if (record.before || record.after) {
+			const before = record.before ? compactSnippet(record.before, DEVIATION_PREVIEW_LIMITS.beforeAfter) : "（未提供）";
+			const after = record.after ? compactSnippet(record.after, DEVIATION_PREVIEW_LIMITS.beforeAfter) : "（未提供）";
+			parts.push(`<p>变更：${escapeHtml(before)} → ${escapeHtml(after)}</p>`);
+		}
+		if (record.rationale) parts.push(`<p>理由：${escapeHtml(compactSnippet(record.rationale, DEVIATION_PREVIEW_LIMITS.rationale))}</p>`);
+		if (record.evidence) parts.push(`<p>证据：${escapeHtml(compactSnippet(record.evidence, DEVIATION_PREVIEW_LIMITS.evidence))}</p>`);
+		if (record.risk) parts.push(`<p>风险：${escapeHtml(compactSnippet(record.risk, DEVIATION_PREVIEW_LIMITS.risk))}</p>`);
+		const fieldName = `dev_${index}`;
+
+		parts.push(
+			`<label><input type="radio" name="${fieldName}" value="accepted"${defaultRework ? "" : " checked"}> 接受并继续提 PR</label>`,
+		);
+		parts.push(
+			`<label><input type="radio" name="${fieldName}" value="rework"${defaultRework ? " checked" : ""}> 退回返工</label>`,
+		);
+		parts.push("</fieldset>");
+	}
+	parts.push("</form>");
+	return parts.join("");
+}
+
+export function parseDeviationsConfirmationForm(
+	orderedDeviations: readonly DeviationRecord[],
+	submitted: Record<string, unknown> | undefined,
+): DeviationConfirmationDecision {
+	const resolutions: Record<string, "accepted" | "rework"> = {};
+	const accepted: DeviationRecord[] = [];
+	const rework: DeviationRecord[] = [];
+	if (!submitted) {
+		for (const item of orderedDeviations) {
+			resolutions[item.id] = "rework";
+			rework.push(item);
+		}
+		return { cancelled: true, resolutions, accepted, rework };
+	}
+	for (const [index, item] of orderedDeviations.entries()) {
+		const raw = submitted[`dev_${index}`];
+		const status: "accepted" | "rework" = raw === "accepted" ? "accepted" : "rework";
+		resolutions[item.id] = status;
+		if (status === "accepted") accepted.push(item);
+		else rework.push(item);
+	}
+	return { cancelled: false, resolutions, accepted, rework };
 }
 
 export function buildTestSufficiencyPrompt(input: {

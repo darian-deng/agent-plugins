@@ -500,7 +500,7 @@ export type RunInput =
 	| { kind: "selfTest.record"; status: "passed" | "skipped"; head: string; confirmedAt?: string }
 	| { kind: "archMaintenance.record"; base: string; head: string; status: "none-needed" | "updated" | "skipped"; summary?: string | null }
 	| { kind: "checkReceipt.record"; receipt: CheckReceipt }
-	| { kind: "deviations.resolve"; status: "accepted" | "rework" }
+	| { kind: "deviations.resolve"; status?: "accepted" | "rework"; resolutions?: Record<string, "accepted" | "rework"> }
 	| { kind: "delivery.followUpPrepare"; pendingFollowUp: PendingFollowUpState }
 	| { kind: "delivery.followUpHead"; targetHead: string }
 	| { kind: "delivery.followUpClear" }
@@ -1054,7 +1054,8 @@ const inputSchema = z.discriminatedUnion("kind", [
 	}).strict(),
 	z.object({
 		kind: z.literal("deviations.resolve"),
-		status: z.enum(["accepted", "rework"]),
+		status: z.enum(["accepted", "rework"]).optional(),
+		resolutions: z.record(z.string().min(1).max(64), z.enum(["accepted", "rework"])).optional(),
 	}).strict(),
 	z.object({ kind: z.literal("delivery.followUpPrepare"), pendingFollowUp: pendingFollowUpSchema }).strict(),
 	z.object({ kind: z.literal("delivery.followUpHead"), targetHead: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
@@ -3545,12 +3546,30 @@ export class RunKernel {
 					break;
 				}
 				case "deviations.resolve": {
-					state.deviations = (state.deviations ?? []).map(item =>
-						item.status === "pending" || item.status === "rework" ? { ...item, status: request.status } : item,
-					);
-					break;
+					if (request.resolutions && Object.keys(request.resolutions).length > 0) {
+						const resolutions = request.resolutions;
+						let matched = 0;
+						const nextDeviations = (state.deviations ?? []).map(item => {
+							if (item.status !== "pending" && item.status !== "rework") return item;
+							if (!Object.prototype.hasOwnProperty.call(resolutions, item.id)) return item;
+							matched += 1;
+							return { ...item, status: resolutions[item.id]! };
+						});
+						if (matched === 0 && (state.deviations ?? []).some(item => item.status === "pending" || item.status === "rework")) {
+							throw new Error("deviations.resolve resolutions matched no pending or rework deviations.");
+						}
+						state.deviations = nextDeviations;
+					} else if (request.status) {
+						const nextStatus = request.status;
+						state.deviations = (state.deviations ?? []).map(item =>
+							item.status === "pending" || item.status === "rework" ? { ...item, status: nextStatus } : item,
+						);
+					} else {
+					throw new Error("deviations.resolve requires either status or non-empty resolutions.");
 				}
-				case "delivery.followUpPrepare": {
+				break;
+			}
+			case "delivery.followUpPrepare": {
 					if (state.phase !== "delivered") throw new Error("Follow-up preparation is only valid after delivery.");
 					state.pendingFollowUp = request.pendingFollowUp;
 					break;

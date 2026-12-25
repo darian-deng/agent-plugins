@@ -11,8 +11,11 @@ interview or a fixed team of agents.
 
 ## Read and route
 
-Read the supplied conversation, requirements, designs, relevant repository code,
+Start from the rawest primary materials available (actual code, files, logs,
+tickets, designs, or recordings) rather than pre-digested summaries. Read the
+supplied conversation, requirements, designs, relevant repository code,
 components, themes, and adjacent pages. File presence is not evidence of maturity.
+
 Classify each consequential claim as **source**, **user decision**, or
 **assumption**, with a reference or a concrete way to verify it. A screenshot
 supports appearance, not permissions, state transitions, or task completion.

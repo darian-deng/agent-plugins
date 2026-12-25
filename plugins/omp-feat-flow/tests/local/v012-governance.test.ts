@@ -5,7 +5,16 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { createFlow, FeatFlowRecoveryError, type NativeHost } from "../../src/flow";
-import { classifyVerificationCommand, isEmptyVerificationOutput, mergeDeviations, type DeviationRecord } from "../../src/verification-receipts";
+import {
+	buildDeviationsConfirmationFormHtml,
+	classifyVerificationCommand,
+	formatDeviationsForConfirmation,
+	isEmptyVerificationOutput,
+	mergeDeviations,
+	orderDeviationsForConfirmation,
+	parseDeviationsConfirmationForm,
+	type DeviationRecord,
+} from "../../src/verification-receipts";
 import { deriveRequirementProfile } from "../../src/profile";
 import { prepare } from "../../src/git";
 import { provisionRun, readRunState, saveProject } from "../../src/run";
@@ -772,4 +781,218 @@ test("v0.12.0: irreversible boundary text triggers immediate confirmation even w
 	await expect(headless.command("finish", "")).rejects.toThrow(/interactive confirmation/i);
 	expect(headless.context().view?.deviations?.some(d => d.source === "author" && d.status === "pending")).toBe(true);
 	expect(headless.context().phase).toBe("implementation");
+});
+
+test("v0.14.0: deviation evidence/risk enrichment, bounded formatting, safe HTML form defaults, and fail-closed parsing", () => {
+	const authorPending: DeviationRecord = {
+		id: "dev-a1",
+		source: "author",
+		category: "goals",
+		summary: "Adjusted cache TTL behavior",
+		before: "A".repeat(400),
+		after: "B".repeat(400),
+		rationale: "Needed for rate limits\nwith extra detail",
+		recordedAtRevision: 5,
+		status: "pending",
+	};
+	const merged = mergeDeviations(
+		[authorPending],
+		[
+			{
+				category: "goals",
+				summary: "Adjusted cache TTL behavior",
+				file: "src/cache.ts",
+				evidence: "src/cache.ts:42 sets ttlMs = 300_000",
+				risk: "Low: cache entries expire 5m later",
+			},
+			{
+				category: "business-boundary",
+				summary: "Added <script>alert(1)</script> header",
+				before: "No custom header",
+				after: "Emits X-Retry-After",
+				rationale: "Observed in sealed diff",
+				file: "src/http.ts",
+				evidence: "src/http.ts:18 res.setHeader('X-Retry-After', ...)",
+				risk: "Medium: callers parsing headers see a new key",
+			},
+		],
+		8,
+	);
+	expect(merged).toHaveLength(2);
+	const enrichedAuthor = merged.find(d => d.id === "dev-a1")!;
+	expect(enrichedAuthor.source).toBe("author");
+	expect(enrichedAuthor.file).toBe("src/cache.ts");
+	expect(enrichedAuthor.evidence).toContain("src/cache.ts:42");
+	expect(enrichedAuthor.risk).toContain("Low:");
+
+	// Repeated review updates pending evidence/risk/file when a later CR sharpens or escalates them, while preserving prior values if omitted.
+	const reReviewed = mergeDeviations(
+		merged,
+		[
+			{
+				category: "goals",
+				summary: "Adjusted cache TTL behavior",
+				evidence: "src/cache.ts:45 increases ttlMs to 300_000 on shared store",
+				risk: "High: stale auth sessions persist 5m longer",
+			},
+		],
+		9,
+	);
+	const refreshedAuthor = reReviewed.find(d => d.id === "dev-a1")!;
+	expect(refreshedAuthor.file).toBe("src/cache.ts");
+	expect(refreshedAuthor.evidence).toContain("src/cache.ts:45");
+	expect(refreshedAuthor.risk).toContain("High:");
+
+	const formatted = formatDeviationsForConfirmation(merged);
+	expect(formatted).toContain("src/http.ts");
+	expect(formatted).toContain("src/cache.ts");
+	expect(formatted).toContain("证据：src/cache.ts:42");
+	expect(formatted).toContain("风险：Low:");
+	expect(formatted).toContain("…");
+	expect(formatted.indexOf("src/http.ts")).toBeLessThan(formatted.indexOf("src/cache.ts"));
+
+	const longFilePath = `packages/deeply/nested/${"segment/".repeat(24)}handler.ts`;
+	const ordered = orderDeviationsForConfirmation([
+		{ ...merged[1]!, file: longFilePath },
+		merged[0]!,
+	]);
+	const html = buildDeviationsConfirmationFormHtml(ordered);
+	expect(html).not.toContain("<script>");
+	expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+	expect(html).not.toMatch(/<style|style=|<button/i);
+	expect(html).toContain(`<code>${longFilePath}</code>`);
+	// Reviewer item (dev_0) defaults to rework; fresh author item (dev_1) defaults to accepted.
+	expect(html).toContain('name="dev_0" value="rework" checked');
+	expect(html).toContain('name="dev_1" value="accepted" checked');
+
+	// Cancel fails closed to all rework; missing/unexpected values fail closed to rework.
+	const cancelled = parseDeviationsConfirmationForm(ordered, undefined);
+	expect(cancelled.cancelled).toBe(true);
+	expect(cancelled.accepted).toHaveLength(0);
+	expect(cancelled.rework).toHaveLength(2);
+
+	const malformed = parseDeviationsConfirmationForm(ordered, { dev_0: "unexpected", dev_1: "accepted" });
+	expect(malformed.cancelled).toBe(false);
+	expect(malformed.accepted.map(d => d.id)).toEqual(["dev-a1"]);
+	expect(malformed.rework.map(d => d.id)).toEqual([ordered[0]!.id]);
+});
+
+test("v0.14.0: per-item formDialog resolves accepted vs rework independently and only re-prompts rework items on retry", async () => {
+	const forms: string[] = [];
+	let formAnswers: Array<Record<string, unknown> | undefined> = [
+		// First finish: dev_0 is reviewer deviation -> rework; dev_1 is author deviation -> accepted!
+		{ dev_0: "rework", dev_1: "accepted" },
+		// Second finish: only dev_0 remains -> accepted!
+		{ dev_0: "accepted" },
+	];
+
+	const { wt, flow, prs } = await setupApprovedSmallRun("gov-per-item-dev", {
+		ui: {
+			hasUI: true,
+			notify: () => {},
+			confirm: async () => { throw new Error("should use formDialog when available"); },
+			select: async () => undefined,
+			input: async () => undefined,
+			formDialog: async html => {
+				forms.push(html);
+				return formAnswers.shift();
+			},
+		},
+		helperSdk: () => ({
+			SessionManager: { inMemory: () => ({}) as never },
+			createAgentSession: async () => {
+				let lastPrompt = "";
+				return {
+					session: {
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" } as never,
+						prompt: async (text: string) => { lastPrompt = text; return true; },
+						waitForIdle: async () => {},
+						getLastAssistantText: () => {
+							if (lastPrompt.includes("Architecture Maintenance Check")) {
+								return JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean" });
+							}
+							if (lastPrompt.includes("Review this change")) {
+								return JSON.stringify({
+									verdict: "ACCEPT",
+									findings: [],
+									summary: "Accepted with deviations",
+									deviations: [
+										{
+											category: "goals",
+											summary: "Adjusted cache TTL behavior",
+											before: "Deliver feature cleanly",
+											after: "Deliver feature with 5m cache TTL",
+											rationale: "Needed for rate limits",
+											file: "src/feature.ts",
+											evidence: "src/feature.ts:1 sets ttl = 300",
+											risk: "Low: cache TTL increased to 5m",
+										},
+										{
+											category: "business-boundary",
+											summary: "Added fallback retry header",
+											before: "Standard local config",
+											after: "Also emits X-Retry-After header",
+											rationale: "Discovered in diff without author note",
+											file: "src/feature.ts",
+											evidence: "src/feature.ts:2 exports retryHeader",
+											risk: "Medium: new outbound response header",
+										},
+									],
+								});
+							}
+							return JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean" });
+						},
+						dispose: () => {},
+					},
+				};
+			},
+		}),
+	});
+
+	await flow.request({
+		kind: "boundaries.amend",
+		decided: [
+			{ category: "goals", answer: "Deliver feature with 5m cache TTL" },
+			{ category: "non-goals", answer: "Do not change unrelated subsystems" },
+			{ category: "business-boundary", answer: "Standard local config" },
+			{ category: "error-path", answer: "Return structured errors" },
+			{ category: "acceptance", answer: "Unit tests pass" },
+		],
+		open: [],
+		summary: "Adjusted cache TTL behavior",
+		profile: deriveRequirementProfile({
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			declaredFiles: ["src/feature.ts"],
+		}),
+	}, "ba-per-item");
+
+	await writeFile(join(wt, "feature.ts"), "export const ttl = 300;\nexport const retryHeader = 'X-Retry-After';\n");
+	await git(wt, ["add", "feature.ts"]);
+	await git(wt, ["commit", "-m", "feat: add cache ttl and header"]);
+	await flow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-pi1");
+	await flow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-pi1");
+
+	// First finish: accepts author deviation, sends only reviewer deviation back for rework!
+	await expect(flow.command("finish", "")).rejects.toBeInstanceOf(FeatFlowRecoveryError);
+	expect(forms).toHaveLength(1);
+	expect(forms[0]).toContain("src/feature.ts");
+	expect(forms[0]).toContain("证据：src/feature.ts:2 exports retryHeader");
+	expect(forms[0]).toContain("风险：Medium: new outbound response header");
+	expect(prs).toHaveLength(0);
+	const afterFirst = flow.context().view!;
+	expect(afterFirst.phase).toBe("implementation");
+	expect(afterFirst.deviations?.find(d => d.source === "author")?.status).toBe("accepted");
+	expect(afterFirst.deviations?.find(d => d.source === "reviewer")?.status).toBe("rework");
+	expect(afterFirst.lastRecoveryNotice?.reason).toContain("Added fallback retry header");
+	expect(afterFirst.lastRecoveryNotice?.reason).not.toContain("Adjusted cache TTL behavior");
+
+	// Second finish: already-accepted author deviation is NOT re-prompted; only the reworked reviewer item appears!
+	await flow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-pi2");
+	await flow.command("finish", "");
+	expect(forms).toHaveLength(2);
+	expect(forms[1]).toContain("Added fallback retry header");
+	expect(forms[1]).not.toContain("Adjusted cache TTL behavior");
+	expect(flow.context().phase).toBe("delivered");
+	expect(prs).toHaveLength(1);
+	expect(flow.context().view?.deviations?.every(d => d.status === "accepted")).toBe(true);
 });

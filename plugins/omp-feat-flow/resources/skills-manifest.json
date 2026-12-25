@@ -78,8 +78,8 @@
       "upstream": "bundled/input-maturity",
       "files": {
         "SKILL.md": {
-          "bytes": 6885,
-          "sha256": "5167d6dbe3ea765096b4e9745aaf7bdc708e5f1c6db94a075e3c07698219cc77"
+          "bytes": 7032,
+          "sha256": "e080a0bf5d82caf3833c6561ffd6ca1ca6608b7f825abf6ec4dba114b28d0a18"
         }
       }
     },
