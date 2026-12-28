@@ -774,8 +774,9 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0, mode: 
 				const val = tokens[j + 1] ?? "";
 				const lowerVal = val.toLowerCase();
 				const key = lowerVal.slice(0, Math.max(0, lowerVal.indexOf("=")));
-				const isSafeCoreEditor = t === "-c" && (lowerVal === "core.editor=true" || lowerVal === "core.editor=:");
-				if (!val || hasDynamicToken(val) || (!isSafeCoreEditor && GIT_SAFE_CONFIG_KEYS[key] !== true)) return true;
+				const isSafeLiteralConfig = t === "-c"
+					&& (lowerVal === "core.editor=true" || lowerVal === "core.editor=:" || lowerVal === "core.fsmonitor=false");
+				if (!val || hasDynamicToken(val) || (!isSafeLiteralConfig && GIT_SAFE_CONFIG_KEYS[key] !== true)) return true;
 				j += 2;
 				continue;
 			}
@@ -783,8 +784,9 @@ function segmentHasDisallowedGitOrGhMutation(tokens: string[], depth = 0, mode: 
 				const val = t.startsWith("-c") ? t.slice(2) : t.slice("--config-env=".length);
 				const lowerVal = val.toLowerCase();
 				const key = lowerVal.slice(0, Math.max(0, lowerVal.indexOf("=")));
-				const isSafeCoreEditor = t.startsWith("-c") && (lowerVal === "core.editor=true" || lowerVal === "core.editor=:");
-				if (!val || hasDynamicToken(val) || (!isSafeCoreEditor && GIT_SAFE_CONFIG_KEYS[key] !== true)) return true;
+				const isSafeLiteralConfig = t.startsWith("-c")
+					&& (lowerVal === "core.editor=true" || lowerVal === "core.editor=:" || lowerVal === "core.fsmonitor=false");
+				if (!val || hasDynamicToken(val) || (!isSafeLiteralConfig && GIT_SAFE_CONFIG_KEYS[key] !== true)) return true;
 				j += 1;
 				continue;
 			}

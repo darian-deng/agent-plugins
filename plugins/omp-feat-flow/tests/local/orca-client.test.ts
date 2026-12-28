@@ -13,10 +13,10 @@ const target = { id, path, repoId: "repo-1", hostId: "local", workspaceKind: "gi
 const capabilities = ["agent.launch.v2", "agent.launch.replay.v1", "agent.launch.prompt-carry.v1", "worktree.create-idempotency.v1", "worktree.create-replay-only.v1"];
 const commandFlags: [string, string[]][] = [
 	["status", []], ["agent-context", []], ["agent installed", []],
-	["worktree create", ["repo", "name", "branch", "base-branch", "no-parent", "setup", "comment", "retry-request"]],
+	["worktree create", ["repo", "name", "branch", "base-branch", "no-parent", "setup", "activate", "comment", "retry-request"]],
 	["worktree show", ["worktree"]], ["worktree ps", ["limit"]],
 	["repo list", []], ["repo add", ["path", "kind"]], ["repo set", ["repo", "external-worktree-visibility"]],
-	["agent launch", ["agent", "worktree", "prompt", "retry-launch"]], ["agent list", ["worktree"]],
+	["agent launch", ["agent", "worktree", "prompt", "focus", "retry-launch"]], ["agent list", ["worktree"]],
 	["agent show", ["id"]], ["agent send", ["retry-request"]],
 	["terminal list", ["worktree", "limit"]], ["terminal show", ["terminal"]], ["terminal close", ["terminal"]],
 	["worktree set", ["worktree", "comment", "workspace-status"]], ["reference add", ["worktree"]],

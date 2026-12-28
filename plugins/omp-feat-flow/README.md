@@ -71,13 +71,17 @@ sessions use `orca-dev`, and Linux outside an Orca terminal uses `orca-ide`.
 An unavailable selected CLI is an error, not permission to try a different host.
 
 New requirements pin the configured remote baseline, then use Orca's native
-worktree creation with setup skipped and no agent. **Orca chooses the worktree
-directory**; `git.worktreeRoot` still applies to plain OMP, not native Orca
-creation. The plugin verifies the exact Git common directory, branch, and HEAD,
-writes the unclaimed run and locator, then launches **OMP**. Your Chat/CLI and
-model preferences stay unchanged. Native creation may open an ordinary shell,
-but feat-flow never launches its owner agent before state and locator exist.
-It neither closes the invoking session nor creates a second checkout.
+worktree creation (`--setup skip --no-parent --activate`, without `--agent`).
+**Orca chooses the worktree directory**; `git.worktreeRoot` still applies to
+plain OMP, not native Orca creation (and is hidden in Orca-native project
+onboarding). The plugin verifies the exact Git common directory, branch, and
+HEAD, writes the unclaimed run and locator, then launches **OMP** with `--focus`
+(and best-effort binds `--linear-issue` when an issue is attached) so Orca
+switches focus to the sibling requirement workspace. Your Chat/CLI and model
+preferences stay unchanged. Native creation may open an ordinary shell, but
+feat-flow never launches its owner agent before state and locator exist. It
+does not close the invoking launcher tab automatically, so you can close that
+tab once handoff completes.
 
 Selections use the returned local workspace address and identity, checked against
 the canonical path and Git identity. They do not follow the visible workspace,

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { admitToolCall, reconcileAsyncWriteJobs, recordToolOutcome as recordOutcome, verifySliceDone } from "./admission";
 import { readProject, sha256Hex } from "./config";
 import { abortSync, classifyLocalSyncState, detectArchCandidateDocs, executeFinish, executeFinishClose, executeFinishReopen, inspectDeliveredPrState, runPreDeliveryReviews, syncRun } from "./delivery-saga";
@@ -1630,7 +1631,7 @@ export function createFlow(host: NativeHost): FlowController {
 
 			let outcome: RunOutcome;
 			if (intent.kind === "ready_for_delivery") {
-				const preResult = await withDeliveryOrSyncLock(rt, { holdWriteLock: false }, async (): Promise<{ outcome?: RunOutcome; earlyAdvisory?: { view: ReturnType<typeof rt.live.kernel.inspect>; advisory: string } }> => {
+				const preResult = await withDeliveryOrSyncLock(rt, { holdWriteLock: false }, async (): Promise<{ outcome?: RunOutcome; advisory?: string; earlyAdvisory?: { view: ReturnType<typeof rt.live.kernel.inspect>; advisory: string } }> => {
 					const preView = rt.live!.kernel.inspect();
 					if (preView.readiness !== "ready") {
 						throw new Error("Recovery is blocked; a model request cannot bypass it.");
@@ -1677,6 +1678,7 @@ export function createFlow(host: NativeHost): FlowController {
 					const head = rt.gitHead(readyView.worktree);
 					await runPreDeliveryReviews(rt, readyView, head, "pre-delivery");
 					const postCrView = rt.live!.kernel.inspect();
+					let nativeSelfTestAdvisory: string | undefined;
 					if (intent.selfTest) {
 						await rt.live!.kernel.apply({
 							kind: "selfTest.record",
@@ -1687,12 +1689,7 @@ export function createFlow(host: NativeHost): FlowController {
 						defaultUiFromHost(host).hasUI
 						&& postCrView.selfTestConfirmation?.head !== head
 					) {
-						return {
-							earlyAdvisory: {
-								view: postCrView,
-								advisory: "独立 CR（及审计）已通过并记录 proof。请立即使用 `ask` 工具询问开发者是否已完成自测（选项：「自测通过」「忽略自测，准备交付」「还要继续修改」）；得到确认后再带 `readyForDelivery: { selfTest: \"passed\" | \"skipped\" }` 重新提交（若开发者选择继续修改，直接修改即可）。",
-							},
-						};
+						nativeSelfTestAdvisory = "独立 CR（及审计）已通过并记录 proof，已进入交付门。用户执行 /feat-flow-finish 或 /feat-flow-approve 时将在原生门内一步完成自测确认与交付。";
 					}
 					if (intent.archMaintenance) {
 						if (postCrView.lastRecoveryNotice?.kind !== "arch-maintenance-needed") {
@@ -1719,16 +1716,21 @@ export function createFlow(host: NativeHost): FlowController {
 						}, rt.live!.binding);
 					}
 					const postReconcileRev = rt.live!.kernel.inspect().revision;
+					const submitted = await rt.live!.kernel.apply({
+						kind: "request.submit",
+						requestId,
+						expectedRevision: postReconcileRev,
+						intent: normalizedIntent as RequestIntent,
+					}, rt.live!.binding);
 					return {
-						outcome: await rt.live!.kernel.apply({
-							kind: "request.submit",
-							requestId,
-							expectedRevision: postReconcileRev,
-							intent: normalizedIntent as RequestIntent,
-						}, rt.live!.binding),
+						outcome: submitted,
+						...(nativeSelfTestAdvisory ? { advisory: nativeSelfTestAdvisory } : {}),
 					};
 				});
 				if (preResult.earlyAdvisory) return preResult.earlyAdvisory;
+				if (preResult.advisory && preResult.outcome) {
+					return { ...preResult.outcome, advisory: preResult.advisory };
+				}
 				outcome = preResult.outcome!;
 			} else if (skipKernelBecauseArtifactRetry && snapshotViewForRetry) {
 				outcome = { view: snapshotViewForRetry };
@@ -1841,9 +1843,20 @@ export function createFlow(host: NativeHost): FlowController {
 					// Auto-open tech-design.html once in interactive sessions (eliminates separate /feat-flow-design command).
 					const ui = defaultUiFromHost(host);
 					if (ui.hasUI && host.openExternal && !rt.openedDesignDigests.has(cand.digest)) {
-						rt.openedDesignDigests.add(cand.digest);
-						const opened = await host.openExternal(htmlPath).catch(() => false);
-						host.notify(opened ? `已自动打开设计视图: ${htmlPath}` : `设计视图已生成: ${htmlPath}`);
+						const htmlUrl = pathToFileURL(htmlPath).toString();
+						let opened = true;
+						try {
+							const res = await host.openExternal(htmlPath);
+							if (res === false) opened = false;
+						} catch {
+							opened = false;
+						}
+						if (opened) {
+							rt.openedDesignDigests.add(cand.digest);
+							host.notify(`已自动打开设计视图: ${htmlPath} (${htmlUrl})`, "info");
+						} else {
+							host.notify(`自动打开设计视图失败，可手动打开或重试: ${htmlPath} (${htmlUrl})`, "warning");
+						}
 					}
 
 					// Start non-blocking advisory cold-read on Medium/Large plans; persist every verdict instead of swallowing failures.

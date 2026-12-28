@@ -90,6 +90,7 @@ test("a new Orca self session acquires an unclaimed run, but a proven foreign se
 		await foreign.flow.lifecycle({ type: "session_start" });
 		expect(foreign.flow.context().isOwner).toBe(false);
 		expect(foreign.confirms()).toBe(0);
+		await expect(foreign.flow.command("start", "reopen")).rejects.toThrow(/orca-owner-conflict:/);
 	} finally {
 		if (previous === undefined) delete process.env.ORCA_AGENT_SESSION_ID;
 		else process.env.ORCA_AGENT_SESSION_ID = previous;

@@ -91,7 +91,7 @@ export async function prepareOrcaWorktree(input: Input, run: Run, confirm: (titl
 			throw new Error("The native branch appeared before creation; reconcile it instead of creating a suffixed branch.");
 		}
 		saved.createArgs = ["worktree", "create", "--repo", `id:${repoId}`, "--name", input.runId, "--branch", input.branch,
-			"--base-branch", pinned.privateStartRef, "--setup", "skip", "--no-parent", "--comment", marker];
+			"--base-branch", pinned.privateStartRef, "--setup", "skip", "--no-parent", "--activate", "--comment", marker];
 		saved.phase = "dispatched";
 		await persist();
 		try {

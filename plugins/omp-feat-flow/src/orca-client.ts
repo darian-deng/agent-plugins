@@ -92,10 +92,10 @@ export function parseOrcaTarget(value: unknown, expectedPath?: string): OrcaTarg
 // These are native schema flags and runtime-advertised guarantees, not inferred CLI availability.
 const requiredCommands: ReadonlyArray<readonly [string, readonly string[]]> = [
 	["status", []], ["agent-context", []], ["agent installed", []],
-	["worktree create", ["repo", "name", "branch", "base-branch", "no-parent", "setup", "comment", "retry-request"]],
+	["worktree create", ["repo", "name", "branch", "base-branch", "no-parent", "setup", "activate", "comment", "retry-request"]],
 	["worktree show", ["worktree"]], ["worktree ps", ["limit"]],
 	["repo list", []], ["repo add", ["path", "kind"]], ["repo set", ["repo", "external-worktree-visibility"]],
-	["agent launch", ["agent", "worktree", "prompt", "retry-launch"]], ["agent list", ["worktree"]],
+	["agent launch", ["agent", "worktree", "prompt", "focus", "retry-launch"]], ["agent list", ["worktree"]],
 	["agent show", ["id"]], ["agent send", ["retry-request"]],
 	["terminal list", ["worktree", "limit"]], ["terminal show", ["terminal"]], ["terminal close", ["terminal"]],
 	["worktree set", ["worktree", "comment", "workspace-status"]], ["reference add", ["worktree"]],

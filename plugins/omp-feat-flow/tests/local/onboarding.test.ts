@@ -266,3 +266,42 @@ process.exit(1);
 		delete process.env.OMP_FEAT_FLOW_SKIP_KEYCHAIN;
 	}
 });
+
+test("ensureProjectOnboarding hides worktreeRoot in Orca native mode while keeping schema default", async () => {
+	const fixture = await gitFixture();
+	try {
+		await git(fixture.source, ["fetch", "origin"]);
+		const loc = await inspectRepository(fixture.source);
+		let capturedHtml = "";
+		const proj = await ensureProjectOnboarding({
+			cwd: fixture.source,
+			commonDir: loc.commonDir,
+			workspaceHostKind: "orca",
+			userConfig: {
+				schemaVersion: 1,
+				onboarding: { status: "completed", completedSteps: ["welcome", "models", "linear", "github"] },
+				roles: { author: null, scout: { model: "default", effort: "medium" }, coldReader: { model: "default", effort: "medium" }, reviewer: { model: "default", effort: "high" } },
+				integrations: { linear: { enabled: false, credentialSource: "none" }, githubCliChecked: true },
+			},
+			ui: {
+				hasUI: true,
+				notify: () => {},
+				confirm: async () => true,
+				select: async () => undefined,
+				input: async () => undefined,
+				formDialog: async html => {
+					capturedHtml = html;
+					return {
+						prBase: "main",
+						repository: "acme/demo-repo",
+						linearMode: "disabled",
+					};
+				},
+			},
+		});
+		expect(capturedHtml).not.toContain('name="worktreeRoot"');
+		expect(proj.config.git.worktreeRoot).toBeTruthy();
+	} finally {
+		await fixture.cleanup();
+	}
+});

@@ -261,7 +261,7 @@ test("commands prune feat-flow-design and feat-flow-config, and plan auto-opens 
 			hasUI: true,
 			notify: () => {},
 			confirm: async () => true,
-			select: async () => undefined,
+			select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined),
 			input: async () => undefined,
 		},
 		openExternal: async (path: string) => { openedPaths.push(path); return true; },
@@ -337,7 +337,7 @@ test("gate state machine enforces write locks, blocks unguarded propose, persist
 			hasUI: true,
 			notify: () => {},
 			confirm: async () => { throw new Error("zero-popup approve should not call confirm"); },
-			select: async () => undefined,
+			select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined),
 			input: async () => undefined,
 		},
 	}));
@@ -444,7 +444,7 @@ test("plan.amend preserves approvedScope on rejection/restart, enforces immutabl
 			hasUI: true,
 			notify: () => {},
 			confirm: async () => true,
-			select: async () => undefined,
+			select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined),
 			input: async () => undefined,
 			formDialog: async () => approveDecision,
 		},
@@ -699,7 +699,7 @@ test("de-locked slice completion allows direct done without bash verifier guessi
 			hasUI: true,
 			notify: () => {},
 			confirm: async () => true,
-			select: async () => undefined,
+			select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined),
 			input: async () => undefined,
 			formDialog: async () => {
 				dialogCount += 1;
@@ -781,7 +781,7 @@ test("large diffs (>60KB) emit truncated/omitted file pointers to reviewer & sec
 				hasUI: true,
 				notify: () => {},
 				confirm: async () => true,
-				select: async () => undefined,
+				select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined),
 				input: async () => undefined,
 				formDialog: async (html: string) => {
 					capturedForms.push({ name: "user-onboarding", html });
@@ -816,7 +816,7 @@ test("large diffs (>60KB) emit truncated/omitted file pointers to reviewer & sec
 			hasUI: true,
 			notify: () => {},
 			confirm: async () => true,
-			select: async () => undefined,
+			select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined),
 			input: async () => undefined,
 			formDialog: async (html: string) => {
 				capturedForms.push({ name: "project-onboarding", html });
@@ -874,7 +874,7 @@ test("large diffs (>60KB) emit truncated/omitted file pointers to reviewer & sec
 			hasUI: true,
 			notify: () => {},
 			confirm: async () => true,
-			select: async () => undefined,
+			select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined),
 			input: async () => undefined,
 			formDialog: async (html: string) => {
 				phaseDialog += 1;

@@ -108,11 +108,22 @@ const scriptCheckKinds: Record<string, CheckKind> = {
 const pmOptionWithValue: Record<string, true> = {
 	"-C": true, "--dir": true, "--filter": true, "-F": true, "--prefix": true, "--cwd": true,
 	"--workspace": true, "-w": true, "--resume-from": true, "--workspace-concurrency": true,
+	"--reporter": true, "--config": true,
 };
 const pmBooleanOption: Record<string, true> = {
 	"--silent": true, "-s": true, "--workspaces": true, "--ws": true,
 	"--recursive": true, "-r": true, "--parallel": true, "--stream": true, "--aggregate-output": true,
+	"--no-bail": true, "--bail": true, "--quiet": true, "-q": true, "--workspace-root": true,
+};
+const pnpmOptionWithValue: Record<string, true> = {
+	"-C": true, "--dir": true, "--filter": true, "-F": true, "--prefix": true, "--cwd": true,
+	"--resume-from": true, "--workspace-concurrency": true, "--reporter": true, "--config": true,
+};
+const pnpmBooleanOption: Record<string, true> = {
+	"--silent": true, "-s": true, "--workspace-root": true, "-w": true,
+	"--recursive": true, "-r": true, "--parallel": true, "--stream": true, "--aggregate-output": true,
 	"--no-bail": true, "--bail": true, "--quiet": true, "-q": true,
+	"--offline": true, "--prefer-offline": true, "--frozen-lockfile": true,
 };
 const wrapperOptionWithValue: Record<string, true> = {
 	"--using": true, "--version-file-strategy": true, "--node": true, "--npm": true, "--yarn": true, "--pnpm": true, "--env": true,
@@ -216,7 +227,15 @@ function unwrapCommandWrappers(tokens: readonly string[]): readonly string[] {
 			next = current.slice(1);
 		} else if ((head === "uv" || head === "poetry") && sub === "run") {
 			next = skipWrapperFlags(current, 2);
-		} else if ((head === "pnpm" || head === "yarn" || head === "npm") && sub === "exec") {
+		} else if (head === "pnpm") {
+			const cmdIndex = skipKnownOptions(current, 1, pnpmOptionWithValue, pnpmBooleanOption);
+			const pnpmSub = cmdIndex >= 0 ? current[cmdIndex] : undefined;
+			if (pnpmSub === "exec" || pnpmSub === "dlx") {
+				next = skipWrapperFlags(current, cmdIndex + 1);
+			} else {
+				break;
+			}
+		} else if ((head === "yarn" || head === "npm") && sub === "exec") {
 			next = skipWrapperFlags(current, 2);
 		} else if (head === "bun" && sub === "x") {
 			next = skipWrapperFlags(current, 2);
@@ -230,8 +249,10 @@ function unwrapCommandWrappers(tokens: readonly string[]): readonly string[] {
 	return current;
 }
 
-function skipPmOptions(tokens: readonly string[], startIndex: number): number {
-	const index = skipKnownOptions(tokens, startIndex, pmOptionWithValue, pmBooleanOption);
+function skipPmOptions(tokens: readonly string[], startIndex: number, manager?: string): number {
+	const withValue = manager === "pnpm" ? pnpmOptionWithValue : pmOptionWithValue;
+	const boolean = manager === "pnpm" ? pnpmBooleanOption : pmBooleanOption;
+	const index = skipKnownOptions(tokens, startIndex, withValue, boolean);
 	return tokens[index] === "--" ? -1 : index;
 }
 
@@ -240,13 +261,13 @@ function packageManagerCheck(tokens: readonly string[]): CheckKind | null {
 	if (manager !== "npm" && manager !== "pnpm" && manager !== "yarn" && manager !== "bun") return null;
 	let start = 1;
 	if (manager === "yarn" && tokens[start] === "workspace") start += 2;
-	const index = skipPmOptions(tokens, start);
+	const index = skipPmOptions(tokens, start, manager);
 	if (index < 0) return null;
 	const first = tokens[index];
 	if (!first) return null;
 	if (manager === "bun" && first === "scripts/unit.ts") return "test";
 	const hasRun = first === "run";
-	const scriptIndex = hasRun ? skipPmOptions(tokens, index + 1) : index;
+	const scriptIndex = hasRun ? skipPmOptions(tokens, index + 1, manager) : index;
 	if (scriptIndex < 0) return null;
 	const script = tokens[scriptIndex];
 	if (!script) return null;

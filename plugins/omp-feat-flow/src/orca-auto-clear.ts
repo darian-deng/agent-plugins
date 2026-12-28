@@ -21,6 +21,8 @@ export interface AutoClearCommandExecResult {
 	code: number;
 	stdout: string;
 	stderr: string;
+	timedOut?: boolean | undefined;
+	signal?: string | null | undefined;
 }
 
 export type AutoClearExec = (
@@ -77,11 +79,20 @@ export function defaultAutoClearExec(): AutoClearExec {
 			});
 			return { code: 0, stdout: res.stdout, stderr: res.stderr };
 		} catch (error) {
-			const err = error as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+			const err = error as {
+				code?: number | string;
+				stdout?: string;
+				stderr?: string;
+				message?: string;
+				killed?: boolean;
+				signal?: string | null;
+			};
 			return {
 				code: typeof err.code === "number" ? err.code : 1,
 				stdout: typeof err.stdout === "string" ? err.stdout : "",
 				stderr: typeof err.stderr === "string" ? err.stderr : (err.message ?? String(error)),
+				timedOut: Boolean(err.killed && (err.signal === "SIGTERM" || err.signal === "SIGKILL")),
+				signal: typeof err.signal === "string" ? err.signal : null,
 			};
 		}
 	};
@@ -346,17 +357,29 @@ const orcaShowEnvelopeSchema = z.object({
 
 const orcaSendEnvelopeSchema = z.object({
 	ok: z.boolean().optional(),
+	effectsApplied: z.boolean().optional(),
 	error: z.object({
 		code: z.string().optional(),
+		effectsApplied: z.boolean().optional(),
 	}).passthrough().optional(),
 	result: z.object({
 		status: z.string().optional(),
+		effectsApplied: z.boolean().optional(),
 		receipt: z.object({
 			requestId: z.string().optional(),
 			orcaSessionId: z.string().optional(),
 		}).passthrough().optional(),
 	}).passthrough().optional(),
 }).passthrough();
+
+const DEFINITE_NOT_DELIVERED_CODES: Record<string, true> = {
+	retry_not_replayable: true,
+	selector_not_found: true,
+	invalid_argument: true,
+	session_not_found: true,
+	worktree_not_found: true,
+	incompatible_runtime: true,
+};
 
 function extractSafeOrcaErrorCode(stdout: string): string | undefined {
 	try {
@@ -366,6 +389,25 @@ function extractSafeOrcaErrorCode(stdout: string): string | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+function isDefiniteNotDelivered(sendRes: AutoClearCommandExecResult, errorCode: string | undefined): boolean {
+	if (sendRes.code === 0) return false;
+	if (sendRes.timedOut === true || sendRes.signal === "SIGTERM" || sendRes.signal === "SIGKILL") return false;
+	let raw: unknown;
+	try {
+		raw = JSON.parse(sendRes.stdout);
+	} catch {
+		return false;
+	}
+	const parsed = orcaSendEnvelopeSchema.safeParse(raw);
+	if (!parsed.success) return false;
+	const effectsApplied = parsed.data.effectsApplied
+		?? parsed.data.error?.effectsApplied
+		?? parsed.data.result?.effectsApplied;
+	if (effectsApplied === false) return true;
+	if (effectsApplied === true) return false;
+	return Boolean(errorCode && DEFINITE_NOT_DELIVERED_CODES[errorCode] === true);
 }
 
 function worktreePathFromId(worktreeId: string): string | null {
@@ -453,7 +495,7 @@ export async function dispatchOrcaAutoClear(options: {
 	}
 
 	const commitAttempt = await withAutoClearStateLock(view.commonDir, view.runId, async (): Promise<
-		{ proceed: true; state: OrcaAutoClearState }
+		{ proceed: true; state: OrcaAutoClearState; previousLastDispatchedToken: string | null }
 		| { proceed: false; result: AutoClearDispatchResult }
 	> => {
 		if (!isStillCurrent()) {
@@ -476,6 +518,7 @@ export async function dispatchOrcaAutoClear(options: {
 				},
 			};
 		}
+		const previousLastDispatchedToken = liveState.lastDispatchedToken;
 		const nextState: OrcaAutoClearState = {
 			consecutiveWithoutProgress: nextConsecutive,
 			lastProgressKey: progressKey,
@@ -485,7 +528,7 @@ export async function dispatchOrcaAutoClear(options: {
 			lastDispatchedToken: token,
 		};
 		await writeAutoClearState(view.commonDir, view.runId, nextState);
-		return { proceed: true, state: nextState };
+		return { proceed: true, state: nextState, previousLastDispatchedToken };
 	});
 	if (!commitAttempt.proceed) return commitAttempt.result;
 
@@ -539,8 +582,24 @@ export async function dispatchOrcaAutoClear(options: {
 		}
 	}
 	if (!sendOk) {
-		await markAutoClearCompleted(view.commonDir, view.runId, token).catch(() => {});
 		const errorCode = extractSafeOrcaErrorCode(sendRes.stdout);
+		if (isDefiniteNotDelivered(sendRes, errorCode)) {
+			await withAutoClearStateLock(view.commonDir, view.runId, async () => {
+				const live = readAutoClearState(view.commonDir, view.runId);
+				if (live.pendingToken !== token && live.lastDispatchedToken !== token) return;
+				await writeAutoClearState(view.commonDir, view.runId, {
+					...live,
+					pendingToken: null,
+					pendingRequestId: null,
+					pendingSentAt: null,
+					lastDispatchedToken: live.lastDispatchedToken === token
+						? commitAttempt.previousLastDispatchedToken
+						: live.lastDispatchedToken,
+				});
+			}).catch(() => {});
+		} else {
+			await markAutoClearCompleted(view.commonDir, view.runId, token).catch(() => {});
+		}
 		return {
 			ok: false,
 			reason: "send-failed",

@@ -522,7 +522,7 @@ for (const reason of ["new", "resume"] as const) {
 				hasUI: true,
 				notify: () => {},
 				confirm: async () => true,
-				select: async () => undefined,
+				select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined),
 				input: async () => { inputStarted.resolve(); return await inputGate.promise; },
 			},
 		})); flows.push(flow);
@@ -1152,7 +1152,7 @@ test("v0.2.16: developer-confirmed boundaries.amend updates decisions/scope/docs
 				confirmMessages.push({ title, msg });
 				return confirmAnswer;
 			},
-			select: async () => undefined,
+			select: async (_title: string, opts?: string[]) => opts?.[0],
 			input: async () => undefined,
 		},
 		helperSdk: (() => ({
@@ -1330,7 +1330,7 @@ test("v0.2.16: developer-confirmed boundaries.amend updates decisions/scope/docs
 
 	const resumed = createFlow(makeHost(wt, {
 		sessionId: () => "sess-resumed",
-		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined },
+		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined), input: async () => undefined },
 		helperSdk: (() => ({
 			SessionManager: { inMemory: () => ({}) },
 			createAgentSession: async () => {
@@ -1403,7 +1403,7 @@ test("v0.2.17: plan.amend/boundaries.amend preserve unchanged partial slices, cl
 	const wt = join(fixture.source, "..", "wts", "v0217-slices");
 
 	const wtFlow = createFlow(makeHost(wt, {
-		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined },
+		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined), input: async () => undefined },
 	}));
 	flows.push(wtFlow);
 	await wtFlow.lifecycle({ type: "session_start" });
@@ -1768,7 +1768,7 @@ test("alignment reopen withdraws the pending plan once without erasing the revis
 			hasUI: true,
 			notify: () => {},
 			confirm: async () => { confirmEntered.resolve(); return confirmation.promise; },
-			select: async () => undefined,
+			select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined),
 			input: async () => undefined,
 		},
 	}));

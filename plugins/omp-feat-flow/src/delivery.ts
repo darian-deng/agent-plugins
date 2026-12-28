@@ -1,4 +1,4 @@
-import { deliveryBlockers, type Proof, type ProofCurrent } from "./evidence";
+import { deliveryBlockers, requiredReviewBlockers, selectCurrentProofs, type Proof, type ProofCurrent } from "./evidence";
 
 export interface GitResult { code: number; stdout: string; stderr: string }
 
@@ -57,6 +57,8 @@ export interface DeliveryRequest {
 	title: string;
 	proofs: Proof[];
 	current: ProofCurrent;
+	/** When provided, only these review names must be fresh for `current`; historical slice/check proofs are ignored. */
+	requiredReviews?: readonly string[] | undefined;
 	onStepUpdate?: (steps: DeliveryStepStates) => Promise<void> | void;
 }
 
@@ -70,8 +72,11 @@ export interface DeliveryReceipt {
 
 /** The PR body follows the upstream `pr` template: Summary, Evidence, Merge Danger. */
 function prBody(request: DeliveryRequest, marker: string): string {
-	const checks = request.proofs.map(proof => `- ${proof.kind} ${proof.name}: ${proof.detail.slice(0, 200)}`).join("\n");
-	const scope = request.proofs.length > 0
+	const bodyProofs = request.requiredReviews
+		? selectCurrentProofs(request.proofs, request.current)
+		: request.proofs;
+	const checks = bodyProofs.map(proof => `- ${proof.kind} ${proof.name}: ${proof.detail.slice(0, 200)}`).join("\n");
+	const scope = bodyProofs.length > 0
 		? "The change was reviewed against the approved scope and the project's vocabulary; the review proof is bound to this exact base and head."
 		: "";
 	return [`${marker}`,
@@ -96,7 +101,9 @@ export function hasDeliveryMarker(description: string, marker: string): boolean 
  */
 export async function deliver(request: DeliveryRequest, ports: DeliveryPorts): Promise<DeliveryReceipt> {
 	const marker = deliveryMarker(request.runId);
-	const blockers = deliveryBlockers(request.proofs, request.current);
+	const blockers = request.requiredReviews
+		? requiredReviewBlockers(request.proofs, request.current, request.requiredReviews)
+		: deliveryBlockers(request.proofs, request.current);
 	if (blockers.length > 0) {
 		return { outcome: "blocked", blockers, pr: null, linear: null, detail: "the recorded evidence no longer matches this delivery" };
 	}

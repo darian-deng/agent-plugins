@@ -38,7 +38,7 @@ async function scenario(options: { lost?: boolean; lostBeforeCreate?: boolean; t
 		else if (action === "worktree create") {
 			creates++;
 			if (options.lostBeforeCreate) return { code: 1, stdout: "", stderr: "request outcome unknown" };
-			expect(args).not.toContain("--agent"); expect(args).not.toContain("--activate");
+			expect(args).not.toContain("--agent"); expect(args).toContain("--activate");
 			expect(args[args.indexOf("--setup") + 1]).toBe("skip");
 			const branch = args[args.indexOf("--branch") + 1]!;
 			const base = args[args.indexOf("--base-branch") + 1]!;

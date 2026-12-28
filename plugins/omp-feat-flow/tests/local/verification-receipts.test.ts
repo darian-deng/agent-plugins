@@ -149,3 +149,15 @@ test("test sufficiency prompt scopes the reviewer to oracle integrity and suppli
 	expect(prompt).toContain("NOT style");
 	expect(prompt).toContain('{"verdict":"ACCEPT|REJECT","findings":["file:line: ..."],"summary":"..."}');
 });
+
+test("classifyVerificationCommand supports pnpm monorepo options before exec/dlx/run and stays fail-closed on shell control operators", () => {
+	expect(classifyVerificationCommand("pnpm --filter web exec vitest run")).toBe("test");
+	expect(classifyVerificationCommand("pnpm -F desktop exec tsc --noEmit")).toBe("typecheck");
+	expect(classifyVerificationCommand("pnpm --filter=web --silent exec vitest run")).toBe("test");
+	expect(classifyVerificationCommand("pnpm -C apps/web exec tsc --noEmit")).toBe("typecheck");
+	expect(classifyVerificationCommand("pnpm -w run test")).toBe("test");
+	expect(classifyVerificationCommand("pnpm --workspace-root test")).toBe("test");
+	expect(classifyVerificationCommand("pnpm --filter web exec vitest run | tee out.log")).toBeNull();
+	expect(classifyVerificationCommand("pnpm --filter web exec vitest run; true")).toBeNull();
+	expect(classifyVerificationCommand("pnpm --filter web exec vitest run &")).toBeNull();
+});

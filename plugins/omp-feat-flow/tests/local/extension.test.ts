@@ -1701,3 +1701,201 @@ test("ACP/Orca Chat surfaces /feat-flow-status and /feat-flow-update via sendMes
 		await fake2.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx2);
 	}
 });
+
+test("async running bash does not record fake green CheckReceipt; wait records only verified exitCode 0 on same clean HEAD", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({
+		repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "async-check-receipt", branch: "feat/async-check-receipt", worktree: join(fixture.root, "async-check-receipt"),
+	});
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2, git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+	const fake = createFakePi();
+	const ctx = makeCtx({ cwd: repo.worktree, hasUI: false });
+	try {
+		await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+		const reqTool = fake.toolDef;
+		await reqTool.execute("r-1", {
+			boundaries: {
+				decided: [
+					{ category: "goals", answer: "test async receipts" },
+					{ category: "non-goals", answer: "none" },
+					{ category: "business-boundary", answer: "local" },
+					{ category: "error-path", answer: "fail closed" },
+					{ category: "acceptance", answer: "bun test" },
+				],
+			},
+			plan: {
+				activities: [],
+				slices: [{ id: "s1", behavior: "b1", test: "t1", dependsOn: [] }],
+				invariant: "clean verification receipts",
+			},
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			alignmentDoc: {
+				tldr: "tldr",
+				problem: "problem",
+				goals: ["g1"],
+				nonGoals: ["ng1"],
+				placement: { summary: "local" },
+				mechanism: { overview: "overview" },
+				changeSurface: [{ path: "a.ts", action: "add", summary: "add" }],
+				verification: "bun test",
+			},
+		});
+		await fake.commands.get("feat-flow-approve")!.handler("", ctx);
+
+		const toolResult = fake.handlers.get("tool_result") as (e: unknown, c: unknown) => Promise<unknown>;
+		const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
+
+		// 1) Running async bash must NOT record a fake green CheckReceipt.
+		await toolResult({
+			toolCallId: "bash-async-1",
+			toolName: "bash",
+			input: { command: "bun test" },
+			isError: false,
+			details: { async: { state: "running", jobId: "job-pass-1" } },
+			content: [{ type: "text", text: "started background job-pass-1" }],
+		}, ctx);
+		expect(readRunState(statePath)?.verifiedChecks ?? []).toHaveLength(0);
+
+		// 2) Register a failing async job and verify wait with exitCode: 1 does NOT record a CheckReceipt.
+		await toolResult({
+			toolCallId: "bash-async-2",
+			toolName: "bash",
+			input: { command: "bun test" },
+			isError: false,
+			details: { async: { state: "running", jobId: "job-fail-1" } },
+			content: [{ type: "text", text: "started background job-fail-1" }],
+		}, ctx);
+		await toolResult({
+			toolCallId: "wait-fail-1",
+			toolName: "wait",
+			input: {},
+			isError: false,
+			details: {
+				jobs: [{
+					id: "job-fail-1",
+					status: "completed",
+					exitCode: 1,
+					settledAtMs: Date.now(),
+					resultText: "1 test failed",
+				}],
+			},
+			content: [{ type: "text", text: "job-fail-1 exited 1" }],
+		}, ctx);
+		expect(readRunState(statePath)?.verifiedChecks ?? []).toHaveLength(0);
+
+		// 3) Wait with exitCode: 0 + settledAtMs (host JobSnapshot field) on same clean HEAD DOES record a CheckReceipt.
+		await toolResult({
+			toolCallId: "wait-pass-1",
+			toolName: "wait",
+			input: {},
+			isError: false,
+			details: {
+				jobs: [{
+					id: "job-pass-1",
+					status: "completed",
+					exitCode: 0,
+					settledAtMs: Date.now(),
+					resultText: "3 pass, 0 fail",
+				}],
+			},
+			content: [{ type: "text", text: "job-pass-1 exited 0" }],
+		}, ctx);
+		const checks = readRunState(statePath)?.verifiedChecks ?? [];
+		expect(checks).toHaveLength(1);
+		expect(checks[0]!.exitCode).toBe(0);
+		expect(checks[0]!.dirty).toBe(false);
+		expect(checks[0]!.command).toBe("bun test");
+	} finally {
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
+});
+
+test("session_stop triggers one-shot finalizing continuation when all slices are done, and notifies when stop-continuation cap is reached", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({
+		repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "impl-stop-finalizing", branch: "feat/impl-stop-finalizing", worktree: join(fixture.root, "impl-stop-finalizing"),
+	});
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2, git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+	const fake = createFakePi();
+	const notifications: Array<{ msg: string; level?: string }> = [];
+	const base = makeCtx();
+	const ctx = makeCtx({
+		cwd: repo.worktree,
+		hasUI: true,
+		ui: {
+			...base.ui,
+			notify: (msg: string, level?: string) => { notifications.push({ msg, ...(level ? { level } : {}) }); },
+		},
+	});
+	try {
+		await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+		const reqTool = fake.toolDef;
+		await reqTool.execute("r-1", {
+			boundaries: {
+				decided: [
+					{ category: "goals", answer: "test stop continuations" },
+					{ category: "non-goals", answer: "none" },
+					{ category: "business-boundary", answer: "local" },
+					{ category: "error-path", answer: "fail closed" },
+					{ category: "acceptance", answer: "bun test" },
+				],
+			},
+			plan: {
+				activities: [],
+				slices: [{ id: "s1", behavior: "b1", test: "t1", dependsOn: [] }],
+				invariant: "no silent stall",
+			},
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			alignmentDoc: {
+				tldr: "tldr",
+				problem: "problem",
+				goals: ["g1"],
+				nonGoals: ["ng1"],
+				placement: { summary: "local" },
+				mechanism: { overview: "overview" },
+				changeSurface: [{ path: "a.ts", action: "add", summary: "add" }],
+				verification: "bun test",
+			},
+		});
+		await fake.commands.get("feat-flow-approve")!.handler("", ctx);
+
+		const beforeStart = fake.handlers.get("before_agent_start") as (e: unknown, c: unknown) => Promise<unknown>;
+		const toolResult = fake.handlers.get("tool_result") as (e: unknown, c: unknown) => Promise<unknown>;
+		const sessionStop = fake.handlers.get("session_stop") as (e: unknown, c: unknown) => { continue?: boolean; additionalContext?: string } | undefined;
+
+		// Exhaust 3 continuations on incomplete slice s1, then 4th stop notifies user instead of silently stalling.
+		await beforeStart({ prompt: "implement s1", systemPrompt: [] }, ctx);
+		await toolResult({ toolCallId: "w-1", toolName: "write", input: { path: "a.ts", content: "1" }, isError: false }, ctx);
+		expect(sessionStop({ last_assistant_message: { stopReason: "stop" } }, ctx)?.continue).toBe(true);
+		expect(sessionStop({ last_assistant_message: { stopReason: "stop" } }, ctx)?.continue).toBe(true);
+		expect(sessionStop({ last_assistant_message: { stopReason: "stop" } }, ctx)?.continue).toBe(true);
+		expect(sessionStop({ last_assistant_message: { stopReason: "stop" } }, ctx)).toBeUndefined();
+		expect(notifications.some(n => n.msg.includes("自动续跑上限") && n.msg.includes("s1"))).toBe(true);
+
+		// Mark s1 done, start a fresh turn with work, and verify 1-shot finalizing continuation fires once.
+		await writeFile(join(repo.worktree, "a.ts"), "export const x = 1;\n");
+		await git(repo.worktree, ["add", "a.ts"]);
+		await git(repo.worktree, ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-m", "feat: s1"]);
+		await reqTool.execute("su-1", { sliceUpdate: { sliceId: "s1", status: "done" } });
+
+		await beforeStart({ prompt: "继续", systemPrompt: [] }, ctx);
+		await toolResult({ toolCallId: "w-2", toolName: "write", input: { path: "a.ts", content: "2" }, isError: false }, ctx);
+		const fin1 = sessionStop({ last_assistant_message: { stopReason: "stop" } }, ctx);
+		expect(fin1?.continue).toBe(true);
+		expect(fin1?.additionalContext).toContain("readyForDelivery");
+		// Second stop in same turn does not loop finalizing.
+		expect(sessionStop({ last_assistant_message: { stopReason: "stop" } }, ctx)).toBeUndefined();
+	} finally {
+		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
+});

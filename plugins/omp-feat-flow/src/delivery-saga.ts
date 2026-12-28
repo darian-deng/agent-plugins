@@ -929,6 +929,105 @@ async function completeFollowUpLinearSync(
 	};
 }
 
+function isPureDocPath(filePath: string): boolean {
+	const normalized = filePath.replace(/\\/g, "/").trim();
+	return /\.md$/i.test(normalized) || normalized.startsWith("docs/") || normalized.includes("/docs/");
+}
+
+async function runFollowUpIncrementalReview(
+	rt: FlowRuntime,
+	view: RunView,
+	oldHead: string | null | undefined,
+	head: string,
+): Promise<void> {
+	let diffBase = view.currentIntegrationSha;
+	if (oldHead && oldHead !== head) {
+		const isFastForward = (await probeAncestry(view.worktree, oldHead, head)) === "yes";
+		if (isFastForward) diffBase = oldHead;
+	}
+	const diffRange = `${diffBase}..${head}`;
+	// A diff that cannot be read is a failed review, not an empty delta to skip.
+	const changedRaw = await rt.gitText(view.worktree, ["diff", "--name-only", diffRange]);
+	const changedFiles = changedRaw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+	const patch = await rt.gitText(view.worktree, ["diff", "--no-ext-diff", diffRange]);
+
+	const scanReport = await runDeterministicSecurityScans({
+		worktree: view.worktree,
+		base: diffBase,
+		head,
+		patch,
+		changedFiles,
+		enableOsv: process.env.OMP_FEAT_FLOW_ENABLE_OSV === "1",
+	});
+	if (scanReport.hardBlockFindings.length > 0) {
+		throw new Error(
+			`Follow-up incremental security scan blocked delivery (${scanReport.summary}): ${scanReport.hardBlockFindings.join("; ")}`,
+		);
+	}
+
+	if (changedFiles.length === 0 || patch.trim().length === 0) {
+		rt.host.notify("✓ 增量提交无实质代码差异，已跳过增量 LLM 审查。", "info");
+		return;
+	}
+	if (changedFiles.every(isPureDocPath)) {
+		rt.host.notify("✓ 增量改动仅包含文档，已跳过增量 LLM 审查。", "info");
+		return;
+	}
+
+	const diffRisk = scanDiffRiskSurface(changedFiles, patch);
+	const securityFocusLines = [
+		...(scanReport.allFindings.length > 0
+			? [`Mechanical security findings to verify: ${scanReport.allFindings.join("; ")}`]
+			: []),
+		...(diffRisk.riskFlags.length > 0
+			? [`High-risk surfaces detected in delta: ${diffRisk.riskFlags.join(", ")}`]
+			: []),
+	];
+	const securitySection = securityFocusLines.length > 0
+		? `\nSecurity focus:\n${securityFocusLines.map(line => `- ${line}`).join("\n")}\n`
+		: "";
+	const inlinePatch = patch.length > INLINE_PATCH_LIMIT
+		? `${patch.slice(0, INLINE_PATCH_LIMIT)}\n... [truncated]`
+		: patch;
+	const prompt = [
+		`You are performing a lightweight cross-family incremental review on a follow-up PR update (${diffBase.slice(0, 12)}..${head.slice(0, 12)}).`,
+		`Changed files:\n${changedFiles.join("\n")}`,
+		securitySection,
+		`Patch:\n${inlinePatch}`,
+		`Respond ONLY with JSON: {"verdict":"ACCEPT"|"REJECT","summary":"...","findings":[]}.`,
+	].join("\n\n");
+
+	const reviewerModelOpts = rt.roleModelAndEffort("reviewer", { enforceCrossFamily: true });
+	const helperBinding = { taskId: view.runId, epoch: view.ownerEpoch, snapshotDigest: view.scopePolicyDigest };
+	const progress = createReviewProgressReporter(rt, "follow-up incremental review");
+	let receipt: HelperReceipt;
+	try {
+		receipt = await runHelper(rt.host.helperSdk(), {
+			kind: "review",
+			cwd: view.worktree,
+			prompt,
+			...reviewerModelOpts,
+			binding: helperBinding,
+			onProgress: progress.onProgress,
+		});
+	} finally {
+		progress.clear();
+	}
+	const authorModel = rt.host.model();
+	if (authorModel && isSameModelFamily(authorModel, receipt.model)) {
+		throw new Error(
+			`Cross-family incremental review required: author model "${authorModel}" shares family with reviewer "${receipt.model}".`,
+		);
+	}
+	const parsed = parseReviewVerdict(receipt.text);
+	if (!parsed || parsed.verdict !== "ACCEPT") {
+		const detail = parsed
+			? [parsed.summary, ...(parsed.findings ?? [])].filter(Boolean).join("; ")
+			: receipt.text.trim().slice(0, 300) || "unparseable reviewer verdict";
+		throw new Error(`Follow-up incremental review blocked delivery: ${detail}`);
+	}
+}
+
 async function executeDeliveredFollowUp(rt: FlowRuntime): Promise<void> {
 	if (!rt.live) throw new Error(`No run is available: ${rt.unavailable ?? "run-loading"}.`);
 	const view = rt.live.kernel.inspect();
@@ -1293,16 +1392,44 @@ async function executeDeliveredFollowUp(rt: FlowRuntime): Promise<void> {
 			`原 PR #${prInfo.number}（${prInfo.url ?? latestView.branch}）仍处于 OPEN 状态。\n目标远端：${latestView.git.remote} (${remoteUrl})\n是否将最新本地提交推送到远端以更新该 PR？`,
 		);
 		if (!ok) throw new Error("Cancelled: 用户取消了推送更新到原 PR。");
+		await runFollowUpIncrementalReview(rt, latestView, oldHead, head);
+		const prePushPrs = await ports.github.findPullRequests(latestView.branch).catch(() => null);
+		const prePushMatch = prePushPrs?.find(p => p.number === prInfo.number);
+		if (prePushMatch && prePushMatch.state && prePushMatch.state.toUpperCase() !== "OPEN") {
+			throw new Error(`PR #${prInfo.number} changed state to ${prePushMatch.state} before push; re-run /feat-flow-finish to open a follow-up PR.`);
+		}
 		const remoteLs = await ports.git(["ls-remote", "--heads", latestView.git.remote, latestView.branch], latestView.worktree);
-		const remoteSha = remoteLs.code === 0 ? /^([0-9a-f]{40,64})\s/m.exec(remoteLs.stdout)?.[1] ?? null : null;
+		if (remoteLs.code !== 0) {
+			throw new Error(`Failed to read remote branch ${latestView.git.remote}/${latestView.branch} before pushing: ${remoteLs.stderr.trim().slice(0, 200) || "ls-remote failed"}`);
+		}
+		const remoteSha = /^([0-9a-f]{40,64})\s/m.exec(remoteLs.stdout)?.[1] ?? null;
+		if (!remoteSha) {
+			throw new Error(`Remote branch ${latestView.git.remote}/${latestView.branch} for OPEN PR #${prInfo.number} is missing; reconcile remote state before pushing.`);
+		}
+		if (remoteSha !== latestView.deliveryReceipt?.targetHead) {
+			const ancestry = await probeAncestry(latestView.worktree, remoteSha, head);
+			if (ancestry !== "yes") {
+				throw new Error(
+					`Refusing to overwrite remote branch ${latestView.git.remote}/${latestView.branch}: remote tip ${remoteSha.slice(0, 12)} is not an ancestor of local HEAD ${head.slice(0, 12)} (${ancestry}). Fetch and integrate remote commits first.`,
+				);
+			}
+		}
 		const pushed = await ports.git([
 			"push",
-			`--force-with-lease=refs/heads/${latestView.branch}:${remoteSha ?? ""}`,
+			`--force-with-lease=refs/heads/${latestView.branch}:${remoteSha}`,
 			latestView.git.remote,
 			`${head}:refs/heads/${latestView.branch}`,
 		], latestView.worktree);
 		if (pushed.code !== 0) {
 			throw new Error(`Push failed: ${pushed.stderr.trim().slice(0, 300)}`);
+		}
+		const postPushPrs = await ports.github.findPullRequests(latestView.branch);
+		const postPushMatch = postPushPrs.find(p => p.number === prInfo.number);
+		const postState = postPushMatch?.state?.toUpperCase() ?? "";
+		if (!postPushMatch || postState !== "OPEN") {
+			throw new Error(
+				`Push applied to ${latestView.branch}, but PR #${prInfo.number} is no longer OPEN (${postState || "not found"}); delivery receipt targetHead was preserved so re-running /feat-flow-finish can open a follow-up PR.`,
+			);
 		}
 		const baseReceipt: DeliveryReceiptState = latestView.deliveryReceipt ?? {
 			expectedRemoteTip: remoteSha,
@@ -1381,6 +1508,7 @@ async function executeDeliveredFollowUp(rt: FlowRuntime): Promise<void> {
 		`${prDesc}，无法再修改原 PR。\n目标远端：${view.git.remote} (${remoteUrl})\n继续操作将基于最新 ${view.git.remote}/${view.git.prBase} 创建跟进分支并**新开一个 PR**。是否确认？`,
 	);
 	if (!okNew) throw new Error("Cancelled: 用户取消了创建新 PR。");
+	await runFollowUpIncrementalReview(rt, latestView, oldHead, head);
 
 	const fetched = await ports.git(["fetch", view.git.remote, view.git.prBase], view.worktree);
 	if (fetched.code !== 0) {
@@ -1668,6 +1796,23 @@ async function executeFinishCore(rt: FlowRuntime, options?: { skipAutoDeliverCon
 		? await rt.gitText(view.worktree, ["diff", "--no-ext-diff", `${preSyncBase}..${initialHead}`]).catch(() => null)
 		: null;
 
+	if (!pendingDeliveryOp && !options?.skipAutoDeliverConfirm && !options?.autoResumed) {
+		const ui = defaultUiFromHost(rt.host);
+		if (ui.hasUI && view.selfTestConfirmation?.head !== initialHead) {
+			const choice = await ui.select(
+				"交付前自测确认（选择后将立即同步基线并交付）",
+				["自测通过并立即交付", "忽略自测并立即交付", "返回修改"],
+			);
+			if (choice === "自测通过并立即交付") {
+				await rt.live.kernel.apply({ kind: "selfTest.record", status: "passed", head: initialHead }, rt.live.binding);
+			} else if (choice === "忽略自测并立即交付") {
+				await rt.live.kernel.apply({ kind: "selfTest.record", status: "skipped", head: initialHead }, rt.live.binding);
+			} else {
+				throw new Error("Cancelled: delivery deferred before self-test confirmation.");
+			}
+		}
+	}
+
 	if (!pendingDeliveryOp) {
 		rt.host.notify("⏳ [1/3] 正在同步并变基到目标基线…", "info");
 		await syncRun(rt);
@@ -1818,6 +1963,9 @@ async function executeFinishCore(rt: FlowRuntime, options?: { skipAutoDeliverCon
 		if (ui.formDialog) {
 			const submitted = await ui.formDialog(buildDeviationsConfirmationFormHtml(orderedDeviations));
 			const decision = parseDeviationsConfirmationForm(orderedDeviations, submitted);
+			if (decision.cancelled) {
+				throw new Error("Cancelled: deviation confirmation deferred; no changes were made.");
+			}
 			await rt.live.kernel.apply({ kind: "deviations.resolve", resolutions: decision.resolutions }, rt.live.binding);
 			reworkItems = decision.rework;
 		} else {
@@ -1969,6 +2117,7 @@ async function executeFinishCore(rt: FlowRuntime, options?: { skipAutoDeliverCon
 			reviewState: proj?.linear?.reviewState?.trim() ?? "",
 			title: title.replace(/\s+/g, " ").slice(0, 90),
 			proofs: delivering.proofs,
+			requiredReviews: ["independent", "sec-perf", ...(delivering.plan?.slices.length ? ["test-verify"] : [])],
 			current: {
 				worktree: delivering.worktree,
 				base: delivering.currentIntegrationSha,
@@ -2023,10 +2172,13 @@ async function executeFinishCore(rt: FlowRuntime, options?: { skipAutoDeliverCon
 				receipt: { target: deliveryTarget, intentDigest: deliveryIntentDigest, reference: "blocked" },
 			}, rt.live.binding);
 		}
+		const blockedDetail = delivered.blockers.length > 0
+			? `${delivered.detail}: ${delivered.blockers.join("; ")}`
+			: delivered.detail;
 		if (rt.live.kernel.inspect().phase === "delivery") {
-			await rt.live.kernel.apply({ kind: "returnToImplementation", reason: delivered.detail }, rt.live.binding);
+			await rt.live.kernel.apply({ kind: "returnToImplementation", reason: blockedDetail }, rt.live.binding);
 		}
-		throw new Error(`delivery blocked: ${delivered.detail}`);
+		throw new Error(`delivery blocked: ${blockedDetail}`);
 	}
 
 	const prText = delivered.pr ? `PR #${delivered.pr.number} (${delivered.pr.url})` : "PR opened";
@@ -2064,14 +2216,45 @@ export async function executeFinishClose(rt: FlowRuntime): Promise<void> {
 	if (view.operations.some(op => op.status === "dispatched" || op.status === "unknown")) {
 		throw new Error("Reconcile unsettled operations before closing workspace.");
 	}
+	const buildCleanupGuidance = async (): Promise<string> => {
+		const reasons: string[] = [];
+		const prState = await inspectDeliveredPrState(rt).catch(() => ({ number: null, url: null, state: "UNKNOWN" as const }));
+		if (prState.state !== "MERGED") {
+			reasons.push(`PR 状态为 ${prState.state}（尚未 MERGED）`);
+		}
+		const statusOut = await rt.gitText(view.worktree, ["status", "--porcelain=v1", "-uall"]).catch(() => "dirty");
+		if (statusOut.trim().length > 0) {
+			reasons.push("工作树存在未提交改动");
+		}
+		const localHead = rt.gitHead(view.worktree);
+		const proj = view.project?.config ?? readProject(view.commonDir)?.config;
+		const identity = await ensureGithubIdentity(rt, { access: "read" }).catch(() => null);
+		const remoteLs = await rt.gitText(view.worktree, ["ls-remote", "--heads", view.git.remote, view.branch], {
+			identity,
+			...(proj?.github?.repository ? { repository: proj.github.repository } : {}),
+			...(proj?.github?.host ? { host: proj.github.host } : {}),
+			remote: view.git.remote,
+		}).catch(() => "");
+		const remoteSha = /^([0-9a-f]{40,64})\s/m.exec(remoteLs)?.[1] ?? null;
+		if (!remoteSha || remoteSha !== localHead) {
+			reasons.push("本地 HEAD 尚未与远端分支保持一致");
+		}
+		if (reasons.length === 0) {
+			return `删树前检全部通过（PR 已 MERGED、工作树干净、HEAD 已与远端同步、无未决操作）。如需手动清理工作树，可执行：\n  orca worktree rm ${view.worktree}\n  或 git worktree remove ${view.worktree}`;
+		}
+		return `当前尚不可安全删树（${reasons.join("；")}），不会自动删除 checkout。`;
+	};
+
 	const owned = view.workspace;
 	if (rt.host.workspace.kind === "none" || !owned?.workspaceId || !owned.ownedByRun) {
-		rt.host.notify(`${view.runId} 已交付，当前没有需要关闭的托管会话。`);
+		const guidance = await buildCleanupGuidance();
+		rt.host.notify(`${view.runId} 已交付，当前没有需要关闭的托管会话。\n${guidance}`);
 		return;
 	}
 	const runCmd = rt.host.workspace.run ?? defaultRun;
 	if (!owned.verified) {
-		rt.host.notify("保留未核实的 Orca 会话记录；请先核对原会话，不会删除 checkout。", "warning");
+		const guidance = await buildCleanupGuidance();
+		rt.host.notify(`保留未核实的 Orca 会话记录；请手动在 Orca 会话管理中收尾。\n${guidance}`, "warning");
 		return;
 	}
 	const closed = await closeOrcaSession({
@@ -2080,7 +2263,8 @@ export async function executeFinishClose(rt: FlowRuntime): Promise<void> {
 		...(process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}),
 	}, runCmd);
 	if (!closed) {
-		rt.host.notify("保留 Orca 工作区和会话记录：当前会话、其他用户会话或未核实结果不能自动关闭。请使用 Orca 的会话管理；不会删除 checkout。", "warning");
+		const guidance = await buildCleanupGuidance();
+		rt.host.notify(`保留 Orca 工作区和会话记录：当前会话或活跃会话无法自动自关，请在 Orca 面板中手动关闭。\n${guidance}`, "warning");
 		return;
 	}
 	await rt.live.kernel.apply({ kind: "workspace.record", workspace: null }, rt.live.binding);

@@ -30,7 +30,8 @@ import {
 	type MaterializedMethodPack,
 } from "./methods";
 import type { AvailableModelChoice, OnboardingUI } from "./onboarding";
-import { assertOrcaOwnerAvailable } from "./workspace-orca";
+import { OrcaFailure } from "./orca-client";
+import { assertOrcaOwnerAvailable, OrcaOwnerConflictError } from "./workspace-orca";
 import { defaultRun } from "./workspace";
 import type { AlignmentDocument, RequirementProfile } from "./profile";
 import type { PrototypeReference } from "./prototype";
@@ -612,10 +613,17 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 						} catch {
 							rt.observed = null;
 						}
+					} else if (error instanceof UnsupportedWorkspaceHostError) {
+						rt.unavailable = error.message;
+					} else if (error instanceof OrcaOwnerConflictError) {
+						const detail = error.message.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+						rt.unavailable = `orca-owner-conflict: ${detail}`;
+					} else if (error instanceof OrcaFailure) {
+						const safeCode = /^[a-z0-9_-]{1,64}$/i.test(error.code) ? error.code : "unknown";
+						const detail = error.message.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+						rt.unavailable = `orca-error(${safeCode}): ${detail}`;
 					} else {
-						rt.unavailable = error instanceof UnsupportedWorkspaceHostError
-							? error.message
-							: "run-state-unavailable";
+						rt.unavailable = "run-state-unavailable";
 					}
 				}
 			})();

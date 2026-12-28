@@ -7,6 +7,13 @@ import { OrcaClient, OrcaFailure, resolveOrcaCommand, type OrcaAddress, type Orc
 import type { Run } from "./workspace";
 export { resolveOrcaCommand };
 
+export class OrcaOwnerConflictError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "OrcaOwnerConflictError";
+	}
+}
+
 export interface OrcaWorkspaceState {
 	workspaceId: string;
 	address?: OrcaAddress | undefined;
@@ -117,20 +124,20 @@ export async function attachOrcaWorkspace(input: AttachInput, run: Run): Promise
 
 async function agents(run: Run, snapshot: Snapshot): Promise<Agent[]> {
 	const result = await cli(run, ["agent", "list", "--worktree", snapshot.address.worktree]);
-	if (!Array.isArray(result.agents) || result.truncated === true) throw new Error("Orca agent inventory is incomplete; reconcile before launching or closing.");
+	if (!Array.isArray(result.agents) || result.truncated === true) throw new OrcaOwnerConflictError("Orca agent inventory is incomplete; reconcile before launching or closing.");
 	return result.agents.map(value => {
 		const row = record(value);
-		if (row.worktreeId !== snapshot.id || (row.hostId !== undefined && row.hostId !== "local")) throw new Error("Orca agent inventory has a mismatched target; reconcile ownership.");
+		if (row.worktreeId !== snapshot.id || (row.hostId !== undefined && row.hostId !== "local")) throw new OrcaOwnerConflictError("Orca agent inventory has a mismatched target; reconcile ownership.");
 		return row as Agent;
 	});
 }
 async function terminals(run: Run, snapshot: Snapshot): Promise<Terminal[]> {
 	const result = await cli(run, ["terminal", "list", "--worktree", snapshot.address.worktree]);
-	if (!Array.isArray(result.terminals) || result.truncated === true) throw new Error("Orca terminal inventory is incomplete; reconcile ownership.");
+	if (!Array.isArray(result.terminals) || result.truncated === true) throw new OrcaOwnerConflictError("Orca terminal inventory is incomplete; reconcile ownership.");
 	return result.terminals.map(value => {
 		const row = record(value);
 		if (!text(row.handle) || row.worktreeId !== snapshot.id || !text(row.worktreePath) || canonical(row.worktreePath as string) !== canonical(snapshot.path)
-			|| (row.executionHostId !== undefined && row.executionHostId !== "local")) throw new Error("Orca terminal inventory has a mismatched target.");
+			|| (row.executionHostId !== undefined && row.executionHostId !== "local")) throw new OrcaOwnerConflictError("Orca terminal inventory has a mismatched target.");
 		return row as Terminal;
 	});
 }
@@ -177,7 +184,11 @@ async function wakeChat(input: EnsureInput, run: Run, sessionId: string): Promis
 	}
 }
 
-export async function ensureOrcaWorkspace(input: EnsureInput, run: Run): Promise<OrcaWorkspaceState> {
+export interface EnsureOrcaWorkspaceResult extends OrcaWorkspaceState {
+	focusConfirmed?: boolean | undefined;
+}
+
+export async function ensureOrcaWorkspace(input: EnsureInput, run: Run): Promise<EnsureOrcaWorkspaceResult> {
 	const snapshot = await attach({ ...input, address: input.saved?.address ?? input.address }, run);
 	if (await commonDir(run, snapshot.path) !== canonical(input.repoIdentity)) throw new Error("Orca selected a different Git repository; no owner was launched.");
 	if (input.saved && (input.saved.workspaceId !== snapshot.id || (input.saved.identity && input.saved.identity !== snapshot.identity))) throw new Error("Saved Orca workspace differs from this worktree; reconcile ownership.");
@@ -203,7 +214,8 @@ export async function ensureOrcaWorkspace(input: EnsureInput, run: Run): Promise
 				// A launch receipt's exact terminal handle is usable before its first agent report.
 				if (inventory.length === 0 && terms.some(t => t.handle === saved.handle && t.connected === true)) {
 					await input.persist(saved);
-					return saved;
+					const focusConfirmed = await cli(run, ["worktree", "activate", "--worktree", snapshot.address.worktree]).then(() => true, () => false);
+					return { ...saved, focusConfirmed };
 				}
 			}
 			if (match && inventory.length === 1) {
@@ -219,9 +231,11 @@ export async function ensureOrcaWorkspace(input: EnsureInput, run: Run): Promise
 				if (match.kind === "chat" && match.state === "done" && places[0]!.kind === "chat" && places[0]!.state === "done"
 					&& sessionId !== process.env.ORCA_AGENT_SESSION_ID && input.wakePath) {
 					const wakeRequestId = await wakeChat(input, run, sessionId);
-					return { ...recovered, wakeRequestId };
+					const focusConfirmed = await cli(run, ["worktree", "activate", "--worktree", snapshot.address.worktree]).then(() => true, () => false);
+					return { ...recovered, wakeRequestId, focusConfirmed };
 				}
-				return recovered;
+				const focusConfirmed = await cli(run, ["worktree", "activate", "--worktree", snapshot.address.worktree]).then(() => true, () => false);
+				return { ...recovered, focusConfirmed };
 			}
 			if (saved.launchState === "prepared") {
 				if (saved.sessionId || saved.handle || saved.operationId || inventory.length) throw new Error(recovery);
@@ -259,7 +273,7 @@ export async function ensureOrcaWorkspace(input: EnsureInput, run: Run): Promise
 	await input.persist(pending);
 	let launched: OrcaWorkspaceState = pending;
 	try {
-		const result = await cli(run, ["agent", "launch", "--agent", "omp", "--worktree", snapshot.address.worktree, "--prompt", input.prompt, ...(replayId ? ["--retry-launch", replayId] : [])]);
+		const result = await cli(run, ["agent", "launch", "--agent", "omp", "--worktree", snapshot.address.worktree, "--focus", "--prompt", input.prompt, ...(replayId ? ["--retry-launch", replayId] : [])]);
 		if (replayId && result.operationId !== replayId) throw new Error("Orca did not confirm the original launch operation.");
 		const outcome = record(result.outcome);
 		const handle = text(outcome.handle);
@@ -290,14 +304,14 @@ export async function ensureOrcaWorkspace(input: EnsureInput, run: Run): Promise
 			}
 		} catch { /* The persisted exact launch handle remains sufficient; never launch again. */ }
 	}
-	return launched;
+	return { ...launched, focusConfirmed: true };
 }
 
 export async function assertOrcaOwnerAvailable(input: OwnerInput, run: Run): Promise<void> {
 	let snapshot: Snapshot;
 	try { snapshot = await show(run, input.worktree, input.address); }
 	catch (error) {
-		if (error instanceof OrcaFailure && error.code === "selector_not_found") throw new Error("Orca cannot address this worktree. Configure repository registration and external-worktree visibility through explicit start before migrating its owner.");
+		if (error instanceof OrcaFailure && error.code === "selector_not_found") throw new OrcaOwnerConflictError("Orca cannot address this worktree. Configure repository registration and external-worktree visibility through explicit start before migrating its owner.");
 		throw error;
 	}
 	const inventory = await agents(run, snapshot);
@@ -305,7 +319,7 @@ export async function assertOrcaOwnerAvailable(input: OwnerInput, run: Run): Pro
 	for (const row of inventory) {
 		if (input.currentSessionId && row.orcaSessionId === input.currentSessionId) continue;
 		if (input.currentTerminalHandle && terminalFor(row, terms)?.handle === input.currentTerminalHandle) continue;
-		throw new Error("Another or unverifiable Orca agent owns this worktree; reconcile it before taking ownership.");
+		throw new OrcaOwnerConflictError("Another or unverifiable Orca agent owns this worktree; reconcile it before taking ownership.");
 	}
 }
 

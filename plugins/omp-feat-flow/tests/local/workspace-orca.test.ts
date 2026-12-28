@@ -58,6 +58,7 @@ function harness(options: {
 		if (action === "agent show") return ok({ orcaSessionId: "owned", kind: "terminal", places: options.places ?? [agent] });
 		if (action === "terminal list") return ok({ terminals: options.terminals ?? [terminal], truncated: false });
 		if (action === "terminal show") return ok({ terminal: options.wrongTerminal ? { ...terminal, worktreeId: "foreign" } : terminal });
+		if (action === "worktree activate") return ok({ worktree: { id: workspaceId } });
 		if (action === "terminal close") return options.closeFails ? failure("terminal_stop_live") : ok({ close: { handle: "term_owned", ptyKilled: true, ptyStopVerdict: "exited" } });
 		if (action === "agent launch") {
 			launchCalls++;
@@ -69,7 +70,7 @@ function harness(options: {
 			}
 			expect(states.at(-1)?.launchState).toBe("pending");
 			expect(args).toContain(`id:${workspaceId}`);
-			expect(args).not.toContain("--focus");
+			expect(args).toContain("--focus");
 			expect(args).not.toContain("--surface");
 			if (options.launchRefusal && launchCalls === 1) return failure(options.launchRefusal.code, options.launchRefusal.data);
 			if (options.lost && !(replay && options.replaySucceeds)) return failure("runtime_timeout", options.noOperationId ? undefined : { operationId: "operation-real" });

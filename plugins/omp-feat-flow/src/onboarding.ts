@@ -29,6 +29,7 @@ import {
 	type RemoteTargetSummary,
 } from "./github-auth";
 import { linearClient, resolveLinearKey, type LinearTeamSummary } from "./linear";
+import { workspaceHostKind, type WorkspaceHostKind } from "./workspace";
 
 export interface AvailableModelChoice {
 	spec: string; // provider/id
@@ -561,8 +562,10 @@ export async function ensureProjectOnboarding(input: {
 	userConfig: UserConfigV1;
 	hasLinearMcp?: boolean | undefined;
 	forceReconfigure?: boolean;
+	workspaceHostKind?: WorkspaceHostKind | undefined;
 }): Promise<ResolvedProject> {
 	const { cwd, commonDir, ui, userConfig } = input;
+	const isOrcaNative = (input.workspaceHostKind ?? workspaceHostKind()) === "orca";
 	const existing = readProject(commonDir);
 
 	const remotesRaw = await gitOut(cwd, ["remote"]).catch(() => "");
@@ -761,7 +764,9 @@ export async function ensureProjectOnboarding(input: {
 			`<p><strong>仓库接入配置</strong>（保存至 <code>${escapeHtml(join(commonDir, "omp-feat-flow", "project.json"))}</code>）</p>`,
 			"<fieldset><legend>Git 与 GitHub 设置</legend>",
 			`<label>PR 合入目标分支 <select name="prBase">${selectOptionsHtml(branchList, defaultPrBase)}</select></label>`,
-			`<label>需求隔离工作区存放目录（每个需求在此新建独立目录，不污染当前分支） <input type="text" name="worktreeRoot" value="${escapeHtml(defaultWorktreeRoot)}" required></label>`,
+			...(!isOrcaNative
+				? [`<label>需求隔离工作区存放目录（每个需求在此新建独立目录，不污染当前分支） <input type="text" name="worktreeRoot" value="${escapeHtml(defaultWorktreeRoot)}" required></label>`]
+				: []),
 			`<label>GitHub 仓库（owner/repo） <input type="text" name="repository" value="${escapeHtml(repository)}" placeholder="owner/repo" required pattern="^[a-zA-Z0-9_.-]+\\/[a-zA-Z0-9_.-]+$"></label>`,
 			...(remoteSummary?.kind === "remote"
 				? [`<label>GitHub 执行账号 (${escapeHtml(remoteSummary.host)}) <select name="githubAccount">${selectOptionsHtml(accountChoices, defaultAccountChoice)}</select></label>`]
@@ -793,7 +798,9 @@ export async function ensureProjectOnboarding(input: {
 		const submitted = await ui.formDialog(html);
 		if (!submitted) throw new Error("Cancelled project onboarding.");
 		prBase = String(submitted.prBase ?? defaultPrBase).trim();
-		worktreeRoot = String(submitted.worktreeRoot ?? defaultWorktreeRoot).trim() || defaultWorktreeRoot;
+		worktreeRoot = isOrcaNative
+			? defaultWorktreeRoot
+			: (String(submitted.worktreeRoot ?? defaultWorktreeRoot).trim() || defaultWorktreeRoot);
 		repository = String(submitted.repository ?? "").trim();
 		if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) {
 			throw new Error(`Invalid GitHub repository "${repository}" — expected "owner/repo".`);

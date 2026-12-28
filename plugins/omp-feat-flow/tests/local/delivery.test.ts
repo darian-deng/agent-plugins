@@ -404,3 +404,86 @@ test("buildSpecContextForReview includes canonical pointers and full AlignmentDo
 	expect(ctx).toContain("Risks & Assumptions:");
 	expect(ctx).toContain("Assumes webhook handlers are idempotent");
 });
+
+test("deliver with requiredReviews succeeds despite stale historical slice/host proofs and puts only current proofs in PR body", async () => {
+	const h1 = "1".repeat(40);
+	const h2 = "2".repeat(40);
+	const baseSha = "a".repeat(40);
+	const current = {
+		worktree: "/w/repo",
+		base: baseSha,
+		head: h2,
+		candidateDigest: "c".repeat(64),
+		configDigest: "d".repeat(64),
+		inputRevision: 2,
+	};
+	let createdBody = "";
+	const ports: DeliveryPorts = {
+		async git(args) {
+			if (args[0] === "ls-remote") return { code: 0, stdout: "", stderr: "" };
+			if (args[0] === "push") return { code: 0, stdout: "", stderr: "" };
+			return { code: 1, stdout: "", stderr: "unexpected" };
+		},
+		github: {
+			async findPullRequests() { return []; },
+			async createPullRequest(input) {
+				createdBody = input.body;
+				return { number: 42, url: "https://github.com/o/r/pull/42", headRefOid: h2, body: input.body };
+			},
+		},
+		linear: {
+			async getIssue() { return null; },
+			async updateIssue() {},
+		},
+	};
+
+	const receipt = await deliver({
+		runId: "run-multi-slice",
+		worktree: "/w/repo",
+		remote: "origin",
+		prBase: "main",
+		branch: "feat/multi-slice",
+		head: h2,
+		integrationBase: baseSha,
+		issue: null,
+		reviewState: "",
+		title: "Multi-slice delivery",
+		proofs: [
+			{ ...current, head: h1, kind: "check", name: "slice:s1", detail: "s1 at h1" },
+			{ ...current, head: h1, kind: "check", name: "host:test", detail: "test at h1" },
+			{ ...current, head: h1, kind: "check", name: "host:typecheck", detail: "tsc at h1" },
+			{ ...current, head: h2, kind: "check", name: "host:test", detail: "test at h2" },
+			{ ...current, head: h2, kind: "review", name: "independent", detail: "ACCEPT h2" },
+			{ ...current, head: h2, kind: "review", name: "sec-perf", detail: "ACCEPT h2" },
+		],
+		requiredReviews: ["independent", "sec-perf"],
+		current,
+	}, ports);
+
+	expect(receipt.outcome).toBe("delivered");
+	expect(createdBody).toContain("test at h2");
+	expect(createdBody).toContain("review independent: ACCEPT h2");
+	expect(createdBody).not.toContain("s1 at h1");
+	expect(createdBody).not.toContain("tsc at h1");
+
+	// Missing required review blocks and reports specific blockers.
+	const blocked = await deliver({
+		runId: "run-missing-review",
+		worktree: "/w/repo",
+		remote: "origin",
+		prBase: "main",
+		branch: "feat/multi-slice",
+		head: h2,
+		integrationBase: baseSha,
+		issue: null,
+		reviewState: "",
+		title: "Missing review",
+		proofs: [
+			{ ...current, head: h2, kind: "review", name: "independent", detail: "ACCEPT h2" },
+		],
+		requiredReviews: ["independent", "sec-perf"],
+		current,
+	}, ports);
+	expect(blocked.outcome).toBe("blocked");
+	expect(blocked.blockers).toEqual(["review sec-perf is missing for current head"]);
+});

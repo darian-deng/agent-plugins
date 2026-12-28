@@ -642,12 +642,12 @@ test("dual accounts & parallel repos stay isolated under changing ambient GH_TOK
 		const corpFlow = createFlow(makeHost(corpWt, {
 			sessionId: () => "sc",
 			processInstanceId: "pc",
-			ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined },
+			ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async (_t: string, c: string[]) => c.includes("自测通过并立即交付") ? "自测通过并立即交付" : undefined, input: async () => undefined },
 		}));
 		const persFlow = createFlow(makeHost(persWt, {
 			sessionId: () => "sp",
 			processInstanceId: "pp",
-			ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined },
+			ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async (_t: string, c: string[]) => c.includes("自测通过并立即交付") ? "自测通过并立即交付" : undefined, input: async () => undefined },
 		}));
 		flows.push(corpFlow, persFlow);
 		await Promise.all([

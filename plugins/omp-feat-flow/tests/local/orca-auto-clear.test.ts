@@ -20,6 +20,7 @@ import {
 	validateAutoClearToken,
 	verifyLocalOrcaChatTarget,
 	writeAutoClearState,
+	type AutoClearCommandExecResult,
 	type AutoClearExec,
 } from "../../src/orca-auto-clear";
 import type { RecoveryProjection } from "../../src/flow-context";
@@ -891,5 +892,90 @@ test("extension end-to-end: Orca ACP auto-dispatches /feat-flow-clear --auto, pr
 		if (prevOrcaSid === undefined) delete process.env.ORCA_AGENT_SESSION_ID; else process.env.ORCA_AGENT_SESSION_ID = prevOrcaSid;
 		if (prevOrcaBin === undefined) delete process.env.ORCA_CLI_COMMAND; else process.env.ORCA_CLI_COMMAND = prevOrcaBin;
 		if (prevAutoClear === undefined) delete process.env.OMP_FEAT_FLOW_AUTO_CLEAR; else process.env.OMP_FEAT_FLOW_AUTO_CLEAR = prevAutoClear;
+	}
+});
+
+test("dispatchOrcaAutoClear releases latch on definite non-delivery and preserves latch on timeout or corrupted JSON", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "omp-ff-ac-latch-"));
+	try {
+		const commonDir = join(dir, ".git");
+		const worktree = join(dir, "wt");
+		await mkdir(join(commonDir, "omp-feat-flow", "runs", "r-latch"), { recursive: true });
+		await mkdir(worktree, { recursive: true });
+		const view = {
+			runId: "r-latch",
+			commonDir,
+			worktree,
+			revision: 7,
+			phase: "implement",
+			readiness: "ready",
+			plan: { slices: [] },
+			proofs: [],
+			verifiedChecks: [],
+			deviations: [],
+			handoff: { gitHead: "abc123" },
+		} as unknown as RunView;
+
+		const makeExec = (sendResult: AutoClearCommandExecResult): AutoClearExec => async (cmd, args) => {
+			if (cmd === "git") return { code: 0, stdout: "", stderr: "" };
+			if (args[0] === "agent" && args[1] === "show") {
+				return {
+					code: 0,
+					stdout: JSON.stringify({
+						ok: true,
+						result: {
+							kind: "chat",
+							places: [{ kind: "chat", hostId: "local", agent: "omp", worktreeId: `repo-1::${worktree}` }],
+						},
+					}),
+					stderr: "",
+				};
+			}
+			return sendResult;
+		};
+
+		// 1) Definite non-delivery (effectsApplied: false) -> restores lastDispatchedToken so same revision can retry
+		const resDefinite = await dispatchOrcaAutoClear({
+			view,
+			sessionId: "sid-1",
+			orcaSessionId: "orca-1",
+			exec: makeExec({
+				code: 1,
+				stdout: JSON.stringify({ ok: false, error: { code: "session_not_found", effectsApplied: false } }),
+				stderr: "",
+			}),
+		});
+		expect(resDefinite.ok).toBe(false);
+		expect(readAutoClearState(commonDir, "r-latch").lastDispatchedToken).toBeNull();
+		expect(readAutoClearState(commonDir, "r-latch").pendingToken).toBeNull();
+
+		// 2) Timeout -> preserves lastDispatchedToken to prevent duplicate delivery
+		const resTimeout = await dispatchOrcaAutoClear({
+			view,
+			sessionId: "sid-1",
+			orcaSessionId: "orca-1",
+			exec: makeExec({
+				code: 1,
+				stdout: JSON.stringify({ ok: false, error: { code: "session_not_found", effectsApplied: false } }),
+				stderr: "timed out",
+				timedOut: true,
+				signal: "SIGTERM",
+			}),
+		});
+		expect(resTimeout.ok).toBe(false);
+		expect(readAutoClearState(commonDir, "r-latch").lastDispatchedToken).toBe("sid-1:7");
+
+		// 3) Corrupted JSON on a new revision with new progress -> preserves lastDispatchedToken
+		const view2 = { ...view, revision: 8, handoff: { gitHead: "def456" } } as unknown as RunView;
+		const resCorrupt = await dispatchOrcaAutoClear({
+			view: view2,
+			sessionId: "sid-1",
+			orcaSessionId: "orca-1",
+			exec: makeExec({ code: 1, stdout: "{not-json", stderr: "boom" }),
+		});
+		expect(resCorrupt.ok).toBe(false);
+		expect(readAutoClearState(commonDir, "r-latch").lastDispatchedToken).toBe("sid-1:8");
+	} finally {
+		await rm(dir, { recursive: true, force: true });
 	}
 });

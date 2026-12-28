@@ -247,7 +247,20 @@ export default function featFlow(pi: ExtensionAPI): void {
 	let turnHadInteractiveDecline = false;
 	let pendingImplementationContinuation = false;
 	let implementationStopContinuations = 0;
+	let implementationStopCapNotified = false;
+	let finalizingContinuationUsed = false;
 	const MAX_IMPLEMENTATION_STOP_CONTINUATIONS = 3;
+	const admittedWriteBashCallIds = new Set<string>();
+	type PendingAsyncCheck = {
+		jobId: string;
+		command: string;
+		kind: "test" | "typecheck" | "lint" | "build" | "other";
+		worktree: string;
+		startHead: string;
+		dirtyAtStart: boolean;
+	};
+	const pendingAsyncChecks = new Map<string, PendingAsyncCheck>();
+	const MAX_PENDING_ASYNC_CHECKS = 32;
 	let mcpConfirmEpoch = 0;
 	let mcpConfirmSeq = 0;
 	let activeMcpConfirmToken: number | null = null;
@@ -261,7 +274,11 @@ export default function featFlow(pi: ExtensionAPI): void {
 	let clearCommandActive = false;
 	let deferredDeliveryAutoResume = false;
 	let autoClearDispatchingToken: string | null = null;
+	let autoClearScheduledToken: string | null = null;
+	let autoClearDeferredNoticeToken: string | null = null;
 	let autoClearGeneration = 0;
+	const MAX_AUTO_CLEAR_RETRIES = 5;
+	const AUTO_CLEAR_RETRY_MS = 400;
 	let lastApprovedAt = 0;
 	let wakeScheduledKey: string | null = null;
 	let disposed = false;
@@ -696,6 +713,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 		turnHadInteractiveDecline = false;
 		pendingImplementationContinuation = false;
 		implementationStopContinuations = 0;
+		implementationStopCapNotified = false;
+		finalizingContinuationUsed = false;
+		admittedWriteBashCallIds.clear();
+		pendingAsyncChecks.clear();
 		mcpConfirmEpoch += 1;
 		activeMcpConfirmToken = null;
 		const activeCtrl = controller();
@@ -732,6 +753,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 		turnHadInteractiveDecline = false;
 		pendingImplementationContinuation = false;
 		implementationStopContinuations = 0;
+		implementationStopCapNotified = false;
+		finalizingContinuationUsed = false;
+		admittedWriteBashCallIds.clear();
+		pendingAsyncChecks.clear();
 		mcpConfirmEpoch += 1;
 		activeMcpConfirmToken = null;
 		if (!clearCommandActive) {
@@ -747,6 +772,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 		lastApprovedAt = 0;
 		wakeScheduledKey = null;
 		autoClearDispatchingToken = null;
+		autoClearScheduledToken = null;
+		autoClearDeferredNoticeToken = null;
 		autoClearGeneration += 1;
 		await flow?.lifecycle({ type: "session_switch", reason: event.reason }).catch(err => {
 			pi.logger.info(`session_switch error: ${err instanceof Error ? err.message : String(err)}`);
@@ -784,6 +811,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 		turnHadInteractiveDecline = false;
 		pendingImplementationContinuation = false;
 		implementationStopContinuations = 0;
+		implementationStopCapNotified = false;
+		finalizingContinuationUsed = false;
+		admittedWriteBashCallIds.clear();
+		pendingAsyncChecks.clear();
 		mcpConfirmEpoch += 1;
 		activeMcpConfirmToken = null;
 		runningCommand = null;
@@ -793,6 +824,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 		helperProgress = null;
 		commandEpoch += 1;
 		autoClearDispatchingToken = null;
+		autoClearScheduledToken = null;
+		autoClearDeferredNoticeToken = null;
 		autoClearGeneration += 1;
 		lastApprovedAt = 0;
 		wakeScheduledKey = null;
@@ -815,7 +848,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 			pendingImplementationContinuation = false;
 		} else {
 			implementationStopContinuations = 0;
+			implementationStopCapNotified = false;
+			finalizingContinuationUsed = false;
 		}
+		admittedWriteBashCallIds.clear();
 		turnHadImplementationWork = startPrompt.includes(CLEAR_RESUME_MARKER);
 		turnHadInteractiveDecline = false;
 		await start(ctx);
@@ -906,6 +942,9 @@ export default function featFlow(pi: ExtensionAPI): void {
 		const input = (event as { input?: Record<string, unknown> }).input;
 		let admission = ctrl.beforeTool({ toolCallId: event.toolCallId, toolName: event.toolName, input });
 		if (admission.allow) {
+			if (event.toolCallId && event.toolName === "bash" && effectOf(event.toolName, input) === "write") {
+				admittedWriteBashCallIds.add(event.toolCallId);
+			}
 			ctrl.noteWriteToolStart(event.toolCallId, event.toolName, input, admission);
 			return;
 		}
@@ -1063,10 +1102,13 @@ export default function featFlow(pi: ExtensionAPI): void {
 		const details = (event as { details?: unknown }).details;
 		const isInternalUri = (p: string): boolean =>
 			p.startsWith("local://") || p.startsWith("agent://") || p.startsWith("proc://");
+		const wasAdmittedWriteBash = Boolean(event.toolCallId && admittedWriteBashCallIds.delete(event.toolCallId));
 		if (event.toolName === "ask" && event.isError) {
 			turnHadInteractiveDecline = true;
 		} else if (!event.isError) {
-			if (event.toolName === "ast_edit") {
+			if (wasAdmittedWriteBash) {
+				turnHadImplementationWork = true;
+			} else if (event.toolName === "ast_edit") {
 				turnHadImplementationWork = true;
 			} else if (event.toolName === "lsp") {
 				const action = typeof input?.action === "string" ? input.action : "";
@@ -1097,6 +1139,11 @@ export default function featFlow(pi: ExtensionAPI): void {
 			const checkKind = classifyVerificationCommand(input.command);
 			const snap = ctrl.context();
 			if (checkKind && snap.isOwner && snap.view && snap.view.phase === "implementation" && snap.view.readiness === "ready") {
+				const rawAsync = details && typeof details === "object" && "async" in details ? details.async : undefined;
+				const asyncObj = rawAsync && typeof rawAsync === "object" ? rawAsync : null;
+				const asyncState = asyncObj && "state" in asyncObj ? asyncObj.state : undefined;
+				const asyncJobId = asyncObj && "jobId" in asyncObj ? asyncObj.jobId : undefined;
+				const isAsyncRunning = asyncState === "running";
 				const wt = snap.view.worktree;
 				const headRes = Bun.spawnSync(["git", "-C", wt, "--no-optional-locks", "-c", "core.fsmonitor=false", "rev-parse", "HEAD"], {
 					env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" },
@@ -1105,7 +1152,23 @@ export default function featFlow(pi: ExtensionAPI): void {
 					env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" },
 				});
 				const headSha = headRes.exitCode === 0 ? headRes.stdout.toString().trim().toLowerCase() : "";
-				if (/^[a-f0-9]{40,64}$/.test(headSha)) {
+				const dirtyNow = statusRes.exitCode !== 0 || statusRes.stdout.toString().trim().length > 0;
+				if (isAsyncRunning) {
+					if (typeof asyncJobId === "string" && asyncJobId && /^[a-f0-9]{40,64}$/.test(headSha)) {
+						if (pendingAsyncChecks.size >= MAX_PENDING_ASYNC_CHECKS) {
+							const oldestKey = pendingAsyncChecks.keys().next().value;
+							if (oldestKey !== undefined) pendingAsyncChecks.delete(oldestKey);
+						}
+						pendingAsyncChecks.set(asyncJobId, {
+							jobId: asyncJobId,
+							command: input.command.trim().slice(0, 500),
+							kind: checkKind,
+							worktree: wt,
+							startHead: headSha,
+							dirtyAtStart: dirtyNow,
+						});
+					}
+				} else if (/^[a-f0-9]{40,64}$/.test(headSha)) {
 					const eventContent = "content" in event ? event.content : undefined;
 					const rawContent = Array.isArray(eventContent)
 						? eventContent
@@ -1113,18 +1176,67 @@ export default function featFlow(pi: ExtensionAPI): void {
 							.join("\n")
 						: "";
 					if (!isEmptyVerificationOutput(rawContent)) {
-						await ctrl.recordVerifiedCheck({
+						const recorded = await ctrl.recordVerifiedCheck({
 							command: input.command.trim().slice(0, 500),
 							worktree: wt,
 							head: headSha,
-							dirty: statusRes.exitCode !== 0 || statusRes.stdout.toString().trim().length > 0,
+							dirty: dirtyNow,
 							exitCode: 0,
 							ranAt: new Date().toISOString(),
 							outputTail: rawContent.slice(-900),
 							kind: checkKind,
-						}).catch(() => {});
+						}).then(() => true, () => false);
+						if (recorded) turnHadImplementationWork = true;
 					}
 				}
+			}
+		} else if (!event.isError && event.toolName === "wait" && pendingAsyncChecks.size > 0) {
+			const rawJobs = details && typeof details === "object" && "jobs" in details ? details.jobs : undefined;
+			const jobs = Array.isArray(rawJobs) ? rawJobs : [];
+			const snap = ctrl.context();
+			for (const rawJob of jobs) {
+				if (!rawJob || typeof rawJob !== "object") continue;
+				// Shape pinned to the host's wait-tool `details.jobs[]` (`JobSnapshot` in @oh-my-pi/pi-tui/tools/wait).
+				const job = rawJob as {
+					id?: unknown;
+					status?: unknown;
+					exitCode?: unknown;
+					settledAtMs?: unknown;
+					resultText?: unknown;
+				};
+				const jobId = typeof job.id === "string" ? job.id : null;
+				if (!jobId) continue;
+				const pending = pendingAsyncChecks.get(jobId);
+				if (!pending) continue;
+				const jobStatus = typeof job.status === "string" ? job.status : "";
+				if (jobStatus === "running") continue;
+				pendingAsyncChecks.delete(jobId);
+				const isCompletedOk = jobStatus === "completed" && job.exitCode === 0 && typeof job.settledAtMs === "number";
+				if (!isCompletedOk) continue;
+				if (!snap.isOwner || !snap.view || snap.view.phase !== "implementation" || snap.view.readiness !== "ready") continue;
+				if (snap.view.worktree !== pending.worktree) continue;
+				const headRes = Bun.spawnSync(["git", "-C", pending.worktree, "--no-optional-locks", "-c", "core.fsmonitor=false", "rev-parse", "HEAD"], {
+					env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" },
+				});
+				const statusRes = Bun.spawnSync(["git", "-C", pending.worktree, "--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-uall"], {
+					env: { ...buildGitLocalEnv(), GIT_OPTIONAL_LOCKS: "0" },
+				});
+				const headNow = headRes.exitCode === 0 ? headRes.stdout.toString().trim().toLowerCase() : "";
+				const dirtyNow = statusRes.exitCode !== 0 || statusRes.stdout.toString().trim().length > 0;
+				if (headNow !== pending.startHead || dirtyNow || pending.dirtyAtStart) continue;
+				const outputText = typeof job.resultText === "string" ? job.resultText : null;
+				if (outputText !== null && isEmptyVerificationOutput(outputText)) continue;
+				const recorded = await ctrl.recordVerifiedCheck({
+					command: pending.command,
+					worktree: pending.worktree,
+					head: headNow,
+					dirty: false,
+					exitCode: 0,
+					ranAt: new Date().toISOString(),
+					outputTail: (outputText ?? "").slice(-900),
+					kind: pending.kind,
+				}).then(() => true, () => false);
+				if (recorded) turnHadImplementationWork = true;
 			}
 		}
 		ctrl.reconcileAsyncJobs(typeof ctx.getAsyncJobSnapshot === "function" ? ctx.getAsyncJobSnapshot() : null);
@@ -1167,7 +1279,6 @@ export default function featFlow(pi: ExtensionAPI): void {
 			&& !view.syncConflict
 			&& turnHadImplementationWork
 			&& !turnHadInteractiveDecline
-			&& implementationStopContinuations < MAX_IMPLEMENTATION_STOP_CONTINUATIONS
 		) {
 			const lastAssistant = "last_assistant_message" in event ? event.last_assistant_message : undefined;
 			const lastStopReason = lastAssistant && typeof lastAssistant === "object" && "stopReason" in lastAssistant && typeof lastAssistant.stopReason === "string"
@@ -1176,23 +1287,47 @@ export default function featFlow(pi: ExtensionAPI): void {
 			const runningJobs = typeof ctx.getAsyncJobSnapshot === "function"
 				? (ctx.getAsyncJobSnapshot()?.running?.length ?? 0)
 				: 0;
-			const incompleteSlices = (view.plan?.slices ?? []).filter(s => s.status !== "done");
-			if ((lastStopReason === undefined || lastStopReason === "stop") && runningJobs === 0 && incompleteSlices.length > 0) {
-				pendingImplementationContinuation = true;
-				implementationStopContinuations += 1;
-				const remainingSummary = incompleteSlices
-					.slice(0, 6)
-					.map(s => `${s.id}(${s.status})`)
-					.join(", ")
-					+ (incompleteSlices.length > 6 ? `, +${incompleteSlices.length - 6} more` : "");
-				return {
-					continue: true,
-					additionalContext:
-						`feat-flow implementation is still active (${incompleteSlices.length} incomplete slice(s): ${remainingSummary}) with no pending gate and context below wrap-up threshold. `
-						+ "Do NOT stop for mid-slice progress reports after a partial commit, local todo completion, or voluntary checkpoint (and do NOT spend this continuation turn only writing a checkpoint and stopping again). "
-						+ "Continue directly with the next reachable engineering work (split an oversized partial slice via `amendPlan` if needed). "
-						+ "Only stop on this continuation turn if you are genuinely blocked on a concrete human action/decision (e.g., OAuth login, missing credential, external side-effect authorization, or an explicit user request to pause) — in which case list the exact action required from the user without modifying code or saving another checkpoint.",
-				};
+			const allSlices = view.plan?.slices ?? [];
+			const incompleteSlices = allSlices.filter(s => s.status !== "done");
+			if ((lastStopReason === undefined || lastStopReason === "stop") && runningJobs === 0) {
+				if (incompleteSlices.length > 0) {
+					const remainingSummary = incompleteSlices
+						.slice(0, 6)
+						.map(s => `${s.id}(${s.status})`)
+						.join(", ")
+						+ (incompleteSlices.length > 6 ? `, +${incompleteSlices.length - 6} more` : "");
+					if (implementationStopContinuations < MAX_IMPLEMENTATION_STOP_CONTINUATIONS) {
+						pendingImplementationContinuation = true;
+						implementationStopContinuations += 1;
+						return {
+							continue: true,
+							additionalContext:
+								`feat-flow implementation is still active (${incompleteSlices.length} incomplete slice(s): ${remainingSummary}) with no pending gate and context below wrap-up threshold. `
+								+ "Do NOT stop for mid-slice progress reports after a partial commit, local todo completion, or voluntary checkpoint (and do NOT spend this continuation turn only writing a checkpoint and stopping again). "
+								+ "Continue directly with the next reachable engineering work (split an oversized partial slice via `amendPlan` if needed). "
+								+ "Only stop on this continuation turn if you are genuinely blocked on a concrete human action/decision (e.g., OAuth login, missing credential, external side-effect authorization, or an explicit user request to pause) — in which case list the exact action required from the user without modifying code or saving another checkpoint.",
+						};
+					}
+					if (!implementationStopCapNotified && ctx.hasUI) {
+						implementationStopCapNotified = true;
+						const notice = `已达到自动续跑上限（${MAX_IMPLEMENTATION_STOP_CONTINUATIONS} 次），仍有 ${incompleteSlices.length} 个未完成切片：${remainingSummary}。请回复「继续」以继续推进。`;
+						if (isAcpUi(ctx)) {
+							postAcpNotice(ctx, notice, "info");
+						} else {
+							ctx.ui.notify(notice, "info");
+						}
+					}
+				} else if (allSlices.length > 0 && !finalizingContinuationUsed) {
+					pendingImplementationContinuation = true;
+					finalizingContinuationUsed = true;
+					return {
+						continue: true,
+						additionalContext:
+							"All planned slices are marked done, no delivery gate is open yet, and context is below wrap-up threshold. "
+							+ "Run final end-to-end verification on a clean worktree, ensure all changes are committed, and call `feat_flow_request({ readyForDelivery: true })` to open the delivery gate. "
+							+ "Do NOT approve or push on the user's behalf.",
+					};
+				}
 			}
 		}
 		return;
@@ -1327,70 +1462,93 @@ export default function featFlow(pi: ExtensionAPI): void {
 			return;
 		}
 		const token = buildAutoClearToken(scheduledSessionId, view.revision);
-		if (autoClearDispatchingToken === token) return;
-		scheduleManagedTimer(ctx, 150, () => {
-			if (disposed || !ctx.isIdle() || ctx.hasPendingMessages() || inFlightCommand || sessionId !== scheduledSessionId || flow !== activeCtrl) {
-				return;
-			}
-			const liveSnap = activeCtrl.context();
-			if (!validateAutoClearToken(liveSnap, sessionId, scheduledSessionId, view.revision)) return;
-			const liveView = liveSnap.view!;
-			if (!isOrcaAutoClearEnabled(liveView, isAcpUi(ctx))) return;
-			if (autoClearDispatchingToken === token) return;
-			autoClearDispatchingToken = token;
-			const expectedAutoClearGen = autoClearGeneration;
-			const isDispatchCurrent = (): boolean =>
-				!disposed
-				&& autoClearGeneration === expectedAutoClearGen
-				&& sessionId === scheduledSessionId
-				&& flow === activeCtrl;
-			void dispatchOrcaAutoClear({
-				view: liveView,
-				sessionId: scheduledSessionId,
-				orcaSessionId,
-				exec: orcaAutoClearExecOverride ?? undefined,
-				isStillCurrent: isDispatchCurrent,
-			})
-				.then(result => {
-					if (autoClearDispatchingToken === token) autoClearDispatchingToken = null;
-					if (!isDispatchCurrent()) return;
-					if (!result.ok) {
-						if (result.reason === "already-dispatched" || result.reason === "cancelled") return;
-						pi.logger.info(`orca auto-clear skipped/failed (${result.reason}): ${result.detail}`);
-						const reasonCode = result.errorCode ? `${result.reason}: ${result.errorCode}` : result.reason;
-						const reasonMsg = result.reason === "loop-cap"
-							? "断点已保存，但连续多次自动清空未产生仓库/切片进展，已停止自动清空"
-							: result.reason === "fingerprint-unavailable"
-								? "断点已保存，未能核对仓库进展指纹，已跳过自动清空"
-								: `断点已保存，自动清空上下文失败（${reasonCode}）`;
-						postAcpNotice(ctx, `${reasonMsg}；${contextClearInstruction(supportsAutoResume(ctx))}`, "warning");
+		if (autoClearDispatchingToken === token || autoClearScheduledToken === token) return;
+		autoClearScheduledToken = token;
+		const expectedScheduleGen = autoClearGeneration;
+		const trySchedule = (delayMs: number, attempt: number): void => {
+			scheduleManagedTimer(ctx, delayMs, () => {
+				if (disposed || autoClearGeneration !== expectedScheduleGen || sessionId !== scheduledSessionId || flow !== activeCtrl) {
+					if (autoClearScheduledToken === token) autoClearScheduledToken = null;
+					return;
+				}
+				if (!ctx.isIdle() || ctx.hasPendingMessages() || inFlightCommand) {
+					if (attempt < MAX_AUTO_CLEAR_RETRIES) {
+						trySchedule(AUTO_CLEAR_RETRY_MS, attempt + 1);
 						return;
 					}
-					pi.logger.info(`orca auto-clear dispatched token=${result.token} requestId=${result.requestId ?? "none"}`);
-					postAcpNotice(ctx, "断点已保存，正在自动执行 /feat-flow-clear 重建干净上下文并续跑…", "info");
-					scheduleManagedTimer(ctx, 20_000, () => {
-						if (!isDispatchCurrent()) return;
-						const checkSnap = activeCtrl.context();
-						const checkView = checkSnap.view;
-						if (!checkView || !checkView.contextWrapUp?.checkpointed) return;
-						const acState = readAutoClearState(checkView.commonDir, checkView.runId);
-						if (acState.pendingToken !== token) return;
-						void markAutoClearCompleted(checkView.commonDir, checkView.runId, token).catch(() => {});
+					if (autoClearScheduledToken === token) autoClearScheduledToken = null;
+					const busySnap = activeCtrl.context();
+					if (validateAutoClearToken(busySnap, sessionId, scheduledSessionId, view.revision)) {
 						postAcpNotice(
 							ctx,
-							`断点已保存，自动 /feat-flow-clear 尚未确认生效（若稍后未自动切换，${contextClearInstruction(supportsAutoResume(ctx))}）`,
+							`断点已保存，当前会话持续繁忙未能自动清空上下文；${contextClearInstruction(supportsAutoResume(ctx))}`,
 							"warning",
 						);
-					});
+					}
+					return;
+				}
+				if (autoClearScheduledToken === token) autoClearScheduledToken = null;
+				const liveSnap = activeCtrl.context();
+				if (!validateAutoClearToken(liveSnap, sessionId, scheduledSessionId, view.revision)) return;
+				const liveView = liveSnap.view!;
+				if (!isOrcaAutoClearEnabled(liveView, isAcpUi(ctx))) return;
+				if (autoClearDispatchingToken === token) return;
+				autoClearDispatchingToken = token;
+				const expectedAutoClearGen = autoClearGeneration;
+				const isDispatchCurrent = (): boolean =>
+					!disposed
+					&& autoClearGeneration === expectedAutoClearGen
+					&& sessionId === scheduledSessionId
+					&& flow === activeCtrl;
+				void dispatchOrcaAutoClear({
+					view: liveView,
+					sessionId: scheduledSessionId,
+					orcaSessionId,
+					exec: orcaAutoClearExecOverride ?? undefined,
+					isStillCurrent: isDispatchCurrent,
 				})
-				.catch(err => {
-					if (autoClearDispatchingToken === token) autoClearDispatchingToken = null;
-					if (!isDispatchCurrent()) return;
-					const msg = err instanceof Error ? err.message : String(err);
-					pi.logger.info(`orca auto-clear unexpected error: ${msg}`);
-					postAcpNotice(ctx, `断点已保存，自动清空上下文异常；${contextClearInstruction(supportsAutoResume(ctx))}`, "warning");
-				});
-		});
+					.then(result => {
+						if (autoClearDispatchingToken === token) autoClearDispatchingToken = null;
+						if (!isDispatchCurrent()) return;
+						if (!result.ok) {
+							if (result.reason === "already-dispatched" || result.reason === "cancelled") return;
+							pi.logger.info(`orca auto-clear skipped/failed (${result.reason}): ${result.detail}`);
+							const reasonCode = result.errorCode ? `${result.reason}: ${result.errorCode}` : result.reason;
+							const reasonMsg = result.reason === "loop-cap"
+								? "断点已保存，但连续多次自动清空未产生仓库/切片进展，已停止自动清空"
+								: result.reason === "fingerprint-unavailable"
+									? "断点已保存，未能核对仓库进展指纹，已跳过自动清空"
+									: `断点已保存，自动清空上下文失败（${reasonCode}）`;
+							postAcpNotice(ctx, `${reasonMsg}；${contextClearInstruction(supportsAutoResume(ctx))}`, "warning");
+							return;
+						}
+						pi.logger.info(`orca auto-clear dispatched token=${result.token} requestId=${result.requestId ?? "none"}`);
+						postAcpNotice(ctx, "断点已保存，正在自动执行 /feat-flow-clear 重建干净上下文并续跑…", "info");
+						scheduleManagedTimer(ctx, 20_000, () => {
+							if (!isDispatchCurrent()) return;
+							const checkSnap = activeCtrl.context();
+							const checkView = checkSnap.view;
+							if (!checkView || !checkView.contextWrapUp?.checkpointed) return;
+							const acState = readAutoClearState(checkView.commonDir, checkView.runId);
+							if (acState.pendingToken !== token) return;
+							void markAutoClearCompleted(checkView.commonDir, checkView.runId, token).catch(() => {});
+							postAcpNotice(
+								ctx,
+								`断点已保存，自动 /feat-flow-clear 尚未确认生效（若稍后未自动切换，${contextClearInstruction(supportsAutoResume(ctx))}）`,
+								"warning",
+							);
+						});
+					})
+					.catch(err => {
+						if (autoClearDispatchingToken === token) autoClearDispatchingToken = null;
+						if (!isDispatchCurrent()) return;
+						const msg = err instanceof Error ? err.message : String(err);
+						pi.logger.info(`orca auto-clear unexpected error: ${msg}`);
+						postAcpNotice(ctx, `断点已保存，自动清空上下文异常；${contextClearInstruction(supportsAutoResume(ctx))}`, "warning");
+					});
+			});
+		};
+		trySchedule(150, 0);
 	};
 
 	pi.on("agent_end", (event, ctx) => {
@@ -1401,7 +1559,21 @@ export default function featFlow(pi: ExtensionAPI): void {
 				flow.reconcileAsyncJobs(ctx.getAsyncJobSnapshot());
 			}
 		}
-		if (event.willContinue || event.awaitingAsyncWork) return;
+		if (event.willContinue) return;
+		if (event.awaitingAsyncWork) {
+			if (isAcpUi(ctx) && process.env.ORCA_AGENT_SESSION_ID?.trim()) {
+				const snap = controller().context();
+				const view = snap.view;
+				if (view && isAutoClearEligibleState(snap) && isOrcaAutoClearEnabled(view, true) && sessionId && view.contextWrapUp?.sourceSessionId === sessionId) {
+					const token = buildAutoClearToken(sessionId, view.revision);
+					if (autoClearDeferredNoticeToken !== token) {
+						autoClearDeferredNoticeToken = token;
+						postAcpNotice(ctx, "检测到后台异步任务尚未结束，自动清空上下文将延后至后台任务结束后执行。", "info");
+					}
+				}
+			}
+			return;
+		}
 		scheduleDeliveryAutoResume(ctx);
 		const endMessages = "messages" in event && Array.isArray(event.messages) ? event.messages : undefined;
 		scheduleOrcaAutoClear(ctx, endMessages);
@@ -1585,10 +1757,16 @@ export default function featFlow(pi: ExtensionAPI): void {
 						const headChanged = afterView.deliveryReceipt.targetHead !== beforeSnap.view?.deliveryReceipt?.targetHead;
 						const linearTrigger = wake.needsLinear && (
 							prChanged
+							|| headChanged
 							|| beforeSnap.view?.deliveryReceipt?.steps.linearState === "settled"
+							|| afterView.deliveryReceipt.steps.linearState !== "settled"
+							|| afterView.deliveryReceipt.steps.linearComment !== "settled"
 							|| (afterView.deliveryReceipt.pendingLinearFollowUps?.length ?? 0) > 0
 						);
 						if (prChanged || headChanged || linearTrigger) {
+							if (!prChanged && !headChanged && linearTrigger) {
+								ctx.ui.notify("PR 与远端分支已是最新，但 Linear 状态/评论仍待补写，正在重新唤醒 AI 完成收尾…", "info");
+							}
 							wakingStage = wake.wakingStage;
 							scheduleWakeTurn(
 								ctx,

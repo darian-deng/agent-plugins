@@ -547,3 +547,43 @@ test("sync resumes a prepared operation left by a crash and host tool_call await
 	}
 	delete process.env.OMP_FEAT_FLOW_LINEAR_OFFLINE;
 });
+
+test("admission allows literal git -c core.fsmonitor=false but blocks arbitrary core.fsmonitor values", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({
+		repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "fsmonitor-check", branch: "feat/fsmonitor-check", worktree: join(fixture.root, "fsmonitor-check"),
+	});
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2, git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	const k = await openRun({ repo, runId: repo.runId, buildId: "b", mode: "owner", binding: { processInstanceId: "p", sessionId: "s", contextEpoch: 0 } });
+	await k.dispose({ clean: true });
+	const wtFlow = createFlow(host(repo.worktree));
+	flows.push(wtFlow);
+	await wtFlow.lifecycle({ type: "session_start" });
+	await wtFlow.request({
+		kind: "boundaries",
+		decided: [
+			{ category: "goals", answer: "test fsmonitor" },
+			{ category: "non-goals", answer: "none" },
+			{ category: "business-boundary", answer: "local" },
+			{ category: "error-path", answer: "fail closed" },
+			{ category: "acceptance", answer: "bun test" },
+		],
+		open: [],
+	}, "b-fsmon");
+	await wtFlow.request({
+		kind: "plan",
+		scope: "a.ts",
+		summary: "test fsmonitor",
+		plan: { activities: [], slices: [{ id: "s1", behavior: "b", test: "t", dependsOn: [] }], invariant: "safe git -c" },
+	}, "p-fsmon");
+	await wtFlow.command("approve", "");
+	expect(wtFlow.beforeTool({ toolCallId: "t1", toolName: "bash", input: { command: "git -c core.fsmonitor=false status" } })).toMatchObject({ allow: true });
+	expect(wtFlow.beforeTool({ toolCallId: "t2", toolName: "bash", input: { command: "git -ccore.fsmonitor=false status" } }).allow).toBe(true);
+	expect(wtFlow.beforeTool({ toolCallId: "t3", toolName: "bash", input: { command: "git -c core.fsmonitor=/tmp/evil status" } }).allow).toBe(false);
+	expect(wtFlow.beforeTool({ toolCallId: "t4", toolName: "bash", input: { command: "git -c core.fsmonitor=true status" } }).allow).toBe(false);
+	expect(wtFlow.beforeTool({ toolCallId: "t5", toolName: "bash", input: { command: "git -c core.fsmonitor=$PWD/hook status" } }).allow).toBe(false);
+});

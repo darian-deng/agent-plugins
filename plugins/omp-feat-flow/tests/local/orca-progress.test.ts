@@ -33,11 +33,11 @@ function view(): RunView {
 const commands = [
 	["status", []], ["agent-context", []], ["agent installed", []],
 	["worktree show", ["worktree"]], ["worktree ps", ["limit"]],
-	["worktree create", ["repo", "branch", "base-branch", "name", "comment", "no-parent", "setup", "retry-request"]],
+	["worktree create", ["repo", "branch", "base-branch", "name", "comment", "no-parent", "setup", "activate", "retry-request"]],
 	["worktree set", ["worktree", "comment", "workspace-status"]],
 	["repo list", []], ["repo add", ["path", "kind"]], ["repo set", ["repo", "external-worktree-visibility"]],
 	["agent list", ["worktree"]], ["agent show", ["id"]],
-	["agent launch", ["worktree", "agent", "prompt", "retry-launch"]],
+	["agent launch", ["worktree", "agent", "prompt", "focus", "retry-launch"]],
 	["agent send", ["retry-request"]],
 	["terminal list", ["worktree", "limit"]], ["terminal show", ["terminal"]], ["terminal close", ["terminal"]],
 	["reference add", ["worktree", "url"]],

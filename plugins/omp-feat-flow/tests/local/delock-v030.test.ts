@@ -526,7 +526,7 @@ test("extension hooks: cancelled job without endTime blocks finish until endTime
 			getContextUsage: () => ({ tokens: 1000, contextWindow: 100_000, percent: 1 }),
 			getAsyncJobSnapshot: () => snapshotState,
 			isIdle: () => true,
-			ui: { notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined, setStatus: () => {}, setWidget: () => {} },
+			ui: { notify: () => {}, confirm: async () => true, select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined), input: async () => undefined, setStatus: () => {}, setWidget: () => {} },
 		};
 
 		await (handlers.get("session_start") as (e: unknown, c: unknown) => Promise<void>)({ type: "session_start" }, ctx);
@@ -992,7 +992,7 @@ test("v0.3.2: finishContinuation auto-resumes finish after sync-conflict AND rev
 			ui: {
 				notify: (text: string, type?: string) => { notices.push({ text, ...(type ? { type } : {}) }); },
 				confirm: async () => true,
-				select: async () => undefined,
+				select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined),
 				input: async () => undefined,
 				setStatus: () => {},
 				setWidget: () => {},
@@ -1043,15 +1043,9 @@ test("v0.3.2: finishContinuation auto-resumes finish after sync-conflict AND rev
 		await writeFile(join(wt, "shared.txt"), "upstream\nfeature\n");
 		await git(wt, ["add", "shared.txt"]);
 		await git(wt, ["-c", "core.editor=true", "-c", "user.name=F", "-c", "user.email=f@e.invalid", "rebase", "--continue"]);
-		const rfdPromptOnly = await toolDef!.execute("rfd-1-ask", { readyForDelivery: { summary: "resolved conflict" } }) as { isError?: boolean; content: Array<{ text: string }> };
-		expect(Boolean(rfdPromptOnly.isError)).toBe(false);
-		expect(rfdPromptOnly.content[0]!.text).toContain("ask");
-		const stateBeforeSelfTest = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
-			gateToken?: { kind: string } | null;
-		};
-		expect(stateBeforeSelfTest.gateToken).toBeNull();
-		const rfd1 = await toolDef!.execute("rfd-1", { readyForDelivery: { summary: "resolved conflict", selfTest: "passed" } }) as { isError?: boolean; content: Array<{ text: string }> };
+		const rfd1 = await toolDef!.execute("rfd-1", { readyForDelivery: { summary: "resolved conflict" } }) as { isError?: boolean; content: Array<{ text: string }> };
 		expect(Boolean(rfd1.isError)).toBe(false);
+		expect(rfd1.content[0]!.text).toContain("/feat-flow-finish");
 		const stateAfterRfd = JSON.parse(readFileSync(join(loc.commonDir, "omp-feat-flow", "runs", "finish-cont", "state.json"), "utf8")) as {
 			gateToken?: { kind: string } | null;
 			finishContinuation?: { remainingAutoRetries: number } | null;
@@ -1162,7 +1156,7 @@ test("v0.4.0: pre-delivery CR carries forward across clean rebase, Scheme A arch
 				confirmCalls.push({ title, message });
 				return confirmAnswer;
 			},
-			select: async () => undefined,
+			select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined),
 			input: async () => undefined,
 		},
 		confirm: async (title: string, message: string) => {
@@ -1228,25 +1222,26 @@ test("v0.4.0: pre-delivery CR carries forward across clean rebase, Scheme A arch
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: v1"]);
 	await wtFlow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-1");
 
-	// 1) readyForDelivery runs independent CR + universal security/compliance CR + D2 test-verify (3 passes), then asks for selfTest before opening delivery gate.
-	const askSelfTest = await wtFlow.request({ kind: "ready_for_delivery" }, "rfd-ask");
+	// 1) readyForDelivery runs independent CR + universal security/compliance CR + D2 test-verify (3 passes),
+	//    and opens the delivery gate directly (self-test confirmation is merged into the native delivery gate).
+	const openDelivery = await wtFlow.request({ kind: "ready_for_delivery" }, "rfd-ask");
 	expect(crRuns).toBe(3);
-	expect(askSelfTest.advisory).toContain("ask");
-	expect(wtFlow.context().view?.pendingGate).toBeNull();
+	expect(openDelivery.advisory).toContain("/feat-flow-finish");
+	expect(wtFlow.context().view?.pendingGate?.kind).toBe("delivery");
+	expect(wtFlow.context().view?.selfTestConfirmation).toBeNull();
 
-	// 2) Confirming selfTest opens delivery gate immediately WITHOUT re-running reviews.
+	// 2) Explicit selfTest still records confirmation cleanly without re-running reviews after cancel.
+	await wtFlow.request({ kind: "delivery.cancel" }, "dc-explicit-selftest");
 	await wtFlow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-pass");
 	expect(crRuns).toBe(3);
 	expect(wtFlow.context().view?.pendingGate?.kind).toBe("delivery");
+	expect(wtFlow.context().view?.selfTestConfirmation?.status).toBe("passed");
 
-	// 2b) Must-fix 5: archMaintenance does NOT bypass self-test freshness when HEAD changes!
+	// 2b) Changing HEAD invalidates prior selfTestConfirmation freshness and re-runs reviews.
 	await wtFlow.request({ kind: "delivery.cancel" }, "dc-stale");
 	await writeFile(join(wt, "feature.txt"), "feature v1.1 unconfirmed\n");
 	await git(wt, ["add", "feature.txt"]);
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "feat: v1.1"]);
-	const staleBypassAttempt = await wtFlow.request({ kind: "ready_for_delivery", archMaintenance: "skipped" }, "rfd-stale-arch");
-	expect(staleBypassAttempt.advisory).toContain("ask");
-	expect(wtFlow.context().view?.pendingGate).toBeNull();
 	await wtFlow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-pass-v11");
 	expect(crRuns).toBe(6);
 	expect(wtFlow.context().view?.pendingGate?.kind).toBe("delivery");
@@ -1499,7 +1494,7 @@ test("v0.4.0: tool_call hook blocks raw git push/gh pr in delivered phase withou
 			ui: {
 				notify: () => {},
 				confirm: async (title: string, msg: string) => { confirms.push(`${title}:${msg}`); return confirmOutcome; },
-				select: async () => undefined,
+				select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined),
 				input: async () => undefined,
 				setStatus: () => {},
 				setWidget: () => {},
@@ -1706,7 +1701,7 @@ test("v0.4.1: follow-up Linear backwrite passes originalBranch/originalPrUrl, dr
 	let failFollowUp = true;
 	let exposeFollowUpPort = true;
 	const wtFlow = createFlow(makeHost(wt, {
-		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined },
+		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined), input: async () => undefined },
 		confirm: async () => true,
 		helperSdk: () => makeHelperSdk(async ({ prompt }) => prompt.includes("Architecture Maintenance Check")
 			? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean" })
@@ -1768,7 +1763,7 @@ test("v0.4.1: follow-up Linear backwrite passes originalBranch/originalPrUrl, dr
 	await writeFile(stateFile, JSON.stringify(savedRaw, null, 2));
 	let exposeReconcilePort = false;
 	const wtFlowUpgraded = createFlow(makeHost(wt, {
-		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined },
+		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined), input: async () => undefined },
 		confirm: async () => true,
 		helperSdk: () => makeHelperSdk(async ({ prompt }) => prompt.includes("Architecture Maintenance Check")
 			? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean" })
@@ -1954,7 +1949,7 @@ test("v0.4.1: follow-up Linear backwrite passes originalBranch/originalPrUrl, dr
 	await git(wt, ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "fix: followup 6"]);
 	let failOnlyPr6 = true;
 	const activeFlowMixed = createFlow(makeHost(wt, {
-		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async () => undefined, input: async () => undefined },
+		ui: { hasUI: true, notify: () => {}, confirm: async () => true, select: async (title: string, opts?: string[]) => (title.includes("自测") ? opts?.[0] : undefined), input: async () => undefined },
 		confirm: async () => true,
 		helperSdk: () => makeHelperSdk(async ({ prompt }) => prompt.includes("Architecture Maintenance Check")
 			? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean" })
@@ -2626,6 +2621,7 @@ test("v0.4.1+: session_switch, session_clear, rebindSession, and dispose drain i
 	}, { processInstanceId: "p-o", sessionId: "s-o", contextEpoch: 0 });
 	await owner.apply({ kind: "beginDelivery" }, { processInstanceId: "p-o", sessionId: "s-o", contextEpoch: 0 });
 	await owner.apply({ kind: "completeDelivery" }, { processInstanceId: "p-o", sessionId: "s-o", contextEpoch: 0 });
+	await git(repo.worktree, ["push", "origin", `${repo.startSha}:refs/heads/feat/drain-race`]);
 	await owner.apply({
 		kind: "delivery.followUpComplete",
 		receipt: { branch: "feat/drain-race", repository: "acme/app", prBase: "main", targetHead: repo.startSha, expectedRemoteTip: null, pr: { number: 10, url: "https://github.com/acme/app/pull/10" }, metadataVerified: true, steps: { push: "settled", pr: "settled", linearState: "settled", linearComment: "settled" } },
@@ -2671,6 +2667,7 @@ test("v0.4.1+: session_switch, session_clear, rebindSession, and dispose drain i
 		processInstanceId: "p-tab2",
 		sessionId: () => "s-tab2",
 		deliveryPorts: () => d1.ports,
+		helperSdk: () => makeHelperSdk(async () => JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean" })),
 	}));
 	flows.push(tab2Switch);
 	await tab2Switch.lifecycle({ type: "session_start" });
@@ -2696,6 +2693,7 @@ test("v0.4.1+: session_switch, session_clear, rebindSession, and dispose drain i
 		processInstanceId: "p-tab2b",
 		sessionId: () => "s-tab2b",
 		deliveryPorts: () => d2.ports,
+		helperSdk: () => makeHelperSdk(async () => JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean" })),
 	}));
 	flows.push(tab2Rebind);
 	await tab2Rebind.lifecycle({ type: "session_start" });
@@ -2717,6 +2715,7 @@ test("v0.4.1+: session_switch, session_clear, rebindSession, and dispose drain i
 		processInstanceId: "p-tab2c",
 		sessionId: () => "s-tab2c",
 		deliveryPorts: () => d3.ports,
+		helperSdk: () => makeHelperSdk(async () => JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean" })),
 	}));
 	flows.push(tab2Dispose);
 	await tab2Dispose.lifecycle({ type: "session_start" });

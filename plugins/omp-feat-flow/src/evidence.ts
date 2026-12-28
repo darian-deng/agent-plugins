@@ -38,3 +38,28 @@ export function deliveryBlockers(proofs: readonly Proof[], current: ProofCurrent
 		return reasons.length === 0 ? [] : [`${proof.kind} ${proof.name} is stale (${reasons.join(", ")})`];
 	});
 }
+
+export function selectCurrentProofs(proofs: readonly Proof[], current: ProofCurrent): Proof[] {
+	return proofs.filter(proof => staleReasons(proof, current).length === 0);
+}
+
+/** Historical slice/check proofs from earlier heads do not block delivery. */
+export function requiredReviewBlockers(
+	proofs: readonly Proof[],
+	current: ProofCurrent,
+	requiredReviews: readonly string[],
+): string[] {
+	const blockers: string[] = [];
+	for (const name of requiredReviews) {
+		const matching = proofs.filter(proof => proof.kind === "review" && proof.name === name);
+		if (matching.some(proof => staleReasons(proof, current).length === 0)) continue;
+		if (matching.length > 0) {
+			const latest = matching[matching.length - 1]!;
+			const reasons = staleReasons(latest, current);
+			blockers.push(`review ${name} is stale (${reasons.join(", ")})`);
+		} else {
+			blockers.push(`review ${name} is missing for current head`);
+		}
+	}
+	return blockers;
+}

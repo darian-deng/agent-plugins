@@ -613,7 +613,7 @@ test("P1 & P2 audit fixes: async bash ignored, monorepo verifiers/workSubdir, Ga
 			hasUI: true,
 			notify: () => {},
 			confirm: async () => confirmGate1,
-			select: async () => undefined,
+			select: async (_title: string, choices: string[]) => choices.includes("自测通过并立即交付") ? "自测通过并立即交付" : undefined,
 			input: async () => undefined,
 		},
 		confirm: async () => confirmGate1,

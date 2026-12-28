@@ -1086,3 +1086,284 @@ test("diff-derived performance risk enables sec-perf performance axis, projectVo
 	expect(secPerfPrompts[0]).toContain("Security and Compliance and Performance review (deep)");
 	expect(secPerfPrompts[0]).toContain("7. Performance:");
 });
+
+test("executeFinish merges native self-test confirmation (#8) and defers cleanly on cancel", async () => {
+	let selectChoice: string | undefined = undefined;
+	let selectCalls = 0;
+	const { flow, wt, repo, prs } = await setupApprovedSmallRun("selftest-gate", {
+		ui: {
+			hasUI: true,
+			notify: () => {},
+			confirm: async () => true,
+			select: async () => {
+				selectCalls += 1;
+				return selectChoice;
+			},
+			input: async () => undefined,
+		},
+	});
+
+	await writeFile(join(wt, "feature.ts"), "export const ok = 1;\n");
+	await git(wt, ["add", "feature.ts"]);
+	await git(wt, ["commit", "-m", "feat: add helper"]);
+	await flow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-selftest");
+
+	const statePath = join(repo.commonDir, "omp-feat-flow", "runs", "selftest-gate", "state.json");
+	selectChoice = "返回修改";
+	await expect(flow.command("finish", "")).rejects.toThrow("Cancelled: delivery deferred before self-test confirmation.");
+	expect(selectCalls).toBe(1);
+	expect(prs).toHaveLength(0);
+	expect(readRunState(statePath)?.selfTestConfirmation).toBeNull();
+
+	selectChoice = "自测通过并立即交付";
+	await flow.command("finish", "");
+	expect(selectCalls).toBe(2);
+	expect(prs).toHaveLength(1);
+	const finalState = readRunState(statePath);
+	expect(finalState?.selfTestConfirmation?.status).toBe("passed");
+	expect(finalState?.phase).toBe("delivered");
+});
+
+test("deviation form Esc/Cancel defers without resolving deviations or reopening implementation (#9)", async () => {
+	let formCalls = 0;
+	const { flow, wt, repo } = await setupApprovedSmallRun("dev-cancel", {
+		ui: {
+			hasUI: true,
+			notify: () => {},
+			confirm: async () => true,
+			select: async () => "自测通过并立即交付",
+			input: async () => undefined,
+			formDialog: async () => {
+				formCalls += 1;
+				return undefined;
+			},
+		},
+		helperSdk: () => ({
+			SessionManager: { inMemory: () => ({}) as never },
+			createAgentSession: async () => {
+				let lastPrompt = "";
+				return {
+					session: {
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" } as never,
+						prompt: async (text: string) => { lastPrompt = text; return true; },
+						waitForIdle: async () => {},
+						getLastAssistantText: () => lastPrompt.includes("cold reader")
+							? JSON.stringify({ verdict: "PASS", selectedOptionId: "approve", answers: { decision: "ok" }, missing: [], contradictions: [], bloat: [], rationale: "ok" })
+							: lastPrompt.includes("Architecture Maintenance Check")
+								? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean" })
+								: lastPrompt.includes("NOT style")
+									? JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Tests look good" })
+									: JSON.stringify({
+										verdict: "ACCEPT",
+										findings: [],
+										summary: "Clean",
+										deviations: [{ category: "scope", summary: "Added extra export", file: "feature.ts" }],
+									}),
+						dispose: () => {},
+					},
+				};
+			},
+		}),
+	});
+
+	await writeFile(join(wt, "feature.ts"), "export const ok = 1;\nexport const extra = 2;\n");
+	await git(wt, ["add", "feature.ts"]);
+	await git(wt, ["commit", "-m", "feat: add helper"]);
+	await flow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-dev-cancel");
+
+	const devStatePath = join(repo.commonDir, "omp-feat-flow", "runs", "dev-cancel", "state.json");
+	await expect(flow.command("finish", "")).rejects.toThrow("Cancelled: deviation confirmation deferred; no changes were made.");
+	expect(formCalls).toBe(1);
+	const state = readRunState(devStatePath);
+	expect(state?.deviations?.length).toBeGreaterThan(0);
+	expect(state?.deviations?.every(d => d.status === "pending")).toBe(true);
+	expect(state?.lastRecoveryNotice ?? null).toBeNull();
+});
+
+test("OPEN PR follow-up blocks collaborator overwrite (#2) and runs incremental review (#16)", async () => {
+	let remoteTipSha = "";
+	const pushedLeases: string[] = [];
+	let incrementalReviewCalls = 0;
+	const { flow, wt } = await setupApprovedSmallRun("followup-guard", {
+		ui: {
+			hasUI: true,
+			notify: () => {},
+			confirm: async () => true,
+			select: async () => "自测通过并立即交付",
+			input: async () => undefined,
+		},
+		helperSdk: () => ({
+			SessionManager: { inMemory: () => ({}) as never },
+			createAgentSession: async () => {
+				let lastPrompt = "";
+				return {
+					session: {
+						model: { provider: "llm-proxy-v2", id: "glm-5.4" } as never,
+						prompt: async (text: string) => {
+							lastPrompt = text;
+							if (text.includes("lightweight cross-family incremental review")) {
+								incrementalReviewCalls += 1;
+							}
+							return true;
+						},
+						waitForIdle: async () => {},
+						getLastAssistantText: () => lastPrompt.includes("cold reader")
+							? JSON.stringify({ verdict: "PASS", selectedOptionId: "approve", answers: { decision: "ok" }, missing: [], contradictions: [], bloat: [], rationale: "ok" })
+							: lastPrompt.includes("Architecture Maintenance Check")
+								? JSON.stringify({ needsUpdate: false, targets: [], reason: "Clean" })
+								: lastPrompt.includes("lightweight cross-family incremental review")
+									? JSON.stringify({ verdict: "ACCEPT", summary: "Delta looks good", findings: [] })
+									: JSON.stringify({ verdict: "ACCEPT", findings: [], summary: "Clean" }),
+						dispose: () => {},
+					},
+				};
+			},
+		}),
+		deliveryPorts: () => ({
+			async git(args) {
+				if (args[0] === "ls-remote") {
+					return { code: 0, stdout: remoteTipSha ? `${remoteTipSha}\trefs/heads/feat/followup-guard\n` : "", stderr: "" };
+				}
+				if (args[0] === "push") {
+					const leaseArg = args.find(a => a.startsWith("--force-with-lease=")) ?? "";
+					pushedLeases.push(leaseArg);
+					return { code: 0, stdout: "", stderr: "" };
+				}
+				return { code: 0, stdout: "", stderr: "" };
+			},
+			github: {
+				async findPullRequests() {
+					return remoteTipSha
+						? [{ number: 77, url: "https://github.com/acme/app/pull/77", headRefOid: remoteTipSha, body: "", base: "main", state: "OPEN" }]
+						: [];
+				},
+				async createPullRequest(input) {
+					return { number: 77, url: "https://github.com/acme/app/pull/77", headRefOid: remoteTipSha || "a".repeat(40), body: input.body, base: "main", state: "OPEN" };
+				},
+			},
+			linear: { async getIssue() { return null; }, async updateIssue() {} },
+		}),
+	});
+
+	await writeFile(join(wt, "feature.ts"), "export const ok = 1;\n");
+	await git(wt, ["add", "feature.ts"]);
+	await git(wt, ["commit", "-m", "feat: initial"]);
+	await flow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-followup");
+	await flow.command("finish", "");
+	const firstDeliveredHead = await git(wt, ["rev-parse", "HEAD"]);
+	remoteTipSha = firstDeliveredHead;
+
+	// 1. Pure docs delta skips incremental LLM review and pushes with exact lease.
+	await writeFile(join(wt, "README.md"), "# Follow-up docs\n");
+	await git(wt, ["add", "README.md"]);
+	await git(wt, ["commit", "-m", "docs: update readme"]);
+	await flow.command("finish", "");
+	expect(incrementalReviewCalls).toBe(0);
+	expect(pushedLeases.at(-1)).toBe(`--force-with-lease=refs/heads/feat/followup-guard:${firstDeliveredHead}`);
+	const docsHead = await git(wt, ["rev-parse", "HEAD"]);
+	remoteTipSha = docsHead;
+
+	// 2. Collaborator commit on remote (non-ancestor) refuses to overwrite.
+	await writeFile(join(wt, "feature.ts"), "export const ok = 2;\n");
+	await git(wt, ["add", "feature.ts"]);
+	await git(wt, ["commit", "-m", "feat: update helper"]);
+	remoteTipSha = "f".repeat(40);
+	await expect(flow.command("finish", "")).rejects.toThrow("Refusing to overwrite remote branch");
+	expect(incrementalReviewCalls).toBe(1);
+
+	// 3. When remote tip matches last delivered head, code delta runs 1 incremental review and pushes.
+	remoteTipSha = docsHead;
+	await flow.command("finish", "");
+	expect(incrementalReviewCalls).toBe(2);
+	expect(pushedLeases.at(-1)).toBe(`--force-with-lease=refs/heads/feat/followup-guard:${docsHead}`);
+	const codeHead = await git(wt, ["rev-parse", "HEAD"]);
+	remoteTipSha = codeHead;
+
+	// 4. Mechanical security scan blocks secret in follow-up delta before pushing.
+	await writeFile(join(wt, "secret.ts"), 'export const token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";\n');
+	await git(wt, ["add", "secret.ts"]);
+	await git(wt, ["commit", "-m", "chore: accidental secret"]);
+	await expect(flow.command("finish", "")).rejects.toThrow("Follow-up incremental security scan blocked delivery");
+});
+
+test("OPEN PR merged mid-push preserves targetHead so next /feat-flow-finish opens a follow-up PR without a new commit", async () => {
+	let prState: "OPEN" | "MERGED" = "OPEN";
+	let initialPrCreated = false;
+	const createdPrs: Array<{ head: string; base: string }> = [];
+	const { flow, wt } = await setupApprovedSmallRun("followup-race", {
+		ui: {
+			hasUI: true,
+			notify: () => {},
+			confirm: async () => true,
+			select: async () => "自测通过并立即交付",
+			input: async () => undefined,
+		},
+		helperSdk: () => ({
+			SessionManager: { inMemory: () => ({}) as never },
+			createAgentSession: async () => {
+				let lastPrompt = "";
+				return {
+					session: {
+						prompt: async (text: string) => { lastPrompt = text; return true; },
+						waitForIdle: async () => {},
+						getLastAssistantText: () =>
+							lastPrompt.includes("needsUpdate") || lastPrompt.includes("architecture")
+								? JSON.stringify({ needsUpdate: false, targets: [], reason: "ok" })
+								: JSON.stringify({ verdict: "ACCEPT", summary: "ok", findings: [] }),
+						dispose: async () => {},
+					},
+				};
+			},
+		}),
+		deliveryPorts: () => ({
+			git: async (cmd: string[], cwdArg: string) => {
+				if (cmd[0] === "push" && initialPrCreated) {
+					// Simulate PR getting merged right during the follow-up push!
+					prState = "MERGED";
+				}
+				try {
+					const stdout = await git(cwdArg, cmd);
+					return { code: 0, stdout, stderr: "" };
+				} catch (err) {
+					return { code: 1, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
+				}
+			},
+			github: {
+				findPullRequests: async (headBranch: string) => {
+					if (headBranch === "feat/followup-race" && initialPrCreated) {
+						return [{ number: 42, url: "https://github.com/acme/app/pull/42", headRefOid: "", body: "feat-flow-delivery:followup-race", state: prState, base: "main" }];
+					}
+					return [];
+				},
+				createPullRequest: async (input: { head: string; base: string; title: string; body: string }) => {
+					createdPrs.push({ head: input.head, base: input.base });
+					if (createdPrs.length === 1) initialPrCreated = true;
+					const num = createdPrs.length === 1 ? 42 : 43;
+					return { number: num, url: `https://github.com/acme/app/pull/${num}`, headRefOid: "", body: input.body, state: "OPEN", base: input.base };
+				},
+			},
+			linear: { getIssue: async () => null, updateIssue: async () => {} },
+		}),
+	});
+
+	await writeFile(join(wt, "feature.ts"), "export const v = 1;\n");
+	await git(wt, ["add", "feature.ts"]);
+	await git(wt, ["commit", "-m", "feat: initial"]);
+	await flow.request({ kind: "slice.update", sliceId: "s1", status: "done" }, "su-race-1");
+	await flow.request({ kind: "ready_for_delivery", selfTest: "passed" }, "rfd-race-1");
+	await flow.command("finish", "");
+	const initialDeliveredHead = await git(wt, ["rev-parse", "HEAD"]);
+	expect(flow.context().view?.deliveryReceipt?.targetHead).toBe(initialDeliveredHead);
+
+	// Follow-up commit; PR merges mid-push so post-push check aborts WITHOUT advancing targetHead.
+	await writeFile(join(wt, "README.md"), "# follow-up after merge race\n");
+	await git(wt, ["add", "README.md"]);
+	await git(wt, ["commit", "-m", "docs: follow-up"]);
+	await expect(flow.command("finish", "")).rejects.toThrow(/no longer OPEN \(MERGED\)/);
+	expect(flow.context().view?.deliveryReceipt?.targetHead).toBe(initialDeliveredHead);
+
+	// Re-running /feat-flow-finish WITHOUT any new commit immediately opens follow-up PR #43!
+	await flow.command("finish", "");
+	expect(createdPrs).toHaveLength(2);
+	expect(createdPrs[1]!.head).toMatch(/^feat\/followup-race-followup-/);
+});
