@@ -940,6 +940,23 @@ test("progressive implementation recovery folds >=3 done slices (preserving rema
 		expect(devBrief).toContain(`(remaining: ${"q".repeat(119)}…)`);
 		expect(devBrief).not.toContain("q".repeat(130));
 
+		// Blocked readiness prompts explicitly direct /feat-flow-start (not /feat-flow-status) and handle unsettled ops
+		const ownerBlockedPrompt = buildStagePrompt({
+			...view,
+			readiness: "blocked",
+			waitingReason: "owner-authorization-required",
+		}, undefined, "/packs/m");
+		expect(ownerBlockedPrompt).toContain("[feat-flow · Recovery Blocked (owner-authorization-required)");
+		expect(ownerBlockedPrompt).toContain("`/feat-flow-start`");
+		expect(ownerBlockedPrompt).toContain("do NOT direct them to `/feat-flow-status`");
+		const opBlockedPrompt = buildStagePrompt({
+			...view,
+			readiness: "blocked",
+			waitingReason: "operation-result-unknown",
+		}, undefined, "/packs/m");
+		expect(opBlockedPrompt).toContain("`/feat-flow-approve` or `/feat-flow-sync`");
+		expect(implPrompt).toContain("all 5 complete `boundaries` categories (`open: []`)");
+
 		// Semantic recovery fingerprint ignores volatile revision/ownerEpoch, but flips on observer/handoff/readiness/deviations changes
 		const fpBase = computeRecoveryFingerprint(view, false);
 		const fpVolatile = computeRecoveryFingerprint({ ...view, revision: view.revision + 9, ownerEpoch: view.ownerEpoch + 5 }, false);

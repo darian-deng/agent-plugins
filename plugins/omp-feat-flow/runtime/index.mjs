@@ -11307,7 +11307,10 @@ var RunKernel = class _RunKernel {
   }
   #changeTask(state, task) {
     this.#requireUnapprovedAlignment(state);
-    if (state.readiness !== "ready") throw new Error("Recovery is blocked; cannot change the requirement.");
+    if (state.readiness !== "ready") {
+      const cmd = state.waitingReason === "operation-result-unknown" || state.waitingReason === "operation-in-flight" ? "/feat-flow-approve or /feat-flow-sync" : "/feat-flow-start";
+      throw new Error(`Recovery is blocked (${state.waitingReason ?? state.readiness}); ask the user to run ${cmd} before changing the requirement.`);
+    }
     if (state.currentTask === task) throw new Error("An identical model request was already consumed; no further advance is permitted.");
     this.#reopenAlignmentBoundaries(state);
     state.currentTask = task;
@@ -11447,7 +11450,10 @@ var RunKernel = class _RunKernel {
           break;
         }
         case "request.submit": {
-          if (state.readiness !== "ready") throw new Error("Recovery is blocked; a model request cannot bypass it.");
+          if (state.readiness !== "ready") {
+            const cmd = state.waitingReason === "operation-result-unknown" || state.waitingReason === "operation-in-flight" ? "/feat-flow-approve or /feat-flow-sync" : "/feat-flow-start";
+            throw new Error(`Recovery is blocked (${state.waitingReason ?? state.readiness}); a model request cannot bypass it \u2014 ask the user to run ${cmd} to restore readiness.`);
+          }
           if (request.expectedRevision !== state.revision) throw new Error("This model request observed a stale revision; inspect the run and submit it again.");
           const intent = request.intent;
           const digestPayload = intent.kind === "ready_for_delivery" || intent.kind === "delivery.cancel" ? { intent, gateEpoch: state.deliveryGateEpoch } : intent.kind === "knowledge" || intent.kind === "knowledge.cancel" ? { intent, gateEpoch: state.knowledgeGateEpoch } : intent.kind === "plan" || intent.kind === "propose" || intent.kind === "task" || intent.kind === "boundaries" ? { intent, alignmentCandidateEpoch: state.alignmentCandidateEpoch ?? 0 } : intent.kind === "linear.ack" ? {
@@ -18048,6 +18054,8 @@ function waitingReasonLabel(reason) {
   switch (reason) {
     case "owner-recovery":
       return "\u9700\u91CD\u65B0\u63A5\u7BA1\u6743\u9650";
+    case "owner-authorization-required":
+      return "\u9700\u786E\u8BA4\u63A5\u7BA1\u6743\u9650";
     case "context-rebind":
       return "\u4F1A\u8BDD\u5DF2\u5207\u6362\uFF0C\u9700\u786E\u8BA4\u63A5\u7BA1";
     case "operation-result-unknown":
@@ -18424,7 +18432,7 @@ function jitCommandGuidance(view) {
   return [
     "Just-in-time user guidance (no modal hijacking \u2014 explain impact/answers first, then give the exact command):",
     `- ${syncHint}`,
-    "- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` directly (never inside `eval`, which auto-backgrounds after 60s and detaches confirmations) with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`) \u2014 normal adjustments record silently into the deviation ledger and confirm in one screen at delivery (only newly introduced irreversible high-risk surfaces trigger immediate inline confirmation); (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` (+ `plan` & `signals`) or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
+    "- Pivot / revise decision or redesign scope mid-implementation: (a) to update prior Gate 1 boundaries/scope while preserving completed slices, FIRST finish read-only research and align the revised boundaries & remaining slices with the user in chat/`ask` (do not submit partial/open boundaries before aligning), then call `feat_flow_request` directly (never inside `eval`, which auto-backgrounds after 60s and detaches confirmations) with all 5 complete `boundaries` categories (`open: []`), `signals`, and optional `proposalScope`/`plan`+`amendPlan: true`+`alignmentDoc` \u2014 normal adjustments record silently into the deviation ledger and confirm in one screen at delivery (only newly introduced irreversible high-risk surfaces trigger immediate inline confirmation); (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` (+ `plan` & `signals`) or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
     `- Intermediate feature-branch push: call ${STEERING_INTENT_HINTS.push} (owner only, requests native confirmation, uses pinned GitHub identity; no force).`,
     "- Deliver PR: `/feat-flow-finish` (syncs latest base -> architecture maintenance if needed -> pushes & opens/updates PR; quality review + self-test confirmation run before handoff).",
     tailCmds
@@ -18530,6 +18538,16 @@ function buildStagePrompt(view, usage, packDir, options) {
       "This observer session is strictly READ-ONLY: repo writes, mutating `bash`/`eval`, mutating `mcp__*` calls, `feat_flow_request`, and non-read-only subagents are locked until `/feat-flow-finish` completes (or the owner session closes and this session takes over via `/feat-flow-start`).",
       "Read-only tools (`read`, `grep`, `glob`, `ls`, read-only `lsp`/`mcp__*`, and read-only `scout`/review subagents) are open to inspect code and architecture.",
       ...docRefs.length > 0 ? [docRefs.join(" | ")] : []
+    ].join("\n");
+  }
+  if (view.readiness === "blocked") {
+    const isUnsettledOp = view.waitingReason === "operation-result-unknown" || view.waitingReason === "operation-in-flight";
+    const recoveryCmd = isUnsettledOp ? view.pendingPush ? "`/feat-flow-finish` (or `feat_flow_request({ push: true })`)" : "`/feat-flow-approve` or `/feat-flow-sync`" : "`/feat-flow-start`";
+    const recoveryDetail = isUnsettledOp ? `An external operation result is unsettled (${view.waitingReason}). Ask the developer to run ${recoveryCmd} to reconcile before resuming writes or workflow requests.` : `Session owner authorization is currently blocked (${view.waitingReason ?? "blocked"} \u2014 ${waitingReasonLabel(view.waitingReason)}). Ask the developer to run ${recoveryCmd} to confirm owner takeover and restore readiness (do NOT direct them to \`/feat-flow-status\`, which is read-only inspection only and cannot restore authorization).`;
+    return [
+      `[feat-flow \xB7 Recovery Blocked (${view.waitingReason ?? "blocked"}) \xB7 ${view.runId} \xB7 ctx ${pct}]`,
+      recoveryDetail,
+      "Repo writes, `bash`, `eval`, non-readonly MCP calls, and `feat_flow_request` are CLOSED until readiness is restored. Read-only tools (`read`, `grep`, `glob`, `ls`, read-only `lsp`/read-only `mcp__*`, and read-only `scout`/review subagents) remain OPEN for inspection only."
     ].join("\n");
   }
   if (view.phase === "delivered") {
@@ -18723,7 +18741,7 @@ UNTRUSTED_RECOVERY_DATA>>>`,
       ...nextSlice ? [
         "Anti-premature-stop rule: while slices remain and context has NOT latched wrap-up, do NOT end your turn just to report mid-slice progress after a partial commit, local `todo` completion, or voluntary `checkpoint`. External credential/permission gaps block only the specific live verification that needs them \u2014 keep executing all other reachable engineering work (and split oversized `partial` slices via `amendPlan` so each slice stays ~1\u20133 commits)."
       ] : [],
-      `Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command \u2014 edit directly. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if implementation requires revising a prior boundary/decision/scope, record updated \`boundaries\` (+ \`signals\`, optional \`proposalScope\`/\`amendPlan\`) in \`feat_flow_request\` \u2014 normal adjustments record silently into the deviation ledger without interrupting the developer (only irreversible high-risk surfaces like db-schema/data-migration/payment/secrets/permissions require immediate confirmation), and independent CR will cross-check all deviations for one-screen confirmation at delivery.`,
+      `Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command \u2014 edit directly. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if implementation requires revising prior boundaries/decisions/scope (including mid-implementation redesigns with completed slices preserved), finish read-only research and align the revised boundaries in chat/\`ask\` first, then submit all 5 complete \`boundaries\` categories (\`open: []\`) + \`signals\` (+ optional \`proposalScope\`/\`plan\`+\`amendPlan: true\`+\`alignmentDoc\`) in one \`feat_flow_request\` call \u2014 normal adjustments record silently into the deviation ledger without interrupting the developer (only irreversible high-risk surfaces like db-schema/data-migration/payment/secrets/permissions require immediate confirmation), and independent CR will cross-check all deviations for one-screen confirmation at delivery.`,
       `Workflow guard: raw bash remote git/gh mutations (\`git push\`, \`gh pr\`, etc.) are blocked to enforce pinned GitHub identity; for intermediate CI/preview feature-branch pushes when requested, call ${STEERING_INTENT_HINTS.push} (prompts native confirmation, no force; full delivery runs via \`/feat-flow-finish\`).`,
       jit
     ].join("\n");
@@ -24544,7 +24562,8 @@ function createFlow(host) {
         const build = inspectUpdate({ loadedBuildId: host.buildId, installed, unresolvedEffects: 0 });
         const githubSummary = run.githubIdentity ? `${run.githubIdentity.login}@${run.githubIdentity.host}` : proj?.github?.repository ? "unbound (UNKNOWN \u2014 run /feat-flow-start)" : "none";
         host.notify(`baseline ${run.currentIntegrationSha.slice(0, 12)} (start ${run.startSha.slice(0, 12)}), head ${head.slice(0, 12)}, issue ${run.issue ?? "unbound"}, github ${githubSummary}, proofs ${run.proofs.length}${stale.length ? ` (${stale.length} stale)` : ""}, build ${build.relation}`);
-        host.notify(`next: ${run.knowledgeCandidate ? `approve knowledge diff for ${run.knowledgeCandidate.path}` : !run.approvedScope ? "align & approve plan" : run.phase === "delivered" ? "delivered (unlocked; run /feat-flow-finish after follow-up commits to push/open PR)" : "implement slices, then finish"}`);
+        const nextHint = run.readiness === "blocked" ? run.waitingReason === "operation-result-unknown" || run.waitingReason === "operation-in-flight" ? run.pendingPush ? `reconcile unsettled push (${run.waitingReason}) via /feat-flow-finish or feat_flow_request({ push: true })` : `reconcile unsettled external operation (${run.waitingReason}) via /feat-flow-approve or /feat-flow-sync` : `run /feat-flow-start to confirm owner takeover and restore readiness (${run.waitingReason ?? "blocked"})` : run.knowledgeCandidate ? `approve knowledge diff for ${run.knowledgeCandidate.path}` : !run.approvedScope ? "align & approve plan" : run.phase === "delivered" ? "delivered (unlocked; run /feat-flow-finish after follow-up commits to push/open PR)" : "implement slices, then finish";
+        host.notify(`next: ${nextHint}`);
       }
       host.notify(view.located ? `run ${view.runId} r${view.revision} ${view.phase} ${view.readiness}${view.waitingReason ? ` (${view.waitingReason})` : ""}, owner ${view.ownerStatus}, approved ${view.approvedScopeDigest ? "yes" : "no"}` : `no run: ${view.reason}`);
     },
@@ -25268,7 +25287,8 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
           throw new Error("Mid-implementation boundary updates are only permitted during approved implementation.");
         }
         if (snapView.readiness !== "ready") {
-          throw new Error(`Recovery is blocked (${snapView.waitingReason ?? snapView.readiness}); restore readiness before updating boundaries.`);
+          const recoveryCmd = snapView.waitingReason === "operation-result-unknown" || snapView.waitingReason === "operation-in-flight" ? "/feat-flow-approve or /feat-flow-sync" : "/feat-flow-start";
+          throw new Error(`Recovery is blocked (${snapView.waitingReason ?? snapView.readiness}); ask the user to run ${recoveryCmd} to restore readiness before updating boundaries.`);
         }
         if (snapView.pendingGate) {
           throw new Error(`Cannot update boundaries while gate "${snapView.pendingGate.kind}" is pending.`);
@@ -25868,7 +25888,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "c9872f3bebcd3d5d6cf9d6b7c62493adf5560d5ce339019f84e8b1ad723a344e";
+var BUILD_ID = "036462363e5daad6e5addbfd0b3a53c53099199b414dbbfcd6f1c46c4ef966a0";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -26244,6 +26264,9 @@ function featFlow(pi) {
       notify: (text4, type) => {
         pi.logger.info(text4);
         if (context?.hasUI) context.ui.notify(text4, type);
+        if (inFlightCommand && commandSessionId && (!sessionId || commandSessionId === sessionId) && isAcpUi(context)) {
+          pi.sendMessage({ customType: "feat-flow-command-result", content: text4, display: true }, { triggerTurn: false });
+        }
       },
       reportOrca: (text4, type) => {
         pi.logger.info(text4);
@@ -26728,7 +26751,7 @@ function featFlow(pi) {
     const mcpDeniedOutsideConfirmWindow = Boolean(
       currentMcpSnap && (!currentMcpSnap.isOwner || !isConfirmableMcpView(currentMcpSnap.view))
     );
-    const hintSuffix = admission.reason === "delivered-remote-mutation-blocked" ? " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)" : admission.reason === "workflow-guard" ? isDirectMcp || isMcpBash ? mcpDeniedOutsideConfirmWindow ? " (non-readonly MCP-via-bash tools are closed in this phase/gate; only read-only mcp__* tools declaring mcpReadOnlyHint: true are auto-permitted here)" : " (non-readonly MCP tools require interactive one-shot confirmation while bound, and no interactive UI is available; only MCP tools declaring mcpReadOnlyHint: true are auto-permitted, plus Linear issue comments during implementation)" : " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)" : admission.reason === "invalid-edit-header" ? " (edit @@:open header has a malformed or empty path; provide a valid relative path inside the bound worktree)" : admission.reason === "lsp-apply-uncontained" ? " (lsp code_actions with apply: true can edit arbitrary workspace URIs outside the bound worktree; preview with apply: false and apply edits via edit/write instead)" : admission.reason === "subagent-not-readonly" ? " (feat-flow permits only read-only/review subagents: scout, adversarial-review-*, reviewer, security-reviewer, vision-describer; specify `agent` explicitly)" : admission.reason === "subagent-read-only" ? " (all bash, write, edit, and feat_flow_request calls are disabled in feat-flow read-only subagents; use read, grep, glob, lsp, web_search, or git:// URIs instead)" : admission.reason === "invalid-local-doc-path" ? " (direct write/edit under local:// only permits markdown scratch docs matching local://<name>.md)" : "";
+    const hintSuffix = admission.reason === "delivered-remote-mutation-blocked" ? " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)" : admission.reason === "workflow-guard" ? isDirectMcp || isMcpBash ? mcpDeniedOutsideConfirmWindow ? " (non-readonly MCP-via-bash tools are closed in this phase/gate; only read-only mcp__* tools declaring mcpReadOnlyHint: true are auto-permitted here)" : " (non-readonly MCP tools require interactive one-shot confirmation while bound, and no interactive UI is available; only MCP tools declaring mcpReadOnlyHint: true are auto-permitted, plus Linear issue comments during implementation)" : " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)" : admission.reason === "owner-recovery" || admission.reason === "owner-authorization-required" || admission.reason === "context-rebind" ? " (session owner authorization is blocked; guide the user to run /feat-flow-start to confirm owner takeover \u2014 do NOT tell them /feat-flow-status, which is read-only inspection only)" : admission.reason === "operation-result-unknown" || admission.reason === "operation-in-flight" ? " (an external operation result is unsettled; guide the user to run /feat-flow-approve, /feat-flow-sync, or /feat-flow-finish to reconcile before continuing)" : admission.reason === "invalid-edit-header" ? " (edit @@:open header has a malformed or empty path; provide a valid relative path inside the bound worktree)" : admission.reason === "lsp-apply-uncontained" ? " (lsp code_actions with apply: true can edit arbitrary workspace URIs outside the bound worktree; preview with apply: false and apply edits via edit/write instead)" : admission.reason === "subagent-not-readonly" ? " (feat-flow permits only read-only/review subagents: scout, adversarial-review-*, reviewer, security-reviewer, vision-describer; specify `agent` explicitly)" : admission.reason === "subagent-read-only" ? " (all bash, write, edit, and feat_flow_request calls are disabled in feat-flow read-only subagents; use read, grep, glob, lsp, web_search, or git:// URIs instead)" : admission.reason === "invalid-local-doc-path" ? " (direct write/edit under local:// only permits markdown scratch docs matching local://<name>.md)" : "";
     return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}${hintSuffix}` };
   });
   pi.on("tool_execution_end", (event, ctx) => {

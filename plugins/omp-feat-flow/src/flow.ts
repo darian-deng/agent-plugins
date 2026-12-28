@@ -665,8 +665,17 @@ export function createFlow(host: NativeHost): FlowController {
 					: (proj?.github?.repository ? "unbound (UNKNOWN — run /feat-flow-start)" : "none");
 				host.notify(`baseline ${run.currentIntegrationSha.slice(0, 12)} (start ${run.startSha.slice(0, 12)}), head ${head.slice(0, 12)}, `
 					+ `issue ${run.issue ?? "unbound"}, github ${githubSummary}, proofs ${run.proofs.length}${stale.length ? ` (${stale.length} stale)` : ""}, build ${build.relation}`);
-				host.notify(`next: ${run.knowledgeCandidate ? `approve knowledge diff for ${run.knowledgeCandidate.path}`
-					: !run.approvedScope ? "align & approve plan" : run.phase === "delivered" ? "delivered (unlocked; run /feat-flow-finish after follow-up commits to push/open PR)" : "implement slices, then finish"}`);
+				const nextHint = run.readiness === "blocked"
+					? ((run.waitingReason === "operation-result-unknown" || run.waitingReason === "operation-in-flight")
+						? (run.pendingPush
+							? `reconcile unsettled push (${run.waitingReason}) via /feat-flow-finish or feat_flow_request({ push: true })`
+							: `reconcile unsettled external operation (${run.waitingReason}) via /feat-flow-approve or /feat-flow-sync`)
+						: `run /feat-flow-start to confirm owner takeover and restore readiness (${run.waitingReason ?? "blocked"})`)
+					: run.knowledgeCandidate ? `approve knowledge diff for ${run.knowledgeCandidate.path}`
+						: !run.approvedScope ? "align & approve plan"
+							: run.phase === "delivered" ? "delivered (unlocked; run /feat-flow-finish after follow-up commits to push/open PR)"
+								: "implement slices, then finish";
+				host.notify(`next: ${nextHint}`);
 			}
 			host.notify(view.located
 				? `run ${view.runId} r${view.revision} ${view.phase} ${view.readiness}${view.waitingReason ? ` (${view.waitingReason})` : ""}, owner ${view.ownerStatus}, approved ${view.approvedScopeDigest ? "yes" : "no"}`
@@ -1430,7 +1439,10 @@ export function createFlow(host: NativeHost): FlowController {
 					throw new Error("Mid-implementation boundary updates are only permitted during approved implementation.");
 				}
 				if (snapView.readiness !== "ready") {
-					throw new Error(`Recovery is blocked (${snapView.waitingReason ?? snapView.readiness}); restore readiness before updating boundaries.`);
+					const recoveryCmd = (snapView.waitingReason === "operation-result-unknown" || snapView.waitingReason === "operation-in-flight")
+						? "/feat-flow-approve or /feat-flow-sync"
+						: "/feat-flow-start";
+					throw new Error(`Recovery is blocked (${snapView.waitingReason ?? snapView.readiness}); ask the user to run ${recoveryCmd} to restore readiness before updating boundaries.`);
 				}
 				if (snapView.pendingGate) {
 					throw new Error(`Cannot update boundaries while gate "${snapView.pendingGate.kind}" is pending.`);

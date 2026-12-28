@@ -498,6 +498,14 @@ export default function featFlow(pi: ExtensionAPI): void {
 			notify: (text, type) => {
 				pi.logger.info(text);
 				if (context?.hasUI) context.ui.notify(text, type);
+				if (
+					inFlightCommand
+					&& commandSessionId
+					&& (!sessionId || commandSessionId === sessionId)
+					&& isAcpUi(context)
+				) {
+					pi.sendMessage({ customType: "feat-flow-command-result", content: text, display: true }, { triggerTurn: false });
+				}
 			},
 			reportOrca: (text, type) => {
 				pi.logger.info(text);
@@ -1013,6 +1021,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 						? " (non-readonly MCP-via-bash tools are closed in this phase/gate; only read-only mcp__* tools declaring mcpReadOnlyHint: true are auto-permitted here)"
 						: " (non-readonly MCP tools require interactive one-shot confirmation while bound, and no interactive UI is available; only MCP tools declaring mcpReadOnlyHint: true are auto-permitted, plus Linear issue comments during implementation)")
 					: " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)")
+				: (admission.reason === "owner-recovery" || admission.reason === "owner-authorization-required" || admission.reason === "context-rebind")
+					? " (session owner authorization is blocked; guide the user to run /feat-flow-start to confirm owner takeover — do NOT tell them /feat-flow-status, which is read-only inspection only)"
+					: (admission.reason === "operation-result-unknown" || admission.reason === "operation-in-flight")
+						? " (an external operation result is unsettled; guide the user to run /feat-flow-approve, /feat-flow-sync, or /feat-flow-finish to reconcile before continuing)"
 				: admission.reason === "invalid-edit-header"
 					? " (edit @@:open header has a malformed or empty path; provide a valid relative path inside the bound worktree)"
 					: admission.reason === "lsp-apply-uncontained"

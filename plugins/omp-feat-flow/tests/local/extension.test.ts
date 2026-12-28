@@ -1605,3 +1605,90 @@ test("MCP-via-bash tool_call hook explains closed alignment phase accurately and
 		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
 	}
 });
+
+test("ACP/Orca Chat surfaces /feat-flow-status and /feat-flow-update via sendMessage and directs blocked owner recovery to /feat-flow-start", async () => {
+	const fixture = await gitFixture(); fixtures.push(fixture);
+	const repo = await prepare({
+		repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+		runId: "acp-status-blocked", branch: "feat/acp-status-blocked", worktree: join(fixture.root, "acp-status-blocked"),
+	});
+	await saveProject(repo.commonDir, {
+		schemaVersion: 2, git: { remote: "origin", startRef: "main", prBase: "main" },
+		github: { repository: "acme/app" }, linear: { mode: "disabled" },
+	}, 0);
+	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
+
+	const fake1 = createFakePi();
+	const base1 = makeCtx();
+	const ctx1 = makeCtx({
+		cwd: repo.worktree,
+		hasUI: true,
+		ui: { ...base1.ui, supportsEditor: false, formDialog: async () => ({}) },
+		sessionManager: { getSessionId: () => "sess-acp-1" },
+	});
+	try {
+		await fake1.handlers.get("session_start")!({ type: "session_start" }, ctx1);
+		await fake1.toolDef.execute("p1", {
+			boundaries: {
+				decided: ["goals", "non-goals", "business-boundary", "error-path", "acceptance"].map(category => ({ category, answer: category })),
+				open: [],
+			},
+			plan: { invariant: "single writer", activities: [], slices: [{ id: "s1", behavior: "step 1", test: "echo ok", dependsOn: [] }] },
+			signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+			alignmentDoc: {
+				tldr: "t", problem: "p", goals: ["g"], nonGoals: ["ng"],
+				placement: { summary: "s" }, mechanism: { overview: "m" },
+				changeSurface: [{ path: "a.ts", action: "add", summary: "a" }], verification: "v",
+			},
+		});
+		await fake1.commands.get("feat-flow-approve")!.handler("", ctx1);
+		const approvedState = readRunState(join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json"))!;
+		expect(approvedState.phase).toBe("implementation");
+	} finally {
+		await fake1.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx1);
+	}
+
+	// Simulate an unclean process exit (cleanRelease: false) so reopening in a fresh process requires owner authorization.
+	const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
+	const crashedState = readRunState(statePath)!;
+	crashedState.owner = crashedState.owner ? { ...crashedState.owner, cleanRelease: false } : null;
+	await writeFile(statePath, JSON.stringify(crashedState, null, 2));
+
+	// Reopen in a fresh extension instance (simulating process restart in Orca Chat) -> owner-authorization-required / blocked.
+	const fake2 = createFakePi();
+	const base2 = makeCtx();
+	const ctx2 = makeCtx({
+		cwd: repo.worktree,
+		hasUI: true,
+		ui: { ...base2.ui, supportsEditor: false },
+		sessionManager: { getSessionId: () => "sess-acp-2" },
+	});
+	try {
+		await fake2.handlers.get("session_start")!({ type: "session_start" }, ctx2);
+		fake2.sentMessages.length = 0;
+
+		await fake2.commands.get("feat-flow-status")!.handler("", ctx2);
+		const statusTexts = fake2.sentMessages
+			.filter(entry => entry.msg.customType === "feat-flow-command-result" && entry.options?.triggerTurn === false)
+			.map(entry => String(entry.msg.content));
+		expect(statusTexts.length).toBeGreaterThanOrEqual(3);
+		expect(statusTexts.some(line => line.includes("baseline "))).toBe(true);
+		expect(statusTexts.some(line => line.includes("run /feat-flow-start to confirm owner takeover"))).toBe(true);
+		expect(statusTexts.some(line => line.includes("run acp-status-blocked"))).toBe(true);
+
+		fake2.sentMessages.length = 0;
+		await fake2.commands.get("feat-flow-update")!.handler("", ctx2);
+		const updateTexts = fake2.sentMessages
+			.filter(entry => entry.msg.customType === "feat-flow-command-result" && entry.options?.triggerTurn === false)
+			.map(entry => String(entry.msg.content));
+		expect(updateTexts.some(line => line.includes("Private skills bundle"))).toBe(true);
+
+		const toolCall = fake2.handlers.get("tool_call") as (e: unknown, c: unknown) => Promise<{ block?: boolean; reason?: string } | undefined>;
+		const denied = await toolCall({ toolCallId: "blocked-eval", toolName: "eval", input: { language: "py", code: "1+1" } }, ctx2);
+		expect(denied?.block).toBe(true);
+		expect(denied?.reason).toContain("/feat-flow-start");
+		expect(denied?.reason).toContain("do NOT tell them /feat-flow-status");
+	} finally {
+		await fake2.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx2);
+	}
+});

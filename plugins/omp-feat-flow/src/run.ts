@@ -2055,7 +2055,12 @@ export class RunKernel {
 
 	#changeTask(state: RunState, task: string): void {
 		this.#requireUnapprovedAlignment(state);
-		if (state.readiness !== "ready") throw new Error("Recovery is blocked; cannot change the requirement.");
+		if (state.readiness !== "ready") {
+			const cmd = (state.waitingReason === "operation-result-unknown" || state.waitingReason === "operation-in-flight")
+				? "/feat-flow-approve or /feat-flow-sync"
+				: "/feat-flow-start";
+			throw new Error(`Recovery is blocked (${state.waitingReason ?? state.readiness}); ask the user to run ${cmd} before changing the requirement.`);
+		}
 		if (state.currentTask === task) throw new Error("An identical model request was already consumed; no further advance is permitted.");
 		this.#reopenAlignmentBoundaries(state);
 		state.currentTask = task;
@@ -2253,7 +2258,12 @@ export class RunKernel {
 					break;
 				}
 				case "request.submit": {
-					if (state.readiness !== "ready") throw new Error("Recovery is blocked; a model request cannot bypass it.");
+					if (state.readiness !== "ready") {
+						const cmd = (state.waitingReason === "operation-result-unknown" || state.waitingReason === "operation-in-flight")
+							? "/feat-flow-approve or /feat-flow-sync"
+							: "/feat-flow-start";
+						throw new Error(`Recovery is blocked (${state.waitingReason ?? state.readiness}); a model request cannot bypass it — ask the user to run ${cmd} to restore readiness.`);
+					}
 					if (request.expectedRevision !== state.revision) throw new Error("This model request observed a stale revision; inspect the run and submit it again.");
 					const intent = request.intent;
 					const digestPayload = intent.kind === "ready_for_delivery" || intent.kind === "delivery.cancel"

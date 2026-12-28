@@ -61,6 +61,8 @@ function waitingReasonLabel(reason: string | null): string {
 	switch (reason) {
 		case "owner-recovery":
 			return "需重新接管权限";
+		case "owner-authorization-required":
+			return "需确认接管权限";
 		case "context-rebind":
 			return "会话已切换，需确认接管";
 		case "operation-result-unknown":
@@ -502,7 +504,7 @@ function jitCommandGuidance(view: RunView): string {
 	return [
 		"Just-in-time user guidance (no modal hijacking — explain impact/answers first, then give the exact command):",
 		`- ${syncHint}`,
-		"- Pivot / revise decision mid-implementation: (a) to update a prior Gate 1 boundary/decision/scope while preserving completed slices, call `feat_flow_request` directly (never inside `eval`, which auto-backgrounds after 60s and detaches confirmations) with `boundaries` (+ `signals`, optional `proposalScope`/`plan`+`amendPlan: true`) — normal adjustments record silently into the deviation ledger and confirm in one screen at delivery (only newly introduced irreversible high-risk surfaces trigger immediate inline confirmation); (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` (+ `plan` & `signals`) or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
+		"- Pivot / revise decision or redesign scope mid-implementation: (a) to update prior Gate 1 boundaries/scope while preserving completed slices, FIRST finish read-only research and align the revised boundaries & remaining slices with the user in chat/`ask` (do not submit partial/open boundaries before aligning), then call `feat_flow_request` directly (never inside `eval`, which auto-backgrounds after 60s and detaches confirmations) with all 5 complete `boundaries` categories (`open: []`), `signals`, and optional `proposalScope`/`plan`+`amendPlan: true`+`alignmentDoc` — normal adjustments record silently into the deviation ledger and confirm in one screen at delivery (only newly introduced irreversible high-risk surfaces trigger immediate inline confirmation); (b) for slice tweaks inside existing boundaries, use non-blocking `amendPlan` (+ `plan` & `signals`) or chat/`ask`; (c) to restart from `alignment`, guide to `/feat-flow-start reopen` or `/feat-flow-start reopen stash` (requires 0 `done` slices and no local commits).",
 		`- Intermediate feature-branch push: call ${STEERING_INTENT_HINTS.push} (owner only, requests native confirmation, uses pinned GitHub identity; no force).`,
 		"- Deliver PR: `/feat-flow-finish` (syncs latest base -> architecture maintenance if needed -> pushes & opens/updates PR; quality review + self-test confirmation run before handoff).",
 		tailCmds,
@@ -660,6 +662,21 @@ export function buildStagePrompt(
 			"This observer session is strictly READ-ONLY: repo writes, mutating `bash`/`eval`, mutating `mcp__*` calls, `feat_flow_request`, and non-read-only subagents are locked until `/feat-flow-finish` completes (or the owner session closes and this session takes over via `/feat-flow-start`).",
 			"Read-only tools (`read`, `grep`, `glob`, `ls`, read-only `lsp`/`mcp__*`, and read-only `scout`/review subagents) are open to inspect code and architecture.",
 			...(docRefs.length > 0 ? [docRefs.join(" | ")] : []),
+		].join("\n");
+	}
+
+	if (view.readiness === "blocked") {
+		const isUnsettledOp = view.waitingReason === "operation-result-unknown" || view.waitingReason === "operation-in-flight";
+		const recoveryCmd = isUnsettledOp
+			? (view.pendingPush ? "`/feat-flow-finish` (or `feat_flow_request({ push: true })`)" : "`/feat-flow-approve` or `/feat-flow-sync`")
+			: "`/feat-flow-start`";
+		const recoveryDetail = isUnsettledOp
+			? `An external operation result is unsettled (${view.waitingReason}). Ask the developer to run ${recoveryCmd} to reconcile before resuming writes or workflow requests.`
+			: `Session owner authorization is currently blocked (${view.waitingReason ?? "blocked"} — ${waitingReasonLabel(view.waitingReason)}). Ask the developer to run ${recoveryCmd} to confirm owner takeover and restore readiness (do NOT direct them to \`/feat-flow-status\`, which is read-only inspection only and cannot restore authorization).`;
+		return [
+			`[feat-flow · Recovery Blocked (${view.waitingReason ?? "blocked"}) · ${view.runId} · ctx ${pct}]`,
+			recoveryDetail,
+			"Repo writes, `bash`, `eval`, non-readonly MCP calls, and `feat_flow_request` are CLOSED until readiness is restored. Read-only tools (`read`, `grep`, `glob`, `ls`, read-only `lsp`/read-only `mcp__*`, and read-only `scout`/review subagents) remain OPEN for inspection only.",
 		].join("\n");
 	}
 
@@ -897,7 +914,7 @@ export function buildStagePrompt(
 			...(nextSlice ? [
 				"Anti-premature-stop rule: while slices remain and context has NOT latched wrap-up, do NOT end your turn just to report mid-slice progress after a partial commit, local `todo` completion, or voluntary `checkpoint`. External credential/permission gaps block only the specific live verification that needs them — keep executing all other reachable engineering work (and split oversized `partial` slices via `amendPlan` so each slice stays ~1–3 commits).",
 			] : []),
-			`Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command — edit directly. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if implementation requires revising a prior boundary/decision/scope, record updated \`boundaries\` (+ \`signals\`, optional \`proposalScope\`/\`amendPlan\`) in \`feat_flow_request\` — normal adjustments record silently into the deviation ledger without interrupting the developer (only irreversible high-risk surfaces like db-schema/data-migration/payment/secrets/permissions require immediate confirmation), and independent CR will cross-check all deviations for one-screen confirmation at delivery.`,
+			`Routine in-slice bug fixes, extra helper/test files, and small adjustments inside Gate 1 boundaries need NO \`amendPlan\` or approval command — edit directly. Call ${STEERING_INTENT_HINTS.amendPlan} if reordering remaining slices; if implementation requires revising prior boundaries/decisions/scope (including mid-implementation redesigns with completed slices preserved), finish read-only research and align the revised boundaries in chat/\`ask\` first, then submit all 5 complete \`boundaries\` categories (\`open: []\`) + \`signals\` (+ optional \`proposalScope\`/\`plan\`+\`amendPlan: true\`+\`alignmentDoc\`) in one \`feat_flow_request\` call — normal adjustments record silently into the deviation ledger without interrupting the developer (only irreversible high-risk surfaces like db-schema/data-migration/payment/secrets/permissions require immediate confirmation), and independent CR will cross-check all deviations for one-screen confirmation at delivery.`,
 			`Workflow guard: raw bash remote git/gh mutations (\`git push\`, \`gh pr\`, etc.) are blocked to enforce pinned GitHub identity; for intermediate CI/preview feature-branch pushes when requested, call ${STEERING_INTENT_HINTS.push} (prompts native confirmation, no force; full delivery runs via \`/feat-flow-finish\`).`,
 			jit,
 		].join("\n");
