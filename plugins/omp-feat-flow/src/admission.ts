@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isFileLockHeld } from "@oh-my-pi/pi-utils/file-lock";
 import {
 	activeKernel,
@@ -282,6 +283,60 @@ function isAllowedMcpBashWrapper(cmd: string, rt: FlowRuntime, view: ReturnType<
 }
 const ALLOWED_POST_DELIVERY_ISSUE_KEYS = new Set(["id", "state", "links"]);
 const LOCAL_SCRATCH_DOC_RE = /^local:\/\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md$/;
+const ORCA_CHAT_VISUAL_BASENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.html$/;
+
+function canonicalizeExistingOrPendingDir(dirPath: string): string | null {
+	const abs = resolve(dirPath);
+	const tail: string[] = [];
+	let probe = abs;
+	while (true) {
+		try {
+			const st = lstatSync(probe);
+			const real = realpathSync(probe);
+			if (!st.isSymbolicLink() && !st.isDirectory()) return null;
+			const realStat = lstatSync(real);
+			if (!realStat.isDirectory()) return null;
+			return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+		} catch (err) {
+			if (err !== null && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+				const parent = dirname(probe);
+				if (parent === probe) return null;
+				tail.push(basename(probe));
+				probe = parent;
+				continue;
+			}
+			return null;
+		}
+	}
+}
+
+/**
+ * Allows single-level `.html` visuals directly under Orca's `ORCA_CHAT_SCRATCH_DIR`
+ * (used by `skill://orca-chat-visuals`), strictly outside the bound git worktree and
+ * rejecting subdirectories, traversal, non-HTML files, and existing symlinks.
+ */
+function isValidOrcaChatScratchVisual(target: string, baseDir: string, worktree: string): boolean {
+	const rawScratchDir = process.env.ORCA_CHAT_SCRATCH_DIR?.trim();
+	if (!rawScratchDir || !isAbsolute(rawScratchDir)) return false;
+	const scratchRoot = canonicalizeExistingOrPendingDir(rawScratchDir);
+	if (!scratchRoot) return false;
+	// Never allow an env override pointing inside the repository worktree to bypass Gate 1.
+	if (resolveContainedWorktreePath(worktree, scratchRoot, worktree) !== null) return false;
+	const resolvedTarget = resolve(baseDir, target);
+	const fileName = basename(resolvedTarget);
+	if (!ORCA_CHAT_VISUAL_BASENAME_RE.test(fileName)) return false;
+	const targetParent = canonicalizeExistingOrPendingDir(dirname(resolvedTarget));
+	if (!targetParent || targetParent !== scratchRoot) return false;
+	try {
+		const st = lstatSync(resolvedTarget);
+		if (st.isSymbolicLink() || st.isDirectory()) return false;
+	} catch (err) {
+		if (!(err !== null && typeof err === "object" && "code" in err && err.code === "ENOENT")) {
+			return false;
+		}
+	}
+	return true;
+}
 
 const HASHLINE_TAG_RE = /#[0-9a-fA-F]{4}$/u;
 
@@ -452,8 +507,14 @@ const SHELL_WRAPPERS: Record<string, true> = {
 	builtin: true, nohup: true, eval: true, exec: true, xargs: true, sudo: true, time: true,
 	nice: true, ionice: true, setsid: true, timeout: true, stdbuf: true, watch: true, coproc: true, "!": true,
 };
+const HEREDOC_SHELL_SINKS: Record<string, true> = { sh: true, bash: true, zsh: true, dash: true, ksh: true, eval: true };
+const HEREDOC_CREDENTIAL_HINT_RE = /\b(?:GH_TOKEN|GH_HOST|GH_REPO|GH_ENTERPRISE_TOKEN|GITHUB_TOKEN|GITHUB_ENTERPRISE_TOKEN|GIT_SSH_COMMAND|GIT_ASKPASS|GIT_CONFIG_PARAMETERS|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CREDENTIAL)\b/i;
 const REMOTE_MUTATION_HINT_RE = /\b(?:git\b[^;&|\n]*\bpush|send-pack|gh\b)\b/i;
 const DELIVERED_REMOTE_HINT_RE = /\b(?:git\b[^;&|\n]*(?:push|send-pack|remote|config|\$)|gh\s+\S+)/i;
+// Raw-text fallback and quoted-heredoc body scan used when the shell tokenizer cannot trust a text region.
+const RAW_REMOTE_HINT_RE = /\b(?:git\b[^;&|\n]*(?:push|send-pack|remote|config|\$)|gh\b)/i;
+// A heredoc operator (`<<`) anywhere inside a token, excluding here-strings (`<<<`).
+const HEREDOC_OPERATOR_RE = /(?<!<)<<(?!<)/;
 const DELIVERED_SAFE_GH_TOP_LEVEL: Record<string, true> = {
 	workflow: true, run: true, issue: true, release: true, cache: true, secret: true,
 	variable: true, auth: true, gist: true, label: true, config: true, status: true,
@@ -1145,6 +1206,110 @@ function splitShellSegmentsAndSubstitutions(raw: string): { unextractable: boole
  * keeping read-only queries and local dev commands open. Arbitrary shell scripts are not OS-sandboxed;
  * remote pushes and PR creation must go through host-controlled `feat_flow_request({ push: true })` or `/feat-flow-finish`.
  */
+type QuotedHeredocResult =
+	| { ok: true; shellCmd: string; bodies: string[]; hasQuotedHeredoc: boolean }
+	| { ok: false };
+
+/**
+ * Extracts strictly quoted heredoc bodies (`<<'DELIM'`, `<<"DELIM"`, `<<\DELIM`) using a
+ * quote-aware header scan so bash-literal JS/TS template backticks inside `node <<'NODE'`
+ * do not trip unquoted-backtick fallback, while unquoted/unclosed/malformed heredocs fail closed.
+ */
+function extractQuotedHeredocs(cmd: string): QuotedHeredocResult {
+	const lines = cmd.split("\n");
+	const shellLines: string[] = [];
+	const bodies: string[] = [];
+	const pendingDelims: Array<{ delim: string; stripTabs: boolean }> = [];
+	let hasQuotedHeredoc = false;
+
+	for (const line of lines) {
+		if (pendingDelims.length > 0) {
+			const active = pendingDelims[0]!;
+			const candidate = active.stripTabs ? line.replace(/^\t+/, "") : line;
+			if (candidate.replace(/\r$/, "") === active.delim) {
+				pendingDelims.shift();
+			} else {
+				bodies.push(line);
+			}
+			continue;
+		}
+		shellLines.push(line);
+		let inSingle = false;
+		let inDouble = false;
+		for (let i = 0; i < line.length; i += 1) {
+			const ch = line[i]!;
+			if (inSingle) {
+				if (ch === "'") inSingle = false;
+				continue;
+			}
+			if (inDouble) {
+				if (ch === "\\") { i += 1; continue; }
+				if (ch === '"') inDouble = false;
+				continue;
+			}
+			if (ch === "\\") {
+				if (i + 1 >= line.length) return { ok: false };
+				i += 1;
+				continue;
+			}
+			if (ch === "'") { inSingle = true; continue; }
+			if (ch === '"') { inDouble = true; continue; }
+			if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]!))) break;
+			if (ch === "<" && line[i + 1] === "<" && line[i + 2] !== "<") {
+				let j = i + 2;
+				const stripTabs = line[j] === "-";
+				if (stripTabs) j += 1;
+				while (j < line.length && (line[j] === " " || line[j] === "\t")) j += 1;
+				if (j >= line.length) return { ok: false };
+				let quoted = false;
+				let delim = "";
+				while (j < line.length && !/[\s;&|<>()]/.test(line[j]!)) {
+					const dc = line[j]!;
+					if (dc === "'") {
+						quoted = true;
+						j += 1;
+						const closeIdx = line.indexOf("'", j);
+						if (closeIdx === -1) return { ok: false };
+						delim += line.slice(j, closeIdx);
+						j = closeIdx + 1;
+					} else if (dc === '"') {
+						quoted = true;
+						j += 1;
+						let closed = false;
+						while (j < line.length) {
+ 							if (line[j] === "\\" && j + 1 < line.length) {
+ 								// Backslash escaping inside double quotes is context-dependent in bash; do not guess the delimiter.
+ 								return { ok: false };
+ 							}
+							if (line[j] === '"') { closed = true; j += 1; break; }
+							delim += line[j]!;
+							j += 1;
+						}
+ 						if (!closed) return { ok: false };
+ 					} else if (dc === "$") {
+ 						// `$'DELIM'` (ANSI-C) and `'A'$VAR` delimiters do not equal their scanned spelling; fail closed.
+ 						return { ok: false };
+ 					} else if (dc === "\\" && j + 1 < line.length) {
+						quoted = true;
+						delim += line[j + 1]!;
+						j += 2;
+					} else {
+						delim += dc;
+						j += 1;
+					}
+				}
+				if (!quoted || delim.length === 0) return { ok: false };
+				hasQuotedHeredoc = true;
+				pendingDelims.push({ delim, stripTabs });
+				i = j - 1;
+			}
+		}
+		if (inSingle || inDouble) return { ok: false };
+	}
+	if (pendingDelims.length > 0) return { ok: false };
+	return { ok: true, shellCmd: shellLines.join("\n"), bodies, hasQuotedHeredoc };
+}
+
 function isRemoteGitOrGhCommand(
 	cmd: string,
 	depth = 0,
@@ -1152,16 +1317,42 @@ function isRemoteGitOrGhCommand(
 ): boolean {
 	if (depth >= 3) return true;
 	if (mode === "full" && /api\.linear\.app\/graphql/i.test(cmd)) return true;
-	const split = splitShellSegmentsAndSubstitutions(cmd);
+	const heredoc = extractQuotedHeredocs(cmd);
+	let cmdToParse = cmd;
+	let usedQuotedHeredoc = false;
+	if (heredoc.ok && heredoc.hasQuotedHeredoc) {
+		const bodyText = heredoc.bodies.join("\n");
+		if (mode === "delivered") {
+			if (DELIVERED_REMOTE_HINT_RE.test(bodyText)) return true;
+		} else if (
+			REMOTE_MUTATION_HINT_RE.test(bodyText)
+			|| HEREDOC_CREDENTIAL_HINT_RE.test(bodyText)
+			|| RAW_REMOTE_HINT_RE.test(bodyText)
+		) {
+			return true;
+		}
+		cmdToParse = heredoc.shellCmd;
+		usedQuotedHeredoc = true;
+	}
+	const split = splitShellSegmentsAndSubstitutions(cmdToParse);
 	if (split.unextractable) {
 		if (mode === "delivered") {
 			return DELIVERED_REMOTE_HINT_RE.test(cmd) || split.unquotedBacktick;
 		}
 		return REMOTE_MUTATION_HINT_RE.test(cmd)
 			|| split.unquotedBacktick
-			|| /\b(?:git\b[^;&|\n]*(?:push|send-pack|remote|config|\$)|gh\b)/i.test(cmd);
+			|| RAW_REMOTE_HINT_RE.test(cmd);
 	}
 	for (const seg of split.segments) {
+		// `bash<<'EOF'` / `bash -s<<'EOF'` attach the operator to the preceding word, so match anywhere in the token.
+		if (usedQuotedHeredoc && seg.tokens.some(t => HEREDOC_OPERATOR_RE.test(t))) {
+			const hasShellSink = seg.tokens.some(t => {
+				const op = HEREDOC_OPERATOR_RE.exec(t);
+				const head = op ? t.slice(0, op.index) : t;
+				return HEREDOC_SHELL_SINKS[commandBase(head)] === true;
+			});
+			if (hasShellSink) return true;
+		}
 		if (seg.pipedFromPrev) {
 			let q = 0;
 			while (q < seg.tokens.length && ENV_ASSIGN_RE.test(seg.tokens[q]!)) {
@@ -1508,11 +1699,14 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	}
 	const writeTargets = extractedTargets.paths;
 	const writeBaseDir = writeTargets.length > 0 ? effectiveWriteBaseDir(rt, view.worktree, view.workSubdir) : view.worktree;
+	const isScratchWriteTool = call.toolName === "write" || call.toolName === "edit";
 	let hasLocalScratch = false;
 	let hasRepoWrite = false;
 	for (const target of writeTargets) {
 		if (isLocalScheme(target)) {
 			if (!isValidLocalScratchDoc(target)) return rt.deny("invalid-local-doc-path");
+			hasLocalScratch = true;
+		} else if (isScratchWriteTool && isValidOrcaChatScratchVisual(target, writeBaseDir, view.worktree)) {
 			hasLocalScratch = true;
 		} else {
 			if (!resolveContainedWorktreePath(view.worktree, target, writeBaseDir)) {
@@ -1521,7 +1715,7 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 			hasRepoWrite = true;
 		}
 	}
-	const allowedLocalScratchWrite = (call.toolName === "write" || call.toolName === "edit") && hasLocalScratch && !hasRepoWrite;
+	const allowedLocalScratchWrite = isScratchWriteTool && hasLocalScratch && !hasRepoWrite;
 	const usage = rt.host.contextUsage?.();
 	const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
 	const hardCutoffPct = 75;

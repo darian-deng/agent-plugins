@@ -13019,7 +13019,8 @@ ${summary2}`)) {
 }
 
 // src/admission.ts
-import { join as join9 } from "node:path";
+import { lstatSync as lstatSync4, realpathSync as realpathSync7 } from "node:fs";
+import { basename as basename3, dirname as dirname9, isAbsolute as isAbsolute6, join as join9, resolve as resolve11 } from "node:path";
 import { isFileLockHeld as isFileLockHeld3 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/flow-context.ts
@@ -15030,8 +15031,8 @@ async function withDeliveryOrSyncLock(rt, options, fn) {
     }
   }
   let releaseLock;
-  const lockPromise = options.skipInFlightGuard ? null : new Promise((resolve16) => {
-    releaseLock = resolve16;
+  const lockPromise = options.skipInFlightGuard ? null : new Promise((resolve17) => {
+    releaseLock = resolve17;
   });
   if (lockPromise) rt.deliveryOrSyncInFlight = lockPromise;
   const prevWriteLock = rt.syncOrFinishHoldingLock;
@@ -15381,6 +15382,52 @@ function isAllowedMcpBashWrapper(cmd, rt, view) {
 }
 var ALLOWED_POST_DELIVERY_ISSUE_KEYS = /* @__PURE__ */ new Set(["id", "state", "links"]);
 var LOCAL_SCRATCH_DOC_RE = /^local:\/\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md$/;
+var ORCA_CHAT_VISUAL_BASENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.html$/;
+function canonicalizeExistingOrPendingDir(dirPath) {
+  const abs = resolve11(dirPath);
+  const tail = [];
+  let probe = abs;
+  while (true) {
+    try {
+      const st = lstatSync4(probe);
+      const real = realpathSync7(probe);
+      if (!st.isSymbolicLink() && !st.isDirectory()) return null;
+      const realStat = lstatSync4(real);
+      if (!realStat.isDirectory()) return null;
+      return tail.length > 0 ? join9(real, ...tail.reverse()) : real;
+    } catch (err) {
+      if (err !== null && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+        const parent = dirname9(probe);
+        if (parent === probe) return null;
+        tail.push(basename3(probe));
+        probe = parent;
+        continue;
+      }
+      return null;
+    }
+  }
+}
+function isValidOrcaChatScratchVisual(target, baseDir, worktree) {
+  const rawScratchDir = process.env.ORCA_CHAT_SCRATCH_DIR?.trim();
+  if (!rawScratchDir || !isAbsolute6(rawScratchDir)) return false;
+  const scratchRoot = canonicalizeExistingOrPendingDir(rawScratchDir);
+  if (!scratchRoot) return false;
+  if (resolveContainedWorktreePath(worktree, scratchRoot, worktree) !== null) return false;
+  const resolvedTarget = resolve11(baseDir, target);
+  const fileName = basename3(resolvedTarget);
+  if (!ORCA_CHAT_VISUAL_BASENAME_RE.test(fileName)) return false;
+  const targetParent = canonicalizeExistingOrPendingDir(dirname9(resolvedTarget));
+  if (!targetParent || targetParent !== scratchRoot) return false;
+  try {
+    const st = lstatSync4(resolvedTarget);
+    if (st.isSymbolicLink() || st.isDirectory()) return false;
+  } catch (err) {
+    if (!(err !== null && typeof err === "object" && "code" in err && err.code === "ENOENT")) {
+      return false;
+    }
+  }
+  return true;
+}
 var HASHLINE_TAG_RE = /#[0-9a-fA-F]{4}$/u;
 function normalizeHashlineHeaderPath(raw) {
   const trimmed = raw.trim();
@@ -15550,8 +15597,12 @@ var SHELL_WRAPPERS = {
   coproc: true,
   "!": true
 };
+var HEREDOC_SHELL_SINKS = { sh: true, bash: true, zsh: true, dash: true, ksh: true, eval: true };
+var HEREDOC_CREDENTIAL_HINT_RE = /\b(?:GH_TOKEN|GH_HOST|GH_REPO|GH_ENTERPRISE_TOKEN|GITHUB_TOKEN|GITHUB_ENTERPRISE_TOKEN|GIT_SSH_COMMAND|GIT_ASKPASS|GIT_CONFIG_PARAMETERS|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CREDENTIAL)\b/i;
 var REMOTE_MUTATION_HINT_RE = /\b(?:git\b[^;&|\n]*\bpush|send-pack|gh\b)\b/i;
 var DELIVERED_REMOTE_HINT_RE = /\b(?:git\b[^;&|\n]*(?:push|send-pack|remote|config|\$)|gh\s+\S+)/i;
+var RAW_REMOTE_HINT_RE = /\b(?:git\b[^;&|\n]*(?:push|send-pack|remote|config|\$)|gh\b)/i;
+var HEREDOC_OPERATOR_RE = /(?<!<)<<(?!<)/;
 var DELIVERED_SAFE_GH_TOP_LEVEL = {
   workflow: true,
   run: true,
@@ -16392,17 +16443,142 @@ function splitShellSegmentsAndSubstitutions(raw) {
   pushSeg(false);
   return { unextractable: false, unquotedBacktick, segments, substitutions };
 }
+function extractQuotedHeredocs(cmd) {
+  const lines2 = cmd.split("\n");
+  const shellLines = [];
+  const bodies = [];
+  const pendingDelims = [];
+  let hasQuotedHeredoc = false;
+  for (const line of lines2) {
+    if (pendingDelims.length > 0) {
+      const active = pendingDelims[0];
+      const candidate = active.stripTabs ? line.replace(/^\t+/, "") : line;
+      if (candidate.replace(/\r$/, "") === active.delim) {
+        pendingDelims.shift();
+      } else {
+        bodies.push(line);
+      }
+      continue;
+    }
+    shellLines.push(line);
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (inSingle) {
+        if (ch === "'") inSingle = false;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === "\\") {
+          i += 1;
+          continue;
+        }
+        if (ch === '"') inDouble = false;
+        continue;
+      }
+      if (ch === "\\") {
+        if (i + 1 >= line.length) return { ok: false };
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        inSingle = true;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+        continue;
+      }
+      if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) break;
+      if (ch === "<" && line[i + 1] === "<" && line[i + 2] !== "<") {
+        let j = i + 2;
+        const stripTabs = line[j] === "-";
+        if (stripTabs) j += 1;
+        while (j < line.length && (line[j] === " " || line[j] === "	")) j += 1;
+        if (j >= line.length) return { ok: false };
+        let quoted = false;
+        let delim = "";
+        while (j < line.length && !/[\s;&|<>()]/.test(line[j])) {
+          const dc = line[j];
+          if (dc === "'") {
+            quoted = true;
+            j += 1;
+            const closeIdx = line.indexOf("'", j);
+            if (closeIdx === -1) return { ok: false };
+            delim += line.slice(j, closeIdx);
+            j = closeIdx + 1;
+          } else if (dc === '"') {
+            quoted = true;
+            j += 1;
+            let closed = false;
+            while (j < line.length) {
+              if (line[j] === "\\" && j + 1 < line.length) {
+                return { ok: false };
+              }
+              if (line[j] === '"') {
+                closed = true;
+                j += 1;
+                break;
+              }
+              delim += line[j];
+              j += 1;
+            }
+            if (!closed) return { ok: false };
+          } else if (dc === "$") {
+            return { ok: false };
+          } else if (dc === "\\" && j + 1 < line.length) {
+            quoted = true;
+            delim += line[j + 1];
+            j += 2;
+          } else {
+            delim += dc;
+            j += 1;
+          }
+        }
+        if (!quoted || delim.length === 0) return { ok: false };
+        hasQuotedHeredoc = true;
+        pendingDelims.push({ delim, stripTabs });
+        i = j - 1;
+      }
+    }
+    if (inSingle || inDouble) return { ok: false };
+  }
+  if (pendingDelims.length > 0) return { ok: false };
+  return { ok: true, shellCmd: shellLines.join("\n"), bodies, hasQuotedHeredoc };
+}
 function isRemoteGitOrGhCommand(cmd, depth = 0, mode = "full") {
   if (depth >= 3) return true;
   if (mode === "full" && /api\.linear\.app\/graphql/i.test(cmd)) return true;
-  const split = splitShellSegmentsAndSubstitutions(cmd);
+  const heredoc = extractQuotedHeredocs(cmd);
+  let cmdToParse = cmd;
+  let usedQuotedHeredoc = false;
+  if (heredoc.ok && heredoc.hasQuotedHeredoc) {
+    const bodyText = heredoc.bodies.join("\n");
+    if (mode === "delivered") {
+      if (DELIVERED_REMOTE_HINT_RE.test(bodyText)) return true;
+    } else if (REMOTE_MUTATION_HINT_RE.test(bodyText) || HEREDOC_CREDENTIAL_HINT_RE.test(bodyText) || RAW_REMOTE_HINT_RE.test(bodyText)) {
+      return true;
+    }
+    cmdToParse = heredoc.shellCmd;
+    usedQuotedHeredoc = true;
+  }
+  const split = splitShellSegmentsAndSubstitutions(cmdToParse);
   if (split.unextractable) {
     if (mode === "delivered") {
       return DELIVERED_REMOTE_HINT_RE.test(cmd) || split.unquotedBacktick;
     }
-    return REMOTE_MUTATION_HINT_RE.test(cmd) || split.unquotedBacktick || /\b(?:git\b[^;&|\n]*(?:push|send-pack|remote|config|\$)|gh\b)/i.test(cmd);
+    return REMOTE_MUTATION_HINT_RE.test(cmd) || split.unquotedBacktick || RAW_REMOTE_HINT_RE.test(cmd);
   }
   for (const seg of split.segments) {
+    if (usedQuotedHeredoc && seg.tokens.some((t) => HEREDOC_OPERATOR_RE.test(t))) {
+      const hasShellSink = seg.tokens.some((t) => {
+        const op = HEREDOC_OPERATOR_RE.exec(t);
+        const head = op ? t.slice(0, op.index) : t;
+        return HEREDOC_SHELL_SINKS[commandBase(head)] === true;
+      });
+      if (hasShellSink) return true;
+    }
     if (seg.pipedFromPrev) {
       let q = 0;
       while (q < seg.tokens.length && ENV_ASSIGN_RE.test(seg.tokens[q])) {
@@ -16734,11 +16910,14 @@ function admitToolCall(rt, call) {
   }
   const writeTargets = extractedTargets.paths;
   const writeBaseDir = writeTargets.length > 0 ? effectiveWriteBaseDir(rt, view.worktree, view.workSubdir) : view.worktree;
+  const isScratchWriteTool = call.toolName === "write" || call.toolName === "edit";
   let hasLocalScratch = false;
   let hasRepoWrite = false;
   for (const target of writeTargets) {
     if (isLocalScheme(target)) {
       if (!isValidLocalScratchDoc(target)) return rt.deny("invalid-local-doc-path");
+      hasLocalScratch = true;
+    } else if (isScratchWriteTool && isValidOrcaChatScratchVisual(target, writeBaseDir, view.worktree)) {
       hasLocalScratch = true;
     } else {
       if (!resolveContainedWorktreePath(view.worktree, target, writeBaseDir)) {
@@ -16747,7 +16926,7 @@ function admitToolCall(rt, call) {
       hasRepoWrite = true;
     }
   }
-  const allowedLocalScratchWrite = (call.toolName === "write" || call.toolName === "edit") && hasLocalScratch && !hasRepoWrite;
+  const allowedLocalScratchWrite = isScratchWriteTool && hasLocalScratch && !hasRepoWrite;
   const usage = rt.host.contextUsage?.();
   const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
   const hardCutoffPct = 75;
@@ -16947,9 +17126,9 @@ async function verifySliceDone(rt, intent) {
 }
 
 // src/flow.ts
-import { existsSync as existsSync14, readFileSync as readFileSync12, realpathSync as realpathSync11 } from "node:fs";
+import { existsSync as existsSync14, readFileSync as readFileSync12, realpathSync as realpathSync12 } from "node:fs";
 import { mkdir as mkdir10 } from "node:fs/promises";
-import { join as join18, resolve as resolve15 } from "node:path";
+import { join as join18, resolve as resolve16 } from "node:path";
 import { pathToFileURL } from "node:url";
 
 // src/delivery-saga.ts
@@ -17194,7 +17373,7 @@ async function deliver(request, ports) {
 
 // src/gates.ts
 import { existsSync as existsSync9, readFileSync as readFileSync8 } from "node:fs";
-import { dirname as dirname10, join as join12, resolve as resolve12 } from "node:path";
+import { dirname as dirname11, join as join12, resolve as resolve13 } from "node:path";
 
 // src/helpers.ts
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -17308,7 +17487,7 @@ async function runHelper(sdk, job) {
       heartbeatTimer = setInterval(() => emitProgress(true), job.heartbeatMs ?? 15e3);
       heartbeatTimer.unref?.();
     }
-    await new Promise((resolve16, reject) => {
+    await new Promise((resolve17, reject) => {
       let settled = false;
       const hasSubscribe = typeof session.subscribe === "function";
       const checkIntervalMs = Math.min(5e3, Math.max(20, Math.floor(Math.min(idleTimeoutMs, maxTimeoutMs) / 4)));
@@ -17340,7 +17519,7 @@ async function runHelper(sdk, job) {
           () => {
             if (!settled) {
               settled = true;
-              resolve16();
+              resolve17();
             }
           },
           (err) => {
@@ -17376,7 +17555,7 @@ async function runHelper(sdk, job) {
 
 // src/knowledge.ts
 import { lstat as lstat4, readFile as readFile3, realpath as realpath4 } from "node:fs/promises";
-import { dirname as dirname9, join as join10, relative as relative3, resolve as resolve11, sep as sep7 } from "node:path";
+import { dirname as dirname10, join as join10, relative as relative3, resolve as resolve12, sep as sep7 } from "node:path";
 function lines(text4) {
   const parts = text4.split("\n");
   if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
@@ -17434,14 +17613,14 @@ async function proposeKnowledge(request) {
   if (request.candidates.length === 0) {
     return { change: false, reason: "Nothing in the current project knowledge is contradicted by observed evidence.", changes: [] };
   }
-  const root = await realpath4(resolve11(request.root));
+  const root = await realpath4(resolve12(request.root));
   const changes = [];
   for (const candidate of request.candidates) {
     if (!candidate.reason.trim()) throw new Error(`${candidate.path}: a knowledge correction needs its concrete reason.`);
-    const target = resolve11(join10(root, candidate.path));
+    const target = resolve12(join10(root, candidate.path));
     if (!target.startsWith(root + sep7)) throw new Error(`${candidate.path} escapes the project root.`);
     let probe = target;
-    while (probe !== root && probe !== dirname9(probe)) {
+    while (probe !== root && probe !== dirname10(probe)) {
       const stat = await lstat4(probe).catch(() => null);
       if (stat) {
         const realTarget = await realpath4(probe);
@@ -17450,7 +17629,7 @@ async function proposeKnowledge(request) {
         }
         break;
       }
-      probe = dirname9(probe);
+      probe = dirname10(probe);
     }
     const existing = await readFile3(target, "utf8").catch(() => null);
     if (existing === candidate.proposed) continue;
@@ -18853,7 +19032,7 @@ async function validateCandidatePrototypeForApproval(view, candidate) {
   if (protoSummary?.active) {
     throw new Error(`Cannot approve while prototype is active ("${protoSummary.lifecycleState}"). Complete or discard the prototype first.`);
   }
-  if (candidate.contentPath !== join12(dirname10(join12(view.commonDir, "omp-feat-flow", "runs", view.runId, "state.json")), "materials", `${candidate.digest}.json`)) {
+  if (candidate.contentPath !== join12(dirname11(join12(view.commonDir, "omp-feat-flow", "runs", view.runId, "state.json")), "materials", `${candidate.digest}.json`)) {
     throw new Error("A bound candidate material path does not match its digest.");
   }
   const raw = readFileSync8(candidate.contentPath, "utf8");
@@ -19212,8 +19391,8 @@ async function executeKnowledgeApprove(rt, before) {
   const approval = captureApproval(rt);
   const knowledge = before.knowledgeCandidate;
   if (!knowledge) throw new Error("No knowledge candidate is pending approval.");
-  const root = resolve12(before.worktree);
-  const targetAbs = resolve12(root, knowledge.path);
+  const root = resolve13(before.worktree);
+  const targetAbs = resolve13(root, knowledge.path);
   const expectedKnowledgeHash = existsSync9(targetAbs) ? sha256Hex(readFileSync8(targetAbs, "utf8")) : null;
   const proposal = await proposeKnowledge({ root, candidates: [knowledge] });
   if (!proposal.change) {
@@ -21883,14 +22062,14 @@ ${guidance}`, "warning");
 }
 
 // src/start.ts
-import { existsSync as existsSync13, realpathSync as realpathSync8 } from "node:fs";
+import { existsSync as existsSync13, realpathSync as realpathSync9 } from "node:fs";
 import { mkdir as mkdir9, rm as rm4 } from "node:fs/promises";
-import { dirname as dirname12, join as join16, relative as relative4 } from "node:path";
+import { dirname as dirname13, join as join16, relative as relative4 } from "node:path";
 import { withFileLock as withFileLock5 } from "@oh-my-pi/pi-utils/file-lock";
 
 // src/onboarding.ts
 import { existsSync as existsSync11 } from "node:fs";
-import { basename as basename3, join as join14 } from "node:path";
+import { basename as basename4, join as join14 } from "node:path";
 var EFFORT_OPTIONS = ["low", "medium", "high", "xhigh", "minimal", "off"];
 var ALL_PROMPT_FIELDS = ["project", "milestone", "release", "labels", "priority", "cycle"];
 function escapeHtml4(raw) {
@@ -22404,7 +22583,7 @@ async function ensureProjectOnboarding(input) {
     ...candidates.filter((b) => !priority.includes(b))
   ];
   const defaultPrBase = existing?.config.git.prBase ?? sortedBranches[0] ?? "main";
-  const defaultWorktreeRoot = existing?.config.git.worktreeRoot ?? `../${basename3(mainRoot)}-worktrees`;
+  const defaultWorktreeRoot = existing?.config.git.worktreeRoot ?? `../${basename4(mainRoot)}-worktrees`;
   const detectedDocs = ["apps/desktop/GLOSSARY.md", "GLOSSARY.md", "GLOSSARY-MAP.md", "CODING_STANDARDS.md", "docs/adr", "docs/agents", ".claude/rules"].filter((rel) => existsSync11(join14(mainRoot, rel)));
   let teams = [];
   const linearKey = userConfig.integrations.linear.enabled ? await resolveLinearKey() : null;
@@ -22627,9 +22806,9 @@ async function ensureProjectOnboarding(input) {
 
 // src/orca-provision.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
-import { existsSync as existsSync12, readFileSync as readFileSync10, realpathSync as realpathSync7 } from "node:fs";
+import { existsSync as existsSync12, readFileSync as readFileSync10, realpathSync as realpathSync8 } from "node:fs";
 import { mkdir as mkdir8 } from "node:fs/promises";
-import { dirname as dirname11, isAbsolute as isAbsolute6, join as join15 } from "node:path";
+import { dirname as dirname12, isAbsolute as isAbsolute7, join as join15 } from "node:path";
 var journalSchema = external_exports.object({
   schemaVersion: external_exports.literal(1),
   inputDigest: external_exports.string(),
@@ -22663,7 +22842,7 @@ async function repository(client2, source, commonDir2, confirm) {
   let matched = null;
   for (const value of listing.repos) {
     const row = record4(value);
-    if (row.kind === "folder" || row.hostId !== void 0 && row.hostId !== "local" || typeof row.path !== "string" || !isAbsolute6(row.path) || typeof row.id !== "string") continue;
+    if (row.kind === "folder" || row.hostId !== void 0 && row.hostId !== "local" || typeof row.path !== "string" || !isAbsolute7(row.path) || typeof row.id !== "string") continue;
     let location;
     try {
       location = await inspectRepository(row.path);
@@ -22677,10 +22856,10 @@ async function repository(client2, source, commonDir2, confirm) {
   if (matched) return matched;
   const first = (await git3(source, ["worktree", "list", "--porcelain"])).split("\n")[0];
   const mainPath = first?.startsWith("worktree ") ? first.slice(9) : "";
-  if (!isAbsolute6(mainPath) || (await inspectRepository(mainPath)).commonDir !== commonDir2) throw new Error("Cannot identify the main checkout for Orca registration.");
+  if (!isAbsolute7(mainPath) || (await inspectRepository(mainPath)).commonDir !== commonDir2) throw new Error("Cannot identify the main checkout for Orca registration.");
   if (!await confirm("Register repository in Orca?", `Register the existing main checkout ${mainPath} in local Orca? No clone or global preference change is needed.`)) throw new Error("Orca registration cancelled.");
   const added = record4((await client2.call(["repo", "add", "--path", mainPath])).repo);
-  if (typeof added.id !== "string" || typeof added.path !== "string" || realpathSync7(added.path) !== realpathSync7(mainPath)) throw new Error("Orca registered a different repository; reconcile registration.");
+  if (typeof added.id !== "string" || typeof added.path !== "string" || realpathSync8(added.path) !== realpathSync8(mainPath)) throw new Error("Orca registered a different repository; reconcile registration.");
   return added.id;
 }
 async function prepareOrcaWorktree(input, run, confirm) {
@@ -22708,7 +22887,7 @@ async function prepareOrcaWorktree(input, run, confirm) {
       worktreePath: null,
       workspaceId: null
     };
-    await mkdir8(dirname11(path), { recursive: true, mode: 448 });
+    await mkdir8(dirname12(path), { recursive: true, mode: 448 });
     await writeAtomic(path, JSON.stringify(saved, null, 2) + "\n");
   }
   const persist = async () => {
@@ -22884,7 +23063,7 @@ async function writeLinearIssueArtifact(commonDir2, runId, raw) {
     "<!-- END UNTRUSTED LINEAR ISSUE DESCRIPTION -->",
     ""
   ].join("\n");
-  await mkdir9(dirname12(artifactPath), { recursive: true, mode: 448 });
+  await mkdir9(dirname13(artifactPath), { recursive: true, mode: 448 });
   await writeAtomic(artifactPath, content);
   return artifactPath;
 }
@@ -23421,7 +23600,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
   const nativeOrca = rt.host.workspace.kind === "orca";
   const worktreeRoot = nativeOrca ? location.repo : await resolveWorktreeRoot(location.repo, proj);
   const lockPath = join16(location.commonDir, "omp-feat-flow", "provisioning.lock");
-  await mkdir9(dirname12(lockPath), { recursive: true, mode: 448 });
+  await mkdir9(dirname13(lockPath), { recursive: true, mode: 448 });
   const launchResult = await withFileLock5(lockPath, async () => {
     const catalog = await discoverRuns(location.commonDir, location.repo);
     let candidateSlug = slug;
@@ -23463,7 +23642,7 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
     }
     const cwdReal = (() => {
       try {
-        return realpathSync8(rt.host.cwd());
+        return realpathSync9(rt.host.cwd());
       } catch {
         return rt.host.cwd();
       }
@@ -23565,9 +23744,9 @@ ${postDirty.split(/\r?\n/).slice(0, 5).join("\n")}`);
 // src/orca-auto-clear.ts
 import { execFile as execFile4, spawn as spawn2 } from "node:child_process";
 import { createHash as createHash7 } from "node:crypto";
-import { createReadStream, readFileSync as readFileSync11, realpathSync as realpathSync9 } from "node:fs";
+import { createReadStream, readFileSync as readFileSync11, realpathSync as realpathSync10 } from "node:fs";
 import { lstat as lstat5 } from "node:fs/promises";
-import { join as join17, resolve as resolve13 } from "node:path";
+import { join as join17, resolve as resolve14 } from "node:path";
 import { promisify as promisify4 } from "node:util";
 var execFileAsync2 = promisify4(execFile4);
 var MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS = 2;
@@ -23592,9 +23771,9 @@ var EMPTY_STATE = {
 };
 function canonicalPath(path) {
   try {
-    return realpathSync9(path);
+    return realpathSync10(path);
   } catch {
-    return resolve13(path);
+    return resolve14(path);
   }
 }
 function defaultAutoClearExec() {
@@ -24130,15 +24309,15 @@ function inspectUpdate(request) {
 }
 
 // src/orca-progress.ts
-import { realpathSync as realpathSync10 } from "node:fs";
-import { isAbsolute as isAbsolute7, resolve as resolve14 } from "node:path";
+import { realpathSync as realpathSync11 } from "node:fs";
+import { isAbsolute as isAbsolute8, resolve as resolve15 } from "node:path";
 var nativeStatuses = { todo: true, "in-progress": true, "in-review": true, completed: true };
 function canonical4(path) {
-  if (!isAbsolute7(path)) throw new Error("Expected an absolute Git/workspace path.");
+  if (!isAbsolute8(path)) throw new Error("Expected an absolute Git/workspace path.");
   try {
-    return realpathSync10(path);
+    return realpathSync11(path);
   } catch {
-    return resolve14(path);
+    return resolve15(path);
   }
 }
 function httpsUrl(value) {
@@ -24790,9 +24969,9 @@ function createFlow(host) {
       if (view.phase !== "implementation" || view.readiness !== "ready") return;
       const canonical5 = (p) => {
         try {
-          return realpathSync11(resolve15(p));
+          return realpathSync12(resolve16(p));
         } catch {
-          return resolve15(p);
+          return resolve16(p);
         }
       };
       if (canonical5(receipt.worktree) !== canonical5(view.worktree)) return;
@@ -26218,24 +26397,24 @@ ${warnings.join("\n")}`;
 }
 
 // src/session-artifacts.ts
-import { readdirSync as readdirSync2, realpathSync as realpathSync12, statSync } from "node:fs";
-import { dirname as dirname13, join as join19 } from "node:path";
+import { readdirSync as readdirSync2, realpathSync as realpathSync13, statSync } from "node:fs";
+import { dirname as dirname14, join as join19 } from "node:path";
 function projectArtifactRoot(path, project) {
-  const root = realpathSync12(path);
-  return dirname13(root) === project && statSync(root).isDirectory() ? root : null;
+  const root = realpathSync13(path);
+  return dirname14(root) === project && statSync(root).isDirectory() ? root : null;
 }
 function resolveSessionArtifacts(input) {
   if (!input.currentSessionId || input.currentSessionId !== input.ownerSessionId || !input.sessionFile) return null;
   const current = input.sourceSessionId === input.currentSessionId;
   if (current ? !input.artifactsDir : !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.sourceSessionId)) return null;
   try {
-    const currentFile = realpathSync12(input.sessionFile);
+    const currentFile = realpathSync13(input.sessionFile);
     if (!statSync(currentFile).isFile()) return null;
-    const project = dirname13(currentFile);
+    const project = dirname14(currentFile);
     if (current) {
       if (!currentFile.endsWith(".jsonl")) return null;
       const root = projectArtifactRoot(input.artifactsDir, project);
-      return root !== null && root === realpathSync12(currentFile.slice(0, -".jsonl".length)) ? root : null;
+      return root !== null && root === realpathSync13(currentFile.slice(0, -".jsonl".length)) ? root : null;
     }
     const suffix = `_${input.sourceSessionId}.jsonl`;
     let match;
@@ -26245,8 +26424,8 @@ function resolveSessionArtifacts(input) {
       match = name;
     }
     if (match === void 0) return null;
-    const sourceFile = realpathSync12(join19(project, match));
-    if (dirname13(sourceFile) !== project || !sourceFile.endsWith(".jsonl") || !statSync(sourceFile).isFile()) return null;
+    const sourceFile = realpathSync13(join19(project, match));
+    if (dirname14(sourceFile) !== project || !sourceFile.endsWith(".jsonl") || !statSync(sourceFile).isFile()) return null;
     return projectArtifactRoot(sourceFile.slice(0, -".jsonl".length), project);
   } catch (error) {
     if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
@@ -26269,7 +26448,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "fd40e0ac3ba7b76690afa7c0658c9d0af424a5644430267167ef035450573126";
+var BUILD_ID = "5863c80b7ad37eeeb5704969c9a04befdb273103e4e721a1059f87f983f86dcb";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
