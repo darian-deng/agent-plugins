@@ -1667,6 +1667,7 @@ test("ACP/Orca Chat surfaces /feat-flow-status and /feat-flow-update via sendMes
 		await fake2.handlers.get("session_start")!({ type: "session_start" }, ctx2);
 		fake2.sentMessages.length = 0;
 
+		fake2.sentUserMessages.length = 0;
 		await fake2.commands.get("feat-flow-status")!.handler("", ctx2);
 		const statusTexts = fake2.sentMessages
 			.filter(entry => entry.msg.customType === "feat-flow-command-result" && entry.options?.triggerTurn === false)
@@ -1675,13 +1676,21 @@ test("ACP/Orca Chat surfaces /feat-flow-status and /feat-flow-update via sendMes
 		expect(statusTexts.some(line => line.includes("baseline "))).toBe(true);
 		expect(statusTexts.some(line => line.includes("run /feat-flow-start to confirm owner takeover"))).toBe(true);
 		expect(statusTexts.some(line => line.includes("run acp-status-blocked"))).toBe(true);
+		expect(fake2.sentUserMessages).toHaveLength(1);
+		expect(fake2.sentUserMessages[0]!.content).toContain("[feat-flow command output] /feat-flow-status completed.");
+		expect(fake2.sentUserMessages[0]!.content).toContain("run /feat-flow-start to confirm owner takeover");
+		expect(fake2.sentUserMessages[0]!.content).toContain("<UNTRUSTED_COMMAND_OUTPUT>");
 
 		fake2.sentMessages.length = 0;
+		fake2.sentUserMessages.length = 0;
 		await fake2.commands.get("feat-flow-update")!.handler("", ctx2);
 		const updateTexts = fake2.sentMessages
 			.filter(entry => entry.msg.customType === "feat-flow-command-result" && entry.options?.triggerTurn === false)
 			.map(entry => String(entry.msg.content));
 		expect(updateTexts.some(line => line.includes("Private skills bundle"))).toBe(true);
+		expect(fake2.sentUserMessages).toHaveLength(1);
+		expect(fake2.sentUserMessages[0]!.content).toContain("[feat-flow command output] /feat-flow-update completed.");
+		expect(fake2.sentUserMessages[0]!.content).toContain("Private skills bundle");
 
 		const toolCall = fake2.handlers.get("tool_call") as (e: unknown, c: unknown) => Promise<{ block?: boolean; reason?: string } | undefined>;
 		const denied = await toolCall({ toolCallId: "blocked-eval", toolName: "eval", input: { language: "py", code: "1+1" } }, ctx2);
