@@ -20,13 +20,17 @@ import {
 	type UserConfigV1,
 } from "./config";
 import {
+	formatNoWritableGithubAccountError,
 	inspectGitRemoteTarget,
 	listGithubAccounts,
+	orderPreferredGithubAccounts,
+	probeWritableGithubAccounts,
 	resolveGhHost,
 	runGitCommand,
 	verifyGithubIdentity,
 	type GithubAccount,
 	type RemoteTargetSummary,
+	type WritableGithubProbeResult,
 } from "./github-auth";
 import { linearClient, resolveLinearKey, type LinearTeamSummary } from "./linear";
 import { workspaceHostKind, type WorkspaceHostKind } from "./workspace";
@@ -515,44 +519,62 @@ async function selectAndVerifyRepoAccount(input: {
 	host: string;
 	repository: string;
 	accounts: GithubAccount[];
+	cwd?: string | undefined;
 	preselected?: string | undefined;
 	preferredAccount?: string | undefined;
-}): Promise<string> {
+	precomputedProbe?: WritableGithubProbeResult | undefined;
+}): Promise<{ login: string; autoResolved: boolean }> {
 	const { ui, host, repository, accounts } = input;
 	if (accounts.length === 0) {
 		throw new Error(`No registered gh accounts found for ${host}. Run gh auth login -h ${host} first.`);
 	}
-	let chosenLogin = input.preselected?.trim();
-	if (!chosenLogin) {
-		if (accounts.length === 1) {
-			chosenLogin = accounts[0]!.login;
-		} else {
-			const ordered = input.preferredAccount
-				? [
-					...accounts.filter(a => a.login.toLowerCase() === input.preferredAccount!.toLowerCase()),
-					...accounts.filter(a => a.login.toLowerCase() !== input.preferredAccount!.toLowerCase()),
-				]
-				: accounts;
-			const picked = await ui.select(
-				`选择仓库 ${repository} (${host}) 的 GitHub 执行账号`,
-				ordered.map(a => a.login),
-			);
-			if (!picked) throw new Error("Cancelled project onboarding.");
-			chosenLogin = picked;
+	const preselected = input.preselected?.trim();
+	if (preselected) {
+		const matched = accounts.find(a => a.login === preselected)
+			?? accounts.find(a => a.login.toLowerCase() === preselected.toLowerCase());
+		if (!matched) {
+			throw new Error(`Selected GitHub account '${preselected}' is not registered for host '${host}'.`);
 		}
+		const alreadyVerified = input.precomputedProbe?.writable.find(
+			a => a.login.toLowerCase() === matched.login.toLowerCase(),
+		);
+		if (!alreadyVerified) {
+			await verifyGithubIdentity({ host, login: matched.login }, repository, "write");
+		}
+		return { login: alreadyVerified?.login ?? matched.login, autoResolved: false };
 	}
-	const matched = accounts.find(a => a.login === chosenLogin)
-		?? accounts.find(a => a.login.toLowerCase() === chosenLogin!.toLowerCase());
-	if (!matched) {
-		throw new Error(`Selected GitHub account '${chosenLogin}' is not registered for host '${host}'.`);
+
+	const probe = input.precomputedProbe ?? await probeWritableGithubAccounts(host, repository, accounts);
+	if (probe.writable.length === 0) {
+		throw new Error(formatNoWritableGithubAccountError(probe));
 	}
-	await verifyGithubIdentity({ host, login: matched.login }, repository, "write");
-	const confirmed = await ui.confirm(
-		"确认仓库 GitHub 账号与写入权限",
-		`账号：${matched.login}\nHost：${host}\n目标仓库：${repository}\n权限校验：GitHub API write permission verified（仅校验写入权限，未执行 git push）`,
+	if (probe.writable.length === 1 && probe.indeterminate.length === 0) {
+		return { login: probe.writable[0]!.login, autoResolved: true };
+	}
+
+	if (probe.indeterminate.length > 0) {
+		const failedLogins = probe.indeterminate.map(f => f.login).join(", ");
+		ui.notify(
+			`部分 GitHub 账号写入权限探测失败（${failedLogins}），无法自动判定唯一可写账号；请显式确认已验证账号或取消重试。`,
+			"warning",
+		);
+	}
+	const gitUserName = input.cwd ? await gitOut(input.cwd, ["config", "user.name"]).catch(() => "") : "";
+	const ordered = orderPreferredGithubAccounts(probe.writable, [input.preferredAccount, gitUserName]);
+	const selectTitle = probe.indeterminate.length > 0
+		? `选择仓库 ${repository} (${host}) 的 GitHub 执行账号（部分账号探测失败，请确认或取消重试）`
+		: `选择仓库 ${repository} (${host}) 的 GitHub 执行账号（检测到多个可写账号）`;
+	const picked = await ui.select(
+		selectTitle,
+		ordered.map(a => a.login),
 	);
-	if (!confirmed) throw new Error("Cancelled project onboarding.");
-	return matched.login;
+	if (!picked) throw new Error("Cancelled project onboarding.");
+	const matched = ordered.find(a => a.login === picked)
+		?? ordered.find(a => a.login.toLowerCase() === picked.toLowerCase());
+	if (!matched) {
+		throw new Error(`Selected GitHub account '${picked}' does not have verified write permission on '${repository}'.`);
+	}
+	return { login: matched.login, autoResolved: false };
 }
 
 export async function ensureProjectOnboarding(input: {
@@ -608,7 +630,6 @@ export async function ensureProjectOnboarding(input: {
 			);
 		}
 		if (!drift.drifted && needsGithubAccount && remoteSummary?.kind === "remote") {
-			ui.notify("检测到当前仓库尚未配置 GitHub 执行账号（github.account），请先选择并验证写入权限。", "warning");
 			const targetRepo = existing.config.github?.repository ?? remoteSummary.repository;
 			if (targetRepo.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
 				throw new Error(
@@ -623,22 +644,31 @@ export async function ensureProjectOnboarding(input: {
 					`Configured host '${targetHost}' does not match remote '${remote}' host '${remoteSummary.host}'.`,
 				);
 			}
-			const accounts = await listGithubAccounts(remoteSummary.host);
-			const chosenAccount = await selectAndVerifyRepoAccount({
+			const probe = await probeWritableGithubAccounts(remoteSummary.host, targetRepo);
+			if (probe.writable.length === 0) {
+				throw new Error(formatNoWritableGithubAccountError(probe));
+			}
+			const chosen = await selectAndVerifyRepoAccount({
 				ui,
 				host: remoteSummary.host,
 				repository: targetRepo,
-				accounts,
+				accounts: probe.accounts,
+				cwd,
+				precomputedProbe: probe,
 			});
 			const updatedConfig: ProjectConfigV2 = {
 				...existing.config,
 				github: {
 					...(existing.config.github ?? { repository: targetRepo }),
-					account: chosenAccount,
+					account: chosen.login,
 				},
 			};
 			const saved = await saveProject(commonDir, updatedConfig, existing.revision);
-			ui.notify(`仓库 GitHub 执行账号已保存：${chosenAccount} @ ${remoteSummary.host} -> ${targetRepo}`);
+			ui.notify(
+				chosen.autoResolved
+					? `已自动绑定仓库唯一可写 GitHub 账号：${chosen.login} @ ${remoteSummary.host} -> ${targetRepo}`
+					: `仓库 GitHub 执行账号已保存：${chosen.login} @ ${remoteSummary.host} -> ${targetRepo}`,
+			);
 			return saved;
 		}
 		ui.notify("检测到当前仓库 feat-flow 配置发生漂移，正在打开修复引导。", "warning");
@@ -654,14 +684,19 @@ export async function ensureProjectOnboarding(input: {
 	const remoteUrl = await gitOut(cwd, ["remote", "get-url", remote]).catch(() => "");
 	const canonicalRemoteHost = remoteSummary?.kind === "remote" ? remoteSummary.host : undefined;
 	const inferredHost = canonicalRemoteHost ?? existing?.config.github?.host ?? parseHostFromRemoteUrl(remoteUrl);
-	const inferredRepo = existing?.config.github?.repository
-		?? (remoteSummary?.kind === "remote" ? remoteSummary.repository : parseRepoFromRemoteUrl(remoteUrl));
-	const remoteAccounts = remoteSummary?.kind === "remote"
-		? await listGithubAccounts(remoteSummary.host)
-		: [];
-	if (remoteSummary?.kind === "remote" && remoteAccounts.length === 0) {
-		throw new Error(`No registered gh accounts found for ${remoteSummary.host}. Run gh auth login -h ${remoteSummary.host} first.`);
+	const inferredRepo = remoteSummary?.kind === "remote"
+		? remoteSummary.repository
+		: (existing?.config.github?.repository ?? parseRepoFromRemoteUrl(remoteUrl));
+	const remoteProbe = remoteSummary?.kind === "remote"
+		? await probeWritableGithubAccounts(remoteSummary.host, remoteSummary.repository)
+		: null;
+	if (remoteProbe && remoteProbe.writable.length === 0) {
+		throw new Error(formatNoWritableGithubAccountError(remoteProbe));
 	}
+	const gitUserName = remoteProbe ? await gitOut(cwd, ["config", "user.name"]).catch(() => "") : "";
+	const orderedWritableAccounts = remoteProbe
+		? orderPreferredGithubAccounts(remoteProbe.writable, [existing?.config.github?.account, gitUserName])
+		: [];
 	const remoteBranchesRaw = await gitOut(cwd, ["for-each-ref", "--format=%(refname:short)", `refs/remotes/${remote}/`]).catch(() => "");
 	const localBranchesRaw = await gitOut(cwd, ["for-each-ref", "--format=%(refname:short)", "refs/heads/"]).catch(() => "");
 	const candidates = [
@@ -742,19 +777,34 @@ export async function ensureProjectOnboarding(input: {
 		const teamLabels = teams.map(t => `${t.key} — ${t.name}`);
 		const defaultTeamLabel = preferredTeam ? `${preferredTeam.key} — ${preferredTeam.name}` : "";
 
+		const existingWritableAccount = existing?.config.github?.account
+			? orderedWritableAccounts.find(a => a.login.toLowerCase() === existing.config.github!.account!.toLowerCase())
+			: undefined;
+		const hasIndeterminateRemoteProbes = Boolean(remoteProbe && remoteProbe.indeterminate.length > 0);
+		if (hasIndeterminateRemoteProbes && remoteProbe) {
+			const failedLogins = remoteProbe.indeterminate.map(f => f.login).join(", ");
+			ui.notify(
+				`部分 GitHub 账号写入权限探测失败（${failedLogins}），请显式确认 GitHub 执行账号或取消重试。`,
+				"warning",
+			);
+		}
+		const requiresExplicitAccountChoice = (orderedWritableAccounts.length > 1 || hasIndeterminateRemoteProbes) && !existingWritableAccount;
 		const accountChoices: SelectChoice[] = remoteSummary?.kind === "remote"
 			? (
-				remoteAccounts.length > 1 && !existing?.config.github?.account
-					? [{ value: "", label: "-- 请选择 GitHub 账号 --" }, ...remoteAccounts.map(a => `${a.login}`)]
-					: remoteAccounts.map(a => `${a.login}`)
+				requiresExplicitAccountChoice
+					? [
+						{ value: "", label: hasIndeterminateRemoteProbes ? "-- 请选择 GitHub 账号（部分账号探测失败）--" : "-- 请选择 GitHub 账号 --" },
+						...orderedWritableAccounts.map(a => `${a.login}`),
+					]
+					: orderedWritableAccounts.map(a => `${a.login}`)
 			)
 			: [];
 		const defaultAccountChoice = remoteSummary?.kind === "remote"
 			? (
-				existing?.config.github?.account && remoteAccounts.some(a => a.login.toLowerCase() === existing.config.github!.account!.toLowerCase())
-					? remoteAccounts.find(a => a.login.toLowerCase() === existing.config.github!.account!.toLowerCase())!.login
-					: remoteAccounts.length === 1
-						? remoteAccounts[0]!.login
+				existingWritableAccount
+					? existingWritableAccount.login
+					: (!requiresExplicitAccountChoice && orderedWritableAccounts.length === 1)
+						? orderedWritableAccounts[0]!.login
 						: ""
 			)
 			: "";
@@ -805,21 +855,27 @@ export async function ensureProjectOnboarding(input: {
 		if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) {
 			throw new Error(`Invalid GitHub repository "${repository}" — expected "owner/repo".`);
 		}
-		if (remoteSummary?.kind === "remote") {
+		if (remoteSummary?.kind === "remote" && remoteProbe) {
 			if (repository.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
 				throw new Error(`Configured repository '${repository}' does not match remote '${remote}' (${remoteSummary.repository}).`);
 			}
 			const rawAccount = typeof submitted.githubAccount === "string" ? submitted.githubAccount.trim() : "";
-			if (!rawAccount && remoteAccounts.length > 1) {
-				throw new Error("A GitHub account selection is required when multiple gh accounts are registered.");
+			if (!rawAccount && (orderedWritableAccounts.length > 1 || hasIndeterminateRemoteProbes)) {
+				throw new Error(
+					hasIndeterminateRemoteProbes
+						? "An explicit GitHub account selection is required because one or more account probes failed."
+						: "A GitHub account selection is required when multiple writable gh accounts are registered.",
+				);
 			}
-			selectedAccount = await selectAndVerifyRepoAccount({
+			selectedAccount = (await selectAndVerifyRepoAccount({
 				ui,
 				host: remoteSummary.host,
 				repository,
-				accounts: remoteAccounts,
-				preselected: rawAccount || (remoteAccounts.length === 1 ? remoteAccounts[0]!.login : undefined),
-			});
+				accounts: remoteProbe.accounts,
+				cwd,
+				preselected: rawAccount || ((!hasIndeterminateRemoteProbes && orderedWritableAccounts.length === 1) ? orderedWritableAccounts[0]!.login : undefined),
+				precomputedProbe: remoteProbe,
+			})).login;
 		}
 		const chosenMode = String(submitted.linearMode ?? defaultMode) as "required" | "optional" | "disabled";
 		if (chosenMode !== "disabled" && teams.length > 0) {
@@ -862,17 +918,19 @@ export async function ensureProjectOnboarding(input: {
 			}
 			repository = typedRepo.trim();
 		}
-		if (remoteSummary?.kind === "remote") {
+		if (remoteSummary?.kind === "remote" && remoteProbe) {
 			if (repository.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
 				throw new Error(`Configured repository '${repository}' does not match remote '${remote}' (${remoteSummary.repository}).`);
 			}
-			selectedAccount = await selectAndVerifyRepoAccount({
+			selectedAccount = (await selectAndVerifyRepoAccount({
 				ui,
 				host: remoteSummary.host,
 				repository,
-				accounts: remoteAccounts,
+				accounts: remoteProbe.accounts,
+				cwd,
 				preferredAccount: existing?.config.github?.account,
-			});
+				precomputedProbe: remoteProbe,
+			})).login;
 		}
 		if (teams.length === 0 && existingHasActiveLinear) {
 			const existingMode = existing?.config.linear?.mode ?? "required";

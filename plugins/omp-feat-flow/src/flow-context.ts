@@ -15,11 +15,12 @@ import type { DeliveryPorts } from "./delivery";
 import { inspectRepository, type PreparedWorktree, type RepositoryLocation } from "./git";
 import {
 	buildGitLocalEnv,
+	formatNoWritableGithubAccountError,
 	inspectGitRemoteTarget,
-	listGithubAccounts,
+	orderPreferredGithubAccounts,
+	probeWritableGithubAccounts,
 	resolveGhHost,
 	runGitCommand,
-	verifyGithubIdentity,
 	type GithubIdentity,
 	type RemoteTargetSummary,
 } from "./github-auth";
@@ -846,43 +847,44 @@ export async function ensureGithubIdentity(
 		);
 	}
 
-	const accounts = await listGithubAccounts(canonicalHost);
-	if (accounts.length === 0) {
-		throw new Error(`No registered gh accounts found for ${canonicalHost}. Run gh auth login -h ${canonicalHost} first.`);
+	const probe = await probeWritableGithubAccounts(canonicalHost, repository);
+	if (probe.writable.length === 0) {
+		throw new Error(formatNoWritableGithubAccountError(probe));
 	}
 
-	const recommended = proj?.github?.account;
-	const orderedAccounts = recommended
-		? [
-			...accounts.filter(a => a.login.toLowerCase() === recommended.toLowerCase()),
-			...accounts.filter(a => a.login.toLowerCase() !== recommended.toLowerCase()),
-		]
-		: accounts;
 	let selectedLogin: string;
-	if (orderedAccounts.length === 1) {
-		selectedLogin = orderedAccounts[0]!.login;
+	let autoResolved = false;
+	if (probe.writable.length === 1 && probe.indeterminate.length === 0) {
+		selectedLogin = probe.writable[0]!.login;
+		autoResolved = true;
 	} else {
+		if (probe.indeterminate.length > 0) {
+			const failedLogins = probe.indeterminate.map(f => f.login).join(", ");
+			rt.host.notify(
+				`部分 GitHub 账号写入权限探测失败（${failedLogins}），无法自动绑定唯一可写账号；请显式确认已验证账号或取消重试。`,
+				"warning",
+			);
+		}
+		const gitUserRes = await runGitCommand(view.worktree, ["config", "user.name"]).catch(() => null);
+		const gitUserName = gitUserRes && gitUserRes.code === 0 ? gitUserRes.stdout.trim() : "";
+		const orderedWritable = orderPreferredGithubAccounts(probe.writable, [proj?.github?.account, gitUserName]);
+		const selectTitle = probe.indeterminate.length > 0
+			? `选择绑定到此 run (${view.runId} · ${repository} @ ${canonicalHost}) 的 GitHub 账号（部分账号探测失败，绑定后不可更改；不确定请取消重试）`
+			: `选择绑定到此 run (${view.runId} · ${repository} @ ${canonicalHost}) 的 GitHub 账号（检测到多个可写账号，绑定后不可更改）`;
 		const picked = await ui.select(
-			`选择绑定到此 run (${view.runId} · ${repository} @ ${canonicalHost}) 的 GitHub 账号`,
-			orderedAccounts.map(a => a.login),
+			selectTitle,
+			orderedWritable.map(a => a.login),
 		);
 		if (!picked) throw new Error("Cancelled: GitHub identity selection was cancelled.");
-		selectedLogin = picked;
+		const matched = orderedWritable.find(a => a.login === picked)
+			?? orderedWritable.find(a => a.login.toLowerCase() === picked.toLowerCase());
+		if (!matched) {
+			throw new Error(`Selected GitHub account '${picked}' does not have verified write permission on '${repository}'.`);
+		}
+		selectedLogin = matched.login;
 	}
 
 	const candidateIdentity: GithubIdentity = { host: canonicalHost, login: selectedLogin };
-	await verifyGithubIdentity(candidateIdentity, repository, "write");
-
-	const confirmed = await ui.confirm(
-		"确认绑定 GitHub 执行账号",
-		`将为 run ${view.runId} 永久绑定以下 GitHub 账号（绑定后不可更改）：\n`
-		+ `账号：${selectedLogin}\n`
-		+ `Host：${canonicalHost}\n`
-		+ `仓库：${repository}\n`
-		+ `权限：GitHub API write permission verified（仅校验写入权限，未执行 git push）`,
-	);
-	if (!confirmed) throw new Error("Cancelled: GitHub identity binding was not confirmed.");
-
 	const latest = kernel.inspect();
 	if (latest.githubIdentity) {
 		return { host: latest.githubIdentity.host, login: latest.githubIdentity.login };
@@ -895,6 +897,10 @@ export async function ensureGithubIdentity(
 		ownerEpoch: latest.ownerEpoch,
 		githubIdentity: candidateIdentity,
 	}, rt.live.binding);
-	rt.host.notify(`已为 run ${latest.runId} 绑定 GitHub 账号 ${selectedLogin} @ ${canonicalHost}。`);
+	rt.host.notify(
+		autoResolved
+			? `已自动为 run ${latest.runId} 绑定唯一可写 GitHub 账号 ${selectedLogin} @ ${canonicalHost}。`
+			: `已为 run ${latest.runId} 绑定 GitHub 账号 ${selectedLogin} @ ${canonicalHost}。`,
+	);
 	return { host: candidateIdentity.host, login: candidateIdentity.login };
 }

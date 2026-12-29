@@ -533,24 +533,40 @@ async function resolveGithubTokenPrivate(host: string, login: string): Promise<s
 	return token;
 }
 
-async function verifyAndResolveToken(
-	identity: GithubIdentity,
-	repository: string,
-	access: "read" | "write" = "read",
-): Promise<{ host: string; login: string; token: string }> {
-	const parsedId = normalizeIdentityInput(identity);
-	const canonicalHost = await resolveGhHost(parsedId.host);
-	const cleanRepo = validateRepositorySyntax(repository);
-
-	const accounts = await listGithubAccounts(canonicalHost);
-	const matched = accounts.find((a) => a.login === parsedId.login)
-		?? accounts.find((a) => a.login.toLowerCase() === parsedId.login.toLowerCase());
-	if (!matched) {
-		throw new Error(`GitHub account '${parsedId.login}' is not registered on host '${canonicalHost}'.`);
+class GithubRepoPermissionDeniedError extends Error {
+	readonly definitive = true;
+	constructor(message: string) {
+		super(message);
+		this.name = "GithubRepoPermissionDeniedError";
 	}
+}
 
-	const token = await resolveGithubTokenPrivate(canonicalHost, matched.login);
-	const secret = { token, login: matched.login };
+function isDefinitiveRepoNotFound(stdout: string, stderr: string): boolean {
+	try {
+		const parsed = JSON.parse(stdout);
+		if (
+			parsed
+			&& typeof parsed === "object"
+			&& ((parsed as Record<string, unknown>).status === "404" || (parsed as Record<string, unknown>).status === 404)
+			&& typeof (parsed as Record<string, unknown>).message === "string"
+			&& /^not found$/i.test(((parsed as Record<string, unknown>).message as string).trim())
+		) {
+			return true;
+		}
+	} catch {
+		// Fallback to stderr HTTP 404 marker below.
+	}
+	return /\bHTTP\s+404\b/i.test(stderr);
+}
+
+async function verifyAccountTokenAndRepo(
+	canonicalHost: string,
+	login: string,
+	cleanRepo: string,
+	access: "read" | "write",
+): Promise<{ host: string; login: string; token: string }> {
+	const token = await resolveGithubTokenPrivate(canonicalHost, login);
+	const secret = { token, login };
 	const env = buildGhTokenEnv(canonicalHost, token);
 
 	// Verify actual token viewer identity via GET /user.
@@ -560,19 +576,19 @@ async function verifyAndResolveToken(
 		secret,
 	);
 	if (userRes.code !== 0) {
-		throw new Error(`GitHub token verification failed for ${matched.login} on ${canonicalHost}: ${userRes.stderr.trim().slice(-300) || `exit ${userRes.code}`}`);
+		throw new Error(`GitHub token verification failed for ${login} on ${canonicalHost}: ${userRes.stderr.trim().slice(-300) || `exit ${userRes.code}`}`);
 	}
 	let userJson: unknown;
 	try {
 		userJson = JSON.parse(userRes.stdout);
 	} catch {
-		throw new Error(`GitHub GET /user returned invalid JSON for ${matched.login} on ${canonicalHost}.`);
+		throw new Error(`GitHub GET /user returned invalid JSON for ${login} on ${canonicalHost}.`);
 	}
 	const viewerLogin = (userJson && typeof userJson === "object" && "login" in userJson && typeof userJson.login === "string")
 		? userJson.login.trim()
 		: "";
-	if (!viewerLogin || viewerLogin.toLowerCase() !== matched.login.toLowerCase()) {
-		throw new Error(`GitHub token for '${matched.login}' on '${canonicalHost}' resolved to unexpected user '${viewerLogin || "unknown"}'.`);
+	if (!viewerLogin || viewerLogin.toLowerCase() !== login.toLowerCase()) {
+		throw new Error(`GitHub token for '${login}' on '${canonicalHost}' resolved to unexpected user '${viewerLogin || "unknown"}'.`);
 	}
 
 	// Verify actual repository visibility and permission via GET /repos/:owner/:repo.
@@ -582,7 +598,11 @@ async function verifyAndResolveToken(
 		secret,
 	);
 	if (repoRes.code !== 0) {
-		throw new Error(`GitHub repository check failed for ${cleanRepo} as ${matched.login} on ${canonicalHost}: ${repoRes.stderr.trim().slice(-300) || `exit ${repoRes.code}`}`);
+		const message = `GitHub repository check failed for ${cleanRepo} as ${login} on ${canonicalHost}: ${repoRes.stderr.trim().slice(-300) || `exit ${repoRes.code}`}`;
+		if (isDefinitiveRepoNotFound(repoRes.stdout, repoRes.stderr)) {
+			throw new GithubRepoPermissionDeniedError(message);
+		}
+		throw new Error(message);
 	}
 	let repoJson: unknown;
 	try {
@@ -599,13 +619,32 @@ async function verifyAndResolveToken(
 	if (access === "write") {
 		const canPush = Boolean(permissions && (permissions.push === true || permissions.admin === true || permissions.maintain === true));
 		if (!canPush) {
-			throw new Error(`GitHub account '${matched.login}' on '${canonicalHost}' lacks push permission on '${cleanRepo}'.`);
+			throw new GithubRepoPermissionDeniedError(`GitHub account '${login}' on '${canonicalHost}' lacks push permission on '${cleanRepo}'.`);
 		}
 	} else if (permissions && permissions.pull === false) {
-		throw new Error(`GitHub account '${matched.login}' on '${canonicalHost}' lacks read permission on '${cleanRepo}'.`);
+		throw new GithubRepoPermissionDeniedError(`GitHub account '${login}' on '${canonicalHost}' lacks read permission on '${cleanRepo}'.`);
 	}
 
-	return { host: canonicalHost, login: matched.login, token };
+	return { host: canonicalHost, login, token };
+}
+
+async function verifyAndResolveToken(
+	identity: GithubIdentity,
+	repository: string,
+	access: "read" | "write" = "read",
+): Promise<{ host: string; login: string; token: string }> {
+	const parsedId = normalizeIdentityInput(identity);
+	const canonicalHost = await resolveGhHost(parsedId.host);
+	const cleanRepo = validateRepositorySyntax(repository);
+
+	const accounts = await listGithubAccounts(canonicalHost);
+	const matched = accounts.find((a) => a.login === parsedId.login)
+		?? accounts.find((a) => a.login.toLowerCase() === parsedId.login.toLowerCase());
+	if (!matched) {
+		throw new Error(`GitHub account '${parsedId.login}' is not registered on host '${canonicalHost}'.`);
+	}
+
+	return verifyAccountTokenAndRepo(canonicalHost, matched.login, cleanRepo, access);
 }
 
 /**
@@ -618,6 +657,129 @@ export async function verifyGithubIdentity(
 	access: "read" | "write" = "read",
 ): Promise<void> {
 	await verifyAndResolveToken(identity, repository, access);
+}
+
+export interface WritableGithubProbeFailure {
+	login: string;
+	kind: "denied" | "indeterminate";
+	reason: string;
+}
+
+export interface WritableGithubProbeResult {
+	host: string;
+	repository: string;
+	registeredCount: number;
+	accounts: GithubAccount[];
+	writable: GithubAccount[];
+	denied: WritableGithubProbeFailure[];
+	indeterminate: WritableGithubProbeFailure[];
+	failures: WritableGithubProbeFailure[];
+}
+
+/**
+ * Lists registered `gh` accounts for `host` once and probes each candidate in parallel
+ * for `write` permission on `repository`.
+ * Distinguishes definitive permission denials (404 after valid /user, or 200 without push/admin/maintain)
+ * from indeterminate/transient failures (timeouts, 401/403/429/5xx, network or parse errors).
+ */
+export async function probeWritableGithubAccounts(
+	host: string,
+	repository: string,
+	accounts?: GithubAccount[],
+): Promise<WritableGithubProbeResult> {
+	const canonicalHost = await resolveGhHost(host);
+	const cleanRepo = validateRepositorySyntax(repository);
+	const registered = await listGithubAccounts(canonicalHost);
+	const candidates = accounts
+		? accounts.flatMap((account) => {
+			const matched = registered.find((a) => a.login === account.login)
+				?? registered.find((a) => a.login.toLowerCase() === account.login.toLowerCase());
+			return matched ? [matched] : [];
+		})
+		: registered;
+
+	const settled = await Promise.all(
+		candidates.map(async (account) => {
+			try {
+				await verifyAccountTokenAndRepo(canonicalHost, account.login, cleanRepo, "write");
+				return { ok: true as const, account };
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				const kind: "denied" | "indeterminate" = error instanceof GithubRepoPermissionDeniedError
+					? "denied"
+					: "indeterminate";
+				return { ok: false as const, login: account.login, kind, reason };
+			}
+		}),
+	);
+
+	const writable: GithubAccount[] = [];
+	const denied: WritableGithubProbeFailure[] = [];
+	const indeterminate: WritableGithubProbeFailure[] = [];
+	const failures: WritableGithubProbeFailure[] = [];
+	for (const item of settled) {
+		if (item.ok) {
+			writable.push(item.account);
+		} else {
+			const failure: WritableGithubProbeFailure = { login: item.login, kind: item.kind, reason: item.reason };
+			failures.push(failure);
+			if (item.kind === "denied") denied.push(failure);
+			else indeterminate.push(failure);
+		}
+	}
+	return {
+		host: canonicalHost,
+		repository: cleanRepo,
+		registeredCount: registered.length,
+		accounts: candidates,
+		writable,
+		denied,
+		indeterminate,
+		failures,
+	};
+}
+
+export function formatNoWritableGithubAccountError(probe: WritableGithubProbeResult): string {
+	if (probe.accounts.length === 0) {
+		if (probe.registeredCount > 0) {
+			return `None of the requested GitHub accounts are registered on host '${probe.host}'.`;
+		}
+		return `No registered gh accounts found for ${probe.host}. Run gh auth login -h ${probe.host} first.`;
+	}
+	const details = probe.failures.map((f) => `${f.login}: ${f.reason}`).join("; ");
+	if (probe.indeterminate.length > 0) {
+		return `Could not verify write permission on '${probe.repository}' (${probe.host}) because one or more GitHub account probes failed (${details}). Retry once GitHub CLI and network access are healthy.`;
+	}
+	return `No registered GitHub account on '${probe.host}' has write permission on '${probe.repository}' (${details}).`;
+}
+
+export function orderPreferredGithubAccounts(
+	accounts: GithubAccount[],
+	preferredLogins: Array<string | null | undefined>,
+): GithubAccount[] {
+	const ordered: GithubAccount[] = [];
+	const seen = new Set<string>();
+	const pushIfNew = (account: GithubAccount | undefined): void => {
+		if (!account) return;
+		const key = account.login.toLowerCase();
+		if (seen.has(key)) return;
+		seen.add(key);
+		ordered.push(account);
+	};
+	for (const raw of preferredLogins) {
+		const trimmed = raw?.trim();
+		if (!trimmed) continue;
+		const match = accounts.find((a) => a.login === trimmed)
+			?? accounts.find((a) => a.login.toLowerCase() === trimmed.toLowerCase());
+		pushIfNew(match);
+	}
+	for (const account of accounts) {
+		if (account.active) pushIfNew(account);
+	}
+	for (const account of accounts) {
+		pushIfNew(account);
+	}
+	return ordered;
 }
 
 function matchesTargetRepoArg(arg: string, canonicalHost: string, cleanRepo: string): boolean {

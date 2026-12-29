@@ -4527,17 +4527,26 @@ async function resolveGithubTokenPrivate(host, login) {
   }
   return token;
 }
-async function verifyAndResolveToken(identity, repository2, access = "read") {
-  const parsedId = normalizeIdentityInput(identity);
-  const canonicalHost = await resolveGhHost(parsedId.host);
-  const cleanRepo = validateRepositorySyntax(repository2);
-  const accounts = await listGithubAccounts(canonicalHost);
-  const matched = accounts.find((a) => a.login === parsedId.login) ?? accounts.find((a) => a.login.toLowerCase() === parsedId.login.toLowerCase());
-  if (!matched) {
-    throw new Error(`GitHub account '${parsedId.login}' is not registered on host '${canonicalHost}'.`);
+var GithubRepoPermissionDeniedError = class extends Error {
+  definitive = true;
+  constructor(message) {
+    super(message);
+    this.name = "GithubRepoPermissionDeniedError";
   }
-  const token = await resolveGithubTokenPrivate(canonicalHost, matched.login);
-  const secret = { token, login: matched.login };
+};
+function isDefinitiveRepoNotFound(stdout, stderr) {
+  try {
+    const parsed = JSON.parse(stdout);
+    if (parsed && typeof parsed === "object" && (parsed.status === "404" || parsed.status === 404) && typeof parsed.message === "string" && /^not found$/i.test(parsed.message.trim())) {
+      return true;
+    }
+  } catch {
+  }
+  return /\bHTTP\s+404\b/i.test(stderr);
+}
+async function verifyAccountTokenAndRepo(canonicalHost, login, cleanRepo, access) {
+  const token = await resolveGithubTokenPrivate(canonicalHost, login);
+  const secret = { token, login };
   const env = buildGhTokenEnv(canonicalHost, token);
   const userRes = await spawnProcess(
     ["gh", "api", "--hostname", canonicalHost, "--method", "GET", "/user"],
@@ -4545,17 +4554,17 @@ async function verifyAndResolveToken(identity, repository2, access = "read") {
     secret
   );
   if (userRes.code !== 0) {
-    throw new Error(`GitHub token verification failed for ${matched.login} on ${canonicalHost}: ${userRes.stderr.trim().slice(-300) || `exit ${userRes.code}`}`);
+    throw new Error(`GitHub token verification failed for ${login} on ${canonicalHost}: ${userRes.stderr.trim().slice(-300) || `exit ${userRes.code}`}`);
   }
   let userJson;
   try {
     userJson = JSON.parse(userRes.stdout);
   } catch {
-    throw new Error(`GitHub GET /user returned invalid JSON for ${matched.login} on ${canonicalHost}.`);
+    throw new Error(`GitHub GET /user returned invalid JSON for ${login} on ${canonicalHost}.`);
   }
   const viewerLogin = userJson && typeof userJson === "object" && "login" in userJson && typeof userJson.login === "string" ? userJson.login.trim() : "";
-  if (!viewerLogin || viewerLogin.toLowerCase() !== matched.login.toLowerCase()) {
-    throw new Error(`GitHub token for '${matched.login}' on '${canonicalHost}' resolved to unexpected user '${viewerLogin || "unknown"}'.`);
+  if (!viewerLogin || viewerLogin.toLowerCase() !== login.toLowerCase()) {
+    throw new Error(`GitHub token for '${login}' on '${canonicalHost}' resolved to unexpected user '${viewerLogin || "unknown"}'.`);
   }
   const repoRes = await spawnProcess(
     ["gh", "api", "--hostname", canonicalHost, "--method", "GET", `/repos/${cleanRepo}`],
@@ -4563,7 +4572,11 @@ async function verifyAndResolveToken(identity, repository2, access = "read") {
     secret
   );
   if (repoRes.code !== 0) {
-    throw new Error(`GitHub repository check failed for ${cleanRepo} as ${matched.login} on ${canonicalHost}: ${repoRes.stderr.trim().slice(-300) || `exit ${repoRes.code}`}`);
+    const message = `GitHub repository check failed for ${cleanRepo} as ${login} on ${canonicalHost}: ${repoRes.stderr.trim().slice(-300) || `exit ${repoRes.code}`}`;
+    if (isDefinitiveRepoNotFound(repoRes.stdout, repoRes.stderr)) {
+      throw new GithubRepoPermissionDeniedError(message);
+    }
+    throw new Error(message);
   }
   let repoJson;
   try {
@@ -4578,15 +4591,108 @@ async function verifyAndResolveToken(identity, repository2, access = "read") {
   if (access === "write") {
     const canPush = Boolean(permissions && (permissions.push === true || permissions.admin === true || permissions.maintain === true));
     if (!canPush) {
-      throw new Error(`GitHub account '${matched.login}' on '${canonicalHost}' lacks push permission on '${cleanRepo}'.`);
+      throw new GithubRepoPermissionDeniedError(`GitHub account '${login}' on '${canonicalHost}' lacks push permission on '${cleanRepo}'.`);
     }
   } else if (permissions && permissions.pull === false) {
-    throw new Error(`GitHub account '${matched.login}' on '${canonicalHost}' lacks read permission on '${cleanRepo}'.`);
+    throw new GithubRepoPermissionDeniedError(`GitHub account '${login}' on '${canonicalHost}' lacks read permission on '${cleanRepo}'.`);
   }
-  return { host: canonicalHost, login: matched.login, token };
+  return { host: canonicalHost, login, token };
+}
+async function verifyAndResolveToken(identity, repository2, access = "read") {
+  const parsedId = normalizeIdentityInput(identity);
+  const canonicalHost = await resolveGhHost(parsedId.host);
+  const cleanRepo = validateRepositorySyntax(repository2);
+  const accounts = await listGithubAccounts(canonicalHost);
+  const matched = accounts.find((a) => a.login === parsedId.login) ?? accounts.find((a) => a.login.toLowerCase() === parsedId.login.toLowerCase());
+  if (!matched) {
+    throw new Error(`GitHub account '${parsedId.login}' is not registered on host '${canonicalHost}'.`);
+  }
+  return verifyAccountTokenAndRepo(canonicalHost, matched.login, cleanRepo, access);
 }
 async function verifyGithubIdentity(identity, repository2, access = "read") {
   await verifyAndResolveToken(identity, repository2, access);
+}
+async function probeWritableGithubAccounts(host, repository2, accounts) {
+  const canonicalHost = await resolveGhHost(host);
+  const cleanRepo = validateRepositorySyntax(repository2);
+  const registered = await listGithubAccounts(canonicalHost);
+  const candidates = accounts ? accounts.flatMap((account) => {
+    const matched = registered.find((a) => a.login === account.login) ?? registered.find((a) => a.login.toLowerCase() === account.login.toLowerCase());
+    return matched ? [matched] : [];
+  }) : registered;
+  const settled = await Promise.all(
+    candidates.map(async (account) => {
+      try {
+        await verifyAccountTokenAndRepo(canonicalHost, account.login, cleanRepo, "write");
+        return { ok: true, account };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        const kind = error instanceof GithubRepoPermissionDeniedError ? "denied" : "indeterminate";
+        return { ok: false, login: account.login, kind, reason };
+      }
+    })
+  );
+  const writable = [];
+  const denied = [];
+  const indeterminate = [];
+  const failures = [];
+  for (const item of settled) {
+    if (item.ok) {
+      writable.push(item.account);
+    } else {
+      const failure = { login: item.login, kind: item.kind, reason: item.reason };
+      failures.push(failure);
+      if (item.kind === "denied") denied.push(failure);
+      else indeterminate.push(failure);
+    }
+  }
+  return {
+    host: canonicalHost,
+    repository: cleanRepo,
+    registeredCount: registered.length,
+    accounts: candidates,
+    writable,
+    denied,
+    indeterminate,
+    failures
+  };
+}
+function formatNoWritableGithubAccountError(probe) {
+  if (probe.accounts.length === 0) {
+    if (probe.registeredCount > 0) {
+      return `None of the requested GitHub accounts are registered on host '${probe.host}'.`;
+    }
+    return `No registered gh accounts found for ${probe.host}. Run gh auth login -h ${probe.host} first.`;
+  }
+  const details = probe.failures.map((f) => `${f.login}: ${f.reason}`).join("; ");
+  if (probe.indeterminate.length > 0) {
+    return `Could not verify write permission on '${probe.repository}' (${probe.host}) because one or more GitHub account probes failed (${details}). Retry once GitHub CLI and network access are healthy.`;
+  }
+  return `No registered GitHub account on '${probe.host}' has write permission on '${probe.repository}' (${details}).`;
+}
+function orderPreferredGithubAccounts(accounts, preferredLogins) {
+  const ordered = [];
+  const seen = /* @__PURE__ */ new Set();
+  const pushIfNew = (account) => {
+    if (!account) return;
+    const key = account.login.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    ordered.push(account);
+  };
+  for (const raw of preferredLogins) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    const match = accounts.find((a) => a.login === trimmed) ?? accounts.find((a) => a.login.toLowerCase() === trimmed.toLowerCase());
+    pushIfNew(match);
+  }
+  for (const account of accounts) {
+    if (account.active) pushIfNew(account);
+  }
+  for (const account of accounts) {
+    pushIfNew(account);
+  }
+  return ordered;
 }
 function matchesTargetRepoArg(arg, canonicalHost, cleanRepo) {
   if (arg.toLowerCase() === cleanRepo.toLowerCase()) return true;
@@ -15088,37 +15194,39 @@ async function ensureGithubIdentity(rt, options) {
       `Legacy run ${view.runId} has no pinned GitHub identity for ${repository2} (${canonicalHost}); run /feat-flow-start interactively as owner to select and bind one.`
     );
   }
-  const accounts = await listGithubAccounts(canonicalHost);
-  if (accounts.length === 0) {
-    throw new Error(`No registered gh accounts found for ${canonicalHost}. Run gh auth login -h ${canonicalHost} first.`);
+  const probe = await probeWritableGithubAccounts(canonicalHost, repository2);
+  if (probe.writable.length === 0) {
+    throw new Error(formatNoWritableGithubAccountError(probe));
   }
-  const recommended = proj?.github?.account;
-  const orderedAccounts = recommended ? [
-    ...accounts.filter((a) => a.login.toLowerCase() === recommended.toLowerCase()),
-    ...accounts.filter((a) => a.login.toLowerCase() !== recommended.toLowerCase())
-  ] : accounts;
   let selectedLogin;
-  if (orderedAccounts.length === 1) {
-    selectedLogin = orderedAccounts[0].login;
+  let autoResolved = false;
+  if (probe.writable.length === 1 && probe.indeterminate.length === 0) {
+    selectedLogin = probe.writable[0].login;
+    autoResolved = true;
   } else {
+    if (probe.indeterminate.length > 0) {
+      const failedLogins = probe.indeterminate.map((f) => f.login).join(", ");
+      rt.host.notify(
+        `\u90E8\u5206 GitHub \u8D26\u53F7\u5199\u5165\u6743\u9650\u63A2\u6D4B\u5931\u8D25\uFF08${failedLogins}\uFF09\uFF0C\u65E0\u6CD5\u81EA\u52A8\u7ED1\u5B9A\u552F\u4E00\u53EF\u5199\u8D26\u53F7\uFF1B\u8BF7\u663E\u5F0F\u786E\u8BA4\u5DF2\u9A8C\u8BC1\u8D26\u53F7\u6216\u53D6\u6D88\u91CD\u8BD5\u3002`,
+        "warning"
+      );
+    }
+    const gitUserRes = await runGitCommand(view.worktree, ["config", "user.name"]).catch(() => null);
+    const gitUserName = gitUserRes && gitUserRes.code === 0 ? gitUserRes.stdout.trim() : "";
+    const orderedWritable = orderPreferredGithubAccounts(probe.writable, [proj?.github?.account, gitUserName]);
+    const selectTitle = probe.indeterminate.length > 0 ? `\u9009\u62E9\u7ED1\u5B9A\u5230\u6B64 run (${view.runId} \xB7 ${repository2} @ ${canonicalHost}) \u7684 GitHub \u8D26\u53F7\uFF08\u90E8\u5206\u8D26\u53F7\u63A2\u6D4B\u5931\u8D25\uFF0C\u7ED1\u5B9A\u540E\u4E0D\u53EF\u66F4\u6539\uFF1B\u4E0D\u786E\u5B9A\u8BF7\u53D6\u6D88\u91CD\u8BD5\uFF09` : `\u9009\u62E9\u7ED1\u5B9A\u5230\u6B64 run (${view.runId} \xB7 ${repository2} @ ${canonicalHost}) \u7684 GitHub \u8D26\u53F7\uFF08\u68C0\u6D4B\u5230\u591A\u4E2A\u53EF\u5199\u8D26\u53F7\uFF0C\u7ED1\u5B9A\u540E\u4E0D\u53EF\u66F4\u6539\uFF09`;
     const picked = await ui.select(
-      `\u9009\u62E9\u7ED1\u5B9A\u5230\u6B64 run (${view.runId} \xB7 ${repository2} @ ${canonicalHost}) \u7684 GitHub \u8D26\u53F7`,
-      orderedAccounts.map((a) => a.login)
+      selectTitle,
+      orderedWritable.map((a) => a.login)
     );
     if (!picked) throw new Error("Cancelled: GitHub identity selection was cancelled.");
-    selectedLogin = picked;
+    const matched = orderedWritable.find((a) => a.login === picked) ?? orderedWritable.find((a) => a.login.toLowerCase() === picked.toLowerCase());
+    if (!matched) {
+      throw new Error(`Selected GitHub account '${picked}' does not have verified write permission on '${repository2}'.`);
+    }
+    selectedLogin = matched.login;
   }
   const candidateIdentity = { host: canonicalHost, login: selectedLogin };
-  await verifyGithubIdentity(candidateIdentity, repository2, "write");
-  const confirmed = await ui.confirm(
-    "\u786E\u8BA4\u7ED1\u5B9A GitHub \u6267\u884C\u8D26\u53F7",
-    `\u5C06\u4E3A run ${view.runId} \u6C38\u4E45\u7ED1\u5B9A\u4EE5\u4E0B GitHub \u8D26\u53F7\uFF08\u7ED1\u5B9A\u540E\u4E0D\u53EF\u66F4\u6539\uFF09\uFF1A
-\u8D26\u53F7\uFF1A${selectedLogin}
-Host\uFF1A${canonicalHost}
-\u4ED3\u5E93\uFF1A${repository2}
-\u6743\u9650\uFF1AGitHub API write permission verified\uFF08\u4EC5\u6821\u9A8C\u5199\u5165\u6743\u9650\uFF0C\u672A\u6267\u884C git push\uFF09`
-  );
-  if (!confirmed) throw new Error("Cancelled: GitHub identity binding was not confirmed.");
   const latest = kernel.inspect();
   if (latest.githubIdentity) {
     return { host: latest.githubIdentity.host, login: latest.githubIdentity.login };
@@ -15131,7 +15239,9 @@ Host\uFF1A${canonicalHost}
     ownerEpoch: latest.ownerEpoch,
     githubIdentity: candidateIdentity
   }, rt.live.binding);
-  rt.host.notify(`\u5DF2\u4E3A run ${latest.runId} \u7ED1\u5B9A GitHub \u8D26\u53F7 ${selectedLogin} @ ${canonicalHost}\u3002`);
+  rt.host.notify(
+    autoResolved ? `\u5DF2\u81EA\u52A8\u4E3A run ${latest.runId} \u7ED1\u5B9A\u552F\u4E00\u53EF\u5199 GitHub \u8D26\u53F7 ${selectedLogin} @ ${canonicalHost}\u3002` : `\u5DF2\u4E3A run ${latest.runId} \u7ED1\u5B9A GitHub \u8D26\u53F7 ${selectedLogin} @ ${canonicalHost}\u3002`
+  );
   return { host: candidateIdentity.host, login: candidateIdentity.login };
 }
 
@@ -22620,37 +22730,47 @@ async function selectAndVerifyRepoAccount(input) {
   if (accounts.length === 0) {
     throw new Error(`No registered gh accounts found for ${host}. Run gh auth login -h ${host} first.`);
   }
-  let chosenLogin = input.preselected?.trim();
-  if (!chosenLogin) {
-    if (accounts.length === 1) {
-      chosenLogin = accounts[0].login;
-    } else {
-      const ordered = input.preferredAccount ? [
-        ...accounts.filter((a) => a.login.toLowerCase() === input.preferredAccount.toLowerCase()),
-        ...accounts.filter((a) => a.login.toLowerCase() !== input.preferredAccount.toLowerCase())
-      ] : accounts;
-      const picked = await ui.select(
-        `\u9009\u62E9\u4ED3\u5E93 ${repository2} (${host}) \u7684 GitHub \u6267\u884C\u8D26\u53F7`,
-        ordered.map((a) => a.login)
-      );
-      if (!picked) throw new Error("Cancelled project onboarding.");
-      chosenLogin = picked;
+  const preselected = input.preselected?.trim();
+  if (preselected) {
+    const matched2 = accounts.find((a) => a.login === preselected) ?? accounts.find((a) => a.login.toLowerCase() === preselected.toLowerCase());
+    if (!matched2) {
+      throw new Error(`Selected GitHub account '${preselected}' is not registered for host '${host}'.`);
     }
+    const alreadyVerified = input.precomputedProbe?.writable.find(
+      (a) => a.login.toLowerCase() === matched2.login.toLowerCase()
+    );
+    if (!alreadyVerified) {
+      await verifyGithubIdentity({ host, login: matched2.login }, repository2, "write");
+    }
+    return { login: alreadyVerified?.login ?? matched2.login, autoResolved: false };
   }
-  const matched = accounts.find((a) => a.login === chosenLogin) ?? accounts.find((a) => a.login.toLowerCase() === chosenLogin.toLowerCase());
-  if (!matched) {
-    throw new Error(`Selected GitHub account '${chosenLogin}' is not registered for host '${host}'.`);
+  const probe = input.precomputedProbe ?? await probeWritableGithubAccounts(host, repository2, accounts);
+  if (probe.writable.length === 0) {
+    throw new Error(formatNoWritableGithubAccountError(probe));
   }
-  await verifyGithubIdentity({ host, login: matched.login }, repository2, "write");
-  const confirmed = await ui.confirm(
-    "\u786E\u8BA4\u4ED3\u5E93 GitHub \u8D26\u53F7\u4E0E\u5199\u5165\u6743\u9650",
-    `\u8D26\u53F7\uFF1A${matched.login}
-Host\uFF1A${host}
-\u76EE\u6807\u4ED3\u5E93\uFF1A${repository2}
-\u6743\u9650\u6821\u9A8C\uFF1AGitHub API write permission verified\uFF08\u4EC5\u6821\u9A8C\u5199\u5165\u6743\u9650\uFF0C\u672A\u6267\u884C git push\uFF09`
+  if (probe.writable.length === 1 && probe.indeterminate.length === 0) {
+    return { login: probe.writable[0].login, autoResolved: true };
+  }
+  if (probe.indeterminate.length > 0) {
+    const failedLogins = probe.indeterminate.map((f) => f.login).join(", ");
+    ui.notify(
+      `\u90E8\u5206 GitHub \u8D26\u53F7\u5199\u5165\u6743\u9650\u63A2\u6D4B\u5931\u8D25\uFF08${failedLogins}\uFF09\uFF0C\u65E0\u6CD5\u81EA\u52A8\u5224\u5B9A\u552F\u4E00\u53EF\u5199\u8D26\u53F7\uFF1B\u8BF7\u663E\u5F0F\u786E\u8BA4\u5DF2\u9A8C\u8BC1\u8D26\u53F7\u6216\u53D6\u6D88\u91CD\u8BD5\u3002`,
+      "warning"
+    );
+  }
+  const gitUserName = input.cwd ? await gitOut(input.cwd, ["config", "user.name"]).catch(() => "") : "";
+  const ordered = orderPreferredGithubAccounts(probe.writable, [input.preferredAccount, gitUserName]);
+  const selectTitle = probe.indeterminate.length > 0 ? `\u9009\u62E9\u4ED3\u5E93 ${repository2} (${host}) \u7684 GitHub \u6267\u884C\u8D26\u53F7\uFF08\u90E8\u5206\u8D26\u53F7\u63A2\u6D4B\u5931\u8D25\uFF0C\u8BF7\u786E\u8BA4\u6216\u53D6\u6D88\u91CD\u8BD5\uFF09` : `\u9009\u62E9\u4ED3\u5E93 ${repository2} (${host}) \u7684 GitHub \u6267\u884C\u8D26\u53F7\uFF08\u68C0\u6D4B\u5230\u591A\u4E2A\u53EF\u5199\u8D26\u53F7\uFF09`;
+  const picked = await ui.select(
+    selectTitle,
+    ordered.map((a) => a.login)
   );
-  if (!confirmed) throw new Error("Cancelled project onboarding.");
-  return matched.login;
+  if (!picked) throw new Error("Cancelled project onboarding.");
+  const matched = ordered.find((a) => a.login === picked) ?? ordered.find((a) => a.login.toLowerCase() === picked.toLowerCase());
+  if (!matched) {
+    throw new Error(`Selected GitHub account '${picked}' does not have verified write permission on '${repository2}'.`);
+  }
+  return { login: matched.login, autoResolved: false };
 }
 async function ensureProjectOnboarding(input) {
   const { cwd, commonDir: commonDir2, ui, userConfig } = input;
@@ -22692,7 +22812,6 @@ async function ensureProjectOnboarding(input) {
       );
     }
     if (!drift.drifted && needsGithubAccount && remoteSummary?.kind === "remote") {
-      ui.notify("\u68C0\u6D4B\u5230\u5F53\u524D\u4ED3\u5E93\u5C1A\u672A\u914D\u7F6E GitHub \u6267\u884C\u8D26\u53F7\uFF08github.account\uFF09\uFF0C\u8BF7\u5148\u9009\u62E9\u5E76\u9A8C\u8BC1\u5199\u5165\u6743\u9650\u3002", "warning");
       const targetRepo = existing.config.github?.repository ?? remoteSummary.repository;
       if (targetRepo.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
         throw new Error(
@@ -22705,22 +22824,29 @@ async function ensureProjectOnboarding(input) {
           `Configured host '${targetHost}' does not match remote '${remote}' host '${remoteSummary.host}'.`
         );
       }
-      const accounts = await listGithubAccounts(remoteSummary.host);
-      const chosenAccount = await selectAndVerifyRepoAccount({
+      const probe = await probeWritableGithubAccounts(remoteSummary.host, targetRepo);
+      if (probe.writable.length === 0) {
+        throw new Error(formatNoWritableGithubAccountError(probe));
+      }
+      const chosen = await selectAndVerifyRepoAccount({
         ui,
         host: remoteSummary.host,
         repository: targetRepo,
-        accounts
+        accounts: probe.accounts,
+        cwd,
+        precomputedProbe: probe
       });
       const updatedConfig = {
         ...existing.config,
         github: {
           ...existing.config.github ?? { repository: targetRepo },
-          account: chosenAccount
+          account: chosen.login
         }
       };
       const saved2 = await saveProject(commonDir2, updatedConfig, existing.revision);
-      ui.notify(`\u4ED3\u5E93 GitHub \u6267\u884C\u8D26\u53F7\u5DF2\u4FDD\u5B58\uFF1A${chosenAccount} @ ${remoteSummary.host} -> ${targetRepo}`);
+      ui.notify(
+        chosen.autoResolved ? `\u5DF2\u81EA\u52A8\u7ED1\u5B9A\u4ED3\u5E93\u552F\u4E00\u53EF\u5199 GitHub \u8D26\u53F7\uFF1A${chosen.login} @ ${remoteSummary.host} -> ${targetRepo}` : `\u4ED3\u5E93 GitHub \u6267\u884C\u8D26\u53F7\u5DF2\u4FDD\u5B58\uFF1A${chosen.login} @ ${remoteSummary.host} -> ${targetRepo}`
+      );
       return saved2;
     }
     ui.notify("\u68C0\u6D4B\u5230\u5F53\u524D\u4ED3\u5E93 feat-flow \u914D\u7F6E\u53D1\u751F\u6F02\u79FB\uFF0C\u6B63\u5728\u6253\u5F00\u4FEE\u590D\u5F15\u5BFC\u3002", "warning");
@@ -22734,11 +22860,13 @@ async function ensureProjectOnboarding(input) {
   const remoteUrl = await gitOut(cwd, ["remote", "get-url", remote]).catch(() => "");
   const canonicalRemoteHost = remoteSummary?.kind === "remote" ? remoteSummary.host : void 0;
   const inferredHost = canonicalRemoteHost ?? existing?.config.github?.host ?? parseHostFromRemoteUrl(remoteUrl);
-  const inferredRepo = existing?.config.github?.repository ?? (remoteSummary?.kind === "remote" ? remoteSummary.repository : parseRepoFromRemoteUrl(remoteUrl));
-  const remoteAccounts = remoteSummary?.kind === "remote" ? await listGithubAccounts(remoteSummary.host) : [];
-  if (remoteSummary?.kind === "remote" && remoteAccounts.length === 0) {
-    throw new Error(`No registered gh accounts found for ${remoteSummary.host}. Run gh auth login -h ${remoteSummary.host} first.`);
+  const inferredRepo = remoteSummary?.kind === "remote" ? remoteSummary.repository : existing?.config.github?.repository ?? parseRepoFromRemoteUrl(remoteUrl);
+  const remoteProbe = remoteSummary?.kind === "remote" ? await probeWritableGithubAccounts(remoteSummary.host, remoteSummary.repository) : null;
+  if (remoteProbe && remoteProbe.writable.length === 0) {
+    throw new Error(formatNoWritableGithubAccountError(remoteProbe));
   }
+  const gitUserName = remoteProbe ? await gitOut(cwd, ["config", "user.name"]).catch(() => "") : "";
+  const orderedWritableAccounts = remoteProbe ? orderPreferredGithubAccounts(remoteProbe.writable, [existing?.config.github?.account, gitUserName]) : [];
   const remoteBranchesRaw = await gitOut(cwd, ["for-each-ref", "--format=%(refname:short)", `refs/remotes/${remote}/`]).catch(() => "");
   const localBranchesRaw = await gitOut(cwd, ["for-each-ref", "--format=%(refname:short)", "refs/heads/"]).catch(() => "");
   const candidates = [
@@ -22797,8 +22925,21 @@ async function ensureProjectOnboarding(input) {
     const defaultRoutingMetadata = existing?.config.linear ? existing.config.linear.routingMetadata ?? true : false;
     const teamLabels = teams.map((t) => `${t.key} \u2014 ${t.name}`);
     const defaultTeamLabel = preferredTeam ? `${preferredTeam.key} \u2014 ${preferredTeam.name}` : "";
-    const accountChoices = remoteSummary?.kind === "remote" ? remoteAccounts.length > 1 && !existing?.config.github?.account ? [{ value: "", label: "-- \u8BF7\u9009\u62E9 GitHub \u8D26\u53F7 --" }, ...remoteAccounts.map((a) => `${a.login}`)] : remoteAccounts.map((a) => `${a.login}`) : [];
-    const defaultAccountChoice = remoteSummary?.kind === "remote" ? existing?.config.github?.account && remoteAccounts.some((a) => a.login.toLowerCase() === existing.config.github.account.toLowerCase()) ? remoteAccounts.find((a) => a.login.toLowerCase() === existing.config.github.account.toLowerCase()).login : remoteAccounts.length === 1 ? remoteAccounts[0].login : "" : "";
+    const existingWritableAccount = existing?.config.github?.account ? orderedWritableAccounts.find((a) => a.login.toLowerCase() === existing.config.github.account.toLowerCase()) : void 0;
+    const hasIndeterminateRemoteProbes = Boolean(remoteProbe && remoteProbe.indeterminate.length > 0);
+    if (hasIndeterminateRemoteProbes && remoteProbe) {
+      const failedLogins = remoteProbe.indeterminate.map((f) => f.login).join(", ");
+      ui.notify(
+        `\u90E8\u5206 GitHub \u8D26\u53F7\u5199\u5165\u6743\u9650\u63A2\u6D4B\u5931\u8D25\uFF08${failedLogins}\uFF09\uFF0C\u8BF7\u663E\u5F0F\u786E\u8BA4 GitHub \u6267\u884C\u8D26\u53F7\u6216\u53D6\u6D88\u91CD\u8BD5\u3002`,
+        "warning"
+      );
+    }
+    const requiresExplicitAccountChoice = (orderedWritableAccounts.length > 1 || hasIndeterminateRemoteProbes) && !existingWritableAccount;
+    const accountChoices = remoteSummary?.kind === "remote" ? requiresExplicitAccountChoice ? [
+      { value: "", label: hasIndeterminateRemoteProbes ? "-- \u8BF7\u9009\u62E9 GitHub \u8D26\u53F7\uFF08\u90E8\u5206\u8D26\u53F7\u63A2\u6D4B\u5931\u8D25\uFF09--" : "-- \u8BF7\u9009\u62E9 GitHub \u8D26\u53F7 --" },
+      ...orderedWritableAccounts.map((a) => `${a.login}`)
+    ] : orderedWritableAccounts.map((a) => `${a.login}`) : [];
+    const defaultAccountChoice = remoteSummary?.kind === "remote" ? existingWritableAccount ? existingWritableAccount.login : !requiresExplicitAccountChoice && orderedWritableAccounts.length === 1 ? orderedWritableAccounts[0].login : "" : "";
     const html = [
       "<form>",
       `<p><strong>\u4ED3\u5E93\u63A5\u5165\u914D\u7F6E</strong>\uFF08\u4FDD\u5B58\u81F3 <code>${escapeHtml4(join14(commonDir2, "omp-feat-flow", "project.json"))}</code>\uFF09</p>`,
@@ -22831,21 +22972,25 @@ async function ensureProjectOnboarding(input) {
     if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository2)) {
       throw new Error(`Invalid GitHub repository "${repository2}" \u2014 expected "owner/repo".`);
     }
-    if (remoteSummary?.kind === "remote") {
+    if (remoteSummary?.kind === "remote" && remoteProbe) {
       if (repository2.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
         throw new Error(`Configured repository '${repository2}' does not match remote '${remote}' (${remoteSummary.repository}).`);
       }
       const rawAccount = typeof submitted.githubAccount === "string" ? submitted.githubAccount.trim() : "";
-      if (!rawAccount && remoteAccounts.length > 1) {
-        throw new Error("A GitHub account selection is required when multiple gh accounts are registered.");
+      if (!rawAccount && (orderedWritableAccounts.length > 1 || hasIndeterminateRemoteProbes)) {
+        throw new Error(
+          hasIndeterminateRemoteProbes ? "An explicit GitHub account selection is required because one or more account probes failed." : "A GitHub account selection is required when multiple writable gh accounts are registered."
+        );
       }
-      selectedAccount = await selectAndVerifyRepoAccount({
+      selectedAccount = (await selectAndVerifyRepoAccount({
         ui,
         host: remoteSummary.host,
         repository: repository2,
-        accounts: remoteAccounts,
-        preselected: rawAccount || (remoteAccounts.length === 1 ? remoteAccounts[0].login : void 0)
-      });
+        accounts: remoteProbe.accounts,
+        cwd,
+        preselected: rawAccount || (!hasIndeterminateRemoteProbes && orderedWritableAccounts.length === 1 ? orderedWritableAccounts[0].login : void 0),
+        precomputedProbe: remoteProbe
+      })).login;
     }
     const chosenMode = String(submitted.linearMode ?? defaultMode);
     if (chosenMode !== "disabled" && teams.length > 0) {
@@ -22884,17 +23029,19 @@ async function ensureProjectOnboarding(input) {
       }
       repository2 = typedRepo.trim();
     }
-    if (remoteSummary?.kind === "remote") {
+    if (remoteSummary?.kind === "remote" && remoteProbe) {
       if (repository2.toLowerCase() !== remoteSummary.repository.toLowerCase()) {
         throw new Error(`Configured repository '${repository2}' does not match remote '${remote}' (${remoteSummary.repository}).`);
       }
-      selectedAccount = await selectAndVerifyRepoAccount({
+      selectedAccount = (await selectAndVerifyRepoAccount({
         ui,
         host: remoteSummary.host,
         repository: repository2,
-        accounts: remoteAccounts,
-        preferredAccount: existing?.config.github?.account
-      });
+        accounts: remoteProbe.accounts,
+        cwd,
+        preferredAccount: existing?.config.github?.account,
+        precomputedProbe: remoteProbe
+      })).login;
     }
     if (teams.length === 0 && existingHasActiveLinear) {
       const existingMode = existing?.config.linear?.mode ?? "required";
@@ -26618,7 +26765,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "9e1b194c080cd53823a0264995ca6a7bc21aad0adaa117c989a079f390fc38c9";
+var BUILD_ID = "ac0542f49501b1e5bf9d6a46a62b4e0f3e44431e4bc73b3a480a780fbf50bf76";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,

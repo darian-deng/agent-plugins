@@ -10,6 +10,11 @@ import { createFlow, type FlowController, type NativeHost } from "../../src/flow
 import { discoverRuns, inspectRepository } from "../../src/git";
 import featFlow from "../../src/index";
 import { ensureProjectOnboarding } from "../../src/onboarding";
+import {
+	formatNoWritableGithubAccountError,
+	orderPreferredGithubAccounts,
+	probeWritableGithubAccounts,
+} from "../../src/github-auth";
 import { openRun, readRunState, RunKernel } from "../../src/run";
 import { buildRecoveryBrief, buildStageWidget } from "../../src/steering";
 import { git, gitFixture, type GitFixture } from "../support/git-fixture";
@@ -484,6 +489,8 @@ test("policyDigest excludes ONLY github.account and legacy account-only repair p
 	await git(sourceDir, ["remote", "set-url", "origin", "https://github.com/acme/legacy-repo.git"]);
 
 	await withEnv({ PATH: `${ghEnv.binDir}:${process.env.PATH ?? ""}`, OMP_FEAT_FLOW_SKIP_USER_ONBOARDING: "1" }, async () => {
+		let repairSelectCalls = 0;
+		let repairConfirmCalls = 0;
 		const repaired = await ensureProjectOnboarding({
 			cwd: sourceDir,
 			commonDir: loc.commonDir,
@@ -491,11 +498,13 @@ test("policyDigest excludes ONLY github.account and legacy account-only repair p
 			ui: {
 				hasUI: true,
 				notify: () => {},
-				confirm: async () => true,
-				select: async () => undefined,
+				confirm: async () => { repairConfirmCalls += 1; return true; },
+				select: async () => { repairSelectCalls += 1; return undefined; },
 				input: async () => undefined,
 			},
 		});
+		expect(repairSelectCalls).toBe(0);
+		expect(repairConfirmCalls).toBe(0);
 		// Exact same policyDigest, exact raw SSH alias & custom fields preserved!
 		expect(repaired.policyDigest).toBe(savedLegacy.policyDigest);
 		expect(repaired.config.github).toEqual({
@@ -571,7 +580,7 @@ test("dual accounts & parallel repos stay isolated under changing ambient GH_TOK
 		OMP_FEAT_FLOW_WORKSPACE_HOST: "none",
 		OMP_FEAT_FLOW_SKIP_OPEN: "1",
 	}, async () => {
-		// 1) Selecting wrong account (work-acct) for personal/plugin MUST fail write verification!
+		// 1) Explicitly submitting a pull-only account (work-acct) via formDialog for personal/plugin MUST still fail write verification!
 		await expect(ensureProjectOnboarding({
 			cwd: personalRepo.sourceDir,
 			commonDir: persLoc.commonDir,
@@ -580,13 +589,22 @@ test("dual accounts & parallel repos stay isolated under changing ambient GH_TOK
 				hasUI: true,
 				notify: () => {},
 				confirm: async () => true,
-				select: async () => "work-acct",
+				select: async () => undefined,
 				input: async () => undefined,
+				formDialog: async () => ({
+					prBase: "main",
+					worktreeRoot: "../wts",
+					repository: "personal/plugin",
+					githubAccount: "work-acct",
+					linearMode: "disabled",
+				}),
 			},
 		})).rejects.toThrow(/lacks push permission/i);
 		expect(readProject(persLoc.commonDir)).toBeNull();
 
-		// 2) Onboard both repos with their respective verified accounts (no global gh switch!).
+		// 2) Onboard both repos: each repo has only 1 writable account out of 2 registered, so GitHub account auto-binds with 0 account select/confirm prompts!
+		let githubSelectPrompts = 0;
+		let githubConfirmPrompts = 0;
 		await ensureProjectOnboarding({
 			cwd: corpRepo.sourceDir,
 			commonDir: corpLoc.commonDir,
@@ -594,8 +612,11 @@ test("dual accounts & parallel repos stay isolated under changing ambient GH_TOK
 			ui: {
 				hasUI: true,
 				notify: () => {},
-				confirm: async () => true,
-				select: async (title, choices) => title.includes("GitHub") ? "work-acct" : choices[0],
+				confirm: async () => { githubConfirmPrompts += 1; return true; },
+				select: async (title, choices) => {
+					if (title.includes("GitHub")) githubSelectPrompts += 1;
+					return choices[0];
+				},
 				input: async () => undefined,
 			},
 		});
@@ -606,11 +627,18 @@ test("dual accounts & parallel repos stay isolated under changing ambient GH_TOK
 			ui: {
 				hasUI: true,
 				notify: () => {},
-				confirm: async () => true,
-				select: async (title, choices) => title.includes("GitHub") ? "personal-acct" : choices[0],
+				confirm: async () => { githubConfirmPrompts += 1; return true; },
+				select: async (title, choices) => {
+					if (title.includes("GitHub")) githubSelectPrompts += 1;
+					return choices[0];
+				},
 				input: async () => undefined,
 			},
 		});
+		expect(githubSelectPrompts).toBe(0);
+		expect(githubConfirmPrompts).toBe(0);
+		expect(readProject(corpLoc.commonDir)?.config.github?.account).toBe("work-acct");
+		expect(readProject(persLoc.commonDir)?.config.github?.account).toBe("personal-acct");
 
 		// B3: New run creation (/feat-flow-start) MUST verify WRITE permission, rejecting pull-only account before prepare/provision!
 		const persCfgBefore = readProject(persLoc.commonDir)!;
@@ -832,37 +860,49 @@ test("legacy missing githubIdentity: readonly status/observer stay UNKNOWN witho
 		flows.splice(flows.indexOf(noUiOwner), 1);
 
 		// B3: Even a read caller (/feat-flow-sync) on a legacy null-bound run MUST verify WRITE permission before null->pin!
-		const pullOnlySyncOwner = createFlow(makeHost(wt, {
-			processInstanceId: "proc-pull-sync",
-			sessionId: () => "sess-pull-sync",
-			ui: {
-				hasUI: true,
-				notify: () => {},
+		const pullOnlyGhEnv = await createFakeGhEnv({
+			hosts: { [server.hostPort]: [{ login: "bob", active: true, state: "success" }] },
+			tokens: { [`${server.hostPort}:bob`]: "gho_BOB" },
+			usersByToken: { gho_BOB: { login: "bob" } },
+			reposByToken: { gho_BOB: { "personal/legacy": { status: 200, permissions: { pull: true, push: false } } } },
+		});
+		await withEnv({ PATH: `${pullOnlyGhEnv.binDir}:${process.env.PATH ?? ""}` }, async () => {
+			const pullOnlySyncOwner = createFlow(makeHost(wt, {
+				processInstanceId: "proc-pull-sync",
+				sessionId: () => "sess-pull-sync",
+				ui: {
+					hasUI: true,
+					notify: () => {},
+					confirm: async () => true,
+					select: async () => "bob",
+					input: async () => undefined,
+				},
 				confirm: async () => true,
-				select: async () => "bob",
-				input: async () => undefined,
-			},
-			confirm: async () => true,
-		}));
-		flows.push(pullOnlySyncOwner);
-		await pullOnlySyncOwner.lifecycle({ type: "session_start" });
-		await expect(pullOnlySyncOwner.command("sync", "")).rejects.toThrow(/lacks push permission/i);
-		expect(readRunState(statePath)?.githubIdentity).toBeNull();
-		await pullOnlySyncOwner.dispose({ clean: true });
-		flows.splice(flows.indexOf(pullOnlySyncOwner), 1);
+			}));
+			flows.push(pullOnlySyncOwner);
+			await pullOnlySyncOwner.lifecycle({ type: "session_start" });
+			await expect(pullOnlySyncOwner.command("sync", "")).rejects.toThrow(/lacks push permission/i);
+			expect(readRunState(statePath)?.githubIdentity).toBeNull();
+			await pullOnlySyncOwner.dispose({ clean: true });
+			flows.splice(flows.indexOf(pullOnlySyncOwner), 1);
+		});
 
-		const ownerConfirmMsgs: string[] = [];
+		// With alice (push:true) + bob (push:false), interactive owner /feat-flow-start auto-binds alice with 0 select/confirm prompts!
+		const ownerNotifies: string[] = [];
+		let ownerSelectCalls = 0;
+		let ownerConfirmCalls = 0;
 		const uiOwner = createFlow(makeHost(wt, {
 			processInstanceId: "proc-ui-owner",
 			sessionId: () => "sess-ui-owner",
+			notify: (t) => ownerNotifies.push(t),
 			ui: {
 				hasUI: true,
-				notify: () => {},
-				confirm: async (title, msg) => { ownerConfirmMsgs.push(`${title}\n${msg}`); return true; },
-				select: async () => "alice",
+				notify: (t) => ownerNotifies.push(t),
+				confirm: async () => { ownerConfirmCalls += 1; return true; },
+				select: async () => { ownerSelectCalls += 1; return "alice"; },
 				input: async () => undefined,
 			},
-			confirm: async () => true,
+			confirm: async () => { ownerConfirmCalls += 1; return true; },
 		}));
 		flows.push(uiOwner);
 		await uiOwner.lifecycle({ type: "session_start" });
@@ -870,7 +910,9 @@ test("legacy missing githubIdentity: readonly status/observer stay UNKNOWN witho
 		const boundView = uiOwner.context().view!;
 		expect(boundView.githubIdentity).toEqual({ host: server.hostPort, login: "alice" });
 		expect(boundView.revision).toBeGreaterThan(revBefore);
-		expect(ownerConfirmMsgs.some(m => m.includes("write permission") && m.includes("未执行 git push"))).toBe(true);
+		expect(ownerSelectCalls).toBe(0);
+		expect(ownerConfirmCalls).toBe(0);
+		expect(ownerNotifies.some(m => m.includes("已自动为 run") && m.includes("alice"))).toBe(true);
 
 		// Cannot overwrite bound identity on same kernel!
 		const directOwner = await openRun({ repo: repoObj, runId: "old-run", buildId: "b1", mode: "inspect", binding: ownerBinding });
@@ -889,6 +931,385 @@ test("legacy missing githubIdentity: readonly status/observer stay UNKNOWN witho
 		await statusHost.command("sync", "");
 		expect(statusHost.context().view?.githubIdentity).toEqual({ host: server.hostPort, login: "alice" });
 		expect(server.requests.some(r => r.authorization?.startsWith("Basic "))).toBe(true);
+	});
+});
+
+test("probe-first GitHub account resolution: auto-binds unique writable on 404/pull-only peers, prompts once on multi-writable ambiguity, and fails closed when zero writable", async () => {
+	const root = await mkdtemp(join(tmpdir(), "omp-ff-probe-acct-"));
+	tempDirs.push(root);
+	const repo = await initBareAndCheckout(root, "Plaud-AI", "plaud-web");
+	await git(repo.sourceDir, ["remote", "set-url", "origin", "https://github.com/Plaud-AI/plaud-web.git"]);
+	const loc = await inspectRepository(repo.sourceDir);
+
+	// 1) Legacy project.json without github.account + 2 gh accounts (dariandeng push:true, darian-deng 404):
+	//    auto-binds dariandeng with 0 ui.select and 0 ui.confirm prompts!
+	const savedLegacy = await saveProject(loc.commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "main", remote: "origin", startRef: "origin/main", worktreeRoot: "../wts" },
+		github: { host: "github.plaud", repository: "Plaud-AI/plaud-web" },
+		linear: null,
+	}, 0);
+	const uniqueEnv = await createFakeGhEnv({
+		hosts: {
+			"github.com": [
+				{ login: "dariandeng", active: true, state: "success" },
+				{ login: "darian-deng", active: false, state: "success" },
+			],
+		},
+		tokens: { "github.com:dariandeng": "tok_work", "github.com:darian-deng": "tok_pers" },
+		usersByToken: { tok_work: { login: "dariandeng" }, tok_pers: { login: "darian-deng" } },
+		reposByToken: {
+			tok_work: { "Plaud-AI/plaud-web": { status: 200, permissions: { pull: true, push: true } } },
+			tok_pers: { "Plaud-AI/plaud-web": { status: 404 } },
+		},
+	});
+	await writeFile(join(uniqueEnv.binDir, "ssh-map.json"), JSON.stringify({ "github.plaud": "github.com" }), "utf8");
+	await withEnv({ PATH: `${uniqueEnv.binDir}:${process.env.PATH ?? ""}`, OMP_FEAT_FLOW_SKIP_USER_ONBOARDING: "1" }, async () => {
+		let selectCalls = 0;
+		let confirmCalls = 0;
+		const notices: string[] = [];
+		const repaired = await ensureProjectOnboarding({
+			cwd: repo.sourceDir,
+			commonDir: loc.commonDir,
+			userConfig: completedUserConfig,
+			ui: {
+				hasUI: true,
+				notify: (t) => notices.push(t),
+				confirm: async () => { confirmCalls += 1; return true; },
+				select: async () => { selectCalls += 1; return undefined; },
+				input: async () => undefined,
+			},
+		});
+		expect(selectCalls).toBe(0);
+		expect(confirmCalls).toBe(0);
+		expect(repaired.policyDigest).toBe(savedLegacy.policyDigest);
+		expect(repaired.config.github).toEqual({
+			host: "github.plaud",
+			repository: "Plaud-AI/plaud-web",
+			account: "dariandeng",
+		});
+		expect(notices.some(n => n.includes("已自动绑定仓库唯一可写 GitHub 账号") && n.includes("dariandeng"))).toBe(true);
+	});
+
+	// 2) Multi-writable ambiguity (2 writable + 1 non-writable 404):
+	//    prompts ui.select ONCE with ONLY the 2 writable accounts (git user.name ordered first) and 0 ui.confirm!
+	await git(repo.sourceDir, ["config", "user.name", "collab-b"]);
+	const ambigEnv = await createFakeGhEnv({
+		hosts: {
+			"github.com": [
+				{ login: "collab-a", active: true, state: "success" },
+				{ login: "collab-b", active: false, state: "success" },
+				{ login: "outsider", active: false, state: "success" },
+			],
+		},
+		tokens: { "github.com:collab-a": "tok_a", "github.com:collab-b": "tok_b", "github.com:outsider": "tok_o" },
+		usersByToken: { tok_a: { login: "collab-a" }, tok_b: { login: "collab-b" }, tok_o: { login: "outsider" } },
+		reposByToken: {
+			tok_a: { "Plaud-AI/plaud-web": { status: 200, permissions: { pull: true, push: true } } },
+			tok_b: { "Plaud-AI/plaud-web": { status: 200, permissions: { pull: true, push: true } } },
+			tok_o: { "Plaud-AI/plaud-web": { status: 404 } },
+		},
+	});
+	await writeFile(join(ambigEnv.binDir, "ssh-map.json"), JSON.stringify({ "github.plaud": "github.com" }), "utf8");
+	await withEnv({ PATH: `${ambigEnv.binDir}:${process.env.PATH ?? ""}`, OMP_FEAT_FLOW_SKIP_USER_ONBOARDING: "1" }, async () => {
+		const latestCfg = readProject(loc.commonDir)!;
+		await saveProject(loc.commonDir, {
+			...latestCfg.config,
+			github: { host: "github.plaud", repository: "Plaud-AI/plaud-web" },
+		}, latestCfg.revision);
+		let offeredChoices: string[] = [];
+		let selectCalls = 0;
+		let confirmCalls = 0;
+		const repaired = await ensureProjectOnboarding({
+			cwd: repo.sourceDir,
+			commonDir: loc.commonDir,
+			userConfig: completedUserConfig,
+			ui: {
+				hasUI: true,
+				notify: () => {},
+				confirm: async () => { confirmCalls += 1; return true; },
+				select: async (_title, choices) => {
+					selectCalls += 1;
+					offeredChoices = choices;
+					return "collab-b";
+				},
+				input: async () => undefined,
+			},
+		});
+		expect(selectCalls).toBe(1);
+		expect(confirmCalls).toBe(0);
+		expect(offeredChoices).toEqual(["collab-b", "collab-a"]);
+		expect(repaired.config.github?.account).toBe("collab-b");
+	});
+
+	// 3) Zero writable accounts (all pull-only or 404): fails closed BEFORE any prompt!
+	const zeroEnv = await createFakeGhEnv({
+		hosts: {
+			"github.com": [
+				{ login: "ro-user", active: true, state: "success" },
+				{ login: "outsider", active: false, state: "success" },
+			],
+		},
+		tokens: { "github.com:ro-user": "tok_ro", "github.com:outsider": "tok_o" },
+		usersByToken: { tok_ro: { login: "ro-user" }, tok_o: { login: "outsider" } },
+		reposByToken: {
+			tok_ro: { "Plaud-AI/plaud-web": { status: 200, permissions: { pull: true, push: false } } },
+			tok_o: { "Plaud-AI/plaud-web": { status: 404 } },
+		},
+	});
+	await writeFile(join(zeroEnv.binDir, "ssh-map.json"), JSON.stringify({ "github.plaud": "github.com" }), "utf8");
+	await withEnv({ PATH: `${zeroEnv.binDir}:${process.env.PATH ?? ""}`, OMP_FEAT_FLOW_SKIP_USER_ONBOARDING: "1" }, async () => {
+		const latestCfg = readProject(loc.commonDir)!;
+		await saveProject(loc.commonDir, {
+			...latestCfg.config,
+			github: { host: "github.plaud", repository: "Plaud-AI/plaud-web" },
+		}, latestCfg.revision);
+		let selectCalls = 0;
+		await expect(ensureProjectOnboarding({
+			cwd: repo.sourceDir,
+			commonDir: loc.commonDir,
+			userConfig: completedUserConfig,
+			ui: {
+				hasUI: true,
+				notify: () => {},
+				confirm: async () => true,
+				select: async () => { selectCalls += 1; return "ro-user"; },
+				input: async () => undefined,
+			},
+		})).rejects.toThrow(/lacks push permission/i);
+		expect(selectCalls).toBe(0);
+	});
+});
+
+test("probeWritableGithubAccounts: explicit account list filters to registered (case-insensitive), formats per-account failures without secrets, and orders preferred writable accounts", async () => {
+	const ghEnv = await createFakeGhEnv({
+		hosts: {
+			"github.com": [
+				{ login: "Work-Acct", active: false, state: "success" },
+				{ login: "git-user", active: false, state: "success" },
+				{ login: "active-ro", active: true, state: "success" },
+				{ login: "reader", active: false, state: "success" },
+				{ login: "ghost", active: false, state: "success" },
+			],
+		},
+		tokens: {
+			"github.com:Work-Acct": "gho_WORK_SECRET",
+			"github.com:git-user": "gho_GIT",
+			"github.com:active-ro": "gho_RO",
+			"github.com:reader": "gho_READER",
+			"github.com:ghost": "gho_GHOST",
+		},
+		usersByToken: {
+			gho_WORK_SECRET: { login: "Work-Acct" },
+			gho_GIT: { login: "git-user" },
+			gho_RO: { login: "active-ro" },
+			gho_READER: { login: "reader" },
+			gho_GHOST: { login: "someone-else" },
+		},
+		reposByToken: {
+			gho_WORK_SECRET: { "acme/app": { status: 200, permissions: { pull: true, push: true } } },
+			gho_GIT: { "acme/app": { status: 200, permissions: { pull: true, push: true } } },
+			gho_RO: { "acme/app": { status: 200, permissions: { pull: true, push: true } } },
+			gho_READER: { "acme/app": { status: 200, permissions: { pull: true, push: false } } },
+		},
+	});
+	await withEnv({ PATH: `${ghEnv.binDir}:${process.env.PATH ?? ""}` }, async () => {
+		// 1) Omitted `accounts`: probes every registered account; failures carry the login + reason, never the token.
+		const full = await probeWritableGithubAccounts("github.com", "acme/app");
+		expect(full.accounts.map(a => a.login)).toEqual(["Work-Acct", "git-user", "active-ro", "reader", "ghost"]);
+		expect(full.writable.map(a => a.login)).toEqual(["Work-Acct", "git-user", "active-ro"]);
+		expect(full.failures.map(f => f.login)).toEqual(["reader", "ghost"]);
+		expect(full.denied.map(f => f.login)).toEqual(["reader"]);
+		expect(full.indeterminate.map(f => f.login)).toEqual(["ghost"]);
+		expect(full.failures[0]!.reason).toMatch(/'reader' on 'github\.com' lacks push permission on 'acme\/app'/);
+		expect(full.failures[1]!.reason).toMatch(/resolved to unexpected user 'someone-else'/);
+		const zero = await probeWritableGithubAccounts("github.com", "acme/app", full.accounts.filter(a => a.login === "reader"));
+		const message = formatNoWritableGithubAccountError(zero);
+		expect(message).toContain("No registered GitHub account on 'github.com' has write permission on 'acme/app'");
+		expect(message).toContain("reader: GitHub account 'reader' on 'github.com' lacks push permission on 'acme/app'");
+		expect(message).not.toContain("gho_");
+		expect(formatNoWritableGithubAccountError({ ...full, registeredCount: 0, accounts: [], writable: [], denied: [], indeterminate: [], failures: [] }))
+			.toBe("No registered gh accounts found for github.com. Run gh auth login -h github.com first.");
+		expect(formatNoWritableGithubAccountError({ ...full, accounts: [], writable: [], denied: [], indeterminate: [], failures: [] }))
+			.toBe("None of the requested GitHub accounts are registered on host 'github.com'.");
+
+		// 2) Explicit `accounts`: unknown logins are dropped, case variants resolve to the registered spelling.
+		const filtered = await probeWritableGithubAccounts("github.com", "acme/app", [
+			{ host: "github.com", login: "not-registered", active: false },
+			{ host: "github.com", login: "GIT-USER", active: true },
+			{ host: "github.com", login: "Reader", active: false },
+		]);
+		expect(filtered.accounts.map(a => a.login)).toEqual(["git-user", "reader"]);
+		expect(filtered.writable.map(a => a.login)).toEqual(["git-user"]);
+		expect(filtered.failures.map(f => f.login)).toEqual(["reader"]);
+
+		// 3) Ordering: preferred (case-insensitive) > git user.name > active > original order, de-duplicated.
+		const ordered = orderPreferredGithubAccounts(full.writable, ["  ", "GIT-User", undefined, "active-ro"]);
+		expect(ordered.map(a => a.login)).toEqual(["git-user", "active-ro", "Work-Acct"]);
+		expect(orderPreferredGithubAccounts(full.writable, [null]).map(a => a.login)).toEqual(["active-ro", "Work-Acct", "git-user"]);
+	});
+});
+
+test("transient/indeterminate probe failures (429/500/403) NEVER silently auto-bind another account and report retryable wording on zero-success", async () => {
+	const root = await mkdtemp(join(tmpdir(), "omp-ff-transient-probe-"));
+	tempDirs.push(root);
+	const repo = await initBareAndCheckout(root, "Plaud-AI", "plaud-web");
+	await git(repo.sourceDir, ["remote", "set-url", "origin", "https://github.com/Plaud-AI/plaud-web.git"]);
+	const loc = await inspectRepository(repo.sourceDir);
+
+	// Account A hits HTTP 429 (rate-limited); Account B returns 200 push:true.
+	const partialTransientEnv = await createFakeGhEnv({
+		hosts: {
+			"github.com": [
+				{ login: "work-a", active: true, state: "success" },
+				{ login: "personal-b", active: false, state: "success" },
+			],
+		},
+		tokens: { "github.com:work-a": "tok_a", "github.com:personal-b": "tok_b" },
+		usersByToken: { tok_a: { login: "work-a" }, tok_b: { login: "personal-b" } },
+		reposByToken: {
+			tok_a: { "Plaud-AI/plaud-web": { status: 429 } },
+			tok_b: { "Plaud-AI/plaud-web": { status: 200, permissions: { pull: true, push: true } } },
+		},
+	});
+	await saveProject(loc.commonDir, {
+		schemaVersion: 2,
+		git: { prBase: "main", remote: "origin", startRef: "origin/main", worktreeRoot: "../wts" },
+		github: { host: "github.com", repository: "Plaud-AI/plaud-web" },
+		linear: null,
+	}, 0);
+
+	await withEnv({ PATH: `${partialTransientEnv.binDir}:${process.env.PATH ?? ""}`, OMP_FEAT_FLOW_SKIP_USER_ONBOARDING: "1" }, async () => {
+		const probe = await probeWritableGithubAccounts("github.com", "Plaud-AI/plaud-web");
+		expect(probe.writable.map(a => a.login)).toEqual(["personal-b"]);
+		expect(probe.denied).toEqual([]);
+		expect(probe.indeterminate.map(f => f.login)).toEqual(["work-a"]);
+
+		// 1) Legacy backfill MUST NOT silently auto-bind personal-b when work-a is indeterminate!
+		let selectCalls = 0;
+		const warnings: string[] = [];
+		await expect(ensureProjectOnboarding({
+			cwd: repo.sourceDir,
+			commonDir: loc.commonDir,
+			userConfig: completedUserConfig,
+			ui: {
+				hasUI: true,
+				notify: (t) => warnings.push(t),
+				confirm: async () => true,
+				select: async (_title, choices) => {
+					selectCalls += 1;
+					expect(choices).toEqual(["personal-b"]);
+					return undefined; // user cancels to retry once rate limit clears
+				},
+				input: async () => undefined,
+			},
+		})).rejects.toThrow(/Cancelled project onboarding/);
+		expect(selectCalls).toBe(1);
+		expect(warnings.some(w => w.includes("work-a") && w.includes("探测失败"))).toBe(true);
+		expect(readProject(loc.commonDir)?.config.github?.account).toBeUndefined();
+
+		// 2) formDialog MUST require explicit choice (no silent preselected fallback) when work-a is indeterminate!
+		await expect(ensureProjectOnboarding({
+			cwd: repo.sourceDir,
+			commonDir: loc.commonDir,
+			forceReconfigure: true,
+			userConfig: completedUserConfig,
+			ui: {
+				hasUI: true,
+				notify: () => {},
+				confirm: async () => true,
+				select: async () => undefined,
+				input: async () => undefined,
+				formDialog: async (html) => {
+					expect(html).toContain("部分账号探测失败");
+					return {
+						prBase: "main",
+						worktreeRoot: "../wts",
+						repository: "Plaud-AI/plaud-web",
+						githubAccount: "",
+						linearMode: "disabled",
+					};
+				},
+			},
+		})).rejects.toThrow(/one or more account probes failed/i);
+
+		// 3) Legacy run ensureGithubIdentity MUST NOT permanently auto-bind personal-b when work-a is indeterminate!
+		const wt = join(root, "wts", "transient-run");
+		await git(repo.sourceDir, ["worktree", "add", "-b", "feat/transient-run", wt, "main"]);
+		const wtLoc = await inspectRepository(wt);
+		const sha = (await git(wt, ["rev-parse", "HEAD"])).trim();
+		const repoObj = {
+			runId: "transient-run", repo: wtLoc.repo, repoIdentity: wtLoc.repoIdentity, commonDir: wtLoc.commonDir,
+			worktree: wtLoc.repo, worktreeGitDir: wtLoc.worktreeGitDir, branch: "feat/transient-run",
+			remote: "origin", prBase: "main", privateStartRef: "refs/omp-feat-flow/start/transient-run",
+			startSha: sha, currentIntegrationSha: sha,
+		};
+		const b = { processInstanceId: "proc-tr", sessionId: "sess-tr", contextEpoch: 0 };
+		const k = await RunKernel.create({ repo: repoObj, runId: "transient-run", buildId: "b1", mode: "owner", binding: b });
+		await k.dispose({ clean: true });
+		const statePath = join(loc.commonDir, "omp-feat-flow", "runs", "transient-run", "state.json");
+		const rawState = JSON.parse(await readFile(statePath, "utf8")) as Record<string, unknown>;
+		delete rawState.githubIdentity;
+		await writeFile(statePath, JSON.stringify(rawState, null, 2) + "\n", "utf8");
+
+		let runSelectCalls = 0;
+		const runNotices: string[] = [];
+		const ownerFlow = createFlow(makeHost(wt, {
+			processInstanceId: "proc-tr2",
+			sessionId: () => "sess-tr2",
+			notify: (t) => runNotices.push(t),
+			ui: {
+				hasUI: true,
+				notify: (t) => runNotices.push(t),
+				confirm: async () => true,
+				select: async () => { runSelectCalls += 1; return undefined; },
+				input: async () => undefined,
+			},
+		}));
+		flows.push(ownerFlow);
+		await ownerFlow.lifecycle({ type: "session_start" });
+		await expect(ownerFlow.command("start", "")).rejects.toThrow(/Cancelled: GitHub identity selection was cancelled/);
+		expect(runSelectCalls).toBe(1);
+		expect(runNotices.some(n => n.includes("work-a") && n.includes("探测失败"))).toBe(true);
+		expect(readRunState(statePath)?.githubIdentity).toBeNull();
+	});
+
+	// 4) All-transient failure (429 + 500): MUST report retryable verification failure, NOT "has write permission"!
+	const allTransientEnv = await createFakeGhEnv({
+		hosts: {
+			"github.com": [
+				{ login: "work-a", active: true, state: "success" },
+				{ login: "personal-b", active: false, state: "success" },
+			],
+		},
+		tokens: { "github.com:work-a": "tok_a", "github.com:personal-b": "tok_b" },
+		usersByToken: { tok_a: { login: "work-a" }, tok_b: { login: "personal-b" } },
+		reposByToken: {
+			tok_a: { "Plaud-AI/plaud-web": { status: 429 } },
+			tok_b: { "Plaud-AI/plaud-web": { status: 500 } },
+		},
+	});
+	await withEnv({ PATH: `${allTransientEnv.binDir}:${process.env.PATH ?? ""}`, OMP_FEAT_FLOW_SKIP_USER_ONBOARDING: "1" }, async () => {
+		let errMessage = "";
+		try {
+			await ensureProjectOnboarding({
+				cwd: repo.sourceDir,
+				commonDir: loc.commonDir,
+				userConfig: completedUserConfig,
+				ui: {
+					hasUI: true,
+					notify: () => {},
+					confirm: async () => true,
+					select: async () => undefined,
+					input: async () => undefined,
+				},
+			});
+		} catch (error) {
+			errMessage = error instanceof Error ? error.message : String(error);
+		}
+		expect(errMessage).toContain("Could not verify write permission");
+		expect(errMessage).toMatch(/retry/i);
+		expect(errMessage).not.toContain("has write permission");
 	});
 });
 
