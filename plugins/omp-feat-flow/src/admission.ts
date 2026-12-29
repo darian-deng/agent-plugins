@@ -40,9 +40,96 @@ const JQ_SAFE_LONG_FLAGS: Record<string, true> = {
 };
 const JQ_SAFE_SHORT_RE = /^-[crRsSenjaM]+$/;
 const STRICT_MCP_TOOL_HEAD_RE = /^mcp__[A-Za-z0-9_]+$/;
+const NAMESPACED_MCP_TOOL_HEAD_RE = /^mcp-[a-z0-9_]+$/;
 const MCP_BASH_COMMAND_HEAD_RE = /^(?:mcp__[A-Za-z0-9_.-]+|mcp-[A-Za-z0-9][A-Za-z0-9_.-]*)$/;
 const MCP_BASH_HINT_RE = /mcp(?:__|-)[A-Za-z0-9]/;
 const MCP_BASH_UNEXTRACTABLE_RE = /(?:^|[\s;|&`(])mcp(?:__[A-Za-z0-9_.-]+|-[A-Za-z0-9][A-Za-z0-9_.-]*)(?=$|[\s;|&`)'"])/;
+
+export interface McpToolInfoLike {
+	name: string;
+	mcpServerName?: string;
+	mcpToolName?: string;
+	mcpReadOnlyHint?: boolean;
+}
+
+// Mirrors OMP's sanitizeMCPToolNamePart / mcpToolNameParts (`packages/coding-agent/src/mcp/tool-names.ts`).
+function sanitizeMcpToolNamePart(raw: string, fallback: string): string {
+	const cleaned = raw.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "");
+	return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function mcpToolNameParts(server: string, tool: string): { server: string; tool: string } {
+	const s = sanitizeMcpToolNamePart(server, "server");
+	const t = sanitizeMcpToolNamePart(tool, "tool");
+	const prefix = `${s}_`;
+	return { server: s, tool: t.startsWith(prefix) ? t.slice(prefix.length) : t };
+}
+
+// Mirrors OMP's `Aze(argv)` help short-circuit: exact `-h` / `--help` token strictly before `--`,
+// with no preceding dynamic shell token that could expand to `--` at runtime.
+function hasHelpFlagBeforeDoubleDash(argv: readonly string[]): boolean {
+	for (const tok of argv) {
+		if (hasDynamicToken(tok)) return false;
+		if (tok === "--") return false;
+		if (tok === "-h" || tok === "--help") return true;
+	}
+	return false;
+}
+
+/**
+ * Authoritatively checks whether an OMP bash MCP invocation (`mcp__*` or `mcp-<server> <subcommand>`)
+ * is read-only using OMP's `pi.getAllTools()` metadata (`mcpServerName`, `mcpToolName`, `mcpReadOnlyHint`)
+ * and OMP's exact `o5t`/`Aze` help short-circuit semantics.
+ */
+export function resolveMcpBashReadonlyFromTools(
+	head: string,
+	argv: readonly string[],
+	tools: readonly McpToolInfoLike[],
+): boolean {
+	if (STRICT_MCP_TOOL_HEAD_RE.test(head)) {
+		if (hasHelpFlagBeforeDoubleDash(argv)) return true;
+		const found = tools.find(t => t.name === head);
+		return found?.mcpReadOnlyHint === true;
+	}
+	if (NAMESPACED_MCP_TOOL_HEAD_RE.test(head)) {
+		if (argv.length === 0) return true;
+		if (hasHelpFlagBeforeDoubleDash(argv)) return true;
+		const rawSub = argv[0]!;
+		if (hasDynamicToken(rawSub) || rawSub.startsWith("-")) return false;
+		const sub = rawSub.replaceAll("-", "_");
+		const candidates = new Set<string>([sub]);
+		if (argv.length > 1) {
+			const rawSecond = argv[1]!;
+			if (!rawSecond.startsWith("-")) {
+				if (hasDynamicToken(rawSecond)) return false;
+				candidates.add(`${sub}_${rawSecond.replaceAll("-", "_")}`);
+			}
+		}
+		const matched: McpToolInfoLike[] = [];
+		for (const tool of tools) {
+			if (typeof tool.mcpServerName !== "string" || typeof tool.mcpToolName !== "string") continue;
+			const parts = mcpToolNameParts(tool.mcpServerName, tool.mcpToolName);
+			if (`mcp-${parts.server}` === head && candidates.has(parts.tool)) {
+				matched.push(tool);
+			}
+		}
+		return matched.length > 0 && matched.every(t => t.mcpReadOnlyHint === true);
+	}
+	return false;
+}
+
+function isMcpCommandReadOnly(head: string, argv: readonly string[], rt: FlowRuntime): boolean {
+	if (rt.host.resolveMcpBashReadonly) {
+		return rt.host.resolveMcpBashReadonly(head, argv) === true;
+	}
+	if (STRICT_MCP_TOOL_HEAD_RE.test(head)) {
+		return hasHelpFlagBeforeDoubleDash(argv) || rt.host.isReadOnlyMcpTool?.(head) === true;
+	}
+	if (NAMESPACED_MCP_TOOL_HEAD_RE.test(head)) {
+		return argv.length === 0 || hasHelpFlagBeforeDoubleDash(argv);
+	}
+	return false;
+}
 
 function isSafeMcpPipeFormatter(cmdName: string, args: string[]): boolean {
 	if (cmdName === "jq") {
@@ -248,8 +335,8 @@ function isAllowedMcpBashWrapper(cmd: string, rt: FlowRuntime, view: ReturnType<
 	if (!segments) return false;
 	const first = segments[0]!;
 	const head = first[0] ?? "";
-	if (ENV_ASSIGN_RE.test(head) || !STRICT_MCP_TOOL_HEAD_RE.test(head)) return false;
-	const isReadOnly = rt.host.isReadOnlyMcpTool?.(head) === true;
+	if (ENV_ASSIGN_RE.test(head) || (!STRICT_MCP_TOOL_HEAD_RE.test(head) && !NAMESPACED_MCP_TOOL_HEAD_RE.test(head))) return false;
+	const isReadOnly = isMcpCommandReadOnly(head, first.slice(1), rt);
 	let isDeliveredLinear = false;
 	const linearPendingInDisabled = Boolean(
 		view.issue
@@ -1469,6 +1556,96 @@ function hasMcpBashInvocation(cmd: string, depth = 0): boolean {
 	return false;
 }
 
+type McpBashClass = "none" | "readonly" | "non-readonly" | "opaque";
+
+function combineMcpClass(a: McpBashClass, b: McpBashClass): McpBashClass {
+	if (a === "opaque" || b === "opaque") return "opaque";
+	if (a === "non-readonly" || b === "non-readonly") return "non-readonly";
+	if (a === "readonly" || b === "readonly") return "readonly";
+	return "none";
+}
+
+function classifyMcpSegment(tokens: string[], rt: FlowRuntime, depth = 0): McpBashClass {
+	if (tokens.length === 0) return "none";
+	if (depth >= 3) return MCP_BASH_HINT_RE.test(tokens.join(" ")) ? "opaque" : "none";
+	let i = 0;
+	while (i < tokens.length && (ENV_ASSIGN_RE.test(tokens[i]!) || SHELL_GROUPING_HEADS[tokens[i]!] === true)) {
+		i += 1;
+	}
+	if (i >= tokens.length) return "none";
+	const rawHead = tokens[i]!;
+	if (hasDynamicToken(rawHead)) {
+		return MCP_BASH_HINT_RE.test(tokens.slice(i).join(" ")) ? "opaque" : "none";
+	}
+	if (!rawHead.includes("/") && MCP_BASH_COMMAND_HEAD_RE.test(rawHead)) {
+		const argv = tokens.slice(i + 1);
+		if (NAMESPACED_MCP_TOOL_HEAD_RE.test(rawHead) && argv.length > 0 && !hasHelpFlagBeforeDoubleDash(argv)) {
+			if (hasDynamicToken(argv[0]!) || (argv.length > 1 && !argv[1]!.startsWith("-") && hasDynamicToken(argv[1]!))) {
+				return "opaque";
+			}
+		}
+		return isMcpCommandReadOnly(rawHead, argv, rt) ? "readonly" : "non-readonly";
+	}
+	const head = commandBase(rawHead);
+	if (head === "eval" || head === "sh" || head === "bash" || head === "zsh" || head === "dash" || head === "ksh" || head === "xargs") {
+		return MCP_BASH_HINT_RE.test(tokens.slice(i + 1).join(" ")) ? "opaque" : "none";
+	}
+	if (head === "timeout") {
+		let j = i + 1;
+		while (j < tokens.length) {
+			const tok = tokens[j]!;
+			if (hasDynamicToken(tok)) return MCP_BASH_HINT_RE.test(tokens.slice(i + 1).join(" ")) ? "opaque" : "none";
+			if (tok === "--") { j += 1; break; }
+			if (TIMEOUT_VALUE_FLAGS[tok] === true) { j += 2; continue; }
+			if (tok.startsWith("-")) { j += 1; continue; }
+			break;
+		}
+		if (j < tokens.length) {
+			if (hasDynamicToken(tokens[j]!)) return MCP_BASH_HINT_RE.test(tokens.slice(j).join(" ")) ? "opaque" : "none";
+			j += 1;
+		}
+		return j < tokens.length ? classifyMcpSegment(tokens.slice(j), rt, depth + 1) : "none";
+	}
+	if (head === "env" || head === "command" || head === "builtin" || head === "nohup" || head === "exec" || head === "time" || head === "setsid") {
+		let j = i + 1;
+		while (j < tokens.length) {
+			const tok = tokens[j]!;
+			if (tok === "--") { j += 1; break; }
+			if (head === "env" && ENV_ASSIGN_RE.test(tok)) { j += 1; continue; }
+			if (head === "env" && ENV_VALUE_FLAGS[tok] === true) {
+				if (hasDynamicToken(tokens[j + 1] ?? "")) return MCP_BASH_HINT_RE.test(tokens.slice(j).join(" ")) ? "opaque" : "none";
+				j += 2;
+				continue;
+			}
+			if (tok.startsWith("-")) { j += 1; continue; }
+			break;
+		}
+		return j < tokens.length ? classifyMcpSegment(tokens.slice(j), rt, depth + 1) : "none";
+	}
+	return "none";
+}
+
+function classifyMcpBashCommand(cmd: string, rt: FlowRuntime, depth = 0): McpBashClass {
+	if (!MCP_BASH_HINT_RE.test(cmd)) return "none";
+	if (depth >= 3) return "opaque";
+	const stripped = stripHeredocBodies(cmd);
+	if (!MCP_BASH_HINT_RE.test(stripped)) return "none";
+	const split = splitShellSegmentsAndSubstitutions(stripped);
+	if (split.unextractable) {
+		return MCP_BASH_UNEXTRACTABLE_RE.test(stripped) ? "opaque" : "none";
+	}
+	let result: McpBashClass = "none";
+	for (const seg of split.segments) {
+		result = combineMcpClass(result, classifyMcpSegment(seg.tokens, rt, depth));
+		if (result === "opaque") return "opaque";
+	}
+	for (const sub of split.substitutions) {
+		result = combineMcpClass(result, classifyMcpBashCommand(sub, rt, depth + 1));
+		if (result === "opaque") return "opaque";
+	}
+	return result;
+}
+
 export function isMcpBashToolCall(toolName: string, input?: Record<string, unknown>): boolean {
 	if (toolName !== "bash") return false;
 	const cmd = typeof input?.command === "string" ? input.command : "";
@@ -1756,7 +1933,11 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 					ownerEpoch: view.ownerEpoch,
 				};
 			}
-			return rt.deny("workflow-guard");
+			if (view.phase === "implementation" && !view.pendingGate && classifyMcpBashCommand(cmd, rt) === "readonly") {
+				// All MCP segments are authoritatively read-only/help; fall through to kernel.admit for standard bash admission.
+			} else {
+				return rt.deny("workflow-guard");
+			}
 		}
 	}
 	return rt.live.kernel.admit({

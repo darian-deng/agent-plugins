@@ -13,7 +13,7 @@ import {
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { projectConfigSchemaV2, readUserConfigSafe, type RoleEffort, type UserConfigV1 } from "./config";
 import { assertPreparationAllowed, ProjectPreparationRequired, savePreparedProject } from "./preparation";
-import { isMcpBashToolCall } from "./admission";
+import { isMcpBashToolCall, resolveMcpBashReadonlyFromTools } from "./admission";
 import { createFlow, effectOf, FeatFlowRecoveryError, flowCommandDescription, READ_ONLY_SUBAGENTS, recoveryReceipt, type FlowController, type ModelStatus, type RecoveryWakeKind } from "./flow";
 import { grillFromPrd, mergeBoundaryDecisions, type BoundaryDecision } from "./grilling";
 import { countProvidedIntents, isAllowedIntentCombination } from "./intents";
@@ -584,6 +584,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 				const found = tools.find(t => t.name === toolName);
 				return found?.mcpReadOnlyHint === true;
 			},
+			resolveMcpBashReadonly: (head: string, argv: readonly string[]) =>
+				resolveMcpBashReadonlyFromTools(head, argv, pi.getAllTools?.() ?? []),
 			helperSdk: () => pi.pi as never,
 			hasLinearMcp: () => (pi.getAllTools?.() ?? []).some(t => t.mcpServerName === "linear" || t.name.startsWith("mcp__linear_")),
 			modelRegistry: () => context?.modelRegistry,
@@ -1061,8 +1063,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 			: admission.reason === "workflow-guard"
 				? ((isDirectMcp || isMcpBash)
 					? (mcpDeniedOutsideConfirmWindow
-						? " (non-readonly MCP-via-bash tools are closed in this phase/gate; only read-only mcp__* tools declaring mcpReadOnlyHint: true are auto-permitted here)"
-						: " (non-readonly MCP tools require interactive one-shot confirmation while bound, and no interactive UI is available; only MCP tools declaring mcpReadOnlyHint: true are auto-permitted, plus Linear issue comments during implementation)")
+						? " (non-readonly MCP-via-bash tools are closed in this phase/gate; only read-only mcp__* / mcp-<server> tools declaring mcpReadOnlyHint: true or local --help are auto-permitted here)"
+						: " (non-readonly MCP tools require interactive one-shot confirmation while bound, and no interactive UI is available; only mcp__* / mcp-<server> tools declaring mcpReadOnlyHint: true or local --help are auto-permitted, plus Linear issue comments during implementation)")
 					: " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)")
 				: (admission.reason === "owner-recovery" || admission.reason === "owner-authorization-required" || admission.reason === "context-rebind")
 					? " (session owner authorization is blocked; guide the user to run /feat-flow-start to confirm owner takeover — do NOT tell them /feat-flow-status, which is read-only inspection only)"

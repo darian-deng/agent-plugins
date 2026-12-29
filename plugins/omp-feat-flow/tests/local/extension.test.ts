@@ -18,6 +18,7 @@ function createFakePi(
 	onMessage?: (msg: Record<string, unknown>) => void,
 	sdk: Record<string, unknown> = {},
 	onUserMessage?: (content: string, options?: Record<string, unknown>) => void,
+	allTools: Array<{ name: string; mcpServerName?: string; mcpToolName?: string; mcpReadOnlyHint?: boolean }> = [],
 ) {
 	const handlers = new Map<string, (...args: unknown[]) => unknown>();
 	const commands = new Map<string, { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }>();
@@ -33,6 +34,7 @@ function createFakePi(
 			toolDef = def;
 		},
 		getActiveTools: () => [],
+		getAllTools: () => allTools,
 		setModel: async () => true,
 		setThinkingLevel: () => {},
 		sendMessage: (msg: Record<string, unknown>, options?: Record<string, unknown>) => {
@@ -1537,7 +1539,11 @@ test("MCP-via-bash tool_call hook explains closed alignment phase accurately and
 	}, 0);
 	await provisionRun({ repo, runId: repo.runId, buildId: "extension-test" });
 
-	const fake = createFakePi();
+	const fake = createFakePi(undefined, {}, undefined, [
+		{ name: "mcp__linear_listusers", mcpServerName: "linear", mcpToolName: "ListUsers", mcpReadOnlyHint: true },
+		{ name: "mcp__linear_getcurrentuser", mcpServerName: "linear", mcpToolName: "GetCurrentUser", mcpReadOnlyHint: true },
+		{ name: "mcp__linear_save_issue", mcpServerName: "linear", mcpToolName: "save_issue", mcpReadOnlyHint: false },
+	]);
 	const base = makeCtx();
 	const confirms: Array<{ title: string; body: string }> = [];
 	let confirmAnswer = true;
@@ -1592,7 +1598,12 @@ test("MCP-via-bash tool_call hook explains closed alignment phase accurately and
 		});
 		await fake.commands.get("feat-flow-approve")!.handler("", ctx);
 
-		// Implementation: Yes permits one-shot MCP-via-bash, No declines cleanly.
+		// Implementation: read-only mcp-<server> and --help auto-pass with ZERO confirmation dialogs.
+		expect(await toolCall({ toolCallId: "mb-impl-help", toolName: "bash", input: { command: "mcp-linear --help; lsp --help" } }, ctx)).toBeUndefined();
+		expect(await toolCall({ toolCallId: "mb-impl-ro", toolName: "bash", input: { command: `mcp-linear listusers --query 'Jennie'; mcp-linear getcurrentuser --select '{"id":true}'` } }, ctx)).toBeUndefined();
+		expect(confirms).toHaveLength(0);
+
+		// Implementation: non-readonly MCP-via-bash still prompts one-shot confirmation (Yes permits, No declines).
 		confirmAnswer = true;
 		expect(await toolCall({ toolCallId: "mb-impl-ok", toolName: "bash", input: { command: "mcp-linear save_issue --id DESK-1" } }, ctx)).toBeUndefined();
 		expect(confirms).toHaveLength(1);

@@ -14523,6 +14523,7 @@ var READ_ONLY_SUBAGENTS = /* @__PURE__ */ new Set([
 function effectOf(toolName, input) {
   if (SPAWNING_TOOLS[toolName]) return "spawn";
   if (toolName === "lsp") {
+    if (input?.action === "code_actions") return input.apply === true ? "write" : "read";
     return typeof input?.action === "string" && LSP_READONLY_ACTIONS.has(input.action) ? "read" : "write";
   }
   return READ_ONLY_TOOLS[toolName] || REQUEST_TOOLS[toolName] ? "read" : "write";
@@ -15160,9 +15161,72 @@ var JQ_SAFE_LONG_FLAGS = {
 };
 var JQ_SAFE_SHORT_RE = /^-[crRsSenjaM]+$/;
 var STRICT_MCP_TOOL_HEAD_RE = /^mcp__[A-Za-z0-9_]+$/;
+var NAMESPACED_MCP_TOOL_HEAD_RE = /^mcp-[a-z0-9_]+$/;
 var MCP_BASH_COMMAND_HEAD_RE = /^(?:mcp__[A-Za-z0-9_.-]+|mcp-[A-Za-z0-9][A-Za-z0-9_.-]*)$/;
 var MCP_BASH_HINT_RE = /mcp(?:__|-)[A-Za-z0-9]/;
 var MCP_BASH_UNEXTRACTABLE_RE = /(?:^|[\s;|&`(])mcp(?:__[A-Za-z0-9_.-]+|-[A-Za-z0-9][A-Za-z0-9_.-]*)(?=$|[\s;|&`)'"])/;
+function sanitizeMcpToolNamePart(raw, fallback) {
+  const cleaned = raw.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "");
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+function mcpToolNameParts(server, tool) {
+  const s = sanitizeMcpToolNamePart(server, "server");
+  const t = sanitizeMcpToolNamePart(tool, "tool");
+  const prefix = `${s}_`;
+  return { server: s, tool: t.startsWith(prefix) ? t.slice(prefix.length) : t };
+}
+function hasHelpFlagBeforeDoubleDash(argv) {
+  for (const tok of argv) {
+    if (hasDynamicToken(tok)) return false;
+    if (tok === "--") return false;
+    if (tok === "-h" || tok === "--help") return true;
+  }
+  return false;
+}
+function resolveMcpBashReadonlyFromTools(head, argv, tools) {
+  if (STRICT_MCP_TOOL_HEAD_RE.test(head)) {
+    if (hasHelpFlagBeforeDoubleDash(argv)) return true;
+    const found = tools.find((t) => t.name === head);
+    return found?.mcpReadOnlyHint === true;
+  }
+  if (NAMESPACED_MCP_TOOL_HEAD_RE.test(head)) {
+    if (argv.length === 0) return true;
+    if (hasHelpFlagBeforeDoubleDash(argv)) return true;
+    const rawSub = argv[0];
+    if (hasDynamicToken(rawSub) || rawSub.startsWith("-")) return false;
+    const sub = rawSub.replaceAll("-", "_");
+    const candidates = /* @__PURE__ */ new Set([sub]);
+    if (argv.length > 1) {
+      const rawSecond = argv[1];
+      if (!rawSecond.startsWith("-")) {
+        if (hasDynamicToken(rawSecond)) return false;
+        candidates.add(`${sub}_${rawSecond.replaceAll("-", "_")}`);
+      }
+    }
+    const matched = [];
+    for (const tool of tools) {
+      if (typeof tool.mcpServerName !== "string" || typeof tool.mcpToolName !== "string") continue;
+      const parts = mcpToolNameParts(tool.mcpServerName, tool.mcpToolName);
+      if (`mcp-${parts.server}` === head && candidates.has(parts.tool)) {
+        matched.push(tool);
+      }
+    }
+    return matched.length > 0 && matched.every((t) => t.mcpReadOnlyHint === true);
+  }
+  return false;
+}
+function isMcpCommandReadOnly(head, argv, rt) {
+  if (rt.host.resolveMcpBashReadonly) {
+    return rt.host.resolveMcpBashReadonly(head, argv) === true;
+  }
+  if (STRICT_MCP_TOOL_HEAD_RE.test(head)) {
+    return hasHelpFlagBeforeDoubleDash(argv) || rt.host.isReadOnlyMcpTool?.(head) === true;
+  }
+  if (NAMESPACED_MCP_TOOL_HEAD_RE.test(head)) {
+    return argv.length === 0 || hasHelpFlagBeforeDoubleDash(argv);
+  }
+  return false;
+}
 function isSafeMcpPipeFormatter(cmdName, args) {
   if (cmdName === "jq") {
     let positionals = 0;
@@ -15361,8 +15425,8 @@ function isAllowedMcpBashWrapper(cmd, rt, view) {
   if (!segments) return false;
   const first = segments[0];
   const head = first[0] ?? "";
-  if (ENV_ASSIGN_RE.test(head) || !STRICT_MCP_TOOL_HEAD_RE.test(head)) return false;
-  const isReadOnly = rt.host.isReadOnlyMcpTool?.(head) === true;
+  if (ENV_ASSIGN_RE.test(head) || !STRICT_MCP_TOOL_HEAD_RE.test(head) && !NAMESPACED_MCP_TOOL_HEAD_RE.test(head)) return false;
+  const isReadOnly = isMcpCommandReadOnly(head, first.slice(1), rt);
   let isDeliveredLinear = false;
   const linearPendingInDisabled = Boolean(
     view.issue && ((view.deliveryReceipt?.pendingLinearFollowUps?.length ?? 0) > 0 || view.deliveryReceipt?.steps.linearState !== "settled" || view.deliveryReceipt?.steps.linearComment !== "settled")
@@ -16709,6 +16773,109 @@ function hasMcpBashInvocation(cmd, depth = 0) {
   }
   return false;
 }
+function combineMcpClass(a, b) {
+  if (a === "opaque" || b === "opaque") return "opaque";
+  if (a === "non-readonly" || b === "non-readonly") return "non-readonly";
+  if (a === "readonly" || b === "readonly") return "readonly";
+  return "none";
+}
+function classifyMcpSegment(tokens, rt, depth = 0) {
+  if (tokens.length === 0) return "none";
+  if (depth >= 3) return MCP_BASH_HINT_RE.test(tokens.join(" ")) ? "opaque" : "none";
+  let i = 0;
+  while (i < tokens.length && (ENV_ASSIGN_RE.test(tokens[i]) || SHELL_GROUPING_HEADS[tokens[i]] === true)) {
+    i += 1;
+  }
+  if (i >= tokens.length) return "none";
+  const rawHead = tokens[i];
+  if (hasDynamicToken(rawHead)) {
+    return MCP_BASH_HINT_RE.test(tokens.slice(i).join(" ")) ? "opaque" : "none";
+  }
+  if (!rawHead.includes("/") && MCP_BASH_COMMAND_HEAD_RE.test(rawHead)) {
+    const argv = tokens.slice(i + 1);
+    if (NAMESPACED_MCP_TOOL_HEAD_RE.test(rawHead) && argv.length > 0 && !hasHelpFlagBeforeDoubleDash(argv)) {
+      if (hasDynamicToken(argv[0]) || argv.length > 1 && !argv[1].startsWith("-") && hasDynamicToken(argv[1])) {
+        return "opaque";
+      }
+    }
+    return isMcpCommandReadOnly(rawHead, argv, rt) ? "readonly" : "non-readonly";
+  }
+  const head = commandBase(rawHead);
+  if (head === "eval" || head === "sh" || head === "bash" || head === "zsh" || head === "dash" || head === "ksh" || head === "xargs") {
+    return MCP_BASH_HINT_RE.test(tokens.slice(i + 1).join(" ")) ? "opaque" : "none";
+  }
+  if (head === "timeout") {
+    let j = i + 1;
+    while (j < tokens.length) {
+      const tok = tokens[j];
+      if (hasDynamicToken(tok)) return MCP_BASH_HINT_RE.test(tokens.slice(i + 1).join(" ")) ? "opaque" : "none";
+      if (tok === "--") {
+        j += 1;
+        break;
+      }
+      if (TIMEOUT_VALUE_FLAGS[tok] === true) {
+        j += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        j += 1;
+        continue;
+      }
+      break;
+    }
+    if (j < tokens.length) {
+      if (hasDynamicToken(tokens[j])) return MCP_BASH_HINT_RE.test(tokens.slice(j).join(" ")) ? "opaque" : "none";
+      j += 1;
+    }
+    return j < tokens.length ? classifyMcpSegment(tokens.slice(j), rt, depth + 1) : "none";
+  }
+  if (head === "env" || head === "command" || head === "builtin" || head === "nohup" || head === "exec" || head === "time" || head === "setsid") {
+    let j = i + 1;
+    while (j < tokens.length) {
+      const tok = tokens[j];
+      if (tok === "--") {
+        j += 1;
+        break;
+      }
+      if (head === "env" && ENV_ASSIGN_RE.test(tok)) {
+        j += 1;
+        continue;
+      }
+      if (head === "env" && ENV_VALUE_FLAGS[tok] === true) {
+        if (hasDynamicToken(tokens[j + 1] ?? "")) return MCP_BASH_HINT_RE.test(tokens.slice(j).join(" ")) ? "opaque" : "none";
+        j += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        j += 1;
+        continue;
+      }
+      break;
+    }
+    return j < tokens.length ? classifyMcpSegment(tokens.slice(j), rt, depth + 1) : "none";
+  }
+  return "none";
+}
+function classifyMcpBashCommand(cmd, rt, depth = 0) {
+  if (!MCP_BASH_HINT_RE.test(cmd)) return "none";
+  if (depth >= 3) return "opaque";
+  const stripped = stripHeredocBodies(cmd);
+  if (!MCP_BASH_HINT_RE.test(stripped)) return "none";
+  const split = splitShellSegmentsAndSubstitutions(stripped);
+  if (split.unextractable) {
+    return MCP_BASH_UNEXTRACTABLE_RE.test(stripped) ? "opaque" : "none";
+  }
+  let result = "none";
+  for (const seg of split.segments) {
+    result = combineMcpClass(result, classifyMcpSegment(seg.tokens, rt, depth));
+    if (result === "opaque") return "opaque";
+  }
+  for (const sub of split.substitutions) {
+    result = combineMcpClass(result, classifyMcpBashCommand(sub, rt, depth + 1));
+    if (result === "opaque") return "opaque";
+  }
+  return result;
+}
 function isMcpBashToolCall(toolName, input) {
   if (toolName !== "bash") return false;
   const cmd = typeof input?.command === "string" ? input.command : "";
@@ -16966,7 +17133,10 @@ function admitToolCall(rt, call) {
           ownerEpoch: view.ownerEpoch
         };
       }
-      return rt.deny("workflow-guard");
+      if (view.phase === "implementation" && !view.pendingGate && classifyMcpBashCommand(cmd, rt) === "readonly") {
+      } else {
+        return rt.deny("workflow-guard");
+      }
     }
   }
   return rt.live.kernel.admit({
@@ -26448,7 +26618,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "5863c80b7ad37eeeb5704969c9a04befdb273103e4e721a1059f87f983f86dcb";
+var BUILD_ID = "9e1b194c080cd53823a0264995ca6a7bc21aad0adaa117c989a079f390fc38c9";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -26895,6 +27065,7 @@ function featFlow(pi) {
         const found = tools.find((t) => t.name === toolName);
         return found?.mcpReadOnlyHint === true;
       },
+      resolveMcpBashReadonly: (head, argv) => resolveMcpBashReadonlyFromTools(head, argv, pi.getAllTools?.() ?? []),
       helperSdk: () => pi.pi,
       hasLinearMcp: () => (pi.getAllTools?.() ?? []).some((t) => t.mcpServerName === "linear" || t.name.startsWith("mcp__linear_")),
       modelRegistry: () => context?.modelRegistry,
@@ -27344,7 +27515,7 @@ function featFlow(pi) {
     const mcpDeniedOutsideConfirmWindow = Boolean(
       currentMcpSnap && (!currentMcpSnap.isOwner || !isConfirmableMcpView(currentMcpSnap.view))
     );
-    const hintSuffix = admission.reason === "delivered-remote-mutation-blocked" ? " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)" : admission.reason === "workflow-guard" ? isDirectMcp || isMcpBash ? mcpDeniedOutsideConfirmWindow ? " (non-readonly MCP-via-bash tools are closed in this phase/gate; only read-only mcp__* tools declaring mcpReadOnlyHint: true are auto-permitted here)" : " (non-readonly MCP tools require interactive one-shot confirmation while bound, and no interactive UI is available; only MCP tools declaring mcpReadOnlyHint: true are auto-permitted, plus Linear issue comments during implementation)" : " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)" : admission.reason === "owner-recovery" || admission.reason === "owner-authorization-required" || admission.reason === "context-rebind" ? " (session owner authorization is blocked; guide the user to run /feat-flow-start to confirm owner takeover \u2014 do NOT tell them /feat-flow-status, which is read-only inspection only)" : admission.reason === "operation-result-unknown" || admission.reason === "operation-in-flight" ? " (an external operation result is unsettled; guide the user to run /feat-flow-approve, /feat-flow-sync, or /feat-flow-finish to reconcile before continuing)" : admission.reason === "invalid-edit-header" ? " (edit @@:open header has a malformed or empty path; provide a valid relative path inside the bound worktree)" : admission.reason === "lsp-apply-uncontained" ? " (lsp code_actions with apply: true can edit arbitrary workspace URIs outside the bound worktree; preview with apply: false and apply edits via edit/write instead)" : admission.reason === "subagent-not-readonly" ? " (feat-flow permits only read-only/review subagents: scout, adversarial-review-*, reviewer, security-reviewer, vision-describer; specify `agent` explicitly)" : admission.reason === "subagent-read-only" ? " (all bash, write, edit, and feat_flow_request calls are disabled in feat-flow read-only subagents; use read, grep, glob, lsp, web_search, or git:// URIs instead)" : admission.reason === "invalid-local-doc-path" ? " (direct write/edit under local:// only permits markdown scratch docs matching local://<name>.md)" : "";
+    const hintSuffix = admission.reason === "delivered-remote-mutation-blocked" ? " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for owner branch push or /feat-flow-finish for PR updates/follow-ups)" : admission.reason === "workflow-guard" ? isDirectMcp || isMcpBash ? mcpDeniedOutsideConfirmWindow ? " (non-readonly MCP-via-bash tools are closed in this phase/gate; only read-only mcp__* / mcp-<server> tools declaring mcpReadOnlyHint: true or local --help are auto-permitted here)" : " (non-readonly MCP tools require interactive one-shot confirmation while bound, and no interactive UI is available; only mcp__* / mcp-<server> tools declaring mcpReadOnlyHint: true or local --help are auto-permitted, plus Linear issue comments during implementation)" : " (raw bash remote git/gh mutations and GH_TOKEN/account overrides are blocked while bound; use feat_flow_request({ push: true }) for feature-branch push or /feat-flow-finish for delivery)" : admission.reason === "owner-recovery" || admission.reason === "owner-authorization-required" || admission.reason === "context-rebind" ? " (session owner authorization is blocked; guide the user to run /feat-flow-start to confirm owner takeover \u2014 do NOT tell them /feat-flow-status, which is read-only inspection only)" : admission.reason === "operation-result-unknown" || admission.reason === "operation-in-flight" ? " (an external operation result is unsettled; guide the user to run /feat-flow-approve, /feat-flow-sync, or /feat-flow-finish to reconcile before continuing)" : admission.reason === "invalid-edit-header" ? " (edit @@:open header has a malformed or empty path; provide a valid relative path inside the bound worktree)" : admission.reason === "lsp-apply-uncontained" ? " (lsp code_actions with apply: true can edit arbitrary workspace URIs outside the bound worktree; preview with apply: false and apply edits via edit/write instead)" : admission.reason === "subagent-not-readonly" ? " (feat-flow permits only read-only/review subagents: scout, adversarial-review-*, reviewer, security-reviewer, vision-describer; specify `agent` explicitly)" : admission.reason === "subagent-read-only" ? " (all bash, write, edit, and feat_flow_request calls are disabled in feat-flow read-only subagents; use read, grep, glob, lsp, web_search, or git:// URIs instead)" : admission.reason === "invalid-local-doc-path" ? " (direct write/edit under local:// only permits markdown scratch docs matching local://<name>.md)" : "";
     return { block: true, reason: `feat-flow denied this ${effectOf(event.toolName, input)}: ${admission.reason}${hintSuffix}` };
   });
   pi.on("tool_execution_end", (event, ctx) => {

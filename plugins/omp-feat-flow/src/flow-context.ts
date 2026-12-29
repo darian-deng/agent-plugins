@@ -148,6 +148,7 @@ export interface NativeHost {
 	activeTools(): string[];
 	hasLinearMcp?: () => boolean;
 	isReadOnlyMcpTool?(toolName: string): boolean;
+	resolveMcpBashReadonly?(head: string, argv: readonly string[]): boolean;
 	modelRegistry(): ModelRegistry | undefined;
 	model(): Model | undefined;
 	contextUsage?: () => ContextUsage | undefined;
@@ -210,6 +211,7 @@ export const READ_ONLY_SUBAGENTS: ReadonlySet<string> = new Set([
 export function effectOf(toolName: string, input?: Record<string, unknown>): ToolEffect {
 	if (SPAWNING_TOOLS[toolName]) return "spawn";
 	if (toolName === "lsp") {
+		if (input?.action === "code_actions") return input.apply === true ? "write" : "read";
 		return typeof input?.action === "string" && LSP_READONLY_ACTIONS.has(input.action) ? "read" : "write";
 	}
 	return READ_ONLY_TOOLS[toolName] || REQUEST_TOOLS[toolName] ? "read" : "write";
