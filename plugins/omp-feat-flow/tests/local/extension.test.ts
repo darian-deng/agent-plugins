@@ -1713,7 +1713,7 @@ test("ACP/Orca Chat surfaces /feat-flow-status and /feat-flow-update via sendMes
 	}
 });
 
-test("async running bash does not record fake green CheckReceipt; wait records only verified exitCode 0 on same clean HEAD", async () => {
+test("service results and running async bash cannot earn check proofs; sync success and verified wait completion can", async () => {
 	const fixture = await gitFixture(); fixtures.push(fixture);
 	const repo = await prepare({
 		repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
@@ -1760,6 +1760,28 @@ test("async running bash does not record fake green CheckReceipt; wait records o
 
 		const toolResult = fake.handlers.get("tool_result") as (e: unknown, c: unknown) => Promise<unknown>;
 		const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
+
+		const previousCheckHead = readRunState(statePath)?.lastVerifiedCheckHead;
+		for (const state of ["ready", "starting", "exited"]) {
+			await toolResult({
+				toolCallId: `bash-service-${state}`,
+				toolName: "bash",
+				input: {
+					command: "fnm exec --using 24.23.0 -- bash -c 'pnpm check && node --import tsx --test test/linear-product-return-source.test.ts'",
+					name: "return-source-check",
+					ready: { log: ".*", port: 0 },
+				},
+				isError: false,
+				details: {
+					service: { name: "return-source-check", state, ready: state === "ready", timedOut: false, pid: 76252 },
+				},
+				content: [{ type: "text", text: "return-source-check: ready\n> tsc --noEmit" }],
+			}, ctx);
+			const pending = readRunState(statePath);
+			expect(pending?.verifiedChecks ?? []).toHaveLength(0);
+			expect(pending?.proofs.filter(proof => proof.kind === "check") ?? []).toHaveLength(0);
+			expect(pending?.lastVerifiedCheckHead).toBe(previousCheckHead);
+		}
 
 		// 1) Running async bash must NOT record a fake green CheckReceipt.
 		await toolResult({
@@ -1821,6 +1843,20 @@ test("async running bash does not record fake green CheckReceipt; wait records o
 		expect(checks[0]!.exitCode).toBe(0);
 		expect(checks[0]!.dirty).toBe(false);
 		expect(checks[0]!.command).toBe("bun test");
+
+		await toolResult({
+			toolCallId: "bash-sync",
+			toolName: "bash",
+			input: { command: "bun test" },
+			isError: false,
+			content: [{ type: "text", text: "3 pass, 0 fail" }],
+		}, ctx);
+		const completed = readRunState(statePath);
+		expect(completed?.verifiedChecks).toHaveLength(2);
+		expect(completed?.verifiedChecks?.[1]?.dirty).toBe(false);
+		expect(completed?.verifiedChecks?.[1]?.exitCode).toBe(0);
+		expect(completed?.lastVerifiedCheckHead).toBe(checks[0]!.head);
+		expect(completed?.proofs.some(proof => proof.kind === "check" && proof.name === "host:test" && proof.head === checks[0]!.head)).toBe(true);
 	} finally {
 		await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
 	}

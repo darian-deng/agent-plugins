@@ -1139,8 +1139,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 		// D3: Host-observed real verification command receipts bound to current worktree HEAD.
 		if (!event.isError && event.toolName === "bash" && typeof input?.command === "string") {
 			const checkKind = classifyVerificationCommand(input.command);
+			const service = details && typeof details === "object" && "service" in details ? details.service : null;
+			const isServiceResult = service !== null && typeof service === "object";
 			const snap = ctrl.context();
-			if (checkKind && snap.isOwner && snap.view && snap.view.phase === "implementation" && snap.view.readiness === "ready") {
+			if (checkKind && !isServiceResult && snap.isOwner && snap.view && snap.view.phase === "implementation" && snap.view.readiness === "ready") {
 				const rawAsync = details && typeof details === "object" && "async" in details ? details.async : undefined;
 				const asyncObj = rawAsync && typeof rawAsync === "object" ? rawAsync : null;
 				const asyncState = asyncObj && "state" in asyncObj ? asyncObj.state : undefined;

@@ -26765,7 +26765,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "ac0542f49501b1e5bf9d6a46a62b4e0f3e44431e4bc73b3a480a780fbf50bf76";
+var BUILD_ID = "edf1357519366d4bae2d3e910a6af3ec28856027ad5246a7e9dcb90d56755729";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,
@@ -27717,8 +27717,10 @@ function featFlow(pi) {
     ctrl.recordToolOutcome(event.toolCallId, event.toolName, input, event.isError, details);
     if (!event.isError && event.toolName === "bash" && typeof input?.command === "string") {
       const checkKind = classifyVerificationCommand(input.command);
+      const service = details && typeof details === "object" && "service" in details ? details.service : null;
+      const isServiceResult = service !== null && typeof service === "object";
       const snap = ctrl.context();
-      if (checkKind && snap.isOwner && snap.view && snap.view.phase === "implementation" && snap.view.readiness === "ready") {
+      if (checkKind && !isServiceResult && snap.isOwner && snap.view && snap.view.phase === "implementation" && snap.view.readiness === "ready") {
         const rawAsync = details && typeof details === "object" && "async" in details ? details.async : void 0;
         const asyncObj = rawAsync && typeof rawAsync === "object" ? rawAsync : null;
         const asyncState = asyncObj && "state" in asyncObj ? asyncObj.state : void 0;
