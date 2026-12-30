@@ -9,19 +9,26 @@ import { prepare } from "../../src/git";
 import featFlow, { setOrcaAutoClearExecForTests } from "../../src/index";
 import {
 	buildAutoClearToken,
+	canAutoClearAfterCheckpoint,
 	computeAutoClearProgressKey,
 	dispatchOrcaAutoClear,
+	extractHumanPromptResidual,
+	isAutoClearEligibleState,
 	isOrcaAutoClearEnabled,
 	lastAssistantStopReason,
+	MAX_CONSECUTIVE_ALIGNMENT_AUTO_CLEARS,
 	markAutoClearCompleted,
 	parseAutoClearCommandArgs,
 	readAutoClearState,
+	resetAutoClearOnHumanInput,
 	resetAutoClearOnManualClear,
+	type OrcaAutoClearState,
 	validateAutoClearToken,
 	verifyLocalOrcaChatTarget,
 	writeAutoClearState,
 	type AutoClearCommandExecResult,
 	type AutoClearExec,
+	type SyntheticUserMessageRecord,
 } from "../../src/orca-auto-clear";
 import type { RecoveryProjection } from "../../src/flow-context";
 import { provisionRun, type RunView } from "../../src/run";
@@ -233,8 +240,41 @@ test("parseAutoClearCommandArgs and validateAutoClearToken enforce canonical tok
 	expect(validateAutoClearToken(makeSnap(view), "sess-1", "sess-1", 42)).toBe(true);
 	expect(validateAutoClearToken(makeSnap(view), "sess-2", "sess-1", 42)).toBe(false);
 	expect(validateAutoClearToken(makeSnap(view), "sess-1", "sess-1", 43)).toBe(false);
-	expect(validateAutoClearToken(makeSnap(makeView(commonDir, root, runId, { phase: "alignment" })), "sess-1", "sess-1", 42)).toBe(false);
+	// Alignment eligibility: open alignment & paired plan-approval gate are allowed; active prototypes or non-plan gates stay blocked.
+	const alignOpen = makeView(commonDir, root, runId, { phase: "alignment", pendingGate: null, prototype: null });
+	expect(validateAutoClearToken(makeSnap(alignOpen), "sess-1", "sess-1", 42)).toBe(true);
+	const alignPlanGate = makeView(commonDir, root, runId, {
+		phase: "alignment",
+		pendingGate: { kind: "plan-approval", candidateDigest: "d1", afterSliceId: null, summary: "s" },
+		prototype: { status: "abandoned", hasProcess: false, pid: null, command: null, snapshotDigest: null, selectionDigest: null, selectedId: null, summary: null },
+	});
+	const planGateToken: RecoveryProjection["gateToken"] = {
+		id: "gt-plan", kind: "plan-approval", ownerEpoch: 1, contextEpoch: 0, gateRevision: 42, candidateDigest: "d1",
+	};
+	const deliveryGateToken: RecoveryProjection["gateToken"] = {
+		id: "gt-deliv", kind: "delivery", ownerEpoch: 1, contextEpoch: 0, gateRevision: 42, candidateDigest: "d1",
+	};
+	expect(validateAutoClearToken(makeSnap(alignPlanGate, { gateToken: planGateToken }), "sess-1", "sess-1", 42)).toBe(true);
+	// Stale plan-approval gateToken without matching pendingGate must be rejected.
+	expect(isAutoClearEligibleState(makeSnap(alignOpen, { gateToken: planGateToken }))).toBe(false);
+	// Non-plan-approval gates in alignment or implementation stay blocked.
+	expect(isAutoClearEligibleState(makeSnap(makeView(commonDir, root, runId, { phase: "alignment", pendingGate: { kind: "knowledge-approval" } as RunView["pendingGate"] })))).toBe(false);
+	expect(isAutoClearEligibleState(makeSnap(alignPlanGate, { gateToken: deliveryGateToken }))).toBe(false);
 	expect(validateAutoClearToken(makeSnap(makeView(commonDir, root, runId, { pendingGate: { kind: "delivery" } as RunView["pendingGate"] })), "sess-1", "sess-1", 42)).toBe(false);
+	// Active or unsettled prototypes block alignment auto-clear; completed/abandoned with no process allow it.
+	for (const status of ["preparing", "active", "stopping", "unknown"] as const) {
+		const protoBlocked = makeView(commonDir, root, runId, {
+			phase: "alignment",
+			prototype: { status, hasProcess: false, pid: null, command: null, snapshotDigest: null, selectionDigest: null, selectedId: null, summary: null },
+		});
+		expect(canAutoClearAfterCheckpoint(protoBlocked)).toBe(false);
+		expect(validateAutoClearToken(makeSnap(protoBlocked), "sess-1", "sess-1", 42)).toBe(false);
+	}
+	const protoHasProcess = makeView(commonDir, root, runId, {
+		phase: "alignment",
+		prototype: { status: "abandoned", hasProcess: true, pid: 123, command: "node", snapshotDigest: null, selectionDigest: null, selectedId: null, summary: null },
+	});
+	expect(canAutoClearAfterCheckpoint(protoHasProcess)).toBe(false);
 	expect(validateAutoClearToken(makeSnap(makeView(commonDir, root, runId, { handoff: { ...view.handoff!, artifactWarnings: ["missing"] } })), "sess-1", "sess-1", 42)).toBe(false);
 });
 
@@ -875,6 +915,7 @@ test("extension end-to-end: Orca ACP auto-dispatches /feat-flow-clear --auto, pr
 		const staleRev = currentRev + 1;
 		await writeAutoClearState(repo.commonDir, repo.runId, {
 			consecutiveWithoutProgress: 1,
+			consecutiveAlignmentAutoClears: 0,
 			lastProgressKey: "k",
 			pendingToken: buildAutoClearToken(activeSid, staleRev),
 			pendingRequestId: "req-stale",
@@ -978,4 +1019,329 @@ test("dispatchOrcaAutoClear releases latch on definite non-delivery and preserve
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
+});
+
+test("alignment progress fingerprint uses on-disk checkpoint snapshot dirs only, fails closed on non-ENOENT, and enforces alignment cap + human reset", async () => {
+	const { root, commonDir, runId } = await makeTempGitWorktree();
+	const checkpointsDir = join(commonDir, "omp-feat-flow", "runs", runId, "materials", "checkpoints");
+	const alignView = makeView(commonDir, root, runId, { phase: "alignment", pendingGate: null });
+	const implView = makeView(commonDir, root, runId, { phase: "implementation", pendingGate: null });
+
+	// 1) Missing checkpoints dir (ENOENT) -> valid key; fake 64-hex inside currentState text does NOT change key.
+	const kAlign0 = await computeAutoClearProgressKey(alignView);
+	expect(kAlign0).not.toBeNull();
+	const fakeDigest = "a".repeat(64);
+	const alignFakeText = makeView(commonDir, root, runId, {
+		phase: "alignment",
+		handoff: { ...alignView.handoff!, currentState: `materials/checkpoints/${fakeDigest}/local/fake.md` },
+	});
+	expect(await computeAutoClearProgressKey(alignFakeText)).toBe(kAlign0);
+
+	// 2) Creating a real on-disk 64-hex snapshot directory changes alignment key, NOT implementation key.
+	const kImplBefore = await computeAutoClearProgressKey(implView);
+	await mkdir(join(checkpointsDir, "b".repeat(64)), { recursive: true });
+	const kAlign1 = await computeAutoClearProgressKey(alignView);
+	expect(kAlign1).not.toBeNull();
+	expect(kAlign1).not.toBe(kAlign0);
+	expect(await computeAutoClearProgressKey(implView)).toBe(kImplBefore);
+
+	// 3) Definite transport failure does NOT burn alignment or no-progress budgets.
+	const failExec: AutoClearExec = async (_cmd, args) => {
+		if (args[0] === "agent" && args[1] === "show") {
+			return {
+				code: 0,
+				stdout: JSON.stringify({ ok: true, result: { kind: "chat", places: [{ kind: "chat", hostId: "local", agent: "omp", worktreeId: `r1::${root}` }] } }),
+				stderr: "",
+			};
+		}
+		if (args[0] === "agent" && args[1] === "send") {
+			return { code: 1, stdout: JSON.stringify({ ok: false, error: { code: "session_not_found", effectsApplied: false } }), stderr: "" };
+		}
+		return { code: 0, stdout: "", stderr: "" };
+	};
+	const failed = await dispatchOrcaAutoClear({ view: alignView, sessionId: "s-align", orcaSessionId: "orca-a", exec: failExec });
+	expect(failed.ok).toBe(false);
+	expect(readAutoClearState(commonDir, runId)).toMatchObject({
+		consecutiveWithoutProgress: 0,
+		consecutiveAlignmentAutoClears: 0,
+		lastProgressKey: null,
+		lastDispatchedToken: null,
+	});
+
+	// 4) Hard alignment cap (MAX_CONSECUTIVE_ALIGNMENT_AUTO_CLEARS = 5) stops 6th clear even when on-disk snapshot changes every time.
+	const okExec: AutoClearExec = async (_cmd, args) => {
+		if (args[0] === "agent" && args[1] === "show") {
+			return {
+				code: 0,
+				stdout: JSON.stringify({ ok: true, result: { kind: "chat", places: [{ kind: "chat", hostId: "local", agent: "omp", worktreeId: `r1::${root}` }] } }),
+				stderr: "",
+			};
+		}
+		if (args[0] === "agent" && args[1] === "send") {
+			return {
+				code: 0,
+				stdout: JSON.stringify({ ok: true, result: { status: "accepted", receipt: { requestId: "req-a", orcaSessionId: "orca-a" } } }),
+				stderr: "",
+			};
+		}
+		return { code: 0, stdout: "", stderr: "" };
+	};
+	for (let i = 1; i <= MAX_CONSECUTIVE_ALIGNMENT_AUTO_CLEARS; i += 1) {
+		await mkdir(join(checkpointsDir, i.toString(16).padStart(64, "0")), { recursive: true });
+		const res = await dispatchOrcaAutoClear({
+			view: makeView(commonDir, root, runId, { phase: "alignment", revision: 100 + i }),
+			sessionId: "s-align",
+			orcaSessionId: "orca-a",
+			exec: okExec,
+		});
+		expect(res.ok).toBe(true);
+	}
+	await mkdir(join(checkpointsDir, "f".repeat(64)), { recursive: true });
+	const capped = await dispatchOrcaAutoClear({
+		view: makeView(commonDir, root, runId, { phase: "alignment", revision: 200 }),
+		sessionId: "s-align",
+		orcaSessionId: "orca-a",
+		exec: okExec,
+	});
+	expect(capped).toMatchObject({ ok: false, reason: "loop-cap" });
+
+	// 5) Genuine human input resets both counters (preserving lastDispatchedToken) so next alignment auto-clear succeeds.
+	await resetAutoClearOnHumanInput(commonDir, runId);
+	expect(readAutoClearState(commonDir, runId)).toMatchObject({
+		consecutiveWithoutProgress: 0,
+		consecutiveAlignmentAutoClears: 0,
+		lastDispatchedToken: `s-align:${100 + MAX_CONSECUTIVE_ALIGNMENT_AUTO_CLEARS}`,
+	});
+	const afterHuman = await dispatchOrcaAutoClear({
+		view: makeView(commonDir, root, runId, { phase: "alignment", revision: 201 }),
+		sessionId: "s-align",
+		orcaSessionId: "orca-a",
+		exec: okExec,
+	});
+	expect(afterHuman.ok).toBe(true);
+
+	// 6) Non-ENOENT error (ENOTDIR: checkpoints path is a file) returns null (fingerprint-unavailable).
+	await rm(checkpointsDir, { recursive: true, force: true });
+	await writeFile(checkpointsDir, "not-a-dir", "utf8");
+	expect(await computeAutoClearProgressKey(alignView)).toBeNull();
+});
+
+test("extractHumanPromptResidual distinguishes synthetic batches, mixed human batches, and command prompts", () => {
+	const marker = "请优先基于最新 feat-flow-recovery 交接摘要";
+	const synthetics: SyntheticUserMessageRecord[] = [
+		{ text: "synthetic wake A", at: 1000 },
+		{ text: "synthetic wake B", at: 1000 },
+	];
+	// Synthetic-only queued batch -> empty residual and both consumed.
+	expect(extractHumanPromptResidual("synthetic wake A\n\nsynthetic wake B", synthetics, marker, 1500)).toBe("");
+	expect(synthetics).toHaveLength(0);
+
+	// Mixed synthetic + genuine human message -> returns only the human part.
+	synthetics.push({ text: "synthetic wake C", at: 2000 });
+	expect(extractHumanPromptResidual("synthetic wake C\n\n请继续查一下 Notion 源码", synthetics, marker, 2500)).toBe("请继续查一下 Notion 源码");
+	expect(synthetics).toHaveLength(0);
+
+	// Clear-resume marker, command failure, and slash commands are never counted as human conversational prompts.
+	expect(extractHumanPromptResidual(`上下文已清空。${marker}继续未完成任务`, synthetics, marker, 3000)).toBe("");
+	expect(extractHumanPromptResidual("[feat-flow command output] /feat-flow-status", synthetics, marker, 3000)).toBe("");
+	expect(extractHumanPromptResidual("/feat-flow-status", synthetics, marker, 3000)).toBe("");
+});
+
+test("ACP /feat-flow-clear --auto in alignment auto-continues when remainingInSlice is set and stays silent when waiting on human", async () => {
+	const prevEnv = {
+		ORCA_STRUCTURED_SESSION: process.env.ORCA_STRUCTURED_SESSION,
+		ORCA_AGENT_SESSION_ID: process.env.ORCA_AGENT_SESSION_ID,
+		OMP_FEAT_FLOW_WORKSPACE_HOST: process.env.OMP_FEAT_FLOW_WORKSPACE_HOST,
+	};
+	process.env.OMP_FEAT_FLOW_WORKSPACE_HOST = "git";
+	try {
+		const runCase = async (remainingInSlice: string | null) => {
+			delete process.env.ORCA_STRUCTURED_SESSION;
+			delete process.env.ORCA_AGENT_SESSION_ID;
+			const fixture = await gitFixture(); fixtures.push(fixture);
+			const repo = await prepare({
+				repo: fixture.source, remote: "origin", startRef: "main", prBase: "main",
+				runId: remainingInSlice ? "align-auto-cont" : "align-auto-wait",
+				branch: remainingInSlice ? "feat/align-auto-cont" : "feat/align-auto-wait",
+				worktree: join(fixture.root, remainingInSlice ? "wt-cont" : "wt-wait"),
+			});
+			await saveProject(repo.commonDir, { schemaVersion: 2, git: { prBase: "main" }, linear: null }, 0);
+			await provisionRun({ repo, runId: repo.runId, buildId: "test-build" });
+			const statePath = join(repo.commonDir, "omp-feat-flow", "runs", repo.runId, "state.json");
+
+			let currentSid = "s-old";
+			const fake = createFakePi();
+			const makeCtx = () => ({
+				cwd: repo.worktree,
+				hasUI: true,
+				isIdle: () => true,
+				hasPendingMessages: () => false,
+				sessionManager: {
+					getSessionId: () => currentSid,
+					getBranch: () => [],
+					getArtifactsDir: () => null,
+					getSessionFile: () => undefined,
+				},
+				ui: {
+					supportsEditor: false,
+					notify: () => {},
+					confirm: async () => true,
+					select: async () => undefined,
+					input: async () => undefined,
+					setWidget: () => {},
+					setStatus: () => {},
+				},
+				models: { list: () => [], current: () => undefined, resolve: () => undefined },
+				modelRegistry: undefined,
+				getContextUsage: () => ({ percent: 56, contextWindow: 100000, tokens: 56000 }),
+				waitForIdle: async () => {},
+				newSession: async () => {
+					currentSid = "s-new";
+					await fake.handlers.get("session_switch")!({ reason: "new" }, makeCtx());
+					return { cancelled: false };
+				},
+			});
+			const ctx = makeCtx();
+			await fake.handlers.get("session_start")!({ type: "session_start" }, ctx);
+			// Propose Gate 1 plan (leaves run in alignment + pendingGate: plan-approval + paired gateToken: plan-approval)
+			await fake.toolDef.execute("plan-align", {
+				boundaries: {
+					decided: ["goals", "non-goals", "business-boundary", "error-path", "acceptance"].map(category => ({ category, answer: category })),
+					open: [],
+				},
+				plan: {
+					activities: [],
+					invariant: "all tests green",
+					slices: [{ id: "S01", behavior: "do s1", test: "bun test", dependsOn: [] }],
+				},
+				proposalScope: "one local file",
+				summary: "plan summary",
+				signals: { expectedFiles: 1, distinctModules: 1, riskFlags: [], externalEffects: false, estimatedSlices: 1 },
+				declaredFiles: ["a.txt"],
+				alignmentDoc: {
+					tldr: "t", problem: "p", goals: ["g"], nonGoals: ["ng"],
+					placement: { summary: "s" }, mechanism: { overview: "m" },
+					changeSurface: [{ path: "a.txt", action: "modify", summary: "x" }],
+					verification: "bun test",
+				},
+			});
+			process.env.ORCA_STRUCTURED_SESSION = "1";
+			process.env.ORCA_AGENT_SESSION_ID = "orca-align-e2e";
+			// Latch contextWrapUp at 56% via tool_result and save checkpoint
+			await fake.handlers.get("tool_result")!({ toolCallId: "t-align", toolName: "read", isError: false, content: [] }, ctx);
+			await fake.toolDef.execute("cp-align", {
+				checkpoint: {
+					reason: "context-wrap-up",
+					activeSliceId: null,
+					currentState: "researching Notion source",
+					...(remainingInSlice !== null ? { remainingInSlice } : {}),
+				},
+			});
+			const rev = JSON.parse(await Bun.file(statePath).text()).revision;
+			const token = buildAutoClearToken("s-old", rev);
+			await fake.commands.get("feat-flow-clear")!.handler(`--auto ${token}`, ctx);
+			await fake.handlers.get("session_shutdown")!({ type: "session_shutdown" }, makeCtx());
+			return { sentUserMessages: fake.sentUserMessages, finalState: JSON.parse(await Bun.file(statePath).text()) };
+		};
+
+		// Case 1: alignment + plan-approval + non-empty remainingInSlice -> clears lock AND dispatches resume prompt.
+		const cont = await runCase("continue inspecting Notion source");
+		expect(cont.finalState.contextWrapUp).toBeNull();
+		expect(cont.finalState.pendingGate?.kind).toBe("plan-approval");
+		expect(cont.sentUserMessages).toHaveLength(1);
+		expect(cont.sentUserMessages[0]!.content).toContain("不得进入实施或自动批准");
+
+		// Case 2: alignment + plan-approval + null remainingInSlice -> clears lock WITHOUT triggering a spurious AI turn.
+		const wait = await runCase(null);
+		expect(wait.finalState.contextWrapUp).toBeNull();
+		expect(wait.finalState.pendingGate?.kind).toBe("plan-approval");
+		expect(wait.sentUserMessages).toHaveLength(0);
+	} finally {
+		if (prevEnv.ORCA_STRUCTURED_SESSION === undefined) delete process.env.ORCA_STRUCTURED_SESSION;
+		else process.env.ORCA_STRUCTURED_SESSION = prevEnv.ORCA_STRUCTURED_SESSION;
+		if (prevEnv.ORCA_AGENT_SESSION_ID === undefined) delete process.env.ORCA_AGENT_SESSION_ID;
+		else process.env.ORCA_AGENT_SESSION_ID = prevEnv.ORCA_AGENT_SESSION_ID;
+		if (prevEnv.OMP_FEAT_FLOW_WORKSPACE_HOST === undefined) delete process.env.OMP_FEAT_FLOW_WORKSPACE_HOST;
+		else process.env.OMP_FEAT_FLOW_WORKSPACE_HOST = prevEnv.OMP_FEAT_FLOW_WORKSPACE_HOST;
+	}
+});
+
+test("dispatchOrcaAutoClear commits counters only after Orca accepts and rolls the reservation back on pre-send cancellation", async () => {
+	const { root, commonDir, runId } = await makeTempGitWorktree();
+	const alignView = makeView(commonDir, root, runId, { phase: "alignment", pendingGate: null, prototype: null });
+	const seeded: OrcaAutoClearState = {
+		consecutiveWithoutProgress: 1,
+		consecutiveAlignmentAutoClears: 2,
+		lastProgressKey: "k-prev",
+		pendingToken: null,
+		pendingRequestId: null,
+		pendingSentAt: null,
+		lastDispatchedToken: "sess-old:7",
+	};
+	const showOk = {
+		code: 0,
+		stdout: JSON.stringify({ ok: true, result: { kind: "chat", places: [{ kind: "chat", hostId: "local", agent: "omp", worktreeId: `r::${root}` }] } }),
+		stderr: "",
+	};
+	const deferredExec = (gate: Promise<void>, onSend?: () => void): AutoClearExec => async (cmd, args, opts) => {
+		if (cmd === "git") {
+			const out = execFileSync("git", [...args], { encoding: "utf8", env: opts.env });
+			return { code: 0, stdout: out, stderr: "" };
+		}
+		if (args[0] === "agent" && args[1] === "show") return showOk;
+		if (args[0] === "agent" && args[1] === "send") {
+			onSend?.();
+			await gate;
+			return { code: 0, stdout: JSON.stringify({ ok: true, result: { status: "accepted", receipt: { requestId: "req-1", orcaSessionId: "orca-1" } } }), stderr: "" };
+		}
+		return { code: 0, stdout: "", stderr: "" };
+	};
+
+	// Pre-send cancellation: reservation rolled back to the exact prior state (previous token restored, no budget burned).
+	await writeAutoClearState(commonDir, runId, seeded);
+	const sendGate = Promise.withResolvers<void>();
+	let stillCurrent = true;
+	let sendCalls = 0;
+	const preSendCancel = dispatchOrcaAutoClear({
+		view: makeView(commonDir, root, runId, { phase: "alignment", pendingGate: null, prototype: null, revision: 300 }),
+		sessionId: "sess-300",
+		orcaSessionId: "orca-1",
+		exec: deferredExec(sendGate.promise, () => { sendCalls += 1; }),
+		isStillCurrent: () => stillCurrent,
+	});
+	stillCurrent = false;
+	const preSendRes = await preSendCancel;
+	sendGate.resolve();
+	expect(preSendRes).toMatchObject({ ok: false, reason: "cancelled" });
+	expect(sendCalls).toBe(0);
+	expect(readAutoClearState(commonDir, runId)).toEqual(seeded);
+
+	// Accepted send: counters commit from the live state, and a cancellation that lands mid-flight clears only the pending reservation.
+	await writeAutoClearState(commonDir, runId, seeded);
+	const flightGate = Promise.withResolvers<void>();
+	const sendEntered = Promise.withResolvers<void>();
+	stillCurrent = true;
+	sendCalls = 0;
+	const inFlight = dispatchOrcaAutoClear({
+		view: alignView,
+		sessionId: "sess-1",
+		orcaSessionId: "orca-1",
+		exec: deferredExec(flightGate.promise, () => { sendCalls += 1; sendEntered.resolve(); }),
+		isStillCurrent: () => stillCurrent,
+	});
+	await sendEntered.promise;
+	stillCurrent = false;
+	flightGate.resolve();
+	const inFlightRes = await inFlight;
+	expect(sendCalls).toBe(1);
+	expect(inFlightRes).toMatchObject({ ok: false, reason: "cancelled" });
+	expect(readAutoClearState(commonDir, runId)).toEqual({
+		consecutiveWithoutProgress: 0,
+		consecutiveAlignmentAutoClears: 3,
+		lastProgressKey: await computeAutoClearProgressKey(alignView),
+		pendingToken: null,
+		pendingRequestId: null,
+		pendingSentAt: null,
+		lastDispatchedToken: "sess-1:42",
+	});
 });

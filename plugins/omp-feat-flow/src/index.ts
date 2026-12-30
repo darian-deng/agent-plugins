@@ -24,15 +24,18 @@ import type { FlowRequestIntent, GateKind, RunView } from "./run";
 import {
 	buildAutoClearToken,
 	dispatchOrcaAutoClear,
+	extractHumanPromptResidual,
 	isAutoClearEligibleState,
 	isOrcaAutoClearEnabled,
 	lastAssistantStopReason,
 	markAutoClearCompleted,
 	parseAutoClearCommandArgs,
 	readAutoClearState,
+	resetAutoClearOnHumanInput,
 	resetAutoClearOnManualClear,
 	validateAutoClearToken,
 	type AutoClearExec,
+	type SyntheticUserMessageRecord,
 } from "./orca-auto-clear";
 import { buildPostDeliveryWakePrompt, contextClearInstruction } from "./steering";
 import { resolveSessionArtifacts } from "./session-artifacts";
@@ -277,6 +280,11 @@ export default function featFlow(pi: ExtensionAPI): void {
 	let autoClearScheduledToken: string | null = null;
 	let autoClearDeferredNoticeToken: string | null = null;
 	let autoClearGeneration = 0;
+	const recentSyntheticUserMessages: SyntheticUserMessageRecord[] = [];
+	const recordSyntheticUserMessage = (text: string): void => {
+		recentSyntheticUserMessages.push({ text, at: Date.now() });
+		if (recentSyntheticUserMessages.length > 16) recentSyntheticUserMessages.shift();
+	};
 	const MAX_AUTO_CLEAR_RETRIES = 5;
 	const AUTO_CLEAR_RETRY_MS = 400;
 	let lastApprovedAt = 0;
@@ -408,6 +416,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 			if (wakeScheduledKey === dedupeKey) wakeScheduledKey = null;
 			refreshUI(ctx);
 			if (canUseAcpUserTurn(ctx)) {
+				recordSyntheticUserMessage(promptText);
 				void pi.sendUserMessage(promptText, ctx.isIdle() ? undefined : { deliverAs: "followUp" }).catch(err => {
 					pi.logger.info(`feat-flow ACP wake dispatch failed (${customType}): ${err instanceof Error ? err.message : String(err)}`);
 				});
@@ -766,6 +775,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 			inFlightCommand = null;
 			commandSessionId = null;
 			commandEpoch += 1;
+			recentSyntheticUserMessages.length = 0;
 		} else {
 			commandSessionId = sessionId;
 		}
@@ -829,6 +839,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 		autoClearScheduledToken = null;
 		autoClearDeferredNoticeToken = null;
 		autoClearGeneration += 1;
+		recentSyntheticUserMessages.length = 0;
 		lastApprovedAt = 0;
 		wakeScheduledKey = null;
 		await flow?.dispose({ clean: true });
@@ -846,6 +857,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 		awaitingManualContinue = false;
 		autoResuming = false;
 		const startPrompt = typeof event.prompt === "string" ? event.prompt : "";
+		const wasContinuation = pendingImplementationContinuation;
 		if (pendingImplementationContinuation) {
 			pendingImplementationContinuation = false;
 		} else {
@@ -853,6 +865,9 @@ export default function featFlow(pi: ExtensionAPI): void {
 			implementationStopCapNotified = false;
 			finalizingContinuationUsed = false;
 		}
+		const humanPromptResidual = wasContinuation
+			? ""
+			: extractHumanPromptResidual(startPrompt, recentSyntheticUserMessages, CLEAR_RESUME_MARKER);
 		admittedWriteBashCallIds.clear();
 		turnHadImplementationWork = startPrompt.includes(CLEAR_RESUME_MARKER);
 		turnHadInteractiveDecline = false;
@@ -861,6 +876,9 @@ export default function featFlow(pi: ExtensionAPI): void {
 		await ctrl.retryTransientUnavailable();
 		if (ctrl.consumeContextResume()) resumeClearedContext(ctx, ctrl);
 		const view = ctrl.context();
+		if (humanPromptResidual.length > 0 && view.isOwner && view.view && !view.view.contextWrapUp?.checkpointed) {
+			void resetAutoClearOnHumanInput(view.view.commonDir, view.view.runId).catch(() => {});
+		}
 		if (view.located && !appliedAuthorForSession && (view.isOwner || (view.phase === "delivered" && view.readiness === "ready"))) {
 			appliedAuthorForSession = true;
 			const authorSpec = (ctrl.userConfig() ?? safeUserConfig())?.roles.author;
@@ -1909,6 +1927,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 						if (pendingAcpTurnText && !disposed && (!sessionId || sessionId === expectedSessionId)) {
 							const acpPrompt = pendingAcpTurnText;
 							pendingAcpTurnText = null;
+							recordSyntheticUserMessage(acpPrompt);
 							void pi.sendUserMessage(acpPrompt, ctx.isIdle() ? undefined : { deliverAs: "followUp" }).catch(err => {
 								pi.logger.info(`feat-flow-${name} ACP turn dispatch failed: ${err instanceof Error ? err.message : String(err)}`);
 							});
@@ -2038,6 +2057,10 @@ export default function featFlow(pi: ExtensionAPI): void {
 					}
 					awaitingManualContinue = true;
 					autoResuming = false;
+				} else if (isAuto && resumedView.phase === "alignment" && !resumedView.handoff?.remainingInSlice?.trim()) {
+					commandNotice("上下文已自动清空，恢复摘要已就绪；请直接回复继续对话或执行 /feat-flow-approve。", "info");
+					awaitingManualContinue = false;
+					autoResuming = false;
 				} else if (!canContinue && pending) {
 					const gateText = `上下文已通过 /feat-flow-clear 清空，恢复摘要已就绪。当前仍停在人工闸门（${pending.kind}），请用 <=3 行简短告知用户上下文已清空及当前等待的人工操作；不得替用户批准、不启动实施、不修改仓库文件。`;
 					if (canUseAcpUserTurn(ctx)) {
@@ -2087,6 +2110,7 @@ export default function featFlow(pi: ExtensionAPI): void {
 					if (pendingAcpTurnText && !disposed) {
 						const acpPrompt = pendingAcpTurnText;
 						pendingAcpTurnText = null;
+						recordSyntheticUserMessage(acpPrompt);
 						void pi.sendUserMessage(acpPrompt, ctx.isIdle() ? undefined : { deliverAs: "followUp" }).catch(err => {
 							pi.logger.info(`feat-flow-clear ACP turn dispatch failed: ${err instanceof Error ? err.message : String(err)}`);
 						});

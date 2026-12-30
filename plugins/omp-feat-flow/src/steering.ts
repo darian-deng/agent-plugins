@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { effectiveLinearMode } from "./flow-context";
 import { STEERING_INTENT_HINTS } from "./intents";
+import { canAutoClearAfterCheckpoint, isAutoClearViewEligible } from "./orca-auto-clear";
 import { inspectPrototype, type PrototypeSummary } from "./prototype";
 import { parseSealedAlignmentDoc } from "./profile";
 import { sha256Hex } from "./config";
@@ -49,6 +50,8 @@ export function contextClearInstruction(autoResumeSupported: boolean): string {
 		? "请 /clear 后自动接续和执行"
 		: "请执行 /feat-flow-clear 自动接续和执行";
 }
+
+export const AUTO_CLEAR_FALLBACK_NOTICE = "本轮结束后将自动执行 /feat-flow-clear 重建干净上下文（若未自动清空，请执行 /feat-flow-clear）";
 
 function checkpointClearInstruction(view: RunView, autoResumeSupported: boolean): string {
 	if (!autoResumeSupported && view.contextWrapUp?.checkpointed && !view.contextWrapUp.sourceSessionId) {
@@ -644,7 +647,7 @@ export function buildStagePrompt(
 	view: RunView,
 	usage: ContextUsage | undefined,
 	packDir: string | null,
-	options?: { isObserver?: boolean; autoResumeSupported?: boolean },
+	options?: { isObserver?: boolean; autoResumeSupported?: boolean; autoClearSupported?: boolean },
 ): string {
 	const pct = usage ? `${Math.round(usage.percent)}%` : "unknown";
 	const methodFile = (name: string, file = "SKILL.md") => (packDir ? join(packDir, name, file) : `resources/skills/${name}/${file}`);
@@ -736,7 +739,14 @@ export function buildStagePrompt(
 		const savedNotice = warnings.length > 0
 			? `文字断点已保存，${warnings.length}处引用未保存，接续前先补齐所需材料`
 			: "已保存文字断点及其可用引用";
-		const userNotice = `Context usage 超过 ${threshold}% 了，feat-flow 为了防止 context rot，${savedNotice}，${checkpointClearInstruction(view, options?.autoResumeSupported === true)}`;
+		const willAutoClear = Boolean(
+			options?.autoClearSupported
+			&& (view.contextWrapUp?.checkpointed ? isAutoClearViewEligible(view) : canAutoClearAfterCheckpoint(view)),
+		);
+		const clearClause = willAutoClear
+			? AUTO_CLEAR_FALLBACK_NOTICE
+			: checkpointClearInstruction(view, options?.autoResumeSupported === true);
+		const userNotice = `Context usage 超过 ${threshold}% 了，feat-flow 为了防止 context rot，${savedNotice}，${clearClause}`;
 		if (view.contextWrapUp?.checkpointed) {
 			return [
 				`[feat-flow · Checkpoint Saved · ctx ${pct}]`,

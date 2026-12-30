@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, readFileSync, realpathSync } from "node:fs";
-import { lstat } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
@@ -13,6 +13,7 @@ import type { RunView } from "./run";
 const execFileAsync = promisify(execFile);
 
 export const MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS = 2;
+export const MAX_CONSECUTIVE_ALIGNMENT_AUTO_CLEARS = 5;
 const ORCA_SHOW_TIMEOUT_MS = 10_000;
 const ORCA_SEND_TIMEOUT_MS = 15_000;
 const GIT_FINGERPRINT_TIMEOUT_MS = 5_000;
@@ -33,6 +34,7 @@ export type AutoClearExec = (
 
 export const autoClearStateSchema = z.object({
 	consecutiveWithoutProgress: z.number().int().nonnegative().default(0),
+	consecutiveAlignmentAutoClears: z.number().int().nonnegative().default(0),
 	lastProgressKey: z.string().nullable().default(null),
 	pendingToken: z.string().nullable().default(null),
 	pendingRequestId: z.string().nullable().default(null),
@@ -53,6 +55,7 @@ export type AutoClearDispatchResult =
 
 const EMPTY_STATE: OrcaAutoClearState = {
 	consecutiveWithoutProgress: 0,
+	consecutiveAlignmentAutoClears: 0,
 	lastProgressKey: null,
 	pendingToken: null,
 	pendingRequestId: null,
@@ -148,6 +151,84 @@ export async function resetAutoClearOnManualClear(commonDir: string, runId: stri
 	});
 }
 
+export async function resetAutoClearOnHumanInput(commonDir: string, runId: string): Promise<void> {
+	await withAutoClearStateLock(commonDir, runId, async () => {
+		const state = readAutoClearState(commonDir, runId);
+		if (state.consecutiveWithoutProgress === 0 && state.consecutiveAlignmentAutoClears === 0) return;
+		await writeAutoClearState(commonDir, runId, {
+			...state,
+			consecutiveWithoutProgress: 0,
+			consecutiveAlignmentAutoClears: 0,
+		});
+	});
+}
+
+export interface SyntheticUserMessageRecord {
+	text: string;
+	at: number;
+}
+
+const SYNTHETIC_MESSAGE_TTL_MS = 60_000;
+
+/**
+ * Splits a queued/single `before_agent_start.prompt` into `\n\n`-delimited blocks and removes
+ * plugin-authored synthetic wake/resume turns, returning only residual human-authored text.
+ */
+export function extractHumanPromptResidual(
+	prompt: string,
+	recordedSynthetics: SyntheticUserMessageRecord[],
+	clearResumeMarker: string,
+	nowMs: number = Date.now(),
+): string {
+	for (let i = recordedSynthetics.length - 1; i >= 0; i -= 1) {
+		if (nowMs - recordedSynthetics[i]!.at > SYNTHETIC_MESSAGE_TTL_MS) {
+			recordedSynthetics.splice(i, 1);
+		}
+	}
+	const trimmedPrompt = prompt.trim();
+	if (!trimmedPrompt) return "";
+	let remainder = trimmedPrompt;
+	for (let i = 0; i < recordedSynthetics.length; ) {
+		const candidate = recordedSynthetics[i]!.text.trim();
+		if (!candidate) {
+			recordedSynthetics.splice(i, 1);
+			continue;
+		}
+		if (remainder === candidate) {
+			recordedSynthetics.splice(i, 1);
+			return "";
+		}
+		if (remainder.startsWith(`${candidate}\n\n`)) {
+			remainder = remainder.slice(candidate.length + 2).trim();
+			recordedSynthetics.splice(i, 1);
+			continue;
+		}
+		if (remainder.endsWith(`\n\n${candidate}`)) {
+			remainder = remainder.slice(0, remainder.length - candidate.length - 2).trim();
+			recordedSynthetics.splice(i, 1);
+			continue;
+		}
+		const midToken = `\n\n${candidate}\n\n`;
+		const midIdx = remainder.indexOf(midToken);
+		if (midIdx >= 0) {
+			remainder = `${remainder.slice(0, midIdx)}\n\n${remainder.slice(midIdx + midToken.length)}`.trim();
+			recordedSynthetics.splice(i, 1);
+			continue;
+		}
+		i += 1;
+	}
+	const residualBlocks = remainder
+		.split(/\n\n+/)
+		.map(block => block.trim())
+		.filter(block =>
+			block.length > 0
+			&& !block.includes(clearResumeMarker)
+			&& !block.startsWith("[feat-flow command ")
+			&& !block.startsWith("/"),
+		);
+	return residualBlocks.join("\n\n");
+}
+
 export async function markAutoClearCompleted(commonDir: string, runId: string, token?: string | null): Promise<void> {
 	await withAutoClearStateLock(commonDir, runId, async () => {
 		const state = readAutoClearState(commonDir, runId);
@@ -182,20 +263,47 @@ export function parseAutoClearCommandArgs(args: string): ParsedClearArgs {
 	return { mode: "auto", sessionId, revision, token };
 }
 
+export function canAutoClearAfterCheckpoint(view: Readonly<RunView>): boolean {
+	if (view.phase !== "implementation" && view.phase !== "alignment") return false;
+	if (view.pendingAmendment || view.syncConflict) return false;
+	if (view.operations.some(op => op.status === "dispatched" || op.status === "unknown")) return false;
+	if (view.phase === "implementation") {
+		return !view.pendingGate;
+	}
+	if (view.pendingGate && view.pendingGate.kind !== "plan-approval") return false;
+	const proto = view.prototype;
+	if (
+		proto
+		&& (
+			proto.hasProcess
+			|| proto.status === "preparing"
+			|| proto.status === "active"
+			|| proto.status === "stopping"
+			|| proto.status === "unknown"
+		)
+	) {
+		return false;
+	}
+	return true;
+}
+
 export function isAutoClearViewEligible(view: Readonly<RunView>): boolean {
-	if (view.phase !== "implementation") return false;
+	if (!canAutoClearAfterCheckpoint(view)) return false;
 	if (!view.contextWrapUp?.checkpointed) return false;
 	if (!view.contextWrapUp.sourceSessionId) return false;
-	if (view.pendingGate || view.pendingAmendment || view.syncConflict) return false;
 	if ((view.handoff?.artifactWarnings?.length ?? 0) > 0) return false;
-	if (view.operations.some(op => op.status === "dispatched" || op.status === "unknown")) return false;
 	return true;
 }
 
 export function isAutoClearEligibleState(snap: RecoveryProjection): boolean {
 	const view = snap.view;
 	if (!snap.located || !snap.isOwner || snap.readiness !== "ready" || !view) return false;
-	if (snap.gateToken) return false;
+	if (snap.gateToken) {
+		const isAlignmentPlanGate = view.phase === "alignment"
+			&& view.pendingGate?.kind === "plan-approval"
+			&& snap.gateToken.kind === "plan-approval";
+		if (!isAlignmentPlanGate) return false;
+	}
 	return isAutoClearViewEligible(view);
 }
 
@@ -326,12 +434,32 @@ export async function computeAutoClearProgressKey(
 	} catch {
 		return null;
 	}
+	let checkpointArtifactHashes: string[] | undefined;
+	if (view.phase === "alignment") {
+		const checkpointsDir = join(view.commonDir, "omp-feat-flow", "runs", view.runId, "materials", "checkpoints");
+		try {
+			const entries = await readdir(checkpointsDir);
+			checkpointArtifactHashes = entries.filter(name => /^[a-f0-9]{64}$/.test(name)).sort();
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+				checkpointArtifactHashes = [];
+			} else {
+				return null;
+			}
+		}
+	}
 	const payload = {
+		phase: view.phase,
 		gitHead: view.handoff?.gitHead ?? null,
 		slices: (view.plan?.slices ?? []).map(s => [s.id, s.status, s.commitSha ?? null, s.testProof ?? null]),
 		proofsCount: view.proofs.length,
 		verifiedChecksCount: (view.verifiedChecks ?? []).length,
 		deviationsCount: (view.deviations ?? []).length,
+		grilling: view.grilling ? { decided: view.grilling.decided, open: view.grilling.open } : null,
+		candidateDigest: view.candidate?.digest ?? null,
+		issue: view.issue ?? null,
+		prototypeDigest: view.prototype ? [view.prototype.status, view.prototype.selectionDigest ?? null] : null,
+		...(checkpointArtifactHashes !== undefined ? { checkpointArtifactHashes } : {}),
 		worktreeStatusHash: createHash("sha256").update(statusRes.stdout).digest("hex"),
 		worktreeDiffHash: diffHash,
 		untrackedTotal: untrackedPaths.length,
@@ -518,10 +646,21 @@ export async function dispatchOrcaAutoClear(options: {
 				},
 			};
 		}
+		if (view.phase === "alignment" && liveState.consecutiveAlignmentAutoClears >= MAX_CONSECUTIVE_ALIGNMENT_AUTO_CLEARS) {
+			return {
+				proceed: false,
+				result: {
+					ok: false,
+					reason: "loop-cap",
+					detail: `stopped after ${MAX_CONSECUTIVE_ALIGNMENT_AUTO_CLEARS} consecutive alignment auto-clears without human input`,
+				},
+			};
+		}
 		const previousLastDispatchedToken = liveState.lastDispatchedToken;
+		// Reserve mutual exclusion via pending/dispatched tokens only; commit progress/cap counters
+		// strictly after Orca accepts `agent send` so definite transport failures never burn budget.
 		const nextState: OrcaAutoClearState = {
-			consecutiveWithoutProgress: nextConsecutive,
-			lastProgressKey: progressKey,
+			...liveState,
 			pendingToken: token,
 			pendingRequestId: null,
 			pendingSentAt: now(),
@@ -533,7 +672,19 @@ export async function dispatchOrcaAutoClear(options: {
 	if (!commitAttempt.proceed) return commitAttempt.result;
 
 	if (!isStillCurrent()) {
-		await markAutoClearCompleted(view.commonDir, view.runId, token).catch(() => {});
+		await withAutoClearStateLock(view.commonDir, view.runId, async () => {
+			const live = readAutoClearState(view.commonDir, view.runId);
+			if (live.pendingToken !== token && live.lastDispatchedToken !== token) return;
+			await writeAutoClearState(view.commonDir, view.runId, {
+				...live,
+				pendingToken: live.pendingToken === token ? null : live.pendingToken,
+				pendingRequestId: live.pendingToken === token ? null : live.pendingRequestId,
+				pendingSentAt: live.pendingToken === token ? null : live.pendingSentAt,
+				lastDispatchedToken: live.lastDispatchedToken === token
+					? commitAttempt.previousLastDispatchedToken
+					: live.lastDispatchedToken,
+			});
+		}).catch(() => {});
 		return { ok: false, reason: "cancelled", detail: "session or clear generation changed before agent send" };
 	}
 
@@ -607,20 +758,29 @@ export async function dispatchOrcaAutoClear(options: {
 			...(errorCode ? { errorCode } : {}),
 		};
 	}
+	await withAutoClearStateLock(view.commonDir, view.runId, async () => {
+		const live = readAutoClearState(view.commonDir, view.runId);
+		const nextConsecutive = live.lastProgressKey !== null && live.lastProgressKey === progressKey
+			? live.consecutiveWithoutProgress + 1
+			: 0;
+		const nextAlignmentConsecutive = view.phase === "alignment"
+			? live.consecutiveAlignmentAutoClears + 1
+			: 0;
+		const clearPending = !isStillCurrent() && live.pendingToken === token;
+		await writeAutoClearState(view.commonDir, view.runId, {
+			...live,
+			consecutiveWithoutProgress: nextConsecutive,
+			consecutiveAlignmentAutoClears: nextAlignmentConsecutive,
+			lastProgressKey: progressKey,
+			...(clearPending
+				? { pendingToken: null, pendingRequestId: null, pendingSentAt: null }
+				: serverRequestId !== null && live.pendingToken === token
+					? { pendingRequestId: serverRequestId }
+					: {}),
+		});
+	}).catch(() => {});
 	if (!isStillCurrent()) {
-		await markAutoClearCompleted(view.commonDir, view.runId, token).catch(() => {});
 		return { ok: false, reason: "cancelled", detail: "session or clear generation changed while agent send was in flight" };
-	}
-	if (serverRequestId !== null) {
-		await withAutoClearStateLock(view.commonDir, view.runId, async () => {
-			if (!isStillCurrent()) return;
-			const live = readAutoClearState(view.commonDir, view.runId);
-			if (live.pendingToken !== token) return;
-			await writeAutoClearState(view.commonDir, view.runId, {
-				...live,
-				pendingRequestId: serverRequestId,
-			});
-		}).catch(() => {});
 	}
 	return { ok: true, token, requestId: serverRequestId };
 }
