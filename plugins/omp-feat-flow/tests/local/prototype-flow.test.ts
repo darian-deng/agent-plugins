@@ -557,8 +557,8 @@ test("prototype lifecycle: alignment guards stay closed, active/stop-only blocks
 	expect(flow.context().view?.prototype).toMatchObject({ status: "active", hasProcess: false });
 	hasUi = true;
 
-	// Context >= 75% hard cutoff blocks mutating prototype actions in BOTH beforeTool and flow.request!
-	pct = 76;
+	// Context >= 68% hard cutoff blocks mutating prototype actions in BOTH beforeTool and flow.request!
+	pct = 68;
 	expect(flow.beforeTool({ toolCallId: "hc-proto", toolName: "feat_flow_request", input: { prototype: { action: "complete", notes: "n", componentRefs: [], states: [], assumptions: [] } } }))
 		.toMatchObject({ allow: false, reason: "context-hard-cutoff-checkpoint-required" });
 	await expect(flow.request({ kind: "prototype", action: { action: "discard" } }, "proto-hc"))

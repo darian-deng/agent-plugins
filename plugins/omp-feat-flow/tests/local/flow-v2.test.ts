@@ -343,15 +343,17 @@ test("implementation enforces bash workflow guard, FINALIZING_SLICE wrap-up, hos
 	expect(flow.beforeTool({ toolCallId: "b-pipe-assign", toolName: "bash", input: { command: "echo ok | out=$(cat)" } }).allow).toBe(true);
 	expect(flow.beforeTool({ toolCallId: "b-gh-run-watch", toolName: "bash", input: { command: "gh run watch 47268886988 --repo Plaud-AI/plaud-web --exit-status" } }).allow).toBe(true);
 	expect(flow.beforeTool({ toolCallId: "b-env-app", toolName: "bash", input: { command: "ENV=staging bun test" } }).allow).toBe(true);
-	// Crossing 55% latches FINALIZING_SLICE in soft-wrap mode: edit/write stay allowed below 75% so handoff prep/commit is never blocked!
+	// Crossing 55% latches FINALIZING_SLICE in soft-wrap mode: edit/write stay allowed below 68% so handoff prep/commit is never blocked!
 	pct = 56;
 	const sampled56 = await flow.onContextSample();
 	expect(sampled56.latched).toBe(true);
 	expect(flow.beforeTool({ toolCallId: "e-soft-56", toolName: "edit" }).allow).toBe(true);
 	expect(flow.beforeTool({ toolCallId: "b-soft-56", toolName: "bash", input: { command: "git commit -m s1" } }).allow).toBe(true);
+	pct = 67;
+	expect(flow.beforeTool({ toolCallId: "e-soft-67", toolName: "edit" }).allow).toBe(true);
 
-	// Reaching 75% without saving checkpoint enforces single hard cutoff on edit/write, bash, AND readyForDelivery, while checkpoint remains open!
-	pct = 76;
+	// Reaching 68% without saving checkpoint enforces single hard cutoff on edit/write, bash, AND readyForDelivery, while checkpoint remains open!
+	pct = 68;
 	expect(flow.beforeTool({ toolCallId: "e-latched", toolName: "edit" })).toMatchObject({ allow: false, reason: "context-wrap-up" });
 	expect(flow.beforeTool({ toolCallId: "b-latched", toolName: "bash", input: { command: "git commit -m s1" } })).toMatchObject({ allow: false, reason: "context-wrap-up" });
 	expect(flow.beforeTool({ toolCallId: "rfd-latched", toolName: "feat_flow_request", input: { readyForDelivery: true } })).toMatchObject({ allow: false, reason: "context-hard-cutoff-checkpoint-required" });

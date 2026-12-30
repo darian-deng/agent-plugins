@@ -99,6 +99,10 @@ export const projectConfigSchemaV2 = z.object({
 }).strict();
 export type ProjectConfigV2 = z.infer<typeof projectConfigSchemaV2>;
 
+// Hard cutoff stays below OMP's ~25% autocompact buffer (~74.8% trigger) so
+// feat-flow reliably forces a lossless checkpoint + /feat-flow-clear first.
+export const CONTEXT_HARD_CUTOFF_PCT = 68;
+
 // Legacy v1 reader support (read-only migration; dead fields dropped cleanly).
 const legacyProjectSnapshotSchemaV1 = z.object({
 	schemaVersion: z.literal(1),

@@ -291,8 +291,8 @@
   <table>
     <tr><th>触发场景 / 阈值</th><th>插件自动做什么</th><th>开发者只需要做什么</th></tr>
     <tr>
-      <td><b>上下文 ≥ <code>55%</code> 软收尾 / <code>75%</code> 硬截断</b>（实现期 <code>FINALIZING_SLICE</code> 与非实现期 <code>WRAP_UP</code>）</td>
-      <td>55%–74% 窗口允许收尾并保存 <code>checkpoint</code>（写入进展、未决问题与真实 <code>gitHead</code>）；75% 独立硬截断自动原子标记 <code>contextWrapUp</code>。断点保存后锁死普通对话输入（仅放行 <code>/clear</code> / <code>/feat-flow-clear</code> 等命令）；在 <b>Orca Chat 实现期</b>，宿主可自动派发 <code>/feat-flow-clear</code> 原地清上下文续跑（受 <code>MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS = 2</code> 防空转上限保护）。</td>
+      <td><b>上下文 ≥ <code>55%</code> 软收尾 / <code>68%</code> 硬截断</b>（实现期 <code>FINALIZING_SLICE</code> 与非实现期 <code>WRAP_UP</code>）</td>
+      <td>55%–67% 窗口允许收尾并保存 <code>checkpoint</code>（写入进展、未决问题与真实 <code>gitHead</code>）；68% 独立硬截断自动原子标记 <code>contextWrapUp</code>。断点保存后锁死普通对话输入（仅放行 <code>/clear</code> / <code>/feat-flow-clear</code> 等命令）；在 <b>Orca Chat 实现期</b>，宿主可自动派发 <code>/feat-flow-clear</code> 原地清上下文续跑（受 <code>MAX_CONSECUTIVE_AUTO_CLEARS_WITHOUT_PROGRESS = 2</code> 防空转上限保护）。</td>
       <td>Orca Chat 实现期通常自动完成清屏续跑；手动触发时执行 <code>/feat-flow-clear</code> 一键原地重置模型上下文并自动继续（若改用原生 <code>/clear</code> 需再发「继续」）。终端 TUI 直接 <code>/clear</code> 或 <code>/feat-flow-clear</code> 即自动接续。</td>
     </tr>
     <tr>

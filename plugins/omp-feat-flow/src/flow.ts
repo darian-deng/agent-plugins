@@ -3,7 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { admitToolCall, reconcileAsyncWriteJobs, recordToolOutcome as recordOutcome, verifySliceDone } from "./admission";
-import { readProject, sha256Hex } from "./config";
+import { CONTEXT_HARD_CUTOFF_PCT, readProject, sha256Hex } from "./config";
 import { abortSync, classifyLocalSyncState, detectArchCandidateDocs, executeFinish, executeFinishClose, executeFinishReopen, inspectDeliveredPrState, runPreDeliveryReviews, syncRun } from "./delivery-saga";
 import { deliveryBlockers } from "./evidence";
 import {
@@ -561,7 +561,7 @@ export function createFlow(host: NativeHost): FlowController {
 			const view = rt.live.kernel.inspect();
 			if (view.phase === "delivered") return { latched: false };
 			const wrapUpPct = view.project?.config.context?.wrapUpPct ?? 55;
-			const effectiveThreshold = usage.percent >= 75 ? Math.min(wrapUpPct, 75) : wrapUpPct;
+			const effectiveThreshold = usage.percent >= CONTEXT_HARD_CUTOFF_PCT ? Math.min(wrapUpPct, CONTEXT_HARD_CUTOFF_PCT) : wrapUpPct;
 			if (view.contextWrapUp || rt.pendingWrapUpMode || usage.percent < effectiveThreshold) return { latched: false };
 			const mode = view.phase === "implementation" && view.plan?.slices.some(s => s.status !== "done")
 				? "finalizing_slice"
@@ -576,7 +576,7 @@ export function createFlow(host: NativeHost): FlowController {
 				rt.wrapUpPersist = null;
 				throw error;
 			}
-			const hardHit = usage.percent >= 75;
+			const hardHit = usage.percent >= CONTEXT_HARD_CUTOFF_PCT;
 			const willAutoClear = host.autoClearSupported?.() === true && canAutoClearAfterCheckpoint(view);
 			const clearHint = willAutoClear
 				? AUTO_CLEAR_FALLBACK_NOTICE
@@ -585,9 +585,9 @@ export function createFlow(host: NativeHost): FlowController {
 				latched: true,
 				mode,
 				advisory: hardHit
-					? `Context reached ${Math.round(usage.percent)}% (>=75% hard cutoff): repo writes and bash are paused to prevent context rot. Immediately call feat_flow_request({ checkpoint }) with your current state (even if the worktree is dirty) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，${clearHint}`
+					? `Context reached ${Math.round(usage.percent)}% (>=${CONTEXT_HARD_CUTOFF_PCT}% hard cutoff): repo writes and bash are paused to prevent context rot. Immediately call feat_flow_request({ checkpoint }) with your current state (even if the worktree is dirty) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，${clearHint}`
 					: mode === "finalizing_slice"
-						? `Context reached ${Math.round(usage.percent)}% (>=${Math.round(effectiveThreshold)}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below 75% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，${clearHint}`
+						? `Context reached ${Math.round(usage.percent)}% (>=${Math.round(effectiveThreshold)}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below ${CONTEXT_HARD_CUTOFF_PCT}% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，${clearHint}`
 						: `Context reached ${Math.round(usage.percent)}% (>=${Math.round(effectiveThreshold)}%, WRAP_UP): prepare handoff cleanly. Finish any wrap-up needed, then call feat_flow_request({ checkpoint }) and tell the user: Context usage 超过 ${Math.round(effectiveThreshold)}% 了，feat-flow 为了防止 context rot，已做好进度接续，${clearHint}`,
 			};
 		},
@@ -740,8 +740,8 @@ export function createFlow(host: NativeHost): FlowController {
 						throw new Error(`Checkpoint is already saved; run ${clearCmd} before continuing.`);
 					}
 					const usage = host.contextUsage?.();
-					if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= 75) {
-						throw new Error(`Context usage >= 75% hard cutoff: save checkpoint and run ${clearCmd} before pushing.`);
+					if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= CONTEXT_HARD_CUTOFF_PCT) {
+						throw new Error(`Context usage >= ${CONTEXT_HARD_CUTOFF_PCT}% hard cutoff: save checkpoint and run ${clearCmd} before pushing.`);
 					}
 					if (startView.phase !== "implementation" && startView.phase !== "delivered") {
 						throw new Error(`Controlled branch push is only permitted during implementation or delivered phase (current: ${startView.phase}).`);
@@ -1190,8 +1190,8 @@ export function createFlow(host: NativeHost): FlowController {
 					}
 					if (intent.action.action !== "stop" && intent.action.action !== "status") {
 						const usage = host.contextUsage?.();
-						if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= 75) {
-							throw new Error(`Context usage >= 75% hard cutoff: save checkpoint and run ${clearCmd} before running prototype actions.`);
+						if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= CONTEXT_HARD_CUTOFF_PCT) {
+							throw new Error(`Context usage >= ${CONTEXT_HARD_CUTOFF_PCT}% hard cutoff: save checkpoint and run ${clearCmd} before running prototype actions.`);
 						}
 					}
 					if (view.readiness !== "ready") {
@@ -1382,7 +1382,7 @@ export function createFlow(host: NativeHost): FlowController {
 				const usage = host.contextUsage?.();
 				const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
 				const wrapUpPct = currentView.project?.config.context?.wrapUpPct ?? 55;
-				const hardCutoffHit = !currentView.contextWrapUp && hasValidUsage && usage!.percent >= 75;
+				const hardCutoffHit = !currentView.contextWrapUp && hasValidUsage && usage!.percent >= CONTEXT_HARD_CUTOFF_PCT;
 				normalizedIntent = {
 					...intent,
 					gitHead: head,
@@ -1394,7 +1394,7 @@ export function createFlow(host: NativeHost): FlowController {
 									? "finalizing_slice" as const
 									: "wrap_up" as const,
 								atPct: usage!.percent,
-								thresholdPct: Math.min(wrapUpPct, 75),
+								thresholdPct: Math.min(wrapUpPct, CONTEXT_HARD_CUTOFF_PCT),
 							},
 						}
 						: {}),

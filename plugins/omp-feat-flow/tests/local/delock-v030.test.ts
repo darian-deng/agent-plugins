@@ -438,8 +438,8 @@ test("paused reviewer fences writes via delivery-or-sync-in-flight and rejects i
 	await wtFlow.lifecycle({ type: "session_start" });
 	await alignAndApproveSingleSlice(wtFlow, "a.txt");
 
-	// Direct jump from 20% to 76% even with wrapUpPct=85 enforces 75% cutoff and atomically creates contextWrapUp on checkpoint!
-	pct = 76;
+	// Direct jump from 20% to 68% even with wrapUpPct=85 enforces 68% cutoff and atomically creates contextWrapUp on checkpoint!
+	pct = 68;
 	expect(wtFlow.beforeTool({ toolCallId: "cut-edit", toolName: "edit", input: { path: "a.txt" } })).toMatchObject({ allow: false, reason: "context-wrap-up" });
 	expect(wtFlow.beforeTool({ toolCallId: "cut-rfd", toolName: "feat_flow_request", input: { readyForDelivery: true } })).toMatchObject({ allow: false, reason: "context-hard-cutoff-checkpoint-required" });
 	const chkRes = await wtFlow.request({

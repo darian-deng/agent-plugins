@@ -11,6 +11,7 @@ import {
 	type FlowRuntime,
 	type NativeToolAttempt,
 } from "./flow-context";
+import { CONTEXT_HARD_CUTOFF_PCT } from "./config";
 import type { Admission, RequestIntent } from "./run";
 import { buildGitLocalEnv } from "./github-auth";
 import { buildCheckProofDetail } from "./verification-receipts";
@@ -1717,7 +1718,7 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		if (live?.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
 		const usage = rt.host.contextUsage?.();
 		const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
-		if (hasValidUsage && usage!.percent >= 75) {
+		if (hasValidUsage && usage!.percent >= CONTEXT_HARD_CUTOFF_PCT) {
 			if (call.input?.readyForDelivery !== undefined && call.input?.readyForDelivery !== null) {
 				return rt.deny("context-hard-cutoff-checkpoint-required");
 			}
@@ -1818,7 +1819,7 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 		if (rt.syncOrFinishHoldingLock || isActionLockHeld(mcpView)) return rt.deny("delivery-or-sync-in-flight");
 		if (mcpView.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
 		const mcpUsage = rt.host.contextUsage?.();
-		if (mcpUsage && mcpUsage.contextWindow > 0 && Number.isFinite(mcpUsage.percent) && mcpUsage.percent >= 75) {
+		if (mcpUsage && mcpUsage.contextWindow > 0 && Number.isFinite(mcpUsage.percent) && mcpUsage.percent >= CONTEXT_HARD_CUTOFF_PCT) {
 			return rt.deny("context-wrap-up");
 		}
 		if (mcpView.readiness !== "ready") return rt.deny(mcpView.waitingReason ?? "recovery-not-ready");
@@ -1895,7 +1896,7 @@ export function admitToolCall(rt: FlowRuntime, call: NativeToolAttempt): Admissi
 	const allowedLocalScratchWrite = isScratchWriteTool && hasLocalScratch && !hasRepoWrite;
 	const usage = rt.host.contextUsage?.();
 	const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
-	const hardCutoffPct = 75;
+	const hardCutoffPct = CONTEXT_HARD_CUTOFF_PCT;
 	const hardCutoffReached = hasValidUsage && usage!.percent >= hardCutoffPct;
 	const wrapCheckpointed = Boolean(view.contextWrapUp?.checkpointed);
 

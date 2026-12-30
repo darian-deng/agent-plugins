@@ -5647,6 +5647,7 @@ var projectConfigSchemaV2 = external_exports.object({
     autoClearInOrca: external_exports.boolean().optional()
   }).strict().optional()
 }).strict();
+var CONTEXT_HARD_CUTOFF_PCT = 68;
 var legacyProjectSnapshotSchemaV1 = external_exports.object({
   schemaVersion: external_exports.literal(1),
   revision: external_exports.number().int().positive(),
@@ -17142,7 +17143,7 @@ function admitToolCall(rt, call) {
     if (live?.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
     const usage2 = rt.host.contextUsage?.();
     const hasValidUsage2 = Boolean(usage2 && usage2.contextWindow > 0 && Number.isFinite(usage2.percent));
-    if (hasValidUsage2 && usage2.percent >= 75) {
+    if (hasValidUsage2 && usage2.percent >= CONTEXT_HARD_CUTOFF_PCT) {
       if (call.input?.readyForDelivery !== void 0 && call.input?.readyForDelivery !== null) {
         return rt.deny("context-hard-cutoff-checkpoint-required");
       }
@@ -17240,7 +17241,7 @@ function admitToolCall(rt, call) {
     if (rt.syncOrFinishHoldingLock || isActionLockHeld(mcpView)) return rt.deny("delivery-or-sync-in-flight");
     if (mcpView.contextWrapUp?.checkpointed) return rt.deny("checkpoint-saved-awaiting-clear");
     const mcpUsage = rt.host.contextUsage?.();
-    if (mcpUsage && mcpUsage.contextWindow > 0 && Number.isFinite(mcpUsage.percent) && mcpUsage.percent >= 75) {
+    if (mcpUsage && mcpUsage.contextWindow > 0 && Number.isFinite(mcpUsage.percent) && mcpUsage.percent >= CONTEXT_HARD_CUTOFF_PCT) {
       return rt.deny("context-wrap-up");
     }
     if (mcpView.readiness !== "ready") return rt.deny(mcpView.waitingReason ?? "recovery-not-ready");
@@ -17300,7 +17301,7 @@ function admitToolCall(rt, call) {
   const allowedLocalScratchWrite = isScratchWriteTool && hasLocalScratch && !hasRepoWrite;
   const usage = rt.host.contextUsage?.();
   const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
-  const hardCutoffPct = 75;
+  const hardCutoffPct = CONTEXT_HARD_CUTOFF_PCT;
   const hardCutoffReached = hasValidUsage && usage.percent >= hardCutoffPct;
   const wrapCheckpointed = Boolean(view.contextWrapUp?.checkpointed);
   if (allowedLocalScratchWrite) {
@@ -19861,8 +19862,8 @@ function buildStagePrompt(view, usage, packDir, options) {
     ].join("\n");
   }
   const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
-  if (view.contextWrapUp || hasValidUsage && usage.percent >= 75) {
-    const threshold = Math.round(view.contextWrapUp?.thresholdPct ?? Math.min(view.project?.config.context?.wrapUpPct ?? 55, 75));
+  if (view.contextWrapUp || hasValidUsage && usage.percent >= CONTEXT_HARD_CUTOFF_PCT) {
+    const threshold = Math.round(view.contextWrapUp?.thresholdPct ?? Math.min(view.project?.config.context?.wrapUpPct ?? 55, CONTEXT_HARD_CUTOFF_PCT));
     const warnings = view.handoff?.artifactWarnings ?? [];
     const savedNotice = warnings.length > 0 ? `\u6587\u5B57\u65AD\u70B9\u5DF2\u4FDD\u5B58\uFF0C${warnings.length}\u5904\u5F15\u7528\u672A\u4FDD\u5B58\uFF0C\u63A5\u7EED\u524D\u5148\u8865\u9F50\u6240\u9700\u6750\u6599` : "\u5DF2\u4FDD\u5B58\u6587\u5B57\u65AD\u70B9\u53CA\u5176\u53EF\u7528\u5F15\u7528";
     const willAutoClear = Boolean(
@@ -19876,17 +19877,17 @@ function buildStagePrompt(view, usage, packDir, options) {
         `Checkpoint is already saved. Do not start new edits; end your reply with: ${userNotice}`
       ].join("\n");
     }
-    if (hasValidUsage && usage.percent >= 75) {
+    if (hasValidUsage && usage.percent >= CONTEXT_HARD_CUTOFF_PCT) {
       return [
         `[feat-flow \xB7 HARD CONTEXT CUTOFF \xB7 ctx ${pct}]`,
-        "Context >= 75%: repo writes, bash, and readyForDelivery are hard-stopped to prevent context rot.",
+        `Context >= ${CONTEXT_HARD_CUTOFF_PCT}%: repo writes, bash, and readyForDelivery are hard-stopped to prevent context rot.`,
         `Do NOT attempt tests or git commits; immediately call ${STEERING_INTENT_HINTS.checkpoint} capturing the exact current state (even if dirty; link at most one latest active handoff note and do not chain historical done-slice review docs),`,
         `then end your reply with: ${userNotice}`
       ].join("\n");
     }
     return [
       `[feat-flow \xB7 ${view.contextWrapUp.mode === "finalizing_slice" ? "FINALIZING_SLICE" : "WRAP_UP"} \xB7 ctx ${pct}]`,
-      `Context soft-wrap threshold (>=${threshold}%) reached. Do not start new unrelated slices; complete any wrap-up, tests, or git commit needed for the active step (writes remain open below 75% until checkpoint is saved),`,
+      `Context soft-wrap threshold (>=${threshold}%) reached. Do not start new unrelated slices; complete any wrap-up, tests, or git commit needed for the active step (writes remain open below ${CONTEXT_HARD_CUTOFF_PCT}% until checkpoint is saved),`,
       `then MUST call ${STEERING_INTENT_HINTS.checkpoint} with your exact current state and discoveries (link at most one latest active handoff note \u2014 do not chain historical done-slice review docs into the next checkpoint).`,
       `End your reply with: ${userNotice}`
     ].join("\n");
@@ -25568,7 +25569,7 @@ function createFlow(host) {
       const view = rt.live.kernel.inspect();
       if (view.phase === "delivered") return { latched: false };
       const wrapUpPct = view.project?.config.context?.wrapUpPct ?? 55;
-      const effectiveThreshold = usage.percent >= 75 ? Math.min(wrapUpPct, 75) : wrapUpPct;
+      const effectiveThreshold = usage.percent >= CONTEXT_HARD_CUTOFF_PCT ? Math.min(wrapUpPct, CONTEXT_HARD_CUTOFF_PCT) : wrapUpPct;
       if (view.contextWrapUp || rt.pendingWrapUpMode || usage.percent < effectiveThreshold) return { latched: false };
       const mode = view.phase === "implementation" && view.plan?.slices.some((s) => s.status !== "done") ? "finalizing_slice" : "wrap_up";
       rt.pendingWrapUpMode = mode;
@@ -25581,13 +25582,13 @@ function createFlow(host) {
         rt.wrapUpPersist = null;
         throw error;
       }
-      const hardHit = usage.percent >= 75;
+      const hardHit = usage.percent >= CONTEXT_HARD_CUTOFF_PCT;
       const willAutoClear = host.autoClearSupported?.() === true && canAutoClearAfterCheckpoint(view);
       const clearHint = willAutoClear ? AUTO_CLEAR_FALLBACK_NOTICE : contextClearInstruction(host.autoResumeSupported?.() === true);
       return {
         latched: true,
         mode,
-        advisory: hardHit ? `Context reached ${Math.round(usage.percent)}% (>=75% hard cutoff): repo writes and bash are paused to prevent context rot. Immediately call feat_flow_request({ checkpoint }) with your current state (even if the worktree is dirty) and tell the user: Context usage \u8D85\u8FC7 ${Math.round(effectiveThreshold)}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C${clearHint}` : mode === "finalizing_slice" ? `Context reached ${Math.round(usage.percent)}% (>=${Math.round(effectiveThreshold)}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below 75% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user: Context usage \u8D85\u8FC7 ${Math.round(effectiveThreshold)}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C${clearHint}` : `Context reached ${Math.round(usage.percent)}% (>=${Math.round(effectiveThreshold)}%, WRAP_UP): prepare handoff cleanly. Finish any wrap-up needed, then call feat_flow_request({ checkpoint }) and tell the user: Context usage \u8D85\u8FC7 ${Math.round(effectiveThreshold)}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C${clearHint}`
+        advisory: hardHit ? `Context reached ${Math.round(usage.percent)}% (>=${CONTEXT_HARD_CUTOFF_PCT}% hard cutoff): repo writes and bash are paused to prevent context rot. Immediately call feat_flow_request({ checkpoint }) with your current state (even if the worktree is dirty) and tell the user: Context usage \u8D85\u8FC7 ${Math.round(effectiveThreshold)}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C${clearHint}` : mode === "finalizing_slice" ? `Context reached ${Math.round(usage.percent)}% (>=${Math.round(effectiveThreshold)}%, FINALIZING_SLICE): prepare handoff cleanly. Finish any remaining wrap-up/tests/commit for the active step (writes remain allowed below ${CONTEXT_HARD_CUTOFF_PCT}% until checkpoint is saved), then call feat_flow_request({ checkpoint }) and tell the user: Context usage \u8D85\u8FC7 ${Math.round(effectiveThreshold)}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C${clearHint}` : `Context reached ${Math.round(usage.percent)}% (>=${Math.round(effectiveThreshold)}%, WRAP_UP): prepare handoff cleanly. Finish any wrap-up needed, then call feat_flow_request({ checkpoint }) and tell the user: Context usage \u8D85\u8FC7 ${Math.round(effectiveThreshold)}% \u4E86\uFF0Cfeat-flow \u4E3A\u4E86\u9632\u6B62 context rot\uFF0C\u5DF2\u505A\u597D\u8FDB\u5EA6\u63A5\u7EED\uFF0C${clearHint}`
       };
     },
     async command(name, arguments_) {
@@ -25728,8 +25729,8 @@ function createFlow(host) {
             throw new Error(`Checkpoint is already saved; run ${clearCmd} before continuing.`);
           }
           const usage = host.contextUsage?.();
-          if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= 75) {
-            throw new Error(`Context usage >= 75% hard cutoff: save checkpoint and run ${clearCmd} before pushing.`);
+          if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= CONTEXT_HARD_CUTOFF_PCT) {
+            throw new Error(`Context usage >= ${CONTEXT_HARD_CUTOFF_PCT}% hard cutoff: save checkpoint and run ${clearCmd} before pushing.`);
           }
           if (startView.phase !== "implementation" && startView.phase !== "delivered") {
             throw new Error(`Controlled branch push is only permitted during implementation or delivered phase (current: ${startView.phase}).`);
@@ -26168,8 +26169,8 @@ function createFlow(host) {
           }
           if (intent.action.action !== "stop" && intent.action.action !== "status") {
             const usage = host.contextUsage?.();
-            if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= 75) {
-              throw new Error(`Context usage >= 75% hard cutoff: save checkpoint and run ${clearCmd} before running prototype actions.`);
+            if (usage && usage.contextWindow > 0 && Number.isFinite(usage.percent) && usage.percent >= CONTEXT_HARD_CUTOFF_PCT) {
+              throw new Error(`Context usage >= ${CONTEXT_HARD_CUTOFF_PCT}% hard cutoff: save checkpoint and run ${clearCmd} before running prototype actions.`);
             }
           }
           if (view.readiness !== "ready") {
@@ -26344,7 +26345,7 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
         const usage = host.contextUsage?.();
         const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
         const wrapUpPct = currentView.project?.config.context?.wrapUpPct ?? 55;
-        const hardCutoffHit = !currentView.contextWrapUp && hasValidUsage && usage.percent >= 75;
+        const hardCutoffHit = !currentView.contextWrapUp && hasValidUsage && usage.percent >= CONTEXT_HARD_CUTOFF_PCT;
         normalizedIntent = {
           ...intent,
           gitHead: head,
@@ -26353,7 +26354,7 @@ PrototypeReference: ${JSON.stringify(result.reference)}` : result.message;
             wrapUp: {
               mode: currentView.phase === "implementation" && currentView.plan?.slices.some((s) => s.status !== "done") ? "finalizing_slice" : "wrap_up",
               atPct: usage.percent,
-              thresholdPct: Math.min(wrapUpPct, 75)
+              thresholdPct: Math.min(wrapUpPct, CONTEXT_HARD_CUTOFF_PCT)
             }
           } : {}
         };
@@ -27019,7 +27020,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "013603ddc6f420a7f87e0b177fe288d3991504d817905ba3416e3a84b052046d";
+var BUILD_ID = "0ed2e4317040c1b38d69f2d3ccd38a2267b8c50680fbc83ee6ee85fe82a65095";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,

@@ -1239,8 +1239,8 @@ test("non-readonly MCP one-shot ui.confirm allows once on Yes, redacts secrets, 
 		expect(headlessRes?.block).toBe(true);
 		expect(headlessRes?.reason).toContain("workflow-guard");
 
-		// 4. Context >= 75% hard cutoff denies with context-wrap-up without prompting.
-		contextPct = 80;
+		// 4. Context >= 68% hard cutoff denies with context-wrap-up without prompting.
+		contextPct = 68;
 		const cutoffRes = await toolCall({ toolCallId: "mcp-4", toolName: "mcp__plaud_login", input: {} }, ctx);
 		expect(confirms).toHaveLength(2);
 		expect(cutoffRes?.block).toBe(true);
@@ -1279,13 +1279,13 @@ test("non-readonly MCP one-shot ui.confirm allows once on Yes, redacts secrets, 
 		expect(implDecline?.block).toBe(true);
 		expect(sessionStop({ type: "session_stop", stop_hook_active: false, last_assistant_message: { stopReason: "stop" } }, ctx)).toBeUndefined();
 
-		// 6. Post-confirm state drift (context hits 75% while dialog is open) -> denied fail-closed with context-wrap-up even after Yes.
+		// 6. Post-confirm state drift (context hits 68% while dialog is open) -> denied fail-closed with context-wrap-up even after Yes.
 		const driftCtx = {
 			...ctx,
 			ui: {
 				...ctx.ui,
 				confirm: async () => {
-					contextPct = 80;
+					contextPct = 68;
 					return true;
 				},
 			},

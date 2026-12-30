@@ -6,7 +6,7 @@ import { STEERING_INTENT_HINTS } from "./intents";
 import { canAutoClearAfterCheckpoint, isAutoClearViewEligible } from "./orca-auto-clear";
 import { inspectPrototype, type PrototypeSummary } from "./prototype";
 import { parseSealedAlignmentDoc } from "./profile";
-import { sha256Hex } from "./config";
+import { CONTEXT_HARD_CUTOFF_PCT, sha256Hex } from "./config";
 import type { RunView } from "./run";
 import { clipSvgLabel } from "./tech-design";
 export interface GitRecoverySnapshot {
@@ -733,8 +733,8 @@ export function buildStagePrompt(
 	}
 
 	const hasValidUsage = Boolean(usage && usage.contextWindow > 0 && Number.isFinite(usage.percent));
-	if (view.contextWrapUp || (hasValidUsage && usage!.percent >= 75)) {
-		const threshold = Math.round(view.contextWrapUp?.thresholdPct ?? Math.min(view.project?.config.context?.wrapUpPct ?? 55, 75));
+	if (view.contextWrapUp || (hasValidUsage && usage!.percent >= CONTEXT_HARD_CUTOFF_PCT)) {
+		const threshold = Math.round(view.contextWrapUp?.thresholdPct ?? Math.min(view.project?.config.context?.wrapUpPct ?? 55, CONTEXT_HARD_CUTOFF_PCT));
 		const warnings = view.handoff?.artifactWarnings ?? [];
 		const savedNotice = warnings.length > 0
 			? `文字断点已保存，${warnings.length}处引用未保存，接续前先补齐所需材料`
@@ -753,17 +753,17 @@ export function buildStagePrompt(
 				`Checkpoint is already saved. Do not start new edits; end your reply with: ${userNotice}`,
 			].join("\n");
 		}
-		if (hasValidUsage && usage!.percent >= 75) {
+		if (hasValidUsage && usage!.percent >= CONTEXT_HARD_CUTOFF_PCT) {
 			return [
 				`[feat-flow · HARD CONTEXT CUTOFF · ctx ${pct}]`,
-				"Context >= 75%: repo writes, bash, and readyForDelivery are hard-stopped to prevent context rot.",
+				`Context >= ${CONTEXT_HARD_CUTOFF_PCT}%: repo writes, bash, and readyForDelivery are hard-stopped to prevent context rot.`,
 				`Do NOT attempt tests or git commits; immediately call ${STEERING_INTENT_HINTS.checkpoint} capturing the exact current state (even if dirty; link at most one latest active handoff note and do not chain historical done-slice review docs),`,
 				`then end your reply with: ${userNotice}`,
 			].join("\n");
 		}
 		return [
 			`[feat-flow · ${view.contextWrapUp!.mode === "finalizing_slice" ? "FINALIZING_SLICE" : "WRAP_UP"} · ctx ${pct}]`,
-			`Context soft-wrap threshold (>=${threshold}%) reached. Do not start new unrelated slices; complete any wrap-up, tests, or git commit needed for the active step (writes remain open below 75% until checkpoint is saved),`,
+			`Context soft-wrap threshold (>=${threshold}%) reached. Do not start new unrelated slices; complete any wrap-up, tests, or git commit needed for the active step (writes remain open below ${CONTEXT_HARD_CUTOFF_PCT}% until checkpoint is saved),`,
 			`then MUST call ${STEERING_INTENT_HINTS.checkpoint} with your exact current state and discoveries (link at most one latest active handoff note — do not chain historical done-slice review docs into the next checkpoint).`,
 			`End your reply with: ${userNotice}`,
 		].join("\n");

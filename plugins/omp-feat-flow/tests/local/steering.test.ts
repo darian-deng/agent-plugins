@@ -449,7 +449,7 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	expect(wrapUpPrompt).toContain("FINALIZING_SLICE");
 	expect(wrapUpPrompt).toContain("checkpoint");
 	expect(wrapUpPrompt).toContain(">=60%");
-	expect(wrapUpPrompt).toContain("75%");
+	expect(wrapUpPrompt).toContain("68%");
 
 	const deliveredPrompt = buildStagePrompt(baseView({
 		phase: "delivered",
@@ -581,7 +581,7 @@ test("buildStagePrompt enforces non-gate autonomous flow vs gate stop rules and 
 	}), undefined, "/packs/m");
 	expect(autoResumeDeliveryPrompt).toContain("armed for auto-resume");
 	expect(buildStageWidget(baseView(), undefined, { runningCommand: "finish", helperProgress: "⏳ [2/3] 独立 CR 进行中（已用 45s · 第 3 轮）" }).lines[1]).toContain("第 3 轮");
-	const hardCutoffPrompt = buildStagePrompt(baseView(), { tokens: 76_000, contextWindow: 100_000, percent: 76 }, "/packs/m");
+	const hardCutoffPrompt = buildStagePrompt(baseView(), { tokens: 68_000, contextWindow: 100_000, percent: 68 }, "/packs/m");
 	expect(hardCutoffPrompt).toContain("HARD CONTEXT CUTOFF");
 	expect(hardCutoffPrompt).toContain("Do NOT attempt tests or git commits");
 	expect(deliveredPrompt).toContain("mcp__linear_save_comment");
