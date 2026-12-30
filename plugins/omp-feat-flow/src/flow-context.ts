@@ -32,7 +32,7 @@ import {
 } from "./methods";
 import type { AvailableModelChoice, OnboardingUI } from "./onboarding";
 import { OrcaFailure } from "./orca-client";
-import { assertOrcaOwnerAvailable, OrcaOwnerConflictError } from "./workspace-orca";
+import { assertOrcaOwnerAvailable, OrcaOwnerConflictError, type OrcaOwnerCheckResult } from "./workspace-orca";
 import { defaultRun } from "./workspace";
 import type { AlignmentDocument, RequirementProfile } from "./profile";
 import type { PrototypeReference } from "./prototype";
@@ -188,6 +188,7 @@ export interface FlowController {
 	userConfig(): UserConfigV1 | null;
 	packDir(): string | null;
 	consumeContextResume(): boolean;
+	retryTransientUnavailable(): Promise<void>;
 	rebindSession(): Promise<void>;
 	dispose(options?: { clean?: boolean }): Promise<void>;
 }
@@ -319,6 +320,7 @@ export interface FlowRuntime {
 	cachedReadModels: Map<string, AlignmentReadModel>;
 	openedDesignDigests: Set<string>;
 	loading: Promise<void> | null;
+	startInFlight: Promise<void> | null;
 	unavailable: string | null;
 	disposed: boolean;
 	lifecycleEpoch: number;
@@ -344,7 +346,7 @@ export interface FlowRuntime {
 		options?: { identity?: GithubIdentity | null; repository?: string; host?: string; remote?: string },
 	): Promise<string>;
 	ensurePack(commonDir: string, expectedMethodDigest?: string | null): Promise<MaterializedMethodPack | null>;
-	ensureLoaded(): Promise<void> | null;
+	ensureLoaded(options?: { retryTransient?: boolean }): Promise<void> | null;
 	checkSubagentWorkspace(): Promise<void>;
 	loadAlignmentReadModel(view: RunView): AlignmentReadModel | undefined;
 	projectVocabulary(worktree: string, entryPaths?: string[]): Promise<string>;
@@ -369,6 +371,7 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 		cachedReadModels: new Map<string, AlignmentReadModel>(),
 		openedDesignDigests: new Set<string>(),
 		loading: null,
+		startInFlight: null,
 		unavailable: null,
 		disposed: false,
 		lifecycleEpoch: 0,
@@ -502,135 +505,188 @@ export function createFlowRuntime(host: NativeHost): FlowRuntime {
 			}
 		},
 
-		ensureLoaded: (): Promise<void> | null => {
+		ensureLoaded: (options?: { retryTransient?: boolean }): Promise<void> | null => {
 			if (!rt.isMainAgent()) {
 				rt.unavailable = "subagent-context";
 				return rt.checkSubagentWorkspace();
 			}
-			if (rt.live || rt.observed || rt.parentContext || rt.unavailable || rt.disposed) return null;
-			rt.loading ??= (async () => {
+			const startLoad = (): Promise<void> | null => {
+				if (rt.live || rt.observed || rt.parentContext || rt.unavailable || rt.disposed || rt.startInFlight) return null;
+				if (rt.loading) return rt.loading;
 				const loadEpoch = rt.lifecycleEpoch;
-				let location: RepositoryLocation;
-				try {
-					location = await inspectRepository(host.cwd());
-				} catch {
-					rt.unavailable = "not-in-git-repository";
-					return;
-				}
-				try {
-					const sessionId = host.sessionId();
-					if (!sessionId) {
-						rt.unavailable = "session-identity-unavailable";
-						return;
-					}
-					const direct = locateRun(location);
-					const located = direct ?? (rt.known && rt.known.repo.worktree === location.repo ? rt.known : null);
-					if (!located) {
-						rt.unavailable = "run-not-initialized";
-						const parent = locateParentContext(location, process.env.OMP_FEAT_FLOW_PARENT_RUN);
-						if (parent) {
+				const isStale = () => rt.disposed || rt.lifecycleEpoch !== loadEpoch;
+				let runLoad: Promise<void> | undefined;
+				runLoad = (async () => {
+					try {
+						let location: RepositoryLocation;
+						try {
+							location = await inspectRepository(host.cwd());
+						} catch {
+							if (!isStale()) rt.unavailable = "not-in-git-repository";
+							return;
+						}
+						if (isStale()) return;
+						try {
+							const sessionId = host.sessionId();
+							if (!sessionId) {
+								if (!isStale()) rt.unavailable = "session-identity-unavailable";
+								return;
+							}
+							const direct = locateRun(location);
+							const located = direct ?? (rt.known && rt.known.repo.worktree === location.repo ? rt.known : null);
+							if (!located) {
+								if (!isStale()) rt.unavailable = "run-not-initialized";
+								const parent = locateParentContext(location, process.env.OMP_FEAT_FLOW_PARENT_RUN);
+								if (parent) {
+									try {
+										const binding: HostBinding = { processInstanceId: host.processInstanceId, sessionId: host.sessionId(), contextEpoch: 0 };
+										const parentKernel = await openRun({
+											repo: parent.repo, runId: parent.runId, buildId: host.buildId, mode: "inspect", binding,
+										});
+										if (!isStale()) {
+											rt.parentContext = { kernel: parentKernel, repo: parent.repo, runId: parent.runId };
+											rt.needsRecoveryBrief = true;
+										}
+									} catch {
+										if (!isStale()) rt.parentContext = null;
+									}
+								}
+								return;
+							}
+							const saved = readRunState(join(located.repo.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"));
+							const savedOrca = saved?.workspace?.host === "orca" ? saved.workspace.orca : undefined;
+							let orcaCheck: OrcaOwnerCheckResult | null = null;
+							if (host.workspace.kind === "orca") {
+								orcaCheck = await assertOrcaOwnerAvailable({
+									worktree: located.repo.worktree,
+									address: savedOrca?.address,
+									savedSessionId: savedOrca?.sessionId,
+									savedTerminalHandle: savedOrca?.handle,
+									...(process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {}),
+									...(process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}),
+								}, host.workspace.run ?? defaultRun);
+								if (isStale()) return;
+							}
+							const binding: HostBinding = {
+								processInstanceId: host.processInstanceId, sessionId,
+								contextEpoch: saved?.owner
+									? saved.owner.contextEpoch + (saved.owner.sessionId === sessionId ? 0 : 1)
+									: 0,
+							};
+							const kernel = await openRun({
+								repo: located.repo, runId: located.runId, buildId: host.buildId, mode: "owner", binding,
+								...(host.artifactsDir ? { artifactsDir: host.artifactsDir } : {}),
+								isCurrent: () => !rt.disposed && rt.lifecycleEpoch === loadEpoch && host.sessionId() === sessionId,
+							});
+							if (isStale()) {
+								await kernel.dispose();
+								return;
+							}
+							const owner = kernel.inspect().owner!;
+							rt.live = { kernel, binding: { processInstanceId: owner.processInstanceId,
+								sessionId: owner.sessionId, contextEpoch: owner.contextEpoch }, runId: located.runId };
+							rt.contextResumePending = kernel.recoveredContextHandoff;
+							rt.observed = null;
+							rt.parentContext = null;
+							rt.known = { repo: located.repo, runId: located.runId };
+							if (host.workspace.kind === "orca" && saved?.workspace?.host === "orca"
+								&& (process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE)) {
+								const nativeSessionId = process.env.ORCA_AGENT_SESSION_ID;
+								const handle = process.env.ORCA_TERMINAL_HANDLE;
+								const { identity: _oldIdentity, ...restOrca } = saved.workspace.orca;
+								const refreshedOrca = orcaCheck
+									? {
+										...restOrca,
+										workspaceId: orcaCheck.snapshot.id,
+										address: orcaCheck.snapshot.address,
+										...(orcaCheck.snapshot.identity ? { identity: orcaCheck.snapshot.identity } : {}),
+									}
+									: saved.workspace.orca;
+								const workspace = {
+									...saved.workspace,
+									...(orcaCheck ? { workspaceId: orcaCheck.snapshot.id } : {}),
+									verified: true,
+									handoff: "located",
+									orca: {
+										...refreshedOrca,
+										launchState: "started" as const,
+										sessionId: nativeSessionId ?? (handle === saved.workspace.orca.handle ? saved.workspace.orca.sessionId : undefined),
+										handle,
+										kind: handle ? "terminal" as const : "chat" as const,
+									},
+								};
+								if (JSON.stringify(workspace) !== JSON.stringify(saved.workspace)) {
+									await kernel.apply({ kind: "workspace.record", workspace }, rt.live.binding);
+								}
+							}
+							if (orcaCheck && !isStale()) {
+								for (const warning of orcaCheck.warnings) host.notify(warning, "warning");
+							}
+							const view = kernel.inspect();
+							await rt.ensurePack(located.repo.commonDir, view.methodDigest).catch(() => {
+								if (!isStale()) rt.cachedPack = null;
+							});
+							if (!isStale()) rt.needsRecoveryBrief = true;
+					} catch (error) {
+						if (isStale()) return;
+						if (error instanceof RunBusyError) {
+							rt.unavailable = "run-owned-elsewhere";
 							try {
-								const binding: HostBinding = { processInstanceId: host.processInstanceId, sessionId: host.sessionId(), contextEpoch: 0 };
-								const parentKernel = await openRun({
-									repo: parent.repo, runId: parent.runId, buildId: host.buildId, mode: "inspect", binding,
-								});
-								if (!rt.disposed && rt.lifecycleEpoch === loadEpoch) {
-									rt.parentContext = { kernel: parentKernel, repo: parent.repo, runId: parent.runId };
-									rt.needsRecoveryBrief = true;
+								const located = locateRun(location) ?? (rt.known && rt.known.repo.worktree === location.repo ? rt.known : null);
+								if (located) {
+									const binding: HostBinding = { processInstanceId: host.processInstanceId, sessionId: host.sessionId(), contextEpoch: 0 };
+									const obsKernel = await openRun({
+										repo: located.repo, runId: located.runId, buildId: host.buildId, mode: "inspect", binding,
+									});
+									if (!isStale()) {
+										rt.observed = { kernel: obsKernel, repo: located.repo, runId: located.runId, binding };
+										rt.known = { repo: located.repo, runId: located.runId };
+										await rt.ensurePack(located.repo.commonDir, obsKernel.inspect().methodDigest).catch(() => {
+											if (!isStale()) rt.cachedPack = null;
+										});
+										if (!isStale()) rt.needsRecoveryBrief = true;
+									}
 								}
 							} catch {
-								rt.parentContext = null;
+								if (!isStale()) rt.observed = null;
 							}
+						} else if (error instanceof UnsupportedWorkspaceHostError) {
+							rt.unavailable = error.message;
+						} else if (error instanceof OrcaOwnerConflictError) {
+							const detail = error.message.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 400);
+							rt.unavailable = `orca-owner-conflict: ${detail}`;
+						} else if (error instanceof OrcaFailure) {
+							const safeCode = /^[a-z0-9_-]{1,64}$/i.test(error.code) ? error.code : "unknown";
+							const detail = error.message.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 400);
+							rt.unavailable = `orca-error(${safeCode}): ${detail}`;
+						} else {
+							rt.unavailable = "run-state-unavailable";
 						}
-						return;
-					}
-					const saved = readRunState(join(located.repo.commonDir, "omp-feat-flow", "runs", located.runId, "state.json"));
-					if (host.workspace.kind === "orca") {
-						await assertOrcaOwnerAvailable({
-							worktree: located.repo.worktree,
-							address: saved?.workspace?.orca.address,
-							...(process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {}),
-							...(process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}),
-						}, host.workspace.run ?? defaultRun);
-					}
-					const binding: HostBinding = {
-						processInstanceId: host.processInstanceId, sessionId,
-						contextEpoch: saved?.owner
-							? saved.owner.contextEpoch + (saved.owner.sessionId === sessionId ? 0 : 1)
-							: 0,
-					};
-					const kernel = await openRun({
-						repo: located.repo, runId: located.runId, buildId: host.buildId, mode: "owner", binding,
-						...(host.artifactsDir ? { artifactsDir: host.artifactsDir } : {}),
-						isCurrent: () => !rt.disposed && rt.lifecycleEpoch === loadEpoch && host.sessionId() === sessionId,
-					});
-					if (rt.disposed || rt.lifecycleEpoch !== loadEpoch) {
-						await kernel.dispose();
-						return;
-					}
-					const owner = kernel.inspect().owner!;
-					rt.live = { kernel, binding: { processInstanceId: owner.processInstanceId,
-						sessionId: owner.sessionId, contextEpoch: owner.contextEpoch }, runId: located.runId };
-					rt.contextResumePending = kernel.recoveredContextHandoff;
-					rt.observed = null;
-					rt.parentContext = null;
-					rt.known = { repo: located.repo, runId: located.runId };
-					if (host.workspace.kind === "orca" && saved?.workspace?.host === "orca"
-						&& (process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE)) {
-						const nativeSessionId = process.env.ORCA_AGENT_SESSION_ID;
-						const handle = process.env.ORCA_TERMINAL_HANDLE;
-						const workspace = {
-							...saved.workspace, verified: true, handoff: "located",
-							orca: { ...saved.workspace.orca, launchState: "started" as const,
-								sessionId: nativeSessionId ?? (handle === saved.workspace.orca.handle ? saved.workspace.orca.sessionId : undefined),
-								handle, kind: handle ? "terminal" as const : "chat" as const },
-						};
-						if (JSON.stringify(workspace) !== JSON.stringify(saved.workspace)) {
-							await kernel.apply({ kind: "workspace.record", workspace }, rt.live.binding);
 						}
+					} finally {
+						if (rt.loading === runLoad) rt.loading = null;
 					}
-					const view = kernel.inspect();
-					await rt.ensurePack(located.repo.commonDir, view.methodDigest).catch(() => {
-						rt.cachedPack = null;
-					});
-					rt.needsRecoveryBrief = true;
-				} catch (error) {
-					if (error instanceof RunBusyError) {
-						rt.unavailable = "run-owned-elsewhere";
-						try {
-							const located = locateRun(location) ?? (rt.known && rt.known.repo.worktree === location.repo ? rt.known : null);
-							if (located) {
-								const binding: HostBinding = { processInstanceId: host.processInstanceId, sessionId: host.sessionId(), contextEpoch: 0 };
-								const obsKernel = await openRun({
-									repo: located.repo, runId: located.runId, buildId: host.buildId, mode: "inspect", binding,
-								});
-								if (!rt.disposed && rt.lifecycleEpoch === loadEpoch) {
-									rt.observed = { kernel: obsKernel, repo: located.repo, runId: located.runId, binding };
-									rt.known = { repo: located.repo, runId: located.runId };
-									await rt.ensurePack(located.repo.commonDir, obsKernel.inspect().methodDigest).catch(() => {
-										rt.cachedPack = null;
-									});
-									rt.needsRecoveryBrief = true;
-								}
-							}
-						} catch {
-							rt.observed = null;
-						}
-					} else if (error instanceof UnsupportedWorkspaceHostError) {
-						rt.unavailable = error.message;
-					} else if (error instanceof OrcaOwnerConflictError) {
-						const detail = error.message.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
-						rt.unavailable = `orca-owner-conflict: ${detail}`;
-					} else if (error instanceof OrcaFailure) {
-						const safeCode = /^[a-z0-9_-]{1,64}$/i.test(error.code) ? error.code : "unknown";
-						const detail = error.message.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
-						rt.unavailable = `orca-error(${safeCode}): ${detail}`;
-					} else {
-						rt.unavailable = "run-state-unavailable";
+				})();
+				rt.loading = runLoad;
+				return runLoad;
+			};
+
+			if (options?.retryTransient) {
+				return (async () => {
+					while (rt.loading || rt.startInFlight) {
+						if (rt.loading) await rt.loading;
+						if (rt.startInFlight) await rt.startInFlight;
 					}
-				}
-			})();
-			return rt.loading;
+					if (rt.live || rt.observed || rt.parentContext || rt.disposed || !rt.isMainAgent()) return;
+					if (rt.unavailable) {
+						if (!rt.unavailable.startsWith("orca-owner-conflict:") && !rt.unavailable.startsWith("orca-error(")) return;
+						rt.unavailable = null;
+					}
+					const next = startLoad();
+					if (next) await next;
+				})();
+			}
+			return startLoad();
 		},
 
 		loadAlignmentReadModel: (view: RunView): AlignmentReadModel | undefined => {

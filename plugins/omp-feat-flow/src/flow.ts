@@ -648,7 +648,7 @@ export function createFlow(host: NativeHost): FlowController {
 				return;
 			}
 
-			await rt.ensureLoaded();
+			await rt.ensureLoaded({ retryTransient: true });
 			const view = this.context();
 			const kernel = activeKernel(rt);
 			if (view.located && kernel) {
@@ -1935,7 +1935,11 @@ export function createFlow(host: NativeHost): FlowController {
 			}
 			const kernel = activeKernel(rt);
 			if (!kernel) {
-				return rt.parentContext ? buildParentContextPrompt(rt.parentContext.kernel.inspect()) : null;
+				if (rt.parentContext) return buildParentContextPrompt(rt.parentContext.kernel.inspect());
+				if (rt.unavailable?.startsWith("orca-owner-conflict:")) {
+					return "[feat-flow · Orca Owner Conflict]\nAnother Orca session in this worktree currently blocks feat-flow ownership. Do not edit run state or lock files; report the conflicting Orca session ID(s) and state(s) shown in tool denial or /feat-flow-status output to the user, and ask them to close those duplicate Orca tab(s) then continue or run /feat-flow-start.";
+				}
+				return null;
 			}
 			return buildStagePrompt(kernel.inspect(), host.contextUsage?.(), rt.cachedPack?.packDir ?? null, {
 				isObserver: !rt.live, autoResumeSupported: host.autoResumeSupported?.() === true,
@@ -2018,6 +2022,11 @@ export function createFlow(host: NativeHost): FlowController {
 			return rt.live.kernel.inspect().contextWrapUp === null;
 		},
 
+		async retryTransientUnavailable() {
+			const p = rt.ensureLoaded({ retryTransient: true });
+			if (p) await p;
+		},
+
 		async rebindSession() {
 			rt.contextResumePending = false;
 			rt.lifecycleEpoch += 1;
@@ -2052,6 +2061,7 @@ export function createFlow(host: NativeHost): FlowController {
 		command: (name, args) => withProgress(() => controller.command(name, args)),
 		request: (intent, requestId) => withProgress(() => controller.request(intent, requestId)),
 		lifecycle: event => withProgress(() => controller.lifecycle(event)),
+		retryTransientUnavailable: () => withProgress(() => controller.retryTransientUnavailable()),
 		decideGate: options => withProgress(() => controller.decideGate(options)),
 	};
 }

@@ -31,7 +31,15 @@ export interface OrcaWorkspaceState {
 
 type RecordValue = Record<string, unknown>;
 type Snapshot = OrcaTarget;
-interface Agent extends RecordValue { worktreeId: string; orcaSessionId?: string; kind?: string; paneKey?: string }
+interface Agent extends RecordValue {
+	worktreeId: string;
+	orcaSessionId?: string;
+	kind?: string;
+	agent?: string;
+	state?: string;
+	mainAgentState?: string;
+	paneKey?: string;
+}
 interface Terminal extends RecordValue { handle: string; worktreeId: string; worktreePath: string; tabId?: string; leafId?: string }
 interface AttachInput {
 	worktree: string;
@@ -48,7 +56,18 @@ interface EnsureInput extends AttachInput {
 	wakePath?: string | undefined;
 	wakeKey?: string | undefined;
 }
-interface OwnerInput { worktree: string; currentSessionId?: string; currentTerminalHandle?: string; address?: OrcaAddress | undefined }
+interface OwnerInput {
+	worktree: string;
+	currentSessionId?: string;
+	currentTerminalHandle?: string;
+	savedSessionId?: string | undefined;
+	savedTerminalHandle?: string | undefined;
+	address?: OrcaAddress | undefined;
+}
+export interface OrcaOwnerCheckResult {
+	snapshot: OrcaTarget;
+	warnings: string[];
+}
 
 function record(value: unknown): RecordValue {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : {};
@@ -80,10 +99,20 @@ async function commonDir(run: Run, path: string): Promise<string> {
 async function show(run: Run, path: string, address?: OrcaAddress): Promise<Snapshot> {
 	return client(run).show(path, address);
 }
+async function showResolvingStaleAddress(run: Run, path: string, address?: OrcaAddress): Promise<Snapshot> {
+	try {
+		return await show(run, path, address);
+	} catch (error) {
+		if (address !== undefined && error instanceof OrcaFailure && error.code === "selector_not_found") {
+			return await show(run, path);
+		}
+		throw error;
+	}
+}
 async function attach(input: AttachInput, run: Run): Promise<Snapshot> {
 	// Verify the fixed checkout before changing Orca registration or preferences.
 	if (await commonDir(run, input.worktree) !== canonical(input.repoIdentity)) throw new Error("Orca worktree Git identity does not match this run.");
-	try { return await show(run, input.worktree, input.address); }
+	try { return await showResolvingStaleAddress(run, input.worktree, input.address); }
 	catch (error) { if (!(error instanceof OrcaFailure) || error.code !== "selector_not_found") throw error; }
 	const listing = await cli(run, ["repo", "list"]);
 	if (!Array.isArray(listing.repos) || listing.truncated === true) throw new Error("Orca repository inventory is incomplete; reconcile registration first.");
@@ -307,20 +336,74 @@ export async function ensureOrcaWorkspace(input: EnsureInput, run: Run): Promise
 	return { ...launched, focusConfirmed: true };
 }
 
-export async function assertOrcaOwnerAvailable(input: OwnerInput, run: Run): Promise<void> {
+function safeToken(value: unknown, maxLen: number): string {
+	if (typeof value !== "string") return "unknown";
+	const cleaned = value.replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, maxLen);
+	return cleaned.length > 0 ? cleaned : "unknown";
+}
+
+function compactSessionId(value: unknown): string {
+	const cleaned = safeToken(value, 64);
+	return cleaned.length > 16 ? cleaned.slice(0, 8) : cleaned;
+}
+
+function formatAgentDescriptor(row: Agent): string {
+	const id = compactSessionId(row.orcaSessionId);
+	const kind = safeToken(row.kind, 16);
+	const agent = safeToken(row.agent, 24);
+	const state = safeToken(row.state, 16);
+	return `${id}(${kind}/${agent},state=${state})`;
+}
+
+export async function assertOrcaOwnerAvailable(input: OwnerInput, run: Run): Promise<OrcaOwnerCheckResult> {
 	let snapshot: Snapshot;
-	try { snapshot = await show(run, input.worktree, input.address); }
+	try { snapshot = await showResolvingStaleAddress(run, input.worktree, input.address); }
 	catch (error) {
 		if (error instanceof OrcaFailure && error.code === "selector_not_found") throw new OrcaOwnerConflictError("Orca cannot address this worktree. Configure repository registration and external-worktree visibility through explicit start before migrating its owner.");
 		throw error;
 	}
 	const inventory = await agents(run, snapshot);
 	const terms = input.currentTerminalHandle ? await terminals(run, snapshot) : [];
+	const isSelf = (row: Agent): boolean =>
+		Boolean(
+			(input.currentSessionId && row.orcaSessionId === input.currentSessionId)
+			|| (input.currentTerminalHandle && terminalFor(row, terms)?.handle === input.currentTerminalHandle),
+		);
+	const callerMatched = inventory.some(isSelf);
+	const callerIsSavedOwner = Boolean(
+		(input.savedSessionId && input.currentSessionId === input.savedSessionId)
+		|| (input.savedTerminalHandle && input.currentTerminalHandle === input.savedTerminalHandle),
+	);
+
+	const conflicting: Agent[] = [];
+	const idleOmpExtras: Agent[] = [];
 	for (const row of inventory) {
-		if (input.currentSessionId && row.orcaSessionId === input.currentSessionId) continue;
-		if (input.currentTerminalHandle && terminalFor(row, terms)?.handle === input.currentTerminalHandle) continue;
-		throw new OrcaOwnerConflictError("Another or unverifiable Orca agent owns this worktree; reconcile it before taking ownership.");
+		if (isSelf(row)) continue;
+		const finishedOmp = row.agent === "omp"
+			&& row.state === "done"
+			&& (row.mainAgentState === undefined || row.mainAgentState === "done");
+		if (callerMatched && callerIsSavedOwner && finishedOmp) {
+			idleOmpExtras.push(row);
+			continue;
+		}
+		conflicting.push(row);
 	}
+	if (conflicting.length > 0) {
+		const selfToken = input.currentSessionId
+			? compactSessionId(input.currentSessionId)
+			: input.currentTerminalHandle
+				? compactSessionId(input.currentTerminalHandle)
+				: "none";
+		const listed = conflicting.slice(0, 3).map(formatAgentDescriptor).join(", ");
+		const overflow = conflicting.length > 3 ? ` (+${conflicting.length - 3} more)` : "";
+		throw new OrcaOwnerConflictError(
+			`Another or unverifiable Orca agent owns this worktree (self=${selfToken}; conflicts: ${listed}${overflow}). Close the conflicting Orca session(s) in this worktree, then continue or run /feat-flow-start.`,
+		);
+	}
+	const warnings = idleOmpExtras.length > 0
+		? [`Orca worktree has ${idleOmpExtras.length} extra finished omp session(s): ${idleOmpExtras.slice(0, 3).map(formatAgentDescriptor).join(", ")}${idleOmpExtras.length > 3 ? ` (+${idleOmpExtras.length - 3} more)` : ""}. Close idle duplicate tab(s) when convenient.`]
+		: [];
+	return { snapshot, warnings };
 }
 
 export async function closeOrcaSession(input: OwnerInput & { saved: OrcaWorkspaceState }, run: Run): Promise<boolean> {

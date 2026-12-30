@@ -314,6 +314,26 @@ async function runReconfigureMenu(rt: FlowRuntime, modeArg: string): Promise<voi
 }
 
 export async function executeStart(rt: FlowRuntime, arguments_: string): Promise<void> {
+	// `config` and `reopen` never take ownership; `reopen` loads through ensureLoaded itself, which the barrier below suppresses.
+	if (/^(?:config(?:\s+(?:user|project|all))?|reopen\b)/i.test(arguments_.trim())) {
+		await executeStartInner(rt, arguments_);
+		return;
+	}
+	while (rt.loading || rt.startInFlight) {
+		if (rt.loading) await rt.loading;
+		if (rt.startInFlight) await rt.startInFlight;
+	}
+	const { promise: startBarrier, resolve: releaseStart } = Promise.withResolvers<void>();
+	rt.startInFlight = startBarrier;
+	try {
+		await executeStartInner(rt, arguments_);
+	} finally {
+		if (rt.startInFlight === startBarrier) rt.startInFlight = null;
+		releaseStart();
+	}
+}
+
+async function executeStartInner(rt: FlowRuntime, arguments_: string): Promise<void> {
 	const ui = defaultUiFromHost(rt.host);
 	const trimmedArg = arguments_.trim();
 	if (/^config(?:\s+(?:user|project|all))?$/i.test(trimmedArg)) {
@@ -575,18 +595,22 @@ export async function executeStart(rt: FlowRuntime, arguments_: string): Promise
 		if (!state) throw new Error(`Cannot resume ${existingHere.runId}: its run state is unavailable.`);
 		let attachedOrca: OrcaTarget | undefined;
 		if (rt.host.workspace.kind === "orca") {
+			const savedOrca = state.workspace?.host === "orca" ? state.workspace.orca : undefined;
 			attachedOrca = await attachOrcaWorkspace({
 				worktree: existingHere.repo.worktree,
 				repoIdentity: existingHere.repo.repoIdentity,
-				address: state.workspace?.orca.address,
+				address: savedOrca?.address,
 				confirm: (title, message) => rt.host.confirm(title, message),
 			}, rt.host.workspace.run ?? defaultRun);
-			await assertOrcaOwnerAvailable({
+			const orcaCheck = await assertOrcaOwnerAvailable({
 				worktree: existingHere.repo.worktree,
 				address: attachedOrca.address,
+				savedSessionId: savedOrca?.sessionId,
+				savedTerminalHandle: savedOrca?.handle,
 				...(process.env.ORCA_AGENT_SESSION_ID ? { currentSessionId: process.env.ORCA_AGENT_SESSION_ID } : {}),
 				...(process.env.ORCA_TERMINAL_HANDLE ? { currentTerminalHandle: process.env.ORCA_TERMINAL_HANDLE } : {}),
 			}, rt.host.workspace.run ?? defaultRun);
+			for (const warning of orcaCheck.warnings) rt.host.notify(warning, "warning");
 		}
 		const binding: HostBinding = { processInstanceId: rt.host.processInstanceId, sessionId: rt.host.sessionId(), contextEpoch: 0 };
 		const kernel = await openRun({ repo: existingHere.repo, runId: existingHere.runId, buildId: rt.host.buildId, mode: "owner", binding });

@@ -858,6 +858,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 		turnHadInteractiveDecline = false;
 		await start(ctx);
 		const ctrl = controller();
+		await ctrl.retryTransientUnavailable();
+		if (ctrl.consumeContextResume()) resumeClearedContext(ctx, ctrl);
 		const view = ctrl.context();
 		if (view.located && !appliedAuthorForSession && (view.isOwner || (view.phase === "delivered" && view.readiness === "ready"))) {
 			appliedAuthorForSession = true;
@@ -1070,6 +1072,8 @@ export default function featFlow(pi: ExtensionAPI): void {
 					? " (session owner authorization is blocked; guide the user to run /feat-flow-start to confirm owner takeover — do NOT tell them /feat-flow-status, which is read-only inspection only)"
 					: (admission.reason === "operation-result-unknown" || admission.reason === "operation-in-flight")
 						? " (an external operation result is unsettled; guide the user to run /feat-flow-approve, /feat-flow-sync, or /feat-flow-finish to reconcile before continuing)"
+				: admission.reason.startsWith("orca-owner-conflict:")
+					? " (close the conflicting Orca session tab(s) in this worktree, then send another message or run /feat-flow-start; do not manually edit state or lock files)"
 				: admission.reason === "invalid-edit-header"
 					? " (edit @@:open header has a malformed or empty path; provide a valid relative path inside the bound worktree)"
 					: admission.reason === "lsp-apply-uncontained"
