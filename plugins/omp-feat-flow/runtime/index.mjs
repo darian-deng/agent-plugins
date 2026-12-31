@@ -9066,6 +9066,10 @@ var CHECKPOINT_ARTIFACT_LIMITS = {
 var references = /\b(local|agent):\/\/(?:(?![,;](?:local|agent):\/\/)[^\s<>"'`\[\](){}\u0080-\uffff])+/g;
 var referenceBudgetWarning = "UNSAVED: reference budget exceeded; additional references were not preserved";
 var referenceBudgetMarker = "[UNSAVED: reference budget exceeded]";
+var ephemeralSpillLogName = /^\d+\.log$/;
+function isEphemeralSpillLog(kind, name) {
+  return kind === "local" && ephemeralSpillLogName.test(name);
+}
 function isSafePositiveInt(raw) {
   return /^[1-9]\d*$/.test(raw) && Number.isSafeInteger(Number(raw));
 }
@@ -9204,7 +9208,14 @@ function markUnsavedCheckpointReferences(checkpoint, reason) {
     return text4.replace(references, (raw) => {
       const { baseUri, selector, trailing } = parseReferenceToken(raw);
       const suffix = selector + trailing;
-      if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !warnings.has(baseUri) && warnings.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences) {
+      if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText) {
+        exceeded = true;
+        return referenceBudgetMarker + suffix;
+      }
+      if (baseUri.startsWith("local://") && isEphemeralSpillLog("local", baseUri.slice("local://".length))) {
+        return `[ephemeral spill log ${baseUri.slice("local://".length)} omitted]${trailing}`;
+      }
+      if (!warnings.has(baseUri) && warnings.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences) {
         exceeded = true;
         return referenceBudgetMarker + suffix;
       }
@@ -9260,9 +9271,14 @@ async function persistCheckpointReferences({ runDir, artifactsDir, checkpoint })
     }
   }
   const collected = /* @__PURE__ */ new Map();
+  const omitted = /* @__PURE__ */ new Map();
   const unsaved = /* @__PURE__ */ new Map();
   let totalBytes = 0;
   for (const ref of queued.values()) {
+    if (isEphemeralSpillLog(ref.kind, ref.name)) {
+      omitted.set(ref.uri, `[ephemeral spill log ${ref.name} omitted]`);
+      continue;
+    }
     let reason = null;
     let text4 = null;
     if (ref.unsupportedSelector) reason = "unsupported selector or query";
@@ -9306,6 +9322,8 @@ async function persistCheckpointReferences({ runDir, artifactsDir, checkpoint })
         exceeded = true;
         return referenceBudgetMarker + selector + trailing;
       }
+      const omittedText = omitted.get(queueKey);
+      if (omittedText) return omittedText + trailing;
       const file = collected.get(queueKey);
       return (file ? ownedPath(snapshotDir, file.reference) : `[${unsaved.get(queueKey)}]`) + suffix;
     });
@@ -27020,7 +27038,7 @@ function stripStrictNulls(value) {
 }
 
 // src/index.ts
-var BUILD_ID = "0ed2e4317040c1b38d69f2d3ccd38a2267b8c50680fbc83ee6ee85fe82a65095";
+var BUILD_ID = "0506a0d07b03f0d099937b11650298cd5933c94e5ff4d6ca5ee6d44b79a65679";
 var EFFORT_TO_THINKING = {
   off: ThinkingLevel2.Off,
   minimal: ThinkingLevel2.Minimal,

@@ -21,8 +21,13 @@ export const CHECKPOINT_ARTIFACT_LIMITS = {
 const references = /\b(local|agent):\/\/(?:(?![,;](?:local|agent):\/\/)[^\s<>"'`\[\](){}\u0080-\uffff])+/g;
 const referenceBudgetWarning = "UNSAVED: reference budget exceeded; additional references were not preserved";
 const referenceBudgetMarker = "[UNSAVED: reference budget exceeded]";
+const ephemeralSpillLogName = /^\d+\.log$/;
 interface Reference { uri: string; kind: "local" | "agent"; name: string; dynamic: boolean; unsupportedSelector?: string }
 interface ParsedReferenceToken { baseUri: string; queueKey: string; selector: string; trailing: string; unsupportedSelector: boolean }
+
+function isEphemeralSpillLog(kind: string, name: string): boolean {
+	return kind === "local" && ephemeralSpillLogName.test(name);
+}
 
 function isSafePositiveInt(raw: string): boolean {
 	return /^[1-9]\d*$/.test(raw) && Number.isSafeInteger(Number(raw));
@@ -166,7 +171,14 @@ export function markUnsavedCheckpointReferences<T extends CheckpointText>(checkp
 		return text.replace(references, raw => {
 			const { baseUri, selector, trailing } = parseReferenceToken(raw);
 			const suffix = selector + trailing;
-			if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || (!warnings.has(baseUri) && warnings.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences)) {
+			if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText) {
+				exceeded = true;
+				return referenceBudgetMarker + suffix;
+			}
+			if (baseUri.startsWith("local://") && isEphemeralSpillLog("local", baseUri.slice("local://".length))) {
+				return `[ephemeral spill log ${baseUri.slice("local://".length)} omitted]${trailing}`;
+			}
+			if (!warnings.has(baseUri) && warnings.size >= CHECKPOINT_ARTIFACT_LIMITS.uniqueReferences) {
 				exceeded = true;
 				return referenceBudgetMarker + suffix;
 			}
@@ -216,9 +228,14 @@ export async function persistCheckpointReferences<T extends CheckpointText>({ ru
 		catch (error) { if (missing(error)) sourceMissing = true; else throw error; }
 	}
 	const collected = new Map<string, Collected>();
+	const omitted = new Map<string, string>();
 	const unsaved = new Map<string, string>();
 	let totalBytes = 0;
 	for (const ref of queued.values()) {
+		if (isEphemeralSpillLog(ref.kind, ref.name)) {
+			omitted.set(ref.uri, `[ephemeral spill log ${ref.name} omitted]`);
+			continue;
+		}
 		let reason: string | null = null;
 		let text: string | null = null;
 		if (ref.unsupportedSelector) reason = "unsupported selector or query";
@@ -255,6 +272,8 @@ export async function persistCheckpointReferences<T extends CheckpointText>({ ru
 			const { queueKey, selector, trailing, unsupportedSelector } = parseReferenceToken(raw);
 			const suffix = unsupportedSelector ? trailing : selector + trailing;
 			if (++occurrences > CHECKPOINT_ARTIFACT_LIMITS.occurrencesPerText || !queued.has(queueKey)) { exceeded = true; return referenceBudgetMarker + selector + trailing; }
+			const omittedText = omitted.get(queueKey);
+			if (omittedText) return omittedText + trailing;
 			const file = collected.get(queueKey);
 			return (file ? ownedPath(snapshotDir, file.reference) : `[${unsaved.get(queueKey)!}]`) + suffix;
 		});

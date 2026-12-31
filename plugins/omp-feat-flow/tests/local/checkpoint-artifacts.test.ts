@@ -361,3 +361,72 @@ test("deduplicates >uniqueReferences selector variants of one base URI and enfor
  expect(maxOver.warnings).toHaveLength(1);
  expect(maxOver.warnings[0]).toContain("UNSAVED local artifact shared.md:9007199254740992");
 });
+
+test("omits OMP ephemeral spill logs (local://<N>.log) without UNSAVED warnings while preserving security checks", async () => {
+ // 1. Spill-only checkpoint (including id 0, legal and unsupported selectors, and oversize spill file): zero warnings, no materials/ dir created.
+ const f1 = await fixture();
+ await writeFile(join(f1.artifactsDir, "local", "8.log"), "x".repeat(CHECKPOINT_ARTIFACT_LIMITS.fileBytes + 64));
+ const spillOnly = await persistCheckpointReferences({
+  ...f1,
+  checkpoint: {
+   currentState: "Inspected local://8.log, local://0.log:raw:1-5, and local://8.log:foo.",
+  },
+ });
+ expect(spillOnly.warnings).toEqual([]);
+ expect(spillOnly.checkpoint.currentState).toBe(
+  "Inspected [ephemeral spill log 8.log omitted], [ephemeral spill log 0.log omitted], and [ephemeral spill log 8.log omitted].",
+ );
+ await expect(readdir(join(f1.runDir, "materials"))).rejects.toThrow();
+
+ // 2. Spill referenced transitively inside an archived .md handoff doc (plus oversize + traversal content inside the spill file is never parsed).
+ const f2 = await fixture();
+ await writeFile(join(f2.artifactsDir, "local", "8.log"), `Escape local://../secret.md\n${"y".repeat(CHECKPOINT_ARTIFACT_LIMITS.fileBytes + 64)}`);
+ await writeFile(
+  join(f2.artifactsDir, "local", "handoff.md"),
+  "Summary cites local://8.log:raw:1-10 and local://8.log:bad and keeps real notes.",
+ );
+ const transitive = await persistCheckpointReferences({
+  ...f2,
+  checkpoint: { currentState: "Resume from local://handoff.md." },
+ });
+ expect(transitive.warnings).toEqual([]);
+ expect(transitive.checkpoint.currentState).not.toContain("local://");
+ const archivedMd = paths(transitive.checkpoint.currentState)[0]!;
+ expect(await readFile(archivedMd, "utf8")).toBe(
+  "Summary cites [ephemeral spill log 8.log omitted] and [ephemeral spill log 8.log omitted] and keeps real notes.",
+ );
+ expect(await readdir(dirname(archivedMd))).toEqual(["handoff.md"]);
+
+ // 3. artifactsDir: null + spill log produces zero warnings, and a symlink at local/8.log is never opened or followed.
+ const f3 = await fixture();
+ await symlink(join(f3.root, "nonexistent-target"), join(f3.artifactsDir, "local", "8.log"));
+ const nullDirRes = await persistCheckpointReferences({
+  runDir: f3.runDir,
+  artifactsDir: null,
+  checkpoint: { currentState: "See local://8.log." },
+ });
+ expect(nullDirRes.warnings).toEqual([]);
+ expect(nullDirRes.checkpoint.currentState).toBe("See [ephemeral spill log 8.log omitted].");
+ const symlinkRes = await persistCheckpointReferences({
+  ...f3,
+  checkpoint: { currentState: "See local://8.log." },
+ });
+ expect(symlinkRes.warnings).toEqual([]);
+ expect(symlinkRes.checkpoint.currentState).toBe("See [ephemeral spill log 8.log omitted].");
+
+ // 4. Traversal on a numeric .log path still throws fail-closed; non-numeric .log still warns when missing.
+ const f4 = await fixture();
+ await expect(persistCheckpointReferences({ ...f4, checkpoint: { currentState: "local://../8.log" } })).rejects.toThrow(/Unsafe checkpoint artifact reference/);
+ const nonNumeric = await persistCheckpointReferences({ ...f4, checkpoint: { currentState: "local://build.log" } });
+ expect(nonNumeric.warnings).toEqual(["UNSAVED local artifact build.log: source file missing"]);
+
+ // 5. Recovery-only fallback omits ephemeral spill logs without adding UNSAVED warnings, while preserving warnings for real artifacts.
+ const fallback = markUnsavedCheckpointReferences(
+  { currentState: "Checked local://0.log:1-5, local://8.log, and local://real.md:10." },
+  "recovery unavailable",
+ );
+ expect(fallback.warnings).toEqual(["UNSAVED local artifact real.md: recovery unavailable"]);
+ expect(fallback.checkpoint.currentState).toBe(
+  "Checked [ephemeral spill log 0.log omitted], [ephemeral spill log 8.log omitted], and [UNSAVED local artifact real.md: recovery unavailable]:10.",
+ );
+});
